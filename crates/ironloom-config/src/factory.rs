@@ -55,7 +55,7 @@ ProviderEndpoint, ProviderEndpointData {
 }
 }
 /// Exactly one explicit source access choice. Absence is not anonymous consent.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, JsonSchema)]
 #[serde(
     tag = "type",
     content = "credential_id",
@@ -68,6 +68,39 @@ pub enum SourceAccountAccess {
     /// Live-authorized credential use, resolved only inside trusted service wiring.
     Credential(CredentialId),
 }
+// Buffer the complete access object before checking the variant. Tagged enum decoding
+// otherwise reports different paths depending on key order and serde_json features.
+impl<'de> Deserialize<'de> for SourceAccountAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AccessFields {
+            r#type: String,
+            #[serde(default, deserialize_with = "present_value")]
+            credential_id: Option<serde_json::Value>,
+        }
+        fn present_value<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<serde_json::Value>, D::Error> {
+            // Explicit null must remain distinguishable from an absent field.
+            serde_json::Value::deserialize(deserializer).map(Some)
+        }
+        let fields = AccessFields::deserialize(deserializer)?;
+        match (fields.r#type.as_str(), fields.credential_id) {
+            ("anonymous", None) => Ok(Self::Anonymous),
+            ("credential", Some(value)) => serde_json::from_value(value)
+                .map(Self::Credential)
+                .map_err(|_| {
+                    serde::de::Error::custom(ValidationErrors::field(
+                        "credential_id",
+                        "invalid_structure",
+                    ))
+                }),
+            _ => Err(serde::de::Error::custom("invalid source access choice")),
+        }
+    }
+}
+
 ironloom_core::contract! {
 /// Scoped source-host access configuration; publisher identity is independent of hosting.
 SourceAccountBinding, SourceAccountBindingData {
@@ -282,4 +315,57 @@ DownloadLimits, DownloadLimitsData {
     ironloom_core::validation::positive("per_file_bytes", value.per_file_bytes)?;
     ironloom_core::validation::positive("per_transfer_bytes", value.per_transfer_bytes)
 }
+}
+
+#[cfg(test)]
+mod source_access_tests {
+    use super::*;
+    use ironloom_core::validation::decode;
+
+    #[test]
+    fn anonymous_credentials_are_rejected_at_access_for_both_key_orders() {
+        for access in [
+            r#"{"type":"anonymous","credential_id":"secret-reference"}"#,
+            r#"{"credential_id":"secret-reference","type":"anonymous"}"#,
+            r#"{"type":"anonymous","credential_id":null}"#,
+            r#"{"credential_id":null,"type":"anonymous"}"#,
+        ] {
+            let json = format!(r#"{{"host":"huggingface","access":{access}}}"#);
+            assert_eq!(
+                decode::<SourceAccountBinding>(json.as_bytes()).unwrap_err(),
+                ValidationErrors::field("access", "invalid_structure"),
+                "{access}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_source_access_accepts_only_its_exact_shape() {
+        for access in [
+            r#"{"type":"anonymous"}"#,
+            r#"{"type":"credential","credential_id":"source-account"}"#,
+            r#"{"credential_id":"source-account","type":"credential"}"#,
+        ] {
+            let value: SourceAccountAccess = serde_json::from_str(access).unwrap();
+            let encoded = serde_json::to_string(&value).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SourceAccountAccess>(&encoded).unwrap(),
+                value
+            );
+        }
+        for access in [
+            r#"{"type":"credential"}"#,
+            r#"{"type":"credential","credential_id":null}"#,
+            r#"{"type":"credential","credential_id":" "}"#,
+            r#"{"type":"anonymous","extra":true}"#,
+            r#"{"type":"anonymous","type":"anonymous"}"#,
+            r#"{"type":"credential","credential_id":"one","credential_id":"two"}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SourceAccountAccess>(access).is_err(),
+                "{access}"
+            );
+        }
+    }
 }

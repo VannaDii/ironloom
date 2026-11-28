@@ -1186,6 +1186,7 @@ dependencies = [
  "ironloom-observability",
  "schemars",
  "serde",
+ "serde_json",
  "thiserror",
  "url",
 ]
