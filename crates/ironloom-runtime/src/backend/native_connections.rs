@@ -103,6 +103,90 @@ fn header(token: &str) -> Result<HeaderValue, EnrollmentError> {
 fn enrollment_error(_: ServiceError) -> EnrollmentError {
     EnrollmentError::Authentication
 }
+async fn rotate_account(
+    client: &reqwest::Client,
+    endpoint: &str,
+    account: &Account,
+) -> Result<Account, EnrollmentError> {
+    let response = client
+        .post(endpoint)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", account.refresh_token.as_str()),
+            ("client_id", account.client_id.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|_| EnrollmentError::Unavailable)?;
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(EnrollmentError::Deferred(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        ));
+    }
+    if status.is_server_error() {
+        return Err(EnrollmentError::Unavailable);
+    }
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Err(EnrollmentError::Authentication);
+    }
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| EnrollmentError::Unavailable)?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_REFRESH_BYTES {
+            return Err(EnrollmentError::Protocol);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::Protocol)?;
+    if !status.is_success() {
+        return Err(
+            if status == reqwest::StatusCode::BAD_REQUEST && value["error"] == "invalid_grant" {
+                EnrollmentError::Authentication
+            } else {
+                EnrollmentError::Protocol
+            },
+        );
+    }
+    if value
+        .get("account_id")
+        .is_some_and(|id| id.as_str() != Some(account.account_id.as_str()))
+        || value
+            .get("client_id")
+            .is_some_and(|id| id.as_str() != Some(account.client_id.as_str()))
+    {
+        return Err(EnrollmentError::Protocol);
+    }
+    let mut rotated = account.clone();
+    let access = value["access_token"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(EnrollmentError::Protocol)?;
+    header(access)?;
+    rotated.access_token = access.into();
+    for (field, destination) in [
+        ("refresh_token", &mut rotated.refresh_token),
+        ("id_token", &mut rotated.id_token),
+    ] {
+        if let Some(value) = value.get(field) {
+            *destination = value
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or(EnrollmentError::Protocol)?
+                .into();
+        }
+    }
+    Ok(rotated)
+}
 impl FactoryBackend {
     /// Reads this authenticated human's current node connection, without exposing protected material.
     pub async fn native_connection(
@@ -449,49 +533,7 @@ impl FactoryBackend {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|_| EnrollmentError::Unavailable)?;
-            let response = client
-                .post(ACCOUNT_REFRESH)
-                .form(&[
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", material.account.refresh_token.as_str()),
-                    ("client_id", material.account.client_id.as_str()),
-                ])
-                .send()
-                .await
-                .map_err(|_| EnrollmentError::Unavailable)?;
-            if !response.status().is_success() {
-                return Err(EnrollmentError::Authentication);
-            }
-            use futures_util::StreamExt;
-            let mut stream = response.bytes_stream();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|_| EnrollmentError::Unavailable)?;
-                if bytes.len().saturating_add(chunk.len()) > MAX_REFRESH_BYTES {
-                    return Err(EnrollmentError::Protocol);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            let rotated: Value =
-                serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::Protocol)?;
-            let access = rotated["access_token"]
-                .as_str()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or(EnrollmentError::Protocol)?;
-            header(access)?;
-            material.account.access_token = access.into();
-            if let Some(refresh) = rotated["refresh_token"].as_str() {
-                if refresh.trim().is_empty() {
-                    return Err(EnrollmentError::Protocol);
-                }
-                material.account.refresh_token = refresh.into();
-            }
-            if let Some(id_token) = rotated["id_token"].as_str() {
-                if id_token.trim().is_empty() {
-                    return Err(EnrollmentError::Protocol);
-                }
-                material.account.id_token = id_token.into();
-            }
+            material.account = rotate_account(&client, ACCOUNT_REFRESH, &material.account).await?;
             let protected = Protected {
                 ciphertext: self
                     .authentication
@@ -695,5 +737,120 @@ mod tests {
                 "{mutation}"
             );
         }
+    }
+    async fn refresh_fixture(
+        status: &str,
+        extra: &str,
+        body: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0);
+                bytes.extend_from_slice(&buffer[..read]);
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(str::trim)
+                                .map(str::to_owned)
+                        })
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        (endpoint, task)
+    }
+    #[tokio::test]
+    async fn refresh_preserves_exact_deferral_and_transient_failures_without_replacing_account() {
+        let original = Account {
+            access_token: "original-access".into(),
+            refresh_token: "original-refresh".into(),
+            id_token: "original-id".into(),
+            account_id: ActorId::new("account").unwrap(),
+            client_id: "issued-client".into(),
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for (status, headers, body, expected) in [
+            (
+                "429 Too Many Requests",
+                "Retry-After: Wed, 21 Oct 2099 07:28:00 GMT\r\n",
+                "{}",
+                EnrollmentError::Deferred(Some("Wed, 21 Oct 2099 07:28:00 GMT".into())),
+            ),
+            (
+                "503 Service Unavailable",
+                "",
+                "{}",
+                EnrollmentError::Unavailable,
+            ),
+            (
+                "401 Unauthorized",
+                "",
+                "{}",
+                EnrollmentError::Authentication,
+            ),
+            (
+                "400 Bad Request",
+                "",
+                r#"{"error":"invalid_grant"}"#,
+                EnrollmentError::Authentication,
+            ),
+            (
+                "400 Bad Request",
+                "",
+                r#"{"error":"invalid_request"}"#,
+                EnrollmentError::Protocol,
+            ),
+            (
+                "200 OK",
+                "",
+                r#"{"access_token":"replacement","account_id":"other"}"#,
+                EnrollmentError::Protocol,
+            ),
+        ] {
+            let (endpoint, task) = refresh_fixture(status, headers, body).await;
+            assert!(
+                matches!(rotate_account(&client,&endpoint,&original).await,Err(error) if error==expected)
+            );
+            let request = task.await.unwrap();
+            assert!(
+                request.contains("refresh_token=original-refresh")
+                    && request.contains("client_id=issued-client")
+            );
+            assert_eq!(original.access_token, "original-access");
+            assert_eq!(original.refresh_token, "original-refresh");
+        }
+        let (endpoint,task)=refresh_fixture("200 OK","",r#"{"access_token":"rotated-access","refresh_token":"rotated-refresh","id_token":"rotated-id"}"#).await;
+        let rotated = rotate_account(&client, &endpoint, &original).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(rotated.access_token, "rotated-access");
+        assert_eq!(rotated.refresh_token, "rotated-refresh");
+        assert_eq!(rotated.id_token, "rotated-id");
+        assert_eq!(rotated.account_id, original.account_id);
+        assert_eq!(rotated.client_id, original.client_id);
     }
 }
