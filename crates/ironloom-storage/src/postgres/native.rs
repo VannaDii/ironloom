@@ -92,8 +92,9 @@ impl NativeTransaction {
     }
     /// Checks the same mapped human's unexpired, unrevoked service session while generation is locked.
     pub async fn session_active(&mut self, session: &ActorId) -> Result<bool, DatabaseError> {
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>now())")
-            .bind(session.as_str()).bind(self.operator.as_str()).fetch_one(&mut *self.tx).await?)
+        let active: Option<String> = sqlx::query_scalar("SELECT session_id FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR SHARE")
+            .bind(session.as_str()).bind(self.operator.as_str()).fetch_optional(&mut *self.tx).await?;
+        Ok(active.is_some())
     }
     /// Records a nonsecret native operation under the mapped operator, independently of commands.
     pub async fn audit(&mut self, operation: &str, body: &Value) -> Result<(), DatabaseError> {

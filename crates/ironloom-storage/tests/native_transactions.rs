@@ -110,7 +110,25 @@ async fn native_state_shares_enrollment_lock_without_creating_commands() {
     let mut tx = store.native_state(&other, &node).await.unwrap();
     assert!(!tx.session_active(&session).await.unwrap());
     drop(tx);
-    store.revoke_session(&session, &operator).await.unwrap();
+    let mut authorized = store.native_state(&operator, &node).await.unwrap();
+    assert!(authorized.session_active(&session).await.unwrap());
+    let logout_store = store.clone();
+    let logout_operator = operator.clone();
+    let logout_session = session.clone();
+    let mut logout = tokio::spawn(async move {
+        logout_store
+            .revoke_session(&logout_session, &logout_operator)
+            .await
+            .unwrap();
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut logout)
+            .await
+            .is_err(),
+        "logout must serialize after the authorized native commit"
+    );
+    authorized.commit().await.unwrap();
+    logout.await.unwrap();
     let mut tx = store.native_state(&operator, &node).await.unwrap();
     assert!(!tx.session_active(&session).await.unwrap());
     assert_eq!(
