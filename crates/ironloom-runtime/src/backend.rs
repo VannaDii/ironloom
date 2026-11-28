@@ -34,6 +34,7 @@ mod commands;
 mod configuration_bindings;
 mod controls;
 mod conversations;
+mod credentials;
 mod lessons;
 mod maintenance;
 mod projects;

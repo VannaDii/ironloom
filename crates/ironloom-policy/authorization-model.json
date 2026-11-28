@@ -485,8 +485,19 @@
           "this": {}
         },
         "view": {
-          "computedUserset": {
-            "relation": "owner"
+          "union": {
+            "child": [
+              {
+                "computedUserset": {
+                  "relation": "owner"
+                }
+              },
+              {
+                "computedUserset": {
+                  "relation": "viewer"
+                }
+              }
+            ]
           }
         },
         "use_credential": {
@@ -552,6 +563,9 @@
               }
             ]
           }
+        },
+        "viewer": {
+          "this": {}
         }
       },
       "metadata": {
@@ -605,6 +619,13 @@
           },
           "delete_credential": {
             "directly_related_user_types": []
+          },
+          "viewer": {
+            "directly_related_user_types": [
+              {
+                "type": "operator"
+              }
+            ]
           }
         }
       }

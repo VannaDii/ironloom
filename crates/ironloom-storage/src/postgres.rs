@@ -671,7 +671,10 @@ impl Store {
             .bind(kind).bind(id.as_str()).fetch_optional(&mut *tx).await?.map(record).transpose()?;
         let deleted=sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2 FOR UPDATE")
             .bind(format!("{kind}_deleted")).bind(id.as_str()).fetch_optional(&mut *tx).await?.map(record).transpose()?;
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2)")
+            .bind(kind).bind(id.as_str()).fetch_one(&mut *tx).await?;
         Ok(ResourceGrants {
+            pending,
             tx,
             kind: kind.to_owned(),
             id: id.clone(),
@@ -724,6 +727,7 @@ pub enum Operation {
 /// Cross-node current-resource guard for an OpenFGA projection; never applies a stale revision
 /// merely because a delayed caller retained an older desired grant set.
 pub struct ResourceGrants {
+    pending: bool,
     tx: Transaction<'static, Postgres>,
     kind: String,
     id: ActorId,
@@ -731,6 +735,11 @@ pub struct ResourceGrants {
     deleted: Option<Record>,
 }
 impl ResourceGrants {
+    /// Whether an audited resource grant projection remains pending under this scope lock.
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
     /// Current stored owning-crate payload; validate its immutable scope before projecting grants.
     pub fn current(&self) -> Option<&Record> {
         self.current.as_ref()
@@ -754,6 +763,15 @@ pub struct Batch {
     command: CommandId,
 }
 impl Batch {
+    /// Checks an existing human account before recording a credential share.
+    pub async fn operator_exists(&mut self, operator: &OperatorId) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ironloom.operators WHERE operator_id=$1)",
+        )
+        .bind(operator.as_str())
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
     /// Reads the current database clock for durable execution observations within this transaction.
     pub async fn database_time_ms(&mut self) -> Result<u64, DatabaseError> {
         let value: String =
@@ -1035,19 +1053,30 @@ impl Batch {
         }
         Ok(())
     }
-    /// Explicitly deletes version-matched private material; no cleanup path calls this implicitly.
+    /// Advances credential management state without replacing its protected secret material.
+    pub async fn advance_credential(
+        &mut self,
+        id: &ironloom_core::CredentialId,
+        expected: u64,
+    ) -> Result<(), DatabaseError> {
+        let affected = sqlx::query("UPDATE ironloom.credentials SET revision=revision+1 WHERE credential_id=$1 AND revision=$2 AND deleted_at IS NULL")
+            .bind(id.as_str()).bind(i64::try_from(expected).map_err(|_| DatabaseError::Conflict)?)
+            .execute(&mut *self.tx).await?.rows_affected();
+        if affected != 1 {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
+    }
+    /// Erases version-matched secret material while retaining its current-run identity tombstone.
     pub async fn delete_credential(
         &mut self,
         id: &ironloom_core::CredentialId,
         expected: u64,
     ) -> Result<(), DatabaseError> {
-        let result =
-            sqlx::query("DELETE FROM ironloom.credentials WHERE credential_id=$1 AND revision=$2")
-                .bind(id.as_str())
-                .bind(i64::try_from(expected).map_err(|_| DatabaseError::Conflict)?)
-                .execute(&mut *self.tx)
-                .await?;
-        if result.rows_affected() != 1 {
+        let affected = sqlx::query("UPDATE ironloom.credentials SET protected_secret=''::bytea,revision=revision+1,deleted_at=clock_timestamp() WHERE credential_id=$1 AND revision=$2 AND deleted_at IS NULL")
+            .bind(id.as_str()).bind(i64::try_from(expected).map_err(|_| DatabaseError::Conflict)?)
+            .execute(&mut *self.tx).await?.rows_affected();
+        if affected != 1 {
             return Err(DatabaseError::Conflict);
         }
         Ok(())

@@ -31,6 +31,7 @@ impl FactoryTransport {
 pub fn router(state: FactoryTransport) -> Router {
     Router::new()
         .route("/api/v1/projects", get(projects))
+        .route("/api/v1/credentials", get(credentials).post(credential))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
         .route(
@@ -54,6 +55,40 @@ pub fn router(state: FactoryTransport) -> Router {
             },
         ))
         .with_state(state)
+}
+async fn credentials(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CredentialSummary>>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .credentials(session)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn credential(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Option<CredentialSummary>>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let request: CredentialCommand = body(&headers, &bytes)?;
+    state
+        .backend
+        .credential(session, request)
+        .await
+        .map(Json)
+        .map_err(HttpError)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

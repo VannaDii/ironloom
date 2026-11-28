@@ -98,6 +98,20 @@ pub struct AuthenticationBackend {
     dummy_hash: String,
 }
 impl AuthenticationBackend {
+    /// Protects provider material with the installation key and immutable resource/owner context.
+    pub(crate) fn protect_credential(
+        &self,
+        owner: &OperatorId,
+        id: &ironloom_core::CredentialId,
+        secret: &SecretInput,
+    ) -> Result<Vec<u8>, AuthenticationError> {
+        self.cipher
+            .seal(
+                &format!("credential:{}:{}", owner.as_str(), id.as_str()),
+                secret.expose().as_bytes(),
+            )
+            .map_err(database_auth)
+    }
     /// Constructs the backend and prepares a non-user dummy hash so unknown accounts perform KDF work.
     pub async fn new(
         store: Store,
