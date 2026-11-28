@@ -114,6 +114,24 @@ CREATE TABLE ironloom.history_versions (
     FOREIGN KEY (conversation_id,item_id) REFERENCES ironloom.history_items,
     FOREIGN KEY (conversation_id,sequence) REFERENCES ironloom.events DEFERRABLE INITIALLY DEFERRED
 );
+-- Native turn paging uses recorded rollout positions/outcomes at the same durable watermark.
+CREATE TABLE ironloom.turns (
+    conversation_id text NOT NULL REFERENCES ironloom.conversations,
+    turn_id text NOT NULL,
+    assignment_id text NOT NULL,
+    position bigint GENERATED ALWAYS AS IDENTITY,
+    PRIMARY KEY (conversation_id,turn_id),
+    UNIQUE (conversation_id,position)
+);
+CREATE TABLE ironloom.turn_versions (
+    conversation_id text NOT NULL,
+    turn_id text NOT NULL,
+    sequence numeric(20,0) NOT NULL,
+    body jsonb NOT NULL CHECK (jsonb_typeof(body)='object'),
+    PRIMARY KEY (conversation_id,turn_id,sequence),
+    FOREIGN KEY (conversation_id,turn_id) REFERENCES ironloom.turns,
+    FOREIGN KEY (conversation_id,sequence) REFERENCES ironloom.events DEFERRABLE INITIALLY DEFERRED
+);
 -- Transactional dispatch/notification outbox; delivery does not prove execution termination.
 CREATE TABLE ironloom.outbox (
     conversation_id text NOT NULL,
@@ -162,17 +180,39 @@ CREATE TABLE ironloom.authorization_outbox (
     body jsonb NOT NULL,
     completed_at timestamptz
 );
+CREATE INDEX authorization_outbox_pending ON ironloom.authorization_outbox(operation_id COLLATE "C") WHERE completed_at IS NULL;
 CREATE TABLE ironloom.dispatch (
     assignment_id text PRIMARY KEY,
     project_id text NOT NULL REFERENCES ironloom.projects,
     owner_node_id text NOT NULL REFERENCES ironloom.nodes,
     claim_node_id text,
-    fence bigint NOT NULL DEFAULT 0,
+    claim_instance text,
+    fence bigint NOT NULL DEFAULT 0 CHECK (fence >= 0),
     lease_expires_at timestamptz,
-    state text NOT NULL,
+    state text NOT NULL CHECK (state IN ('queued','claimed','finished')),
     requires_reconciliation boolean NOT NULL DEFAULT false,
-    body jsonb NOT NULL
+    suspended boolean NOT NULL DEFAULT false,
+    cancellation_requested boolean NOT NULL DEFAULT false,
+    queued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    body jsonb NOT NULL CHECK (jsonb_typeof(body)='object'),
+    CHECK ((claim_node_id IS NULL)=(claim_instance IS NULL)),
+    CHECK ((claim_node_id IS NULL)=(lease_expires_at IS NULL)),
+    CHECK (claim_node_id IS NULL OR claim_node_id=owner_node_id),
+    CHECK (state<>'queued' OR claim_node_id IS NULL),
+    CHECK (state<>'claimed' OR claim_node_id IS NOT NULL)
 );
+CREATE TABLE ironloom.inference_requests (
+    inference_id text PRIMARY KEY,
+    assignment_id text NOT NULL REFERENCES ironloom.dispatch,
+    worker_id text NOT NULL,
+    node_id text NOT NULL REFERENCES ironloom.nodes,
+    service_instance text NOT NULL,
+    fence bigint NOT NULL CHECK (fence>0),
+    state text NOT NULL CHECK (state IN ('prepared','running','cancellation_requested','uncertain','completed','termination_confirmed','not_started')),
+    request jsonb NOT NULL CHECK (jsonb_typeof(request)='object'),
+    outcome jsonb
+);
+CREATE INDEX inference_requests_assignment ON ironloom.inference_requests(assignment_id,state);
 CREATE TABLE ironloom.processes (
     process_id text PRIMARY KEY,
     assignment_id text NOT NULL REFERENCES ironloom.dispatch,
@@ -183,11 +223,27 @@ CREATE TABLE ironloom.processes (
     state text NOT NULL,
     body jsonb NOT NULL
 );
+CREATE INDEX dispatch_ready ON ironloom.dispatch(owner_node_id,queued_at,assignment_id) WHERE state='queued' AND NOT requires_reconciliation;
+CREATE INDEX processes_assignment ON ironloom.processes(assignment_id,state);
+CREATE TABLE ironloom.external_mutations (
+    mutation_id text PRIMARY KEY,
+    assignment_id text NOT NULL REFERENCES ironloom.dispatch,
+    fence bigint NOT NULL CHECK (fence > 0),
+    operation text NOT NULL,
+    state text NOT NULL CHECK (state IN ('pending','uncertain','applied','not_applied')),
+    body jsonb NOT NULL CHECK (jsonb_typeof(body)='object')
+);
+CREATE INDEX external_mutations_assignment ON ironloom.external_mutations(assignment_id,state);
 CREATE TABLE ironloom.file_owners (
     assignment_id text NOT NULL REFERENCES ironloom.dispatch,
+    area text NOT NULL CHECK (area IN ('workspace','artifacts')),
     relative_path text NOT NULL,
+    subtree boolean NOT NULL,
     worker_id text NOT NULL,
-    PRIMARY KEY (assignment_id, relative_path)
+    operation_kind text NOT NULL CHECK (operation_kind IN ('process','mutation')),
+    operation_id text NOT NULL,
+    fence bigint NOT NULL CHECK (fence > 0),
+    PRIMARY KEY (assignment_id, area, relative_path)
 );
 CREATE TABLE ironloom.resource_pools (
     device_id text PRIMARY KEY,

@@ -83,6 +83,18 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_service::factory::ModelInventoryQuery>(
             "crates/ironloom-service/schemas/model-inventory-query.schema.json",
         )?,
+        schema::<ironloom_service::factory::ModelFilesQuery>(
+            "crates/ironloom-service/schemas/model-files-query.schema.json",
+        )?,
+        schema::<ironloom_service::factory::ModelFilesPage>(
+            "crates/ironloom-service/schemas/model-files-page.schema.json",
+        )?,
+        schema::<ironloom_models::factory::ModelFileMetadata>(
+            "crates/ironloom-models/schemas/model-file-metadata.schema.json",
+        )?,
+        schema::<ironloom_config::factory::LocalModelBinding>(
+            "crates/ironloom-config/schemas/local-model-binding.schema.json",
+        )?,
         schema::<ironloom_service::factory::ModelInventoryItem>(
             "crates/ironloom-service/schemas/model-inventory-item.schema.json",
         )?,
@@ -130,6 +142,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         )?,
         schema::<ironloom_config::factory::DevicePreference>(
             "crates/ironloom-config/schemas/device-preference.schema.json",
+        )?,
+        schema::<ironloom_config::factory::ProviderEndpoint>(
+            "crates/ironloom-config/schemas/provider-endpoint.schema.json",
+        )?,
+        schema::<ironloom_config::factory::SourceAccountBinding>(
+            "crates/ironloom-config/schemas/source-account-binding.schema.json",
         )?,
         schema::<ironloom_service::factory::ConfigurationChange>(
             "crates/ironloom-service/schemas/configuration-change.schema.json",

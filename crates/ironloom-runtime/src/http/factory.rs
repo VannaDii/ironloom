@@ -30,12 +30,19 @@ impl FactoryTransport {
 /// Builds currently implemented routes relative to the configured deployment base.
 pub fn router(state: FactoryTransport) -> Router {
     Router::new()
+        .route("/api/v1/projects", get(projects))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
+        .route(
+            "/api/v1/assignments/{id}/instructions",
+            get(instruction_copies),
+        )
         .route("/api/v1/sessions", get(sessions).post(create_conversation))
         .route("/api/v1/sessions/{id}/snapshot", get(snapshot))
         .route("/api/v1/sessions/{id}/history", get(history))
         .route("/api/v1/events", get(events))
+        .route(COMMANDS_PATH, axum::routing::post(command))
+        .route("/api/v1/projects/{project}/lessons", get(lessons))
         .layer(DefaultBodyLimit::max(MAX_COMMAND_BODY))
         .layer(middleware::map_response(
             |mut response: axum::response::Response| async move {
@@ -47,6 +54,103 @@ pub fn router(state: FactoryTransport) -> Router {
             },
         ))
         .with_state(state)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectParameters {
+    after: Option<ActorId>,
+    limit: Counter,
+}
+async fn projects(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Query(query): Query<ProjectParameters>,
+) -> Result<Json<ProjectPage>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let query = ProjectQuery::new(ProjectQueryData {
+        after: query.after,
+        limit: query.limit,
+    })
+    .map_err(|error| HttpError(ServiceError::Validation(error)))?;
+    state
+        .backend
+        .projects(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn instruction_copies(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(assignment): Path<AssignmentId>,
+) -> Result<Json<Vec<ironloom_process_graph::factory::InstructionCopy>>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .instruction_copies(session, assignment)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn command(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<CommandReceipt>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let request: Command = body(&headers, &bytes)?;
+    state
+        .backend
+        .command(session, request)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LessonParameters {
+    assignment_id: Option<AssignmentId>,
+    scope: Option<ironloom_storage::factory::RecordScope>,
+    after: Option<LessonId>,
+    limit: Counter,
+}
+async fn lessons(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(project): Path<ProjectId>,
+    Query(query): Query<LessonParameters>,
+) -> Result<Json<LessonPage>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let query = LessonQuery::new(LessonQueryData {
+        project_id: project,
+        assignment_id: query.assignment_id,
+        scope: query.scope,
+        after: query.after,
+        limit: query.limit,
+    })
+    .map_err(|error| HttpError(ServiceError::Validation(error)))?;
+    state
+        .backend
+        .lessons(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

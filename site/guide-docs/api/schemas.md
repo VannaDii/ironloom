@@ -55,3 +55,18 @@ Worker delegation is assignment/resource scoped, and record CAS preserves projec
 
 
 History paging now requires an explicit forward/backward direction, accepts an optional turn filter, and keeps each page oldest first at the requested event watermark. Session discovery requires `order=created_at` for native clients or `order=human_interaction` for dashboards. Empty, disabled or disjoint local device placements block execution readiness. Configuration/instruction and conversation catalog/snapshot/history HTTP routes use the shared authenticated backend; full runtime composition remains in progress.
+
+
+`CommandReceipt.cursor` is absent for event-free resource mutations. Shared lesson management must not require access to its private source conversation or reveal that cursor. Conversation commands retain real stream cursors. Configuration rejects duplicate role IDs; no extra entry-role setup requirement is added.
+
+Linux file grants distinguish exact `write_files` from `write_directories` subtrees. Exact create/edit/remove/move uses native filesystem tools; commands receive only explicit directory mounts. Writable trees reject hard-link aliases and seccomp blocks new hard links. Durable path ownership remains until confirmed stop/reconciliation, including after lease expiry. Full runtime gateway composition is still in progress.
+
+`ConversationSnapshot.pause_requested`: `null` → no active assignment; `false` → no pending pause; `true` → pending safe-boundary confirmation.
+
+Configuration adds `endpoints` (provider, API base, explicit dialect/billing, streaming/tools/usage support and effort labels) and `source_accounts` (host plus exactly one anonymous choice or credential reference). Both use `/api/v1/configuration`, inherit by scope, and replace the selected list only when supplied; an empty list clears it. Endpoint URLs reject embedded credentials, query strings, fragments and remote plaintext HTTP. Missing endpoints, incompatible billing or unsupported selected effort block remote-profile readiness without probing a provider. Downloads retain their selected source binding privately; runtime source/engine callback integration remains in progress.
+
+Changing an effective credential destination requires `ReplaceCredential`, including inherited project profiles affected by an installation change. Ordinary execution checks `UseCredential`; a use-only grant cannot redirect a shared secret to another provider URL or source host.
+
+Local profiles persist `local_binding`: immutable `inventory_id`, exact relative `weights`, optional `tokenizer`/`template`, and `options: EngineLoadOptions`. Missing local binding blocks readiness; runtime provenance comes from the selected verified inventory. No first-file, quantization, model, engine or placement fallback is permitted. `ModelFilesQuery` selects either an inventory ID or a complete host/repository/revision, with bounded metadata pages. The agreed `GET /api/v1/models/files` transport/source binding is still being implemented; its public result contains file paths, optional byte counts, SHA-256 and checksum provenance, never transfer URLs. Kaggle archive weight choices come from extracted inventory.
+
+Turn rollout positions and lifecycle outcomes now persist at their actual service event watermarks. Storage supports both directions, inclusive reverse anchors and exact bounded item-ID lookup in stored order; foreign, missing and future anchors fail. Assignment parent grants are projected before input/replay returns, retaining the durable recovery intent on failure. API-key endpoint readiness accepts declared nonstreaming normalization; eligible account endpoints still require streaming. Native callback composition remains pending.

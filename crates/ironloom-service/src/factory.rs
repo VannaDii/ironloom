@@ -197,7 +197,7 @@ ServiceEvent, ServiceEventData {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandDisposition {
-    /// New command and initial event committed atomically.
+    /// New command and outcome committed atomically, including an event when conversation-scoped.
     Accepted,
     /// Same actor/key/payload returns existing receipt without dispatch.
     Replayed,
@@ -211,8 +211,9 @@ CommandReceipt, CommandReceiptData {
     command_id: CommandId,
     /// Duplicate/conflict result.
     disposition: CommandDisposition,
-    /// First committed event or current replay position.
-    cursor: ReplayCursor,
+    /// First committed event/current replay position for conversation commands. Event-free
+    /// resource mutations have no source cursor and never require private conversation access.
+    cursor: Option<ReplayCursor>,
 } |value| {
     let _ = value;
     Ok(())
@@ -520,6 +521,13 @@ pub trait FactoryService: Send + Sync {
         session: AuthenticatedSession,
         query: ModelInventoryQuery,
     ) -> BoxFuture<'_, Result<ModelInventoryPage, ServiceError>>;
+    /// Lists authorized pinned repository or installed-file metadata for explicit file selection.
+    /// Source-issued transfer URLs remain private; archive-only sources use installed inventory.
+    fn model_files(
+        &self,
+        session: AuthenticatedSession,
+        query: ModelFilesQuery,
+    ) -> BoxFuture<'_, Result<ModelFilesPage, ServiceError>>;
     /// Computes metadata/capability/resource assessments for configured engine placements.
     /// Unknown facts stay unknown; no load, warm-up or inference probe is permitted.
     fn assess_model(
@@ -562,6 +570,13 @@ pub trait FactoryService: Send + Sync {
         session: AuthenticatedSession,
         query: InstructionQuery,
     ) -> BoxFuture<'_, Result<InstructionPage, ServiceError>>;
+    /// Reads authorized assignment copies with their actual applied/acknowledged revisions.
+    /// Source storage unavailability does not erase these durable records.
+    fn instruction_copies(
+        &self,
+        session: AuthenticatedSession,
+        assignment: AssignmentId,
+    ) -> BoxFuture<'_, Result<Vec<ironloom_process_graph::factory::InstructionCopy>, ServiceError>>;
     /// Persists a template revision and the explicit selected active-copy update choice atomically.
     /// Updating copies never expands plan scope and workers acknowledge at their next decision.
     fn instruction(
@@ -612,7 +627,9 @@ pub trait FactoryService: Send + Sync {
         session: AuthenticatedSession,
         after: ReplayCursor,
     ) -> BoxFuture<'_, Result<EventSubscription, ServiceError>>;
-    /// Persists actor/key/payload identity and initial event in one transaction; replay never dispatches.
+    /// Persists actor/key/payload identity and outcome in one transaction; conversation mutations
+    /// also persist their event. Event-free resource mutations expose no private source cursor.
+    /// Replay never dispatches new work.
     fn command(
         &self,
         session: AuthenticatedSession,
@@ -691,6 +708,8 @@ ConversationSnapshot, ConversationSnapshotData {
     revision: Counter,
     /// Current assignment binding for reconnect controls; absent for an empty/idle conversation.
     active_assignment_id: Option<AssignmentId>,
+    /// Present for an active assignment; true requests a pause still awaiting a safe boundary.
+    pause_requested: Option<bool>,
     /// Current execution state; absence means no active assignment.
     execution_state: Option<ironloom_queue::factory::ExecutionState>,
     /// Current visible plan revision.
@@ -723,6 +742,12 @@ ConversationSnapshot, ConversationSnapshotData {
             "execution_state",
             "assignment_state_required",
         ));
+    }
+    if value.active_assignment_id.is_some()!=value.pause_requested.is_some() {
+        return Err(ValidationErrors::field("pause_requested","assignment_control_state_required"));
+    }
+    if value.pause_requested==Some(true) && value.execution_state.as_ref().is_some_and(|state|matches!(state,ironloom_queue::factory::ExecutionState::Paused|ironloom_queue::factory::ExecutionState::CancellationRequested|ironloom_queue::factory::ExecutionState::Terminated|ironloom_queue::factory::ExecutionState::Completed|ironloom_queue::factory::ExecutionState::Failed)) {
+        return Err(ValidationErrors::field("pause_requested","pending_pause_state_mismatch"));
     }
     if value.session.conversation_id != value.cursor.conversation_id {
         return Err(ValidationErrors::field(
@@ -885,19 +910,25 @@ ConfigurationChange, ConfigurationChangeData {
     models: Option<Vec<ironloom_config::factory::ModelProfileConfiguration>>,
     /// Explicit enable/disable choices; never accept client-supplied discovery facts.
     device_preferences: Option<Vec<ironloom_config::factory::DevicePreference>>,
+    /// Replace explicit provider endpoints in the chosen scope; no secrets or inference probes.
+    endpoints: Option<Vec<ironloom_config::factory::ProviderEndpoint>>,
+    /// Replace explicit host/account choices; omission inherits, an empty list clears the scope.
+    source_accounts: Option<Vec<ironloom_config::factory::SourceAccountBinding>>,
 } |value| {
     let _ = value;
     if value.setup.is_none()
         && value.roles.is_none()
         && value.models.is_none()
         && value.device_preferences.is_none()
+        && value.endpoints.is_none()
+        && value.source_accounts.is_none()
     {
         return Err(ValidationErrors::field(
             "$",
             "configuration_change_required",
         ));
     }
-    Ok(())
+    configuration_bindings(value.endpoints.as_deref(),value.source_accounts.as_deref())
 }
 }
 ironloom_core::contract! {
@@ -938,6 +969,10 @@ ConfigurationSnapshot, ConfigurationSnapshotData {
     models: Vec<ironloom_config::factory::ModelProfileConfiguration>,
     /// Explicit enable/disable settings.
     device_preferences: Vec<ironloom_config::factory::DevicePreference>,
+    /// Effective explicit provider endpoint definitions, inherited only where not overridden.
+    endpoints: Vec<ironloom_config::factory::ProviderEndpoint>,
+    /// Effective explicit source-account bindings; credential material is never exposed.
+    source_accounts: Vec<ironloom_config::factory::SourceAccountBinding>,
     /// Server-resolved device identities; simulations remain unqualified.
     discovered_devices: Vec<ironloom_models::factory::DeviceIdentity>,
     /// Execution readiness independent of functioning setup/web readiness.
@@ -964,6 +999,8 @@ ConfigurationSnapshot, ConfigurationSnapshotData {
     if model_ids.len() != value.models.len() {
         return Err(ValidationErrors::field("models", "duplicate_profile"));
     }
+    let roles=value.roles.iter().map(|role|&role.role_id).collect::<std::collections::BTreeSet<_>>();
+    if roles.len()!=value.roles.len() {return Err(ValidationErrors::field("roles","duplicate_role"));}
     if value.roles.iter().any(|role| {
         role.enabled
             && role
@@ -973,8 +1010,35 @@ ConfigurationSnapshot, ConfigurationSnapshotData {
     }) {
         return Err(ValidationErrors::field("roles", "unknown_model_profile"));
     }
-    Ok(())
+    configuration_bindings(Some(&value.endpoints),Some(&value.source_accounts))
 }
+}
+
+fn configuration_bindings(
+    endpoints: Option<&[ironloom_config::factory::ProviderEndpoint]>,
+    accounts: Option<&[ironloom_config::factory::SourceAccountBinding]>,
+) -> Result<(), ValidationErrors> {
+    if let Some(endpoints) = endpoints
+        && endpoints
+            .iter()
+            .map(|endpoint| &endpoint.provider)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != endpoints.len()
+    {
+        return Err(ValidationErrors::field("endpoints", "duplicate_provider"));
+    }
+    if let Some(accounts) = accounts
+        && accounts
+            .iter()
+            .map(|account| &account.host)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != accounts.len()
+    {
+        return Err(ValidationErrors::field("source_accounts", "duplicate_host"));
+    }
+    Ok(())
 }
 /// Lesson management operation; no action grants approval or private-source access.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1602,6 +1666,57 @@ pub enum ModelVerification {
     Verified,
     /// Integrity validation failed; the installation cannot be used.
     Failed,
+}
+ironloom_core::contract! {
+/// Metadata-only file selection for exactly one pinned source or inventory record.
+ModelFilesQuery, ModelFilesQueryData {
+    /// Current authorized configuration/source context.
+    project_id: Option<ProjectId>,
+    /// Installed inventory selector; mutually exclusive with source selector fields.
+    inventory_id: Option<ActorId>,
+    /// Registered source host, required with repository and exact revision for source discovery.
+    host: Option<ActorId>,
+    /// Pinned repository identity; never an arbitrary authenticated URL.
+    repository_id: Option<ActorId>,
+    /// Exact selected source revision; never silently switch to latest.
+    revision: Option<ActorId>,
+    /// Opaque continuation scoped to the selected source/inventory and source-account binding.
+    after: Option<ActorId>,
+    /// Required bounded page size.
+    limit: Counter,
+} |value| {
+    positive("limit",value.limit)?;
+    if value.limit.get()>MAX_SESSION_PAGE {return Err(ValidationErrors::field("limit","page_too_large"));}
+    let source=value.host.is_some() || value.repository_id.is_some() || value.revision.is_some();
+    if value.inventory_id.is_some() && source {return Err(ValidationErrors::field("inventory_id","exclusive_file_selector_required"));}
+    if value.inventory_id.is_none() && !(value.host.is_some() && value.repository_id.is_some() && value.revision.is_some()) {
+        return Err(ValidationErrors::field("host","complete_pinned_source_required"));
+    }
+    Ok(())
+}
+}
+ironloom_core::contract! {
+/// Pinned file page. Local integrity and transfer-completion status remain on ModelInventoryItem.
+ModelFilesPage, ModelFilesPageData {
+    /// Exact source provenance at which these names/sizes/checksums were obtained.
+    source: ironloom_models::factory::ModelSource,
+    /// Source repository identity, independent from publisher and host.
+    repository_id: ActorId,
+    /// Present for an installed inventory query; absent for source discovery.
+    inventory_id: Option<ActorId>,
+    /// Nonsecret metadata only; computed provenance does not alone verify an installation.
+    files: Vec<ironloom_models::factory::ModelFileMetadata>,
+    /// Scoped continuation, absent at exhaustion.
+    next_after: Option<ActorId>,
+} |value| {
+    if value.files.len()>MAX_SESSION_PAGE as usize {return Err(ValidationErrors::field("files","page_too_large"));}
+    if value.files.iter().map(|file|&file.path).collect::<std::collections::BTreeSet<_>>().len()!=value.files.len() {return Err(ValidationErrors::field("files","duplicate_path"));}
+    if value.files.is_empty() && value.next_after.is_some() {return Err(ValidationErrors::field("next_after","nonempty_page_required"));}
+    if value.inventory_id.is_none() && value.files.iter().any(|file| matches!(file.checksum_provenance,ironloom_models::factory::FileChecksumProvenance::Computed|ironloom_models::factory::FileChecksumProvenance::PublisherVerified)) {
+        return Err(ValidationErrors::field("files","inventory_required_for_local_provenance"));
+    }
+    Ok(())
+}
 }
 ironloom_core::contract! {
 /// Validated factory record.

@@ -32,6 +32,11 @@ fn rust_and_dart_shared_decode_fixtures() {
         serde_json::from_str(include_str!("../../../fixtures/contracts/decode.json")).unwrap();
     for case in &fixtures.cases {
         match case.contract.as_str() {
+            "model_files_query" => check::<ironloom_service::factory::ModelFilesQuery>(case),
+            "model_files_page" => check::<ironloom_service::factory::ModelFilesPage>(case),
+            "model_file_metadata" => check::<ironloom_models::factory::ModelFileMetadata>(case),
+            "local_model_binding" => check::<ironloom_config::factory::LocalModelBinding>(case),
+            "command_receipt" => check::<ironloom_service::factory::CommandReceipt>(case),
             "session_query" => check::<ironloom_service::factory::SessionQuery>(case),
             "service_event" => check::<ironloom_service::factory::ServiceEvent>(case),
             "instruction_command" => check::<ironloom_service::factory::InstructionCommand>(case),
@@ -99,6 +104,25 @@ fn rust_and_dart_shared_decode_fixtures() {
             other => panic!("fixture contract is not exercised: {other}"),
         }
     }
+}
+
+#[test]
+fn endpoint_construction_and_decode_reject_the_same_redacted_secrets() {
+    use ironloom_config::factory::{ProviderEndpoint, ProviderEndpointData};
+    let draft = ProviderEndpointData {
+        provider: ironloom_core::ActorId::new("configured-provider").unwrap(),
+        base: "https://user:never-return-this@api.example.test/".into(),
+        dialect: ironloom_config::factory::ProviderDialect::Responses,
+        billing: ironloom_observability::factory::BillingMode::ApiKey,
+        streaming: true,
+        tools: true,
+        stream_usage: true,
+        reasoning_efforts: vec![],
+    };
+    let bytes = serde_json::to_vec(&draft).unwrap();
+    let constructor = ProviderEndpoint::new(draft).unwrap_err();
+    assert_eq!(constructor, decode::<ProviderEndpoint>(&bytes).unwrap_err());
+    assert!(!constructor.to_string().contains("never-return-this"));
 }
 #[test]
 fn instruction_constructor_and_deserializer_share_cross_field_invariants() {

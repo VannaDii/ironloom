@@ -110,7 +110,7 @@ Minimum OS/platform versions and concrete MLX/Splash routes still require Vanna'
 
 `ModelProfileConfiguration` is operator configuration, separate from inference-ready `ModelSelection`: setup can save desired profiles before weights/download hashes or device reconciliation are ready. It has no silent billing/engine fallback. `RoleConfiguration.device_bindings` intersects model bindings at execution. Infrastructure storage roots are read from deployment configuration and cannot be set through the browser mutation. `ConfigurationChange` changes selected settings sections, preserving other sections; current state and referenced grants are validated atomically when applying the command.
 
-The fresh-install bootstrap schema rejects installation row deletion/truncation and installation ID changes, while preserving grant-initialization updates. These guards are ordinary database invariants, not a claim to prevent a database administrator from dropping/restoring the database. Estimated usage requires `calculation_basis` even without monetary cost. Artifact-area failures identify `artifact_area`, separately from `write_paths`.
+The fresh-install bootstrap schema rejects installation row deletion/truncation and installation ID changes, while preserving grant-initialization updates. These guards are ordinary database invariants, not a claim to prevent a database administrator from dropping/restoring the database. Estimated usage requires `calculation_basis` even without monetary cost. Artifact-area failures identify `artifact_area`, separately from `write_files` and `write_directories`.
 
 These additions are validated records and interface signatures only. No configuration/lesson endpoint, live subscription implementation, provider search implementation or engine recovery loop is claimed. The shared decode corpus remains `fixtures/contracts/decode.json`; Ivy aligns Dart to the exact revised candidate before consolidation.
 
@@ -193,3 +193,59 @@ The application HTTP router now implements configuration, instruction catalog/ed
 `GET /api/v1/events?conversation_id=...` requires the shared encoded `Last-Event-ID`. It returns persisted `ironloom.event` frames with the same encoded cursor as their SSE ID. The replay-to-live reader follows one PostgreSQL log continuously, revalidates current session/resource grants, and never dispatches or cancels execution. Its bounded queue reserves room for an `ironloom.error` resync-required frame before closing an overflowing reader. Authorization dependency errors and revocation close the reader safely. Service shutdown closes transport readers so HTTP draining can finish, without reporting assignment termination.
 
 `serve` now mounts the implemented application routes alongside authentication under the configured public URL base. `IRONLOOM_NODE_ID` selects the stable enrolled node; `IRONLOOM_PROJECTS_ROOT` and `IRONLOOM_MODELS_ROOT` are required absolute, separate infrastructure paths. The optional `IRONLOOM_MANAGED_DATABASE_ROOT` is reserved for the designated managed database owner. Parsing performs no filesystem mutation. An unavailable project root keeps metadata readable and execution blocked. Helm wires node/roots and separate project/model PVCs; multi-node and bundled managed dependency composition are still in progress. Adapter registries and sandbox availability remain empty/unavailable in this increment, so this composition does not claim executable model readiness or a completed factory.
+
+
+### Linux command containment implementation
+
+`ironloom_workers::sandbox` implements the Linux command adapter using the configured absolute service helper and bubblewrap binaries. A single-threaded `sandbox-child` helper opens approved mount targets component-by-component with no-follow directory descriptors. It mounts the assignment read-only, binds only explicit writable paths and a separate role artifact area, hides host roots, clears inherited environment, creates user/PID/network/IPC/UTS namespaces, drops capabilities and installs a native-architecture seccomp filter. Metadata paths and overlapping write grants are rejected. The service process never makes its mount descriptors globally inheritable. Missing enforcement or invalid/symlinked paths fail without executing the command.
+
+The filter rejects foreign/x32 syscall ABIs, namespace creation, tracing/process-memory access, kernel-management and io_uring bypass operations; clone3 returns ENOSYS to permit ordinary thread-runtime fallback to constrained clone. This adapter does not make authorization or workflow decisions. Runtime policy must resolve current human/assignment grants, approved scope, ownership and fences before launch, continuously drain output and reconcile cancellation/uncertain external mutations. Three native Linux functional tests exercise real namespace/seccomp launch, denied writes/host access, descriptor closure, missing enforcement/symlinks, and stopped background descendants. They run no model or device probes. Alpine packaging includes bubblewrap/Git and uses UID/GID 1000; container execution qualification is separate from the native result. Mac and GPU qualification remain deferred.
+
+
+### Fenced dispatch and explicit reconciliation
+
+PostgreSQL dispatch claims bind the assignment/project, immutable workspace node, exact service-process instance, monotonic fence and renewable server-time lease. Claiming uses a locked queued row with `SKIP LOCKED`; another instance or node cannot dispatch the same job. Renewal and fenced decision commits reject expired, uncertain, replaced or wrong-instance claims. Expiration only exposes a job for reconciliation: it does not release ownership, imply process termination, or permit retry. Explicit recovery remains blocked while any owned process is not stopped or any external mutation is pending/uncertain. Recovery retains the old fence and increments it on the next claim. The scheduler/runtime must persist and verify the real process/mutation observations; these storage primitives alone do not claim a completed execution workflow.
+
+The sandbox helper installs parent-death termination and no-new-privileges before reading its bounded launch request, and verifies the expected parent afterward. This closes the startup interval before bubblewrap's own parent-death enforcement is installed. Four native tests include rejected orphan-parent identity. Native Linux sandbox tests pass; the Alpine image builds and runs as UID/GID 1000, but this host's default Docker policy rejects namespace creation, so container worker execution remains unqualified and fails closed.
+
+
+`CommandReceipt.cursor` is optional for event-free resource mutations, including lesson management. Conversation commands still return their real durable stream cursor. A lesson manager may act on shared lesson content under current manage/share grants without accessing its private source conversation or receiving that conversation's cursor. This aligns the receipt with the existing event-free `StoredCommand` persistence path; lesson HTTP mutation is implemented while workflow commands remain in progress. Configuration snapshots also reject duplicate role identities; no new role-selection setup field or entrypoint gate is introduced.
+
+
+### Implemented lesson HTTP operations
+
+The runtime implements `GET /api/v1/projects/{id}/lessons` and `POST /api/v1/commands` for `CommandAction::Lesson`. Current project-context view and independent lesson manage/share grants are required; source conversation access is never inferred or requested. Scope broadening requires explicit share authority, including installation share for promotion. Edits/restrictions/deletion invalidate dynamic context immediately, independently from copied instruction-template policy. Deletion removes content and retains only a content-free identity/revision marker for authorized command replay; the storage writer rejects resurrection of that ID. A delayed replay projects current lesson visibility instead of restoring its older scope. The bounded asynchronous outbox loop recovers current conversation-parent/lesson grant intents after interrupted requests or restart, without minting user sessions, blocking work on telemetry or running models. Other workflow command handlers remain in progress and currently report unavailable rather than accepting nonexistent execution.
+
+Exact file scope is `WorkerPaths.write_files`; command-writable subtrees are
+`write_directories`. No file grant becomes a parent-directory grant. Linux native
+filesystem tools implement create/atomic replace/remove/move through descriptor-relative,
+no-symlink operations after pure scope checks of all affected paths. Contained commands
+receive only directory mounts. Writable command/artifact trees reject multiply-linked
+inodes before launch; seccomp denies new hard links. The PostgreSQL path ledger serializes
+conflicting file/subtree operations, retains ownership after lease expiry, and releases
+only after recorded process termination or mutation reconciliation. Runtime gateway and
+scheduler composition remain in progress; these primitives are not a completed workflow.
+
+`ConversationSnapshot.pause_requested` is nullable only when there is no active assignment.
+It distinguishes requested pause from confirmed `Paused` state on reconnect. A pending
+pause cannot coexist with paused/cancelled/terminal state. The shared decode corpus
+covers these constructor/decode invariants. `FactoryService.instruction_copies` and
+`GET /api/v1/assignments/{id}/instructions` expose applied/acknowledged copies under
+current assignment-view authority; no new instruction update choice is introduced.
+
+Inference IDs/requests are committed before adapter I/O. A repeated ID never dispatches
+again. Interrupted/prepared/running/cancellation-requested records block claim recovery;
+only explicit completion, confirmed termination or established non-dispatch permit it.
+Control flags and fenced starts lock the same dispatch row. Pausing yields its executor
+claim only after quiescence; resuming receives a new fence. No model was run to implement
+or test these records. Full role/tool/worktree orchestration remains under implementation.
+
+Configuration adds `endpoints` (provider, API base, explicit dialect/billing, streaming/tools/usage support and effort labels) and `source_accounts` (host plus exactly one anonymous choice or credential reference). Both use `/api/v1/configuration`, inherit by scope, and replace the selected list only when supplied; an empty list clears it. Endpoint URLs reject embedded credentials, query strings, fragments and remote plaintext HTTP. Missing endpoints, incompatible billing or unsupported selected effort block remote-profile readiness without probing a provider. Downloads retain their selected source binding privately; runtime source/engine callback integration remains in progress.
+
+`ProviderDialect` is `responses`, `anthropic`, or `chat_completions`. `SourceAccountAccess` is `{ "type": "anonymous" }` or `{ "type": "credential", "credential_id": "…" }`. Provider IDs and source host IDs must be unique within each replacement list. Account endpoints must explicitly select the supported Responses account base; service login/native control enrollment never supplies inference eligibility. Nested validation errors preserve each field-path segment exactly once.
+
+Changing an effective credential destination requires `ReplaceCredential`, including inherited project profiles affected by an installation change. Ordinary execution checks `UseCredential`; a use-only grant cannot redirect a shared secret to another provider URL or source host. The comparison uses the effective before/after configuration under the shared configuration lock, including private project overrides; installation administrator identity does not replace credential-management grants.
+
+Local profiles persist `local_binding`: immutable `inventory_id`, exact relative `weights`, optional `tokenizer`/`template`, and `options: EngineLoadOptions`. Missing local binding blocks readiness; runtime provenance comes from the selected verified inventory. No first-file, quantization, model, engine or placement fallback is permitted. `ModelFilesQuery` selects either an inventory ID or a complete host/repository/revision, with bounded metadata pages. The agreed `GET /api/v1/models/files` transport/source binding is still being implemented; its public result contains file paths, optional byte counts, SHA-256 and checksum provenance, never transfer URLs. Kaggle archive weight choices come from extracted inventory.
+
+Turn rollout positions and lifecycle outcomes now persist at their actual service event watermarks. Storage supports both directions, inclusive reverse anchors and exact bounded item-ID lookup in stored order; foreign, missing and future anchors fail. Assignment parent grants are projected before input/replay returns, retaining the durable recovery intent on failure. API-key endpoint readiness accepts declared nonstreaming normalization; eligible account endpoints still require streaming. Native callback composition remains pending.

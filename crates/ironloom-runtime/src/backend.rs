@@ -28,7 +28,15 @@ use std::{
 
 const CONFIGURATION_KIND: &str = "configuration";
 const CONFIGURATION_SCOPE: &str = "configuration";
+mod assignments;
+mod boundaries;
+mod commands;
+mod configuration_bindings;
+mod controls;
 mod conversations;
+mod lessons;
+mod maintenance;
+mod projects;
 /// Trusted current execution bindings supplied by runtime/adapter composition, never browser claims.
 #[derive(Clone)]
 pub struct BackendInfrastructure {
@@ -165,6 +173,7 @@ impl FactoryBackend {
         &self,
         operator: &OperatorId,
         profiles: &[ModelProfileConfiguration],
+        endpoints: &[ironloom_config::factory::ProviderEndpoint],
         preferences: &[ironloom_config::factory::DevicePreference],
         mut batch: Option<&mut Batch>,
     ) -> Result<BTreeSet<ModelProfileId>, ServiceError> {
@@ -176,6 +185,13 @@ impl FactoryBackend {
                 self.infrastructure.providers.contains(&profile.provider)
             };
             if !adapter {
+                continue;
+            }
+            if profile.engine.is_none()
+                && !endpoints.iter().any(|endpoint| {
+                    endpoint.provider == profile.provider && endpoint.billing == profile.billing
+                })
+            {
                 continue;
             }
             if profile.engine.is_none() && profile.credential_id.is_none() {
@@ -207,16 +223,22 @@ impl FactoryBackend {
                 }
             }
             if profile.engine.is_some() {
+                let Some(binding) = &profile.local_binding else {
+                    continue;
+                };
                 let record = if let Some(batch) = batch.as_deref_mut() {
-                    batch.get("inventory", &profile.model_id).await
+                    batch.get("inventory", &binding.inventory_id).await
                 } else {
-                    self.store.get("inventory", &profile.model_id).await
+                    self.store.get("inventory", &binding.inventory_id).await
                 }
                 .map_err(database)?;
                 let Some(record) = record else {
                     continue;
                 };
                 let inventory: ModelInventoryItem = read(record.body)?;
+                if inventory.inventory_id != binding.inventory_id {
+                    return Err(ServiceError::Unavailable);
+                }
                 if inventory.verification != ModelVerification::Verified
                     || !inventory.storage_available
                 {
@@ -276,14 +298,31 @@ impl FactoryBackend {
         } else {
             base
         };
-        let available = self
+        let mut available = self
             .usable_profiles(
                 &session.operator_id,
                 &effective.models,
+                &effective.endpoints,
                 &effective.device_preferences,
                 batch.as_deref_mut(),
             )
             .await?;
+        for role in effective.roles.iter().filter(|role| role.enabled) {
+            if let Some(profile) = effective
+                .models
+                .iter()
+                .find(|profile| Some(&profile.profile_id) == role.model_profile_id.as_ref())
+                && profile.engine.is_none()
+                && role.reasoning_effort.as_ref().is_some_and(|effort| {
+                    !effective.endpoints.iter().any(|endpoint| {
+                        endpoint.provider == profile.provider
+                            && endpoint.reasoning_efforts.contains(effort)
+                    })
+                })
+            {
+                available.remove(&profile.profile_id);
+            }
+        }
         let node = if let Some(batch) = batch {
             batch.node_enrollment(&self.infrastructure.node_id).await
         } else {
@@ -347,7 +386,7 @@ impl FactoryBackend {
         if request.changes.setup.as_ref().is_some_and(|setup| {
             setup.lesson_handling == ironloom_config::factory::LessonHandling::ShareAcrossProjects
         }) {
-            self.require(&session.operator_id, resource, Permission::Share)
+            self.require(&session.operator_id, resource.clone(), Permission::Share)
                 .await?;
         }
         let payload = value(&request)?;
@@ -362,9 +401,38 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         let mut batch = match operation {
-            Operation::Replay(outcome) => return read(outcome),
+            Operation::Replay(outcome) => {
+                self.authenticated(&session).await?;
+                self.require(&session.operator_id, resource.clone(), Permission::Manage)
+                    .await?;
+                if request.changes.setup.as_ref().is_some_and(|setup| {
+                    setup.lesson_handling
+                        == ironloom_config::factory::LessonHandling::ShareAcrossProjects
+                }) {
+                    self.require(&session.operator_id, resource, Permission::Share)
+                        .await?;
+                }
+                return read(outcome);
+            }
             Operation::Write(batch) => batch,
         };
+        if !batch
+            .session_active(&session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated,
+            ));
+        }
+        self.require(&session.operator_id, resource.clone(), Permission::Manage)
+            .await?;
+        if request.changes.setup.as_ref().is_some_and(|setup| {
+            setup.lesson_handling == ironloom_config::factory::LessonHandling::ShareAcrossProjects
+        }) {
+            self.require(&session.operator_id, resource, Permission::Share)
+                .await?;
+        }
         let key = configuration_key(request.project_id.as_ref())?;
         let previous = batch
             .get(CONFIGURATION_KIND, &key)
@@ -405,6 +473,23 @@ impl FactoryBackend {
         } else {
             (Some(&state), None)
         };
+        let before = self
+            .effective_configuration(
+                &session,
+                request.project_id.as_ref(),
+                if request.project_id.is_some() {
+                    global
+                } else {
+                    previous.as_ref()
+                },
+                if request.project_id.is_some() {
+                    previous.as_ref()
+                } else {
+                    None
+                },
+                Some(&mut batch),
+            )
+            .await?;
         let snapshot = self
             .effective_configuration(
                 &session,
@@ -413,6 +498,8 @@ impl FactoryBackend {
                 local,
                 Some(&mut batch),
             )
+            .await?;
+        self.authorize_destination_changes(&session.operator_id, &before, &snapshot)
             .await?;
         if request.project_id.is_none() {
             let mut after = None;
@@ -440,23 +527,33 @@ impl FactoryBackend {
                         return Err(ServiceError::Unavailable);
                     }
                     let local = configuration_record(record, Some(&project))?;
-                    if effective_snapshot(
-                        Some(project),
+                    let candidate = effective_snapshot(
+                        Some(project.clone()),
                         local.revision,
                         Some(&snapshot),
                         Some(&local.changes),
                         vec![],
                         &facts,
                     )
-                    .is_err()
-                    {
-                        return Err(ServiceError::Validation(
+                    .map_err(|_| {
+                        ServiceError::Validation(
                             ironloom_core::validation::ValidationErrors::field(
                                 "changes",
                                 "incompatible_project_configuration",
                             ),
-                        ));
-                    }
+                        )
+                    })?;
+                    let previous = effective_snapshot(
+                        Some(project),
+                        local.revision,
+                        Some(&before),
+                        Some(&local.changes),
+                        vec![],
+                        &facts,
+                    )
+                    .map_err(|_| ServiceError::Unavailable)?;
+                    self.authorize_destination_changes(&session.operator_id, &previous, &candidate)
+                        .await?;
                 }
             }
         }
@@ -798,6 +895,7 @@ fn configuration_record(
         || state.revision.get() != record.revision
         || state.project_id.as_ref() != project
         || record.project.as_ref() != project
+        || record.assignment.is_some()
     {
         return Err(ServiceError::Unavailable);
     }
