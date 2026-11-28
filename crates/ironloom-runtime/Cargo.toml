@@ -13,6 +13,7 @@ name = "ironloom"
 path = "src/main.rs"
 
 [dependencies]
+ironloom-native = { path = "../ironloom-native", version = "0.1.0" }
 uuid.workspace = true
 sha2.workspace = true
 reqwest.workspace = true
@@ -48,7 +49,6 @@ thiserror.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-ironloom-native = { path = "../ironloom-native", version = "0.1.0" }
 ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }
 tempfile.workspace = true
 
