@@ -37,6 +37,8 @@ mod conversations;
 mod credentials;
 mod lessons;
 mod maintenance;
+mod native_support;
+pub use native_support::native_turn_metadata;
 mod projects;
 /// Trusted current execution bindings supplied by runtime/adapter composition, never browser claims.
 #[derive(Clone)]
