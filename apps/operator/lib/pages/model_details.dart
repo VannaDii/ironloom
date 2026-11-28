@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:ironloom_client/ironloom_client.dart';
 
 import '../widgets.dart';
+import 'pinned_files.dart';
 
 class ModelAssessment extends StatefulWidget {
   const ModelAssessment({
@@ -96,6 +97,13 @@ class _ModelAssessmentState extends State<ModelAssessment> {
         decoration: const InputDecoration(labelText: 'Assessment concurrency'),
       ),
       AsyncAction(label: 'Assess configured engines', action: assess),
+      PinnedFiles(
+        client: widget.client,
+        project: widget.project,
+        host: widget.model.source.host,
+        repository: widget.model.repositoryId,
+        revision: widget.model.source.revision,
+      ),
       for (final result in results)
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 8),
@@ -183,7 +191,7 @@ class _ModelInventoryState extends State<ModelInventory> {
       ),
       AsyncAction(label: 'Refresh installed models', action: () => load()),
       for (final entry in entries)
-        ListTile(
+        ExpansionTile(
           title: SelectableText(entry.model.modelId.value),
           trailing: entry.downloadId != null && widget.onRecover != null
               ? AsyncAction(
@@ -194,6 +202,13 @@ class _ModelInventoryState extends State<ModelInventory> {
           subtitle: SelectableText(
             'Inventory ID: ${entry.inventoryId.value}\nPublisher: ${entry.model.source.publisher.value} · Host: ${entry.model.source.host.value}\nRevision: ${entry.model.source.revision.value}\nDownload: ${entry.downloadId?.value ?? 'None'}\nTransfer complete: ${entry.transferComplete}\nVerification: ${entry.verification.value}\nVerified manifest: ${entry.verifiedManifestHash?.value ?? 'None'}\nVerified at: ${entry.verifiedAtMs?.toJson() ?? 'Unknown'}\nStorage: ${entry.storageAvailable ? 'Available' : 'Unavailable'}',
           ),
+          children: [
+            PinnedFiles(
+              client: widget.client,
+              project: widget.project,
+              inventory: entry.inventoryId,
+            ),
+          ],
         ),
       if (after != null)
         AsyncAction(

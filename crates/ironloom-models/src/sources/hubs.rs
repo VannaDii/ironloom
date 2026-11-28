@@ -80,6 +80,37 @@ pub struct HubHttp {
     credentials: Arc<dyn SourceCredentials>,
 }
 impl HubHttp {
+    /// Returns sorted pinned nonsecret file metadata without claiming local verification.
+    /// Kaggle archives expose individual choices only after verified local extraction.
+    pub async fn file_metadata(
+        &self,
+        source: &ModelSource,
+    ) -> Result<Vec<ModelFileMetadata>, AdapterError> {
+        let files = self.files(source).await?;
+        let mut metadata = files
+            .into_iter()
+            .filter(|file| file.format == DownloadFormat::File)
+            .map(|file| {
+                let checksum_provenance = if file.sha256.is_some() {
+                    FileChecksumProvenance::Publisher
+                } else {
+                    FileChecksumProvenance::Unknown
+                };
+                ModelFileMetadata::new(ModelFileMetadataData {
+                    path: file.path,
+                    bytes: file.bytes.map(Counter::new),
+                    sha256: file.sha256.as_deref().map(id).transpose()?,
+                    checksum_provenance,
+                })
+                .map_err(|_| AdapterError::Unavailable)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        metadata.sort_by(|left, right| left.path.cmp(&right.path));
+        if metadata.windows(2).any(|pair| pair[0].path == pair[1].path) {
+            return Err(AdapterError::Unavailable);
+        }
+        Ok(metadata)
+    }
     /// Creates an official source with explicitly selected credentials.
     pub fn official(
         hub: Hub,
@@ -254,9 +285,7 @@ impl HubHttp {
                 let total = value["total_count"].as_u64().unwrap_or(0);
                 (
                     cards,
-                    if page.saturating_mul(size) < total
-                        && (page + 1).saturating_mul(size) <= MODELSCOPE_WINDOW
-                    {
+                    if page.saturating_mul(size) < total {
                         Some((page + 1).to_string())
                     } else {
                         None

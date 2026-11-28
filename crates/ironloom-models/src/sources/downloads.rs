@@ -184,7 +184,7 @@ impl FileDownloads {
         let root = tokio::fs::canonicalize(&self.root)
             .await
             .map_err(|_| AdapterError::Unavailable)?;
-        let directory = root.join(source_key(source));
+        let directory = root.join(installation_key(source));
         ensure_directory(&root, &directory).await?;
         let target = directory.join(file);
         let parent = target.parent().ok_or(AdapterError::Unsupported)?;
@@ -666,7 +666,7 @@ impl FileDownloads {
         let reset = self.observer.reset(current.download_id.clone()).await?;
         if reset.download_id != current.download_id
             || reset.repository_id != current.repository_id
-            || source_key(&reset.source) != source_key(&current.source)
+            || installation_key(&reset.source) != installation_key(&current.source)
             || reset.received_bytes.get() != 0
             || reset.total_bytes.is_some()
             || reset.terminated
@@ -681,7 +681,9 @@ impl FileDownloads {
         }
     }
     fn source_lock(&self, source: &ModelSource) -> Result<std::fs::File, AdapterError> {
-        let path = self.root.join(format!(".{}.lock", source_key(source)));
+        let path = self
+            .root
+            .join(format!(".{}.lock", installation_key(source)));
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(AdapterError::Unsupported);
         }
@@ -894,7 +896,8 @@ fn official_download_host(host: &str) -> bool {
         .any(|suffix| host.ends_with(suffix))
 }
 
-fn source_key(source: &ModelSource) -> String {
+/// Stable directory name for one pinned source beneath the configured model root.
+pub fn installation_key(source: &ModelSource) -> String {
     hex::encode(Sha256::digest(
         format!(
             "{}\0{}\0{}",

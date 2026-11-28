@@ -39,23 +39,9 @@ pub(super) fn helper(
                 cuda_uuid: Some(uuid.clone()),
             })
         }
-        ("metal", Some(placement)) if cfg!(target_os = "macos") => {
-            exact(request, placement)?;
-            let NativeAddress::Metal {
-                system_default: true,
-                ..
-            } = &placement.address
-            else {
-                return Err(AdapterError::Unsupported);
-            };
-            // This pinned helper exposes its system-default Metal device; another registry device
-            // is unsupported, never silently substituted. SDK Metal can use an exact ordinal.
-            Ok(HelperPlacement {
-                device: "MTL0".into(),
-                layers: GPU_LAYERS,
-                cuda_uuid: None,
-            })
-        }
+        // The pinned helper initializes MTLCreateSystemDefaultDevice instead of enforcing
+        // the reserved registry ID. Even a cached system-default flag can become stale.
+        ("metal", _) => Err(AdapterError::Unsupported),
         _ => Err(AdapterError::Unsupported),
     }
 }
@@ -87,6 +73,38 @@ fn cuda_uuid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metal_system_default_hint_never_authorizes_unbound_helper_allocation() {
+        use ironloom_core::validation::decode;
+        use serde_json::json;
+        let request: EngineLoadRequest = decode(&serde_json::to_vec(&json!({
+            "selection": {"profile_id":"profile","provider":"local","billing":"local_estimate","model_id":"model","revision":"pinned","checkpoint_hash":"verified",
+                "engine":{"name":"llama.cpp","version":super::super::llama::REVISION,"backend":"metal","configuration_hash":"fixture"},
+                "devices":[{"device_id":"gpu","host_id":"host","hardware_key":"registry-7","reconciled":true}]},
+            "options":{"context_tokens":"512","concurrency":"1","accelerators":[]}
+        })).unwrap()).unwrap();
+        let artifact = Artifact {
+            root: std::path::PathBuf::from("/unused"),
+            weights: vec!["fixture.gguf".into()],
+            tokenizer: None,
+            template: None,
+            native_device: Some(super::super::runtime::NativePlacement {
+                device: request.selection.devices[0].clone(),
+                address: NativeAddress::Metal {
+                    registry_id: ironloom_core::Counter::new(7),
+                    ordinal: ironloom_core::Counter::new(0),
+                    system_default: true,
+                },
+            }),
+            requirements: decode(br#"{"compatibility":"supported","reason":"fixture"}"#).unwrap(),
+            tools: crate::factory::CapabilitySupport::Unsupported,
+            reasoning_efforts: vec![],
+        };
+        assert!(matches!(
+            helper(&request, &artifact),
+            Err(AdapterError::Unsupported)
+        ));
+    }
     #[test]
     fn cuda_visibility_requires_one_stable_uuid_and_never_ordinal_or_multiple_devices() {
         assert!(cuda_uuid("GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));

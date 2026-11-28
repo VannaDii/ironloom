@@ -630,6 +630,24 @@ enum LessonHandling implements WireModel {
   void validate() {}
 }
 
+enum FileChecksumProvenance implements WireModel {
+  unknown('unknown'),
+  publisher('publisher'),
+  computed('computed'),
+  publisherVerified('publisher_verified');
+
+  const FileChecksumProvenance(this.value);
+  final String value;
+  static FileChecksumProvenance fromJson(Object? json) => values.firstWhere(
+    (v) => v.value == json,
+    orElse: () => _fail(r'$', 'invalid_structure'),
+  );
+  @override
+  String toJson() => value;
+  @override
+  void validate() {}
+}
+
 enum MessageRole implements WireModel {
   system('system'),
   developer('developer'),
@@ -1616,6 +1634,7 @@ final class ModelProfileConfiguration implements WireModel {
     CredentialId? credentialId,
     required BillingMode billing,
     EngineIdentity? engine,
+    LocalModelBinding? localBinding,
     required List<DeviceId> deviceBindings,
   }) => ModelProfileConfiguration.fromJson({
     'profile_id': _json(profileId),
@@ -1625,6 +1644,7 @@ final class ModelProfileConfiguration implements WireModel {
     'credential_id': _json(credentialId),
     'billing': _json(billing),
     'engine': _json(engine),
+    'local_binding': _json(localBinding),
     'device_bindings': _json(deviceBindings),
   });
   ModelProfileConfiguration._(
@@ -1635,6 +1655,7 @@ final class ModelProfileConfiguration implements WireModel {
     this.credentialId,
     this.billing,
     this.engine,
+    this.localBinding,
     this.deviceBindings,
   );
   factory ModelProfileConfiguration.fromJson(Object? json) {
@@ -1646,6 +1667,7 @@ final class ModelProfileConfiguration implements WireModel {
       "credential_id",
       "billing",
       "engine",
+      "local_binding",
       "device_bindings",
     ]);
     final value = ModelProfileConfiguration._(
@@ -1656,6 +1678,7 @@ final class ModelProfileConfiguration implements WireModel {
       r.optional('credential_id', CredentialId.fromJson),
       r.read('billing', BillingMode.fromJson),
       r.optional('engine', EngineIdentity.fromJson),
+      r.optional('local_binding', LocalModelBinding.fromJson),
       r.read('device_bindings', (v) => _list(v, DeviceId.fromJson)),
     );
     value.validate();
@@ -1668,6 +1691,7 @@ final class ModelProfileConfiguration implements WireModel {
   final CredentialId? credentialId;
   final BillingMode billing;
   final EngineIdentity? engine;
+  final LocalModelBinding? localBinding;
   final List<DeviceId> deviceBindings;
   @override
   void validate() {
@@ -1683,7 +1707,67 @@ final class ModelProfileConfiguration implements WireModel {
     'credential_id': _json(credentialId),
     'billing': _json(billing),
     'engine': _json(engine),
+    'local_binding': _json(localBinding),
     'device_bindings': _json(deviceBindings),
+  };
+}
+
+final class LocalModelBinding implements WireModel {
+  factory LocalModelBinding({
+    required ActorId inventoryId,
+    required List<String> weights,
+    String? tokenizer,
+    String? template,
+    required EngineLoadOptions options,
+  }) => LocalModelBinding.fromJson({
+    'inventory_id': _json(inventoryId),
+    'weights': _json(weights),
+    'tokenizer': _json(tokenizer),
+    'template': _json(template),
+    'options': _json(options),
+  });
+  LocalModelBinding._(
+    this.inventoryId,
+    this.weights,
+    this.tokenizer,
+    this.template,
+    this.options,
+  );
+  factory LocalModelBinding.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "inventory_id",
+      "weights",
+      "tokenizer",
+      "template",
+      "options",
+    ]);
+    final value = LocalModelBinding._(
+      r.read('inventory_id', ActorId.fromJson),
+      r.read('weights', (v) => _list(v, _string)),
+      r.optional('tokenizer', _string),
+      r.optional('template', _string),
+      r.read('options', EngineLoadOptions.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final ActorId inventoryId;
+  final List<String> weights;
+  final String? tokenizer;
+  final String? template;
+  final EngineLoadOptions options;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'inventory_id': _json(inventoryId),
+    'weights': _json(weights),
+    'tokenizer': _json(tokenizer),
+    'template': _json(template),
+    'options': _json(options),
   };
 }
 
@@ -1803,6 +1887,53 @@ final class ValidationContent implements WireModel {
     'source_digest': _json(sourceDigest),
     'mutation_fence': _json(mutationFence),
     'mutations_drained': _json(mutationsDrained),
+  };
+}
+
+final class ModelFileMetadata implements WireModel {
+  factory ModelFileMetadata({
+    required String path,
+    Counter? bytes,
+    ActorId? sha256,
+    required FileChecksumProvenance checksumProvenance,
+  }) => ModelFileMetadata.fromJson({
+    'path': _json(path),
+    'bytes': _json(bytes),
+    'sha256': _json(sha256),
+    'checksum_provenance': _json(checksumProvenance),
+  });
+  ModelFileMetadata._(
+    this.path,
+    this.bytes,
+    this.sha256,
+    this.checksumProvenance,
+  );
+  factory ModelFileMetadata.fromJson(Object? json) {
+    final r = _Reader(json, ["path", "bytes", "sha256", "checksum_provenance"]);
+    final value = ModelFileMetadata._(
+      r.read('path', _string),
+      r.optional('bytes', Counter.fromJson),
+      r.optional('sha256', ActorId.fromJson),
+      r.read('checksum_provenance', FileChecksumProvenance.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final String path;
+  final Counter? bytes;
+  final ActorId? sha256;
+  final FileChecksumProvenance checksumProvenance;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'path': _json(path),
+    'bytes': _json(bytes),
+    'sha256': _json(sha256),
+    'checksum_provenance': _json(checksumProvenance),
   };
 }
 
@@ -6154,6 +6285,138 @@ final class EngineAssessment implements WireModel {
     'devices': _json(devices),
     'requirements': _json(requirements),
     'fit': _json(fit),
+  };
+}
+
+final class ModelFilesQuery implements WireModel {
+  factory ModelFilesQuery({
+    ProjectId? projectId,
+    ActorId? inventoryId,
+    ActorId? host,
+    ActorId? repositoryId,
+    ActorId? revision,
+    ActorId? after,
+    required Counter limit,
+  }) => ModelFilesQuery.fromJson({
+    'project_id': _json(projectId),
+    'inventory_id': _json(inventoryId),
+    'host': _json(host),
+    'repository_id': _json(repositoryId),
+    'revision': _json(revision),
+    'after': _json(after),
+    'limit': _json(limit),
+  });
+  ModelFilesQuery._(
+    this.projectId,
+    this.inventoryId,
+    this.host,
+    this.repositoryId,
+    this.revision,
+    this.after,
+    this.limit,
+  );
+  factory ModelFilesQuery.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "project_id",
+      "inventory_id",
+      "host",
+      "repository_id",
+      "revision",
+      "after",
+      "limit",
+    ]);
+    final value = ModelFilesQuery._(
+      r.optional('project_id', ProjectId.fromJson),
+      r.optional('inventory_id', ActorId.fromJson),
+      r.optional('host', ActorId.fromJson),
+      r.optional('repository_id', ActorId.fromJson),
+      r.optional('revision', ActorId.fromJson),
+      r.optional('after', ActorId.fromJson),
+      r.read('limit', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final ProjectId? projectId;
+  final ActorId? inventoryId;
+  final ActorId? host;
+  final ActorId? repositoryId;
+  final ActorId? revision;
+  final ActorId? after;
+  final Counter limit;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'project_id': _json(projectId),
+    'inventory_id': _json(inventoryId),
+    'host': _json(host),
+    'repository_id': _json(repositoryId),
+    'revision': _json(revision),
+    'after': _json(after),
+    'limit': _json(limit),
+  };
+}
+
+final class ModelFilesPage implements WireModel {
+  factory ModelFilesPage({
+    required ModelSource source,
+    required ActorId repositoryId,
+    ActorId? inventoryId,
+    required List<ModelFileMetadata> files,
+    ActorId? nextAfter,
+  }) => ModelFilesPage.fromJson({
+    'source': _json(source),
+    'repository_id': _json(repositoryId),
+    'inventory_id': _json(inventoryId),
+    'files': _json(files),
+    'next_after': _json(nextAfter),
+  });
+  ModelFilesPage._(
+    this.source,
+    this.repositoryId,
+    this.inventoryId,
+    this.files,
+    this.nextAfter,
+  );
+  factory ModelFilesPage.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "source",
+      "repository_id",
+      "inventory_id",
+      "files",
+      "next_after",
+    ]);
+    final value = ModelFilesPage._(
+      r.read('source', ModelSource.fromJson),
+      r.read('repository_id', ActorId.fromJson),
+      r.optional('inventory_id', ActorId.fromJson),
+      r.read('files', (v) => _list(v, ModelFileMetadata.fromJson)),
+      r.optional('next_after', ActorId.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final ModelSource source;
+  final ActorId repositoryId;
+  final ActorId? inventoryId;
+  final List<ModelFileMetadata> files;
+  final ActorId? nextAfter;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'source': _json(source),
+    'repository_id': _json(repositoryId),
+    'inventory_id': _json(inventoryId),
+    'files': _json(files),
+    'next_after': _json(nextAfter),
   };
 }
 

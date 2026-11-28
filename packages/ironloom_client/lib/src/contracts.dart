@@ -275,7 +275,7 @@ final class SourceAccountAccess implements WireModel {
     final reader = _Reader(json, ['type', 'credential_id']);
     final type = reader.read('type', _string);
     if (type == 'anonymous') {
-      if (reader.data['credential_id'] != null) {
+      if (reader.data.containsKey('credential_id')) {
         _fail(r'$', 'invalid_structure');
       }
       return SourceAccountAccess._(type, null);

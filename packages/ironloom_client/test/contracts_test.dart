@@ -5,6 +5,10 @@ import 'package:ironloom_client/ironloom_client.dart';
 import 'package:test/test.dart';
 
 final Map<String, WireModel Function(Object?)> decoders = {
+  'local_model_binding': LocalModelBinding.fromJson,
+  'model_file_metadata': ModelFileMetadata.fromJson,
+  'model_files_query': ModelFilesQuery.fromJson,
+  'model_files_page': ModelFilesPage.fromJson,
   'stored_command': StoredCommand.fromJson,
   'command_receipt': CommandReceipt.fromJson,
   'session_query': SessionQuery.fromJson,
@@ -58,6 +62,20 @@ final Map<String, WireModel Function(Object?)> decoders = {
 };
 
 void main() {
+  test('anonymous source access rejects credential presence including null in both key orders', () {
+    for (final input in [
+      '{"type":"anonymous","credential_id":null}',
+      '{"credential_id":null,"type":"anonymous"}',
+      '{"type":"anonymous","credential_id":"reference"}',
+      '{"credential_id":"reference","type":"anonymous"}',
+    ]) {
+      expect(
+        () => decode(input, SourceAccountAccess.fromJson),
+        throwsA(isA<ValidationErrors>()),
+      );
+    }
+  });
+
   final corpus = jsonDecode(
     File(
       '${Platform.environment['IRONLOOM_CONTRACT_ROOT'] ?? '../..'}/fixtures/contracts/decode.json',

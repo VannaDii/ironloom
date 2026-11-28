@@ -336,6 +336,9 @@ void _validateModel(WireModel model) {
     case SessionQuery v:
       if (v.limit.value > BigInt.from(100)) _fail('limit', 'page_too_large');
     case ModelProfileConfiguration v:
+      if (v.engine == null && v.localBinding != null) {
+        _fail('local_binding', 'local_engine_required');
+      }
       if ((v.engine != null) != (v.billing == BillingMode.localEstimate)) {
         _fail('billing', 'engine_billing_mismatch');
       }
@@ -345,6 +348,61 @@ void _validateModel(WireModel model) {
       if (v.deviceBindings.map((d) => d.value).toSet().length !=
           v.deviceBindings.length) {
         _fail('device_bindings', 'duplicate_device');
+      }
+    case LocalModelBinding v:
+      if (v.weights.isEmpty) _fail('weights', 'weight_files_required');
+      if (v.weights.toSet().length != v.weights.length) {
+        _fail('weights', 'duplicate_file');
+      }
+      for (var i = 0; i < v.weights.length; i++) {
+        _modelFilePath('weights.$i', v.weights[i]);
+      }
+      if (v.tokenizer case final path?) _modelFilePath('tokenizer', path);
+      if (v.template case final path?) _modelFilePath('template', path);
+    case ModelFileMetadata v:
+      _modelFilePath('path', v.path);
+      if (v.sha256 case final digest?) {
+        if (digest.value.length != 64 || !_sha256.hasMatch(digest.value)) {
+          _fail('sha256', 'invalid_sha256');
+        }
+      }
+      if (v.sha256 == null &&
+          v.checksumProvenance != FileChecksumProvenance.unknown) {
+        _fail('sha256', 'checksum_required');
+      }
+      if ((v.checksumProvenance == FileChecksumProvenance.computed ||
+              v.checksumProvenance ==
+                  FileChecksumProvenance.publisherVerified) &&
+          v.bytes == null) {
+        _fail('bytes', 'measured_size_required');
+      }
+    case ModelFilesQuery v:
+      _pageLimit(v.limit);
+      final source =
+          v.host != null || v.repositoryId != null || v.revision != null;
+      if (v.inventoryId != null && source) {
+        _fail('inventory_id', 'exclusive_file_selector_required');
+      }
+      if (v.inventoryId == null &&
+          !(v.host != null && v.repositoryId != null && v.revision != null)) {
+        _fail('host', 'complete_pinned_source_required');
+      }
+    case ModelFilesPage v:
+      if (v.files.length > 100) _fail('files', 'page_too_large');
+      if (v.files.map((f) => f.path).toSet().length != v.files.length) {
+        _fail('files', 'duplicate_path');
+      }
+      if (v.files.isEmpty && v.nextAfter != null) {
+        _fail('next_after', 'nonempty_page_required');
+      }
+      if (v.inventoryId == null &&
+          v.files.any(
+            (f) =>
+                f.checksumProvenance == FileChecksumProvenance.computed ||
+                f.checksumProvenance ==
+                    FileChecksumProvenance.publisherVerified,
+          )) {
+        _fail('files', 'inventory_required_for_local_provenance');
       }
     case ToolDefinition v:
       if (v.inputSchema is! Map<String, Object?> ||
@@ -791,5 +849,16 @@ void _configurationBindings(
       sources.map((source) => source.host.value).toSet().length !=
           sources.length) {
     _fail('source_accounts', 'duplicate_host');
+  }
+}
+
+final _sha256 = RegExp(r'^[a-fA-F0-9]+$');
+void _modelFilePath(String field, String path) {
+  if (path.contains(r'\') ||
+      path.contains('\x00') ||
+      path
+          .split('/')
+          .any((part) => ['', '.', '..', '.git', '.ironloom'].contains(part))) {
+    _fail(field, 'relative_normal_path_required');
   }
 }

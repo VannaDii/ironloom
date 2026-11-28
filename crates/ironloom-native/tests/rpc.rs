@@ -9,7 +9,7 @@ use std::sync::{Arc, atomic::Ordering};
 use support::{Authority, Service, Store};
 use tokio::sync::Notify;
 fn state() -> ConversationSnapshot {
-    decode(&serde_json::to_vec(&json!({"session":{"conversation_id":"c","project_id":"p","active_turn_id":"turn","archived":false,"last_human_interaction_ms":"1"},"cursor":{"conversation_id":"c","sequence":"9"},"revision":"1","active_assignment_id":"assignment","execution_state":"running","pending_questions":[]})).unwrap()).unwrap()
+    decode(&serde_json::to_vec(&json!({"session":{"conversation_id":"c","project_id":"p","active_turn_id":"turn","archived":false,"last_human_interaction_ms":"1"},"cursor":{"conversation_id":"c","sequence":"9"},"revision":"1","active_assignment_id":"assignment","pause_requested":false,"execution_state":"running","pending_questions":[]})).unwrap()).unwrap()
 }
 fn peer() -> Peer {
     Peer {
@@ -360,4 +360,50 @@ async fn complete_turn_items_page_without_fabricated_outcome_and_item_lookup_rej
     let denied = rpc.dispatch(peer(), request).await.unwrap().unwrap();
     assert!(denied.message.get("error").is_some());
     assert!(service.commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn conversation_receipt_requires_cursor_and_retry_never_dispatches_again() {
+    let service = Service::new(state(), vec![]);
+    service.missing_cursor.store(true, Ordering::SeqCst);
+    let (rpc, _) = router(service.clone()).await;
+    let request =
+        json!({"id":1,"method":"turn/interrupt","params":{"threadId":"c","turnId":"turn"}});
+    for _ in 0..2 {
+        let reply = rpc
+            .dispatch(peer(), request.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.message.get("error").is_some());
+    }
+    assert_eq!(service.commands.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn missing_question_receipt_cursor_retries_only_the_original_envelope() {
+    let corpus: Value =
+        serde_json::from_str(include_str!("../../../fixtures/contracts/decode.json")).unwrap();
+    let state: ConversationSnapshot = decode(
+        &serde_json::to_vec(
+            &corpus["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| case["name"] == "consistent-pending-state")
+                .unwrap()["input"],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let request = prompts::requests(&state).unwrap().remove(0);
+    let service = Service::new(state, vec![]);
+    service.missing_cursor.store(true, Ordering::SeqCst);
+    let (rpc, _) = router(service.clone()).await;
+    let response =
+        json!({"id":request["id"],"result":{"answers":{"question-1":{"answers":["a"]}}}});
+    for _ in 0..2 {
+        assert!(rpc.dispatch(peer(), response.clone()).await.is_err());
+    }
+    assert_eq!(service.commands.lock().unwrap().len(), 1);
 }

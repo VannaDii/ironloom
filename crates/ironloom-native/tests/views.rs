@@ -27,6 +27,7 @@ async fn feed_eof_and_provider_completion_never_complete_turn_and_reconnect_uses
                 ..(*live.session).clone()
             })
             .unwrap();
+            live.pause_requested = Some(false);
             live.active_assignment_id = Some(AssignmentId::new("assignment").unwrap());
             live.execution_state = Some(serde_json::from_value(json!("running")).unwrap());
         }
@@ -50,6 +51,7 @@ async fn feed_eof_and_provider_completion_never_complete_turn_and_reconnect_uses
             ..(*initial.session).clone()
         })
         .unwrap();
+        initial.pause_requested = Some(false);
         initial.active_assignment_id = Some(AssignmentId::new("assignment").unwrap());
         initial.execution_state = Some(serde_json::from_value(json!("running")).unwrap());
         initial.cursor = ReplayCursor::new(ReplayCursorData {

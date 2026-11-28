@@ -21,6 +21,7 @@ pub struct Service {
     pub events: Vec<ServiceEvent>,
     pub subscriptions: Mutex<Vec<ReplayCursor>>,
     pub commands: Mutex<BTreeMap<String, (Command, CommandReceipt)>>,
+    pub missing_cursor: AtomicBool,
     pub creation_calls: AtomicUsize,
     pub history_pages: Mutex<std::collections::VecDeque<HistoryPage>>,
     pub history_queries: Mutex<Vec<HistoryQuery>>,
@@ -32,6 +33,7 @@ impl Service {
             events,
             subscriptions: Mutex::default(),
             commands: Mutex::default(),
+            missing_cursor: AtomicBool::new(false),
             creation_calls: AtomicUsize::new(0),
             history_pages: Mutex::default(),
             history_queries: Mutex::default(),
@@ -95,6 +97,13 @@ impl FactoryService for Service {
     ) -> BoxFuture<'_, Result<ModelInventoryPage, ServiceError>> {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
+    fn model_files(
+        &self,
+        _session: AuthenticatedSession,
+        _query: ModelFilesQuery,
+    ) -> BoxFuture<'_, Result<ModelFilesPage, ServiceError>> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
     fn assess_model(
         &self,
         _session: AuthenticatedSession,
@@ -139,6 +148,14 @@ impl FactoryService for Service {
         _session: AuthenticatedSession,
         _query: InstructionQuery,
     ) -> BoxFuture<'_, Result<InstructionPage, ServiceError>> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+    fn instruction_copies(
+        &self,
+        _session: AuthenticatedSession,
+        _assignment: AssignmentId,
+    ) -> BoxFuture<'_, Result<Vec<ironloom_process_graph::factory::InstructionCopy>, ServiceError>>
+    {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
     fn instruction(
@@ -232,6 +249,7 @@ impl FactoryService for Service {
                     .unwrap();
                     data.active_assignment_id = None;
                     data.execution_state = None;
+                    data.pause_requested = None;
                 }
                 CommandAction::Answer(_) => data.pending_questions.clear(),
                 _ => {}
@@ -246,7 +264,7 @@ impl FactoryService for Service {
             let receipt = CommandReceipt::new(CommandReceiptData {
                 command_id: command.command_id.clone(),
                 disposition: CommandDisposition::Accepted,
-                cursor: state.cursor.clone(),
+                cursor: (!self.missing_cursor.load(Ordering::SeqCst)).then(|| state.cursor.clone()),
             })
             .unwrap();
             commands.insert(

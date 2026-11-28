@@ -224,3 +224,57 @@ async fn modelscope_gated_detail_rechecks_actual_pinned_weight_without_accepting
         assert!(!requests.iter().any(|request| request.starts_with("POST ")));
     }
 }
+
+#[tokio::test]
+async fn modelscope_last_supported_page_keeps_unreachable_results_visible() {
+    let response = json!({"data":{"models":[],"total_count":3001}}).to_string();
+    let (base, task) = serve_raw(vec![response; 60]).await;
+    let hub = HubHttp::new(Hub::ModelScope, base.parse().unwrap(), Arc::new(Anonymous)).unwrap();
+    let mut request = (*query("modelscope", "50")).clone();
+    for _ in 0..60 {
+        let page = hub
+            .search(SourceQuery::new(request.clone()).unwrap())
+            .await
+            .unwrap();
+        // Page 60 still advertises remaining results; the next request reports unsupported
+        // rather than making the first 3,000 results look like the complete catalog.
+        request.after = Some(page.next_after.clone().expect("more results remain"));
+    }
+    assert!(matches!(
+        hub.search(SourceQuery::new(request).unwrap()).await,
+        Err(ironloom_models::providers::AdapterError::Unsupported)
+    ));
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 60);
+    assert!(requests.last().unwrap().contains("page_number=60"));
+}
+
+#[tokio::test]
+async fn pinned_file_metadata_is_sorted_nonsecret_and_never_claims_local_verification() {
+    use ironloom_models::factory::{FileChecksumProvenance, ModelSource};
+    let hash = "a".repeat(64);
+    let metadata = json!({"sha":"pinned-sha", "siblings":[
+        {"rfilename":"z weights.gguf","size":42,"lfs":{"sha256":hash}},
+        {"rfilename":"a\nname.json"}
+    ]});
+    let (base, task) = serve(vec![metadata, json!({})]).await;
+    let hub = HubHttp::new(Hub::HuggingFace, base.parse().unwrap(), Arc::new(Anonymous)).unwrap();
+    let source: ModelSource = decode(br#"{"host":"huggingface","publisher":"Qwen","revision":"pinned-sha","repository_url":"https://huggingface.co/Qwen/fixture","access":"accessible"}"#).unwrap();
+    let files = hub.file_metadata(&source).await.unwrap();
+    assert_eq!(files[0].path, "a\nname.json");
+    assert!(files[0].bytes.is_none());
+    assert_eq!(
+        files[0].checksum_provenance,
+        FileChecksumProvenance::Unknown
+    );
+    assert_eq!(files[1].path, "z weights.gguf");
+    assert_eq!(files[1].sha256.as_ref().unwrap().as_str(), hash);
+    assert_eq!(
+        files[1].checksum_provenance,
+        FileChecksumProvenance::Publisher
+    );
+    assert_eq!(task.await.unwrap().len(), 2);
+    let kaggle = HubHttp::official(Hub::Kaggle, Arc::new(Anonymous)).unwrap();
+    let source: ModelSource = decode(br#"{"host":"kaggle","publisher":"publisher","revision":"7","repository_url":"https://www.kaggle.com/models/publisher/model/gguf/variation/7","access":"accessible"}"#).unwrap();
+    assert!(kaggle.file_metadata(&source).await.unwrap().is_empty());
+}

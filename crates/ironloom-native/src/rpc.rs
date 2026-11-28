@@ -436,6 +436,7 @@ impl NativeRpc {
                 if receipt.disposition == CommandDisposition::Conflict {
                     return Err(Failure::Conflict);
                 }
+                let cursor = receipt.cursor.clone().ok_or(Failure::Unavailable)?;
                 if method == "turn/interrupt" {
                     return Ok(json!({}));
                 }
@@ -448,7 +449,7 @@ impl NativeRpc {
                     .service
                     .history(
                         session.clone(),
-                        decode_json(json!({"as_of":receipt.cursor,"direction":"backward","before":null,"after":null,"turn_id":null,"limit":"1"}))?,
+                        decode_json(json!({"as_of":cursor,"direction":"backward","before":null,"after":null,"turn_id":null,"limit":"1"}))?,
                     )
                     .await?;
                 let item = page.items.last().ok_or(Failure::Unavailable)?;
@@ -516,6 +517,9 @@ impl NativeRpc {
             .map_err(|_| RelayError::Unavailable)?;
         if receipt.disposition == CommandDisposition::Conflict {
             return Err(RelayError::Protocol);
+        }
+        if receipt.cursor.is_none() {
+            return Err(RelayError::Unavailable);
         }
         Ok(())
     }

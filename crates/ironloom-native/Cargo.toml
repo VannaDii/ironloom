@@ -25,5 +25,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+ironloom-process-graph = { path = "../ironloom-process-graph", version = "0.1.0" }
+
 [lints]
 workspace = true

@@ -376,6 +376,20 @@ final class IronloomClient {
     InstructionTemplate.fromJson,
     body: request,
   );
+  Future<ModelFilesPage> modelFiles(ModelFilesQuery query) => _model(
+    'GET',
+    'api/v1/models/files',
+    ModelFilesPage.fromJson,
+    query: {
+      'project_id': query.projectId?.value,
+      'inventory_id': query.inventoryId?.value,
+      'host': query.host?.value,
+      'repository_id': query.repositoryId?.value,
+      'revision': query.revision?.value,
+      'after': query.after?.value,
+      'limit': query.limit.toJson(),
+    },
+  );
   Future<ModelInventoryPage> inventory(ModelInventoryQuery query) => _model(
     'GET',
     'api/v1/models/inventory',

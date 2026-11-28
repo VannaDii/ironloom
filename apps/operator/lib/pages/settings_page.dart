@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import '../widgets.dart';
 import 'instructions.dart';
 import 'endpoint_editors.dart';
+import 'local_binding_editor.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -258,6 +259,8 @@ class _SettingsPageState extends State<SettingsPage> {
                     '${model.profileId.value}:${settings.revision}',
                   ),
                   model: model,
+                  client: widget.client,
+                  project: widget.project,
                   onRemove: () => save(
                     ConfigurationChange(
                       models: [
@@ -281,6 +284,8 @@ class _SettingsPageState extends State<SettingsPage> {
             if (settings != null)
               ModelEditor(
                 key: ValueKey('new-profile:${settings.revision}'),
+                client: widget.client,
+                project: widget.project,
                 onSave: (model) => save(
                   ConfigurationChange(models: [...settings.models, model]),
                 ),
@@ -593,8 +598,12 @@ class ModelEditor extends StatefulWidget {
     super.key,
     this.model,
     this.onRemove,
+    required this.client,
+    this.project,
     required this.onSave,
   });
+  final IronloomClient client;
+  final ProjectId? project;
   final ModelProfileConfiguration? model;
   final Future<void> Function()? onRemove;
   final Future<void> Function(ModelProfileConfiguration) onSave;
@@ -603,6 +612,7 @@ class ModelEditor extends StatefulWidget {
 }
 
 class _ModelEditorState extends State<ModelEditor> {
+  final bindingKey = GlobalKey<LocalBindingEditorState>();
   final fields = <String, TextEditingController>{};
   BillingMode? billing;
   bool local = false;
@@ -721,6 +731,13 @@ class _ModelEditorState extends State<ModelEditor> {
                     ),
                   ),
                 ),
+            if (local)
+              LocalBindingEditor(
+                key: bindingKey,
+                client: widget.client,
+                project: widget.project,
+                initial: widget.model?.localBinding,
+              ),
             if (widget.onRemove != null)
               AsyncAction(
                 label: 'Remove model profile',
@@ -754,6 +771,9 @@ class _ModelEditorState extends State<ModelEditor> {
                                   value('configuration'),
                                 ),
                               )
+                            : null,
+                        localBinding: local
+                            ? bindingKey.currentState?.binding()
                             : null,
                         deviceBindings: local
                             ? [
