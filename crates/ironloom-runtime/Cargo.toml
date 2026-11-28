@@ -13,6 +13,7 @@ name = "ironloom"
 path = "src/main.rs"
 
 [dependencies]
+time.workspace = true
 ironloom-native = { path = "../ironloom-native", version = "0.1.0" }
 uuid.workspace = true
 sha2.workspace = true

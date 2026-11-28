@@ -112,6 +112,46 @@ impl AuthenticationBackend {
             )
             .map_err(database_auth)
     }
+    /// Protects native control material under one immutable human/node/login-generation context.
+    pub(crate) fn seal_native(
+        &self,
+        owner: &OperatorId,
+        node: &NodeId,
+        generation: Counter,
+        value: &[u8],
+    ) -> Result<Vec<u8>, AuthenticationError> {
+        self.cipher
+            .seal(
+                &format!(
+                    "native:{}:{}:{}",
+                    owner.as_str(),
+                    node.as_str(),
+                    generation.get()
+                ),
+                value,
+            )
+            .map_err(database_auth)
+    }
+    /// Opens only native control material belonging to this exact human/node/login generation.
+    pub(crate) fn open_native(
+        &self,
+        owner: &OperatorId,
+        node: &NodeId,
+        generation: Counter,
+        value: &[u8],
+    ) -> Result<Vec<u8>, AuthenticationError> {
+        self.cipher
+            .open(
+                &format!(
+                    "native:{}:{}:{}",
+                    owner.as_str(),
+                    node.as_str(),
+                    generation.get()
+                ),
+                value,
+            )
+            .map_err(database_auth)
+    }
     /// Constructs the backend and prepares a non-user dummy hash so unknown accounts perform KDF work.
     pub async fn new(
         store: Store,

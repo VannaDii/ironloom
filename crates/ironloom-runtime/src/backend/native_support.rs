@@ -110,6 +110,9 @@ impl FactoryBackend {
         enrollment: &NativeEnrollment,
         session: &AuthenticatedSession,
     ) -> Result<(), ServiceError> {
+        if !tx.owns_scope(&session.operator_id, &enrollment.node_id) {
+            return Err(forbidden());
+        }
         let key =
             ironloom_storage::postgres::native::scope(&session.operator_id, &enrollment.node_id)
                 .map_err(database)?;

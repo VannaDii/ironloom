@@ -13,6 +13,7 @@ pub fn scope(operator: &OperatorId, node: &NodeId) -> Result<ActorId, DatabaseEr
 pub struct NativeTransaction {
     tx: Transaction<'static, Postgres>,
     operator: OperatorId,
+    node: NodeId,
 }
 impl Store {
     /// Locks one existing operator/node enrollment scope; it creates no session, account or command.
@@ -26,10 +27,16 @@ impl Store {
         Ok(NativeTransaction {
             tx,
             operator: operator.clone(),
+            node: node.clone(),
         })
     }
 }
 impl NativeTransaction {
+    /// Confirms that this transaction holds the exact current enrollment scope required by a callback.
+    pub fn owns_scope(&self, operator: &OperatorId, node: &NodeId) -> bool {
+        &self.operator == operator && &self.node == node
+    }
+
     /// Reads one current owning-crate payload under the enrollment lock.
     pub async fn get(&mut self, kind: &str, id: &ActorId) -> Result<Option<Record>, DatabaseError> {
         sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2")

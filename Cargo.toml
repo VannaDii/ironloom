@@ -11,6 +11,7 @@ homepage = "https://ironloom.dev"
 publish = false
 
 [workspace.dependencies]
+time = { version = "=0.3.55", features = ["parsing"] }
 mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs.git", rev = "21da642fdd2210c30ca4028e1eabdd28e9c602fd", default-features = false, features = ["ring"] }
 tar = "=0.4.46"
 flate2 = "=1.1.11"

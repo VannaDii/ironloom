@@ -37,6 +37,7 @@ mod conversations;
 mod credentials;
 mod lessons;
 mod maintenance;
+mod native_connections;
 mod native_support;
 pub use native_support::native_turn_metadata;
 mod projects;
