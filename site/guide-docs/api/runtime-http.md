@@ -61,3 +61,5 @@ Native control callbacks retain the importing human’s existing service session
 OAuth refresh preserves the exact `Retry-After` value on HTTP 429 and reports transient HTTP 5xx as unavailable. Invalid grants and HTTP 401/403 remain authentication failures; none of these failures replaces the stored account.
 
 HTTP 503 with `Retry-After` also preserves that exact deferral; other transient 5xx responses remain unavailable.
+
+Native start checks model/provider/effort assertions inside the same durable project command transaction. An empty conversation has no selected role, so nonempty overrides are rejected. Reconnect retains the first command envelope for the human, request key and payload fingerprint; later snapshot revisions cannot rebuild it. Each replay rechecks current session and resource permissions. Native completion reads require the exact persisted terminal item event and history watermark: partial failed text is not completed, and tool results must match their original call and recorded success or failure.

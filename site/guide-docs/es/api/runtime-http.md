@@ -61,3 +61,5 @@ Los callbacks de control nativo conservan la sesión de servicio existente de la
 La renovación OAuth conserva el valor exacto de `Retry-After` en HTTP 429 y comunica los HTTP 5xx transitorios como indisponibilidad. Los permisos inválidos y HTTP 401/403 siguen siendo fallos de autenticación; ningún fallo reemplaza la cuenta almacenada.
 
 HTTP 503 con `Retry-After` también conserva esa demora exacta; los demás HTTP 5xx transitorios siguen indicando indisponibilidad.
+
+El inicio nativo comprueba modelo, proveedor y esfuerzo dentro de la misma transacción duradera del comando de proyecto. Una conversación vacía no tiene rol seleccionado y rechaza sustituciones no vacías. La reconexión conserva el primer comando de la persona, clave de solicitud y huella del contenido; revisiones posteriores no lo reconstruyen. Cada repetición comprueba permisos y sesión actuales. La finalización exige el evento terminal exacto y su posición en el historial: un texto parcial fallido no se completa y cada resultado de herramienta debe coincidir con la llamada original y su éxito o fallo registrado.

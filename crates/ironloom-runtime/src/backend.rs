@@ -37,6 +37,7 @@ mod conversations;
 mod credentials;
 mod lessons;
 mod maintenance;
+mod native_commands;
 mod native_connections;
 mod native_support;
 pub use native_support::native_turn_metadata;
@@ -66,6 +67,11 @@ pub struct FactoryBackend {
     installation: ActorId,
     infrastructure: BackendInfrastructure,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanOrigin {
+    conversation_id: ConversationId,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

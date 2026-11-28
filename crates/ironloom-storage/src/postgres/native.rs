@@ -13,7 +13,7 @@ pub fn scope(operator: &OperatorId, node: &NodeId) -> Result<ActorId, DatabaseEr
 pub struct NativeTransaction {
     tx: Transaction<'static, Postgres>,
     operator: OperatorId,
-    node: NodeId,
+    node: Option<NodeId>,
 }
 impl Store {
     /// Locks one existing operator/node enrollment scope; it creates no session, account or command.
@@ -27,14 +27,49 @@ impl Store {
         Ok(NativeTransaction {
             tx,
             operator: operator.clone(),
-            node: node.clone(),
+            node: Some(node.clone()),
+        })
+    }
+}
+impl Store {
+    /// Locks one actual native command key before retaining its first shared command envelope.
+    /// No command receipt is created; normal service execution still owns that command's outcome.
+    pub async fn native_command_state(
+        &self,
+        operator: &OperatorId,
+        command: &CommandId,
+    ) -> Result<NativeTransaction, DatabaseError> {
+        let mut tx = self.pool.begin().await?;
+        scope_lock(
+            &mut tx,
+            &format!("command:{}:{}", operator.as_str(), command.as_str()),
+        )
+        .await?;
+        Ok(NativeTransaction {
+            tx,
+            operator: operator.clone(),
+            node: None,
         })
     }
 }
 impl NativeTransaction {
+    /// Locks the command's original actual conversation scope after its retained envelope resolves it.
+    pub async fn command_scope(
+        &mut self,
+        conversation: &ConversationId,
+    ) -> Result<(), DatabaseError> {
+        if self.node.is_some() {
+            return Err(DatabaseError::Conflict);
+        }
+        scope_lock(
+            &mut self.tx,
+            &format!("conversation:{}", conversation.as_str()),
+        )
+        .await
+    }
     /// Confirms that this transaction holds the exact current enrollment scope required by a callback.
     pub fn owns_scope(&self, operator: &OperatorId, node: &NodeId) -> bool {
-        &self.operator == operator && &self.node == node
+        &self.operator == operator && self.node.as_ref() == Some(node)
     }
 
     /// Reads one current owning-crate payload under the enrollment lock.

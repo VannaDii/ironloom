@@ -228,3 +228,184 @@ mod connection_tests {
         }
     }
 }
+
+impl FactoryBackend {
+    /// Returns current owning configuration and original metadata without selecting a replacement role.
+    /// The pinned native externalSandbox projection describes Ironloom's own constrained tool gateway.
+    pub async fn native_context(
+        &self,
+        session: AuthenticatedSession,
+        conversation: ConversationId,
+    ) -> Result<ironloom_native::rpc::ThreadContext, ServiceError> {
+        let snapshot = self.snapshot(session.clone(), conversation.clone()).await?;
+        let project = self
+            .store
+            .project_metadata(&snapshot.session.project_id)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let mut model = None;
+        let mut provider = None;
+        let mut effort = None;
+        if let Some(assignment) = &snapshot.active_assignment_id {
+            let run = assignments::stored_run(
+                self.store
+                    .get("assignment", &actor(assignment.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Unavailable)?,
+                assignment,
+            )?;
+            if run.project_id != project.project || run.conversation_id != conversation {
+                return Err(ServiceError::Unavailable);
+            }
+            if let [role] = run.next_roles.as_slice() {
+                let (selected, profile) =
+                    ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, role)
+                        .map_err(ServiceError::Validation)?;
+                model = Some(profile.model_id.clone());
+                provider = Some(profile.provider.clone());
+                effort = selected.reasoning_effort.clone();
+            }
+        }
+        // Worker subprocesses have no network namespace access. The service, rather than an
+        // embedded upstream runtime, enforces approved tool paths and process capabilities.
+        let sandbox = serde_json::json!({"type":"externalSandbox","networkAccess":"restricted"});
+        Ok(ironloom_native::rpc::ThreadContext {
+            name: project.name,
+            cwd: self
+                .infrastructure
+                .projects_root
+                .join(project.project.as_str())
+                .join("repository")
+                .to_string_lossy()
+                .into_owned(),
+            model,
+            provider,
+            effort,
+            created_at_ms: Counter::new(
+                self.store
+                    .conversation_created_ms(&conversation)
+                    .await
+                    .map_err(database)?,
+            ),
+            approval_policy: serde_json::json!("on-request"),
+            sandbox,
+        })
+    }
+    /// Resolves only final content proven by this exact persisted terminal item event and watermark.
+    /// Provider failure/EOF never completes partial assistant text; tool outcomes retain their status.
+    pub async fn native_completed(
+        &self,
+        session: AuthenticatedSession,
+        cursor: ReplayCursor,
+        item: ItemId,
+    ) -> Result<Vec<ironloom_native::items::CompletedItem>, ServiceError> {
+        use ironloom_models::factory::MessageRole;
+        use ironloom_native::items::CompletedItem;
+        use ironloom_workers::factory::StreamKind;
+        let snapshot = self
+            .snapshot(session.clone(), cursor.conversation_id.clone())
+            .await?;
+        if cursor.sequence > snapshot.cursor.sequence {
+            return Err(ServiceError::Conflict);
+        }
+        let Some(after) = cursor.sequence.get().checked_sub(1) else {
+            return Ok(vec![]);
+        };
+        let event = self
+            .store
+            .events(&cursor.conversation_id, after, 1)
+            .await
+            .map_err(database)?
+            .into_iter()
+            .next()
+            .ok_or(ServiceError::Unavailable)?;
+        let event: ServiceEvent = read(event)?;
+        if event.cursor != cursor || event.project_id != snapshot.session.project_id {
+            return Err(ServiceError::Unavailable);
+        }
+        let Some(worker) = &event.event else {
+            return Ok(vec![]);
+        };
+        if worker.item_id != item
+            || !matches!(
+                worker.kind,
+                StreamKind::Completed | StreamKind::Failed | StreamKind::TerminationConfirmed
+            )
+        {
+            return Ok(vec![]);
+        }
+        let rows = match self
+            .store
+            .history_items(
+                &cursor.conversation_id,
+                cursor.sequence.get(),
+                &worker.turn_id,
+                std::slice::from_ref(&item),
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(DatabaseError::NotFound) => return Ok(vec![]),
+            Err(error) => return Err(database(error)),
+        };
+        let message: HistoryItem = read(rows.into_iter().next().ok_or(ServiceError::Unavailable)?)?;
+        if message.conversation_id != cursor.conversation_id
+            || message.turn_id != worker.turn_id
+            || message.item_id != item
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        if message.message.role == MessageRole::Assistant {
+            return Ok(if worker.kind == StreamKind::Completed {
+                vec![CompletedItem::Message(message)]
+            } else {
+                vec![]
+            });
+        }
+        let Some(result) = &message.message.tool_result else {
+            return Ok(vec![]);
+        };
+        let mut after = None;
+        let mut invocation = None;
+        loop {
+            let page = self
+                .history(
+                    session.clone(),
+                    HistoryQuery::new(HistoryQueryData {
+                        as_of: cursor.clone(),
+                        direction: HistoryDirection::Forward,
+                        before: None,
+                        after: after.clone(),
+                        turn_id: Some(worker.turn_id.clone()),
+                        limit: Counter::new(MAX_SESSION_PAGE),
+                    })
+                    .map_err(ServiceError::Validation)?,
+                )
+                .await?;
+            for row in &page.items {
+                for call in &row.message.tool_calls {
+                    if call.tool_call_id == result.tool_call_id
+                        && invocation.replace(call.clone()).is_some()
+                    {
+                        return Err(ServiceError::Unavailable);
+                    }
+                }
+            }
+            match &page.next_after {
+                Some(next) if after.as_ref() != Some(next) => after = Some(next.clone()),
+                Some(_) => return Err(ServiceError::Unavailable),
+                None => break,
+            }
+        }
+        let call = invocation.ok_or(ServiceError::Unavailable)?;
+        Ok(vec![CompletedItem::Tool {
+            conversation_id: cursor.conversation_id.clone(),
+            turn_id: worker.turn_id.clone(),
+            source_item_id: item,
+            call,
+            result: result.clone(),
+        }])
+    }
+}

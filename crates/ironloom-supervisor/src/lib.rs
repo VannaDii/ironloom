@@ -168,3 +168,6 @@ pub mod factory;
 
 /// Pure configured-team routing, without choosing a replacement role/model.
 pub mod routing;
+
+/// Pure exact-approval and configured-role workflow checks.
+pub mod workflow;

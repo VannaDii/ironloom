@@ -150,6 +150,26 @@ impl FactoryBackend {
         session: AuthenticatedSession,
         request: CreateConversation,
     ) -> Result<ConversationSnapshot, ServiceError> {
+        self.create_conversation_checked(session, request, None)
+            .await
+    }
+    /// Applies native start assertions inside the original project/idempotency transaction.
+    pub async fn native_start(
+        &self,
+        session: AuthenticatedSession,
+        request: CreateConversation,
+        hints: ironloom_native::rpc::StartHints,
+        fingerprint: String,
+    ) -> Result<ConversationSnapshot, ServiceError> {
+        self.create_conversation_checked(session, request, Some((hints, fingerprint)))
+            .await
+    }
+    async fn create_conversation_checked(
+        &self,
+        session: AuthenticatedSession,
+        request: CreateConversation,
+        native: Option<(ironloom_native::rpc::StartHints, String)>,
+    ) -> Result<ConversationSnapshot, ServiceError> {
         self.authenticated(&session).await?;
         self.require(
             &session.operator_id,
@@ -162,7 +182,7 @@ impl FactoryBackend {
             .begin(
                 &session.operator_id,
                 &request.command_id,
-                &value(&request)?,
+                &native.as_ref().map(|(hints,fingerprint)|serde_json::json!({"request":request,"fingerprint":fingerprint,"model":hints.model,"provider":hints.provider,"effort":hints.effort})).unwrap_or(value(&request)?),
                 &actor(&format!("project:{}", request.project_id.as_str()))?,
             )
             .await
@@ -170,6 +190,31 @@ impl FactoryBackend {
         let snapshot = match operation {
             Operation::Replay(outcome) => read(outcome)?,
             Operation::Write(mut batch) => {
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Authentication(
+                        AuthenticationError::Unauthenticated,
+                    ));
+                }
+                self.require(
+                    &session.operator_id,
+                    self.resource(Some(&request.project_id)).await?,
+                    Permission::Operate,
+                )
+                .await?;
+                if native.as_ref().is_some_and(|(hints, _)| {
+                    hints.model.is_some() || hints.provider.is_some() || hints.effort.is_some()
+                }) {
+                    return Err(ServiceError::Validation(
+                        ironloom_core::validation::ValidationErrors::field(
+                            "model",
+                            "empty_conversation_has_no_selected_role",
+                        ),
+                    ));
+                }
                 let conversation = ConversationId::new(uuid::Uuid::new_v4().to_string())
                     .map_err(|_| ServiceError::Unavailable)?;
                 let now = std::time::SystemTime::now()
