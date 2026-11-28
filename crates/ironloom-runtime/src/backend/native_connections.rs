@@ -128,6 +128,14 @@ async fn rotate_account(
                 .map(str::to_owned),
         ));
     }
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && let Some(retry) = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+    {
+        return Err(EnrollmentError::Deferred(Some(retry.to_owned())));
+    }
     if status.is_server_error() {
         return Err(EnrollmentError::Unavailable);
     }
@@ -806,6 +814,12 @@ mod tests {
                 "",
                 "{}",
                 EnrollmentError::Unavailable,
+            ),
+            (
+                "503 Service Unavailable",
+                "Retry-After: 17\r\n",
+                "{}",
+                EnrollmentError::Deferred(Some("17".into())),
             ),
             (
                 "401 Unauthorized",

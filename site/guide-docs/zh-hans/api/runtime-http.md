@@ -59,3 +59,5 @@ Linux 命令隔离使用独立辅助进程、bubblewrap 命名空间、通过文
 原生控制回调保留导入者现有的服务会话，并检查其当前权限及撤销状态。导入仅接受当前受保护的 ChatGPT 注册文件（`auth_mode: chatgpt`、`tokens.access_token`、`refresh_token`、`id_token`、`account_id` 和 `oauth_provenance.issuer`/`client_id`）；拒绝 API 密钥及其他认证模式。账户令牌与中继令牌保持加密，并与推理凭据分开。启用、禁用、替换及删除都会递增认证代次，旧回调无法恢复已停用的连接。删除仍保留代次墓碑。运行时传输组合仍在进行；这些回调并不代表已完成真实注册或平台验证。
 
 OAuth 刷新在 HTTP 429 时保留精确的 `Retry-After` 值，并将暂时的 HTTP 5xx 报告为不可用。无效授权及 HTTP 401/403 仍属于认证失败；这些失败都不会替换已存账户。
+
+带有 `Retry-After` 的 HTTP 503 也保留该精确延迟；其他暂时的 5xx 响应仍报告为不可用。
