@@ -6706,7 +6706,8 @@
           ],
           "reviewer_role_id": "custom-review"
         },
-        "validation_revision": "3"
+        "validation_revision": "3",
+        "tasks": []
       },
       "expected_errors": []
     },
@@ -6739,7 +6740,8 @@
           ],
           "reviewer_role_id": "custom-review"
         },
-        "validation_revision": null
+        "validation_revision": null,
+        "tasks": []
       },
       "expected_errors": [
         {
@@ -6764,7 +6766,8 @@
         "model_assignments": [],
         "allowed_permissions": [],
         "validation": null,
-        "validation_revision": "3"
+        "validation_revision": "3",
+        "tasks": []
       },
       "expected_errors": [
         {
@@ -6802,7 +6805,8 @@
           ],
           "reviewer_role_id": "custom-review"
         },
-        "validation_revision": "0"
+        "validation_revision": "0",
+        "tasks": []
       },
       "expected_errors": [
         {
@@ -6827,7 +6831,8 @@
         "model_assignments": [],
         "allowed_permissions": [],
         "validation": null,
-        "validation_revision": null
+        "validation_revision": null,
+        "tasks": []
       },
       "expected_errors": []
     },
@@ -6887,6 +6892,499 @@
       "expected_errors": [
         {
           "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "explicit-approved-task",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [],
+        "depends_on": []
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-blank-brief",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": " ",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [],
+        "depends_on": []
+      },
+      "expected_errors": [
+        {
+          "field": "brief",
+          "code": "required"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-escaping-path",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "../outside"
+        ],
+        "write_directories": [],
+        "depends_on": []
+      },
+      "expected_errors": [
+        {
+          "field": "paths",
+          "code": "relative_normal_path_required"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-private-path",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [
+          ".ironloom"
+        ],
+        "depends_on": []
+      },
+      "expected_errors": [
+        {
+          "field": "paths",
+          "code": "relative_normal_path_required"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-duplicate-path",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [
+          "src/change.rs"
+        ],
+        "depends_on": []
+      },
+      "expected_errors": [
+        {
+          "field": "paths",
+          "code": "duplicate_path"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-self-dependency",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [],
+        "depends_on": [
+          "implement"
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "depends_on",
+          "code": "self_dependency"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-duplicate-dependency",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [],
+        "depends_on": [
+          "test",
+          "test"
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "depends_on",
+          "code": "duplicate_dependency"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-model-supplied-worker",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [],
+        "depends_on": [],
+        "worker_id": "foreign"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_task",
+      "name": "task-null-dependencies",
+      "input": {
+        "task_id": "implement",
+        "role_id": "custom-implementor",
+        "brief": "Change exactly src/change.rs",
+        "write_files": [
+          "src/change.rs"
+        ],
+        "write_directories": [],
+        "depends_on": null
+      },
+      "expected_errors": [
+        {
+          "field": "depends_on",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "approved-task-dependencies",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          },
+          {
+            "task_id": "test",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [],
+            "write_directories": [],
+            "depends_on": [
+              "implement"
+            ]
+          }
+        ]
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-duplicate-tasks",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          },
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          }
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "tasks",
+          "code": "duplicate_task"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-unknown-task-dependency",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": [
+              "missing"
+            ]
+          }
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "depends_on",
+          "code": "unknown_task"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-cyclic-task-dependencies",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": [
+              "test"
+            ]
+          },
+          {
+            "task_id": "test",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": [
+              "implement"
+            ]
+          }
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "depends_on",
+          "code": "dependency_cycle"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-null-tasks",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": null
+      },
+      "expected_errors": [
+        {
+          "field": "tasks",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-missing-explicit-tasks",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3"
+      },
+      "expected_errors": [
+        {
+          "field": "tasks",
           "code": "invalid_structure"
         }
       ]

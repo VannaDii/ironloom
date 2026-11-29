@@ -36,6 +36,7 @@ final Map<String, WireModel Function(Object?)> decoders = {
   'engine_observation': EngineObservation.fromJson,
   'device_observation': DeviceResourceObservation.fromJson,
   'plan_revision': PlanRevision.fromJson,
+  'plan_task': PlanTask.fromJson,
   'review_decision': ReviewDecision.fromJson,
   'gate_spec': GateSpec.fromJson,
   'project_validation': ProjectValidation.fromJson,

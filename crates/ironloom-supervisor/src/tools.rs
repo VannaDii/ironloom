@@ -192,6 +192,48 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn task_constructor_direct_serde_and_nested_plan_decode_share_strict_scope_checks() {
+        use ironloom_process_graph::factory::PlanTask;
+        let valid = serde_json::json!({"task_id":"implement", "role_id":"custom-role", "brief":"Implement exactly this task",
+            "write_files":["src/change.rs"], "write_directories":[], "depends_on":[]});
+        let task: PlanTask = serde_json::from_value(valid.clone()).unwrap();
+        assert!(PlanTask::new((*task).clone()).is_ok());
+        assert!(decode::<PlanTask>(&serde_json::to_vec(&valid).unwrap()).is_ok());
+        for field in ["brief", "paths", "self", "duplicate", "identity", "null"] {
+            let mut invalid = valid.clone();
+            match field {
+                "brief" => invalid["brief"] = serde_json::json!(" "),
+                "paths" => invalid["write_files"] = serde_json::json!(["../outside"]),
+                "self" => invalid["depends_on"] = serde_json::json!(["implement"]),
+                "duplicate" => invalid["depends_on"] = serde_json::json!(["other", "other"]),
+                "identity" => invalid["worker_id"] = serde_json::json!("foreign"),
+                _ => invalid["depends_on"] = serde_json::Value::Null,
+            }
+            assert!(
+                serde_json::from_value::<PlanTask>(invalid.clone()).is_err(),
+                "{field}"
+            );
+            assert!(
+                decode::<PlanTask>(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "{field}"
+            );
+            let plan = serde_json::json!({"action":"plan", "scope":"Exact work", "tasks":[invalid],
+                "assumptions":[], "acceptance_criteria":["Tested"], "model_assignments":[], "allowed_permissions":[]});
+            assert!(action(&call(plan)).is_err(), "nested {field}");
+        }
+        let mut invalid = (*task).clone();
+        invalid.brief.clear();
+        assert!(PlanTask::new(invalid).is_err());
+        let mut plan = serde_json::json!({"action":"plan", "scope":"Exact work", "tasks":[valid],
+            "assumptions":[], "acceptance_criteria":["Tested"], "model_assignments":[], "allowed_permissions":[]});
+        assert!(action(&call(plan.clone())).is_ok());
+        plan.as_object_mut().unwrap().remove("tasks");
+        assert!(
+            action(&call(plan)).is_err(),
+            "missing tasks must not imply a legacy approval scope"
+        );
+    }
+    #[test]
     fn approved_task_delegation_accepts_only_the_plan_local_identity() {
         let valid = serde_json::json!({"action":"delegate_task", "task_id":"implement"});
         assert!(action(&call(valid.clone())).is_ok());

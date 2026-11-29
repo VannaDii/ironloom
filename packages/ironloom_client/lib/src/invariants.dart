@@ -256,6 +256,20 @@ void _validateModel(WireModel model) {
       if (v.acknowledgedRevision > v.revision) {
         _fail('acknowledged_revision', 'future_revision');
       }
+    case PlanTask v:
+      _required('brief', v.brief);
+      final paths = <String>{};
+      for (final path in [...v.writeFiles, ...v.writeDirectories]) {
+        _modelFilePath('paths', path);
+        if (!paths.add(path)) _fail('paths', 'duplicate_path');
+      }
+      final dependencies = <String>{};
+      for (final dependency in v.dependsOn) {
+        if (dependency.value == v.taskId.value)
+          _fail('depends_on', 'self_dependency');
+        if (!dependencies.add(dependency.value))
+          _fail('depends_on', 'duplicate_dependency');
+      }
     case PlanRevision v:
       if ((v.validation != null) != (v.validationRevision != null))
         _fail('validation_revision', 'validation_pair_required');
@@ -263,6 +277,7 @@ void _validateModel(WireModel model) {
         _positive('validation_revision', revision);
       _positive('revision', v.revision);
       _required('scope', v.scope);
+      _planTasks(v.tasks);
       if (v.acceptanceCriteria.isEmpty) {
         _fail('acceptance_criteria', 'required');
       }
@@ -922,4 +937,27 @@ void _command(List<String> argv, Counter timeoutMs) {
   }
   if (timeoutMs.value == BigInt.zero || timeoutMs.value > BigInt.from(300000))
     _fail('timeout_ms', 'bounded_duration_required');
+}
+
+void _planTasks(List<PlanTask> tasks) {
+  final remaining = <String, PlanTask>{};
+  for (final task in tasks) {
+    if (remaining.containsKey(task.taskId.value)) _fail('tasks', 'duplicate_task');
+    remaining[task.taskId.value] = task;
+  }
+  for (final task in tasks) {
+    if (task.dependsOn.any((id) => !remaining.containsKey(id.value)))
+      _fail('depends_on', 'unknown_task');
+  }
+  while (remaining.isNotEmpty) {
+    String? ready;
+    for (final entry in remaining.entries) {
+      if (entry.value.dependsOn.every((id) => !remaining.containsKey(id.value))) {
+        ready = entry.key;
+        break;
+      }
+    }
+    if (ready == null) _fail('depends_on', 'dependency_cycle');
+    remaining.remove(ready);
+  }
 }
