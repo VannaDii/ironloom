@@ -32,6 +32,7 @@ pub fn router(state: FactoryTransport) -> Router {
     Router::new()
         .route("/api/v1/projects", get(projects))
         .route("/api/v1/models/files", get(model_files))
+        .route("/api/v1/models/search", axum::routing::post(source_search))
         .route("/api/v1/credentials", get(credentials).post(credential))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
@@ -56,6 +57,30 @@ pub fn router(state: FactoryTransport) -> Router {
             },
         ))
         .with_state(state)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceParameters {
+    project_id: Option<ProjectId>,
+}
+async fn source_search(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Query(parameters): Query<SourceParameters>,
+    bytes: Bytes,
+) -> Result<Json<ironloom_models::factory::SourcePage>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let query = body(&headers, &bytes)?;
+    state
+        .backend
+        .source_search(session, parameters.project_id, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
 }
 async fn credentials(
     State(state): State<FactoryTransport>,
