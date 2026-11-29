@@ -91,6 +91,7 @@ pub use resources::EngineHelperPolicy;
 pub use resources::{
     EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy,
 };
+mod role_frontier;
 mod role_tools;
 mod roles;
 mod scheduler;

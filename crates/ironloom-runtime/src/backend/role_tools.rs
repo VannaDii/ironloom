@@ -325,6 +325,17 @@ impl FactoryBackend {
         worker: WorkerId,
         providers: roles::RoleProviders,
     ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        self.advance_selected_role_call(claim, worker, providers, None)
+    }
+    /// Selects only an actual saved delegation call behind no nondelegation barrier.
+    /// Scheduler selection creates neither model proposals nor replacement call identities.
+    pub(super) fn advance_selected_role_call(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        providers: roles::RoleProviders,
+        selected: Option<ToolCallId>,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
         Box::pin(async move {
             let record = self
                 .store
@@ -373,7 +384,22 @@ impl FactoryBackend {
             }
             let pending = roles::pending_role_calls(&dialog);
             let remaining = pending.len();
-            let Some(call) = pending.into_iter().next() else {
+            let selected_call = if let Some(selected) = selected {
+                let position = pending
+                    .iter()
+                    .position(|call| call.tool_call_id == selected)
+                    .ok_or(ServiceError::Conflict)?;
+                if pending[..=position]
+                    .iter()
+                    .any(|call| !delegation_call(call))
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                Some(pending[position].clone())
+            } else {
+                pending.into_iter().next()
+            };
+            let Some(call) = selected_call else {
                 return self
                     .clone()
                     .start_role_response_with(
@@ -797,6 +823,38 @@ impl FactoryBackend {
         Ok(())
     }
 
+    /// Reads a genuine saved human-wait intent; a generic conflict never establishes a wait.
+    pub(super) async fn role_has_wait_intent(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        call: &ToolCallId,
+    ) -> Result<bool, ServiceError> {
+        let Some(row) = self
+            .store
+            .get(
+                ROLE_CALL,
+                &actor(&format!("{}:{}", worker.as_str(), call.as_str()))?,
+            )
+            .await
+            .map_err(database)?
+        else {
+            return Ok(false);
+        };
+        let intent: CallIntent = read(row.body)?;
+        if row.assignment.as_ref() != Some(&claim.assignment_id)
+            || row.project.as_ref() != Some(&claim.project_id)
+            || intent.assignment != claim.assignment_id
+            || intent.worker != *worker
+            || intent.invocation.tool_call_id != *call
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(matches!(
+            intent.effect,
+            Effect::Question(_) | Effect::Plan(_)
+        ))
+    }
     async fn role_call_intent(
         &self,
         claim: &DispatchLease,
@@ -1432,4 +1490,15 @@ impl FactoryBackend {
         *dialog = next;
         Ok(())
     }
+}
+
+/// Only independently authorized delegation calls can cross an unresolved delegation sibling.
+pub(super) fn delegation_call(call: &ToolInvocation) -> bool {
+    call.name.as_str() == ironloom_supervisor::tools::WORKFLOW_TOOL
+        && ironloom_supervisor::tools::action(call).is_ok_and(|action| {
+            matches!(
+                &*action,
+                WorkflowAction::Delegate { .. } | WorkflowAction::DelegateTask { .. }
+            )
+        })
 }

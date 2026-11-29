@@ -4,6 +4,9 @@ mod command_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finalization_cases.rs"]
 mod finalization_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/sibling_cases.rs"]
+mod sibling_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -4085,6 +4088,10 @@ async fn approved_task_fixture(
         .unwrap();
     Box::pin(shared_instruction_fixture(
         backend, store, session, project, node,
+    ))
+    .await;
+    Box::pin(sibling_cases::run(
+        backend, store, session, project, node, gate,
     ))
     .await;
     Box::pin(finalization_cases::run(
