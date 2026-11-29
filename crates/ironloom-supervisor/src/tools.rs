@@ -77,6 +77,20 @@ pub enum WorkflowActionData {
         /// Original commit message, retained before native Git effects.
         message: String,
     },
+    /// Materialize the next approved ordered source in a service-prepared exact-target round.
+    /// Destination, source record and parents are derived by the service, never model arguments.
+    IntegrateSource {
+        /// Original intended integration message, retained before native effects.
+        message: String,
+    },
+    /// Finalize an exact saved materialization after real repair and fresh combined gates/review.
+    /// No remote publication or source/parent replacement is authorized by this proposal.
+    FinalizeIntegration {
+        /// Exact approved ordinary paths; ignored files are never force-added.
+        paths: Vec<String>,
+        /// Original final two-parent commit message.
+        message: String,
+    },
     /// Report this role task's outcome; this alone never proves assignment gates or delivery.
     Complete {
         /// Focused outcome passed back to the assigning role.
@@ -94,7 +108,7 @@ pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
     schema["type"] = serde_json::Value::String("object".into());
     ToolDefinition::new(ToolDefinitionData {
         name: ActorId::new(WORKFLOW_TOOL).expect("static tool name"),
-        description: "Ask material questions, propose an exact plan, delegate approved task IDs with exact configured roles and ownership (or read-only planning roles before approval), record an independent exact-target review, commit explicit approved paths only in a service-prepared commit round, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
+        description: "Ask material questions, propose an exact plan, delegate approved task IDs with exact configured roles and ownership (or read-only planning roles before approval), record an independent exact-target review, commit explicit approved paths or integrate the next approved ordered source only in an exact service-prepared round, finalize only after fresh combined validation, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
         input_schema: schema,
     })
 }
@@ -186,11 +200,10 @@ impl Validate for WorkflowActionData {
                 }
             }
             WorkflowActionData::DelegateTask { .. } => {}
-            WorkflowActionData::CommitSource { paths, message } => {
-                required("message", message)?;
-                if message.contains('\0') {
-                    return Err(ValidationErrors::field("message", "invalid_commit_message"));
-                }
+            WorkflowActionData::IntegrateSource { message } => validate_commit_message(message)?,
+            WorkflowActionData::CommitSource { paths, message }
+            | WorkflowActionData::FinalizeIntegration { paths, message } => {
+                validate_commit_message(message)?;
                 if paths.is_empty()
                     || paths
                         .iter()
@@ -212,6 +225,14 @@ impl Validate for WorkflowActionData {
         }
         Ok(())
     }
+}
+
+fn validate_commit_message(message: &str) -> Result<(), ValidationErrors> {
+    required("message", message)?;
+    if message.contains('\0') {
+        return Err(ValidationErrors::field("message", "invalid_commit_message"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -274,6 +295,47 @@ mod tests {
                 _ => invalid["integration_order"][0]["ref"] = serde_json::json!("arbitrary"),
             }
             assert!(action(&call(invalid)).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn ordered_integration_proposals_cannot_supply_targets_refs_or_override_paths() {
+        for valid in [
+            serde_json::json!({"action":"integrate_source","message":"Merge exact approved source"}),
+            serde_json::json!({"action":"finalize_integration","paths":["src/change.rs"],"message":"Merge reviewed combined work"}),
+        ] {
+            let proposal = action(&call(valid.clone())).unwrap();
+            assert!(WorkflowAction::new((*proposal).clone()).is_ok());
+            for field in [
+                "source_assignment",
+                "destination_assignment",
+                "ref",
+                "position",
+                "worker_id",
+                "round",
+                "force",
+            ] {
+                let mut invalid = valid.clone();
+                invalid[field] = serde_json::json!("invented");
+                assert!(action(&call(invalid.clone())).is_err(), "{field}");
+                assert!(
+                    serde_json::from_value::<WorkflowAction>(invalid).is_err(),
+                    "{field}"
+                );
+            }
+            for message in [" ", "message\0suffix"] {
+                let mut invalid = valid.clone();
+                invalid["message"] = serde_json::json!(message);
+                assert!(action(&call(invalid)).is_err());
+            }
+        }
+        for paths in [
+            serde_json::json!([]),
+            serde_json::json!(["../outside"]),
+            serde_json::json!([".ironloom/private"]),
+            serde_json::json!(["src/change.rs", "src/change.rs"]),
+        ] {
+            assert!(action(&call(serde_json::json!({"action":"finalize_integration","paths":paths,"message":"Exact merge"}))).is_err());
         }
     }
 
