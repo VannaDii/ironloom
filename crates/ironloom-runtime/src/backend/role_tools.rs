@@ -845,10 +845,15 @@ impl FactoryBackend {
                 batch.require_dispatch(claim).await.map_err(database)?;
                 self.role_authority(claim, run).await?;
                 if let Effect::Task { task_id, context } = &mut intent.effect {
-                    *context = self
-                        .bind_assignment_task(&mut batch, claim, run, &dialog.worker_id, task_id)
-                        .await?
-                        .map(Box::new);
+                    let original = dialog
+                        .call_contexts
+                        .get(&call.tool_call_id)
+                        .ok_or(ServiceError::Unavailable)?;
+                    match self.bind_assignment_task(&mut batch, claim, run, &dialog.worker_id, task_id, original).await {
+                        Ok(bound) => *context = bound.map(Box::new),
+                        Err(ServiceError::ApprovalRequired) => intent.effect = Effect::Denied("This task decision belongs to an obsolete or unapproved plan; make a new decision against the current approved plan.".into()),
+                        Err(error) => return Err(error),
+                    }
                 }
                 if let Effect::Plan(plan) = &mut intent.effect {
                     *plan = self.bind_plan_validation(&mut batch, plan).await?;
