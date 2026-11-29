@@ -38,8 +38,24 @@ struct ControlGate {
     release: Notify,
 }
 #[derive(Default)]
+struct OpeningGate {
+    entered: Notify,
+    release: Notify,
+    checks: AtomicUsize,
+    resolved: AtomicBool,
+}
+struct OpeningContext {
+    backend: Arc<FactoryBackend>,
+    session: AuthenticatedSession,
+    endpoint: ProviderEndpoint,
+    grants: Arc<Grants>,
+    gate: Arc<OpeningGate>,
+    before_resolve: bool,
+}
+#[derive(Default)]
 struct Grants {
     control_gate: Mutex<Option<Arc<ControlGate>>>,
+    opening_gate: Mutex<Option<Arc<OpeningGate>>>,
     deny_use: AtomicBool,
     deny_human: AtomicBool,
     deny_worker: AtomicBool,
@@ -47,7 +63,17 @@ struct Grants {
 impl Authority for Grants {
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         let gate = self.control_gate.lock().unwrap().clone();
+        let opening = self.opening_gate.lock().unwrap().clone();
         Box::pin(async move {
+            if request.permission == Permission::UseCredential
+                && let Some(opening) = opening
+                && opening.checks.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                // This check is inside the real callback's conversation/dispatch/session guard.
+                opening.entered.notify_one();
+                opening.release.notified().await;
+            }
+
             if let Some(gate) = gate
                 && request.worker_id.is_none()
                 && request.permission == Permission::Operate
@@ -86,22 +112,41 @@ impl Authority for Grants {
 struct HeldProvider {
     requests: mpsc::Sender<InferenceRequest>,
     streams: Mutex<BTreeMap<InferenceId, mpsc::Sender<WorkerEvent>>>,
+    opening: Mutex<Option<OpeningContext>>,
 }
 impl Provider for HeldProvider {
     fn stream(
         &self,
         request: InferenceRequest,
     ) -> BoxFuture<'_, Result<InferenceStream, AdapterError>> {
+        let context = self.opening.lock().unwrap().take();
         Box::pin(async move {
+            self.requests
+                .send(request.clone())
+                .await
+                .map_err(|_| AdapterError::Interrupted)?;
+            if let Some(context) = context {
+                if context.before_resolve {
+                    context.gate.entered.notify_one();
+                    context.gate.release.notified().await;
+                } else {
+                    *context.grants.opening_gate.lock().unwrap() = Some(context.gate.clone());
+                }
+                let callback = ProviderCredentials::new(
+                    context.backend,
+                    context.session,
+                    context.endpoint,
+                    request.clone(),
+                )?;
+                callback.resolve(&request).await?;
+                context.gate.resolved.store(true, Ordering::SeqCst);
+                *context.grants.opening_gate.lock().unwrap() = None;
+            }
             let (sender, receiver) = mpsc::channel(1);
             self.streams
                 .lock()
                 .unwrap()
                 .insert(request.inference_id.clone(), sender);
-            self.requests
-                .send(request)
-                .await
-                .map_err(|_| AdapterError::Interrupted)?;
             Ok(receiver)
         })
     }
@@ -122,6 +167,7 @@ struct Case {
     models: serde_json::Value,
     revision: Counter,
     request: InferenceRequest,
+    opening: Option<Arc<OpeningGate>>,
     claim: DispatchLease,
     task: tokio::task::JoinHandle<
         Result<ironloom_supervisor::response::CompletedResponse, ServiceError>,
@@ -131,6 +177,7 @@ struct Fixture {
     store: Store,
     backend: Arc<FactoryBackend>,
     session: AuthenticatedSession,
+    grants: Arc<Grants>,
     node: NodeId,
     root: tempfile::TempDir,
     credential: CredentialId,
@@ -190,7 +237,7 @@ impl Fixture {
         let configured=self.backend.configure(self.session.clone(),serde_json::from_value(json!({
             "command_id":format!("configure-{name}"),"project_id":project,"expected_revision":"1","changes":{
                 "endpoints":[{"provider":"fixture","base":"https://provider.invalid/v1/","dialect":"responses","billing":"api_key","streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
-                "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":"60000","repetition_window":"16"},"credential_id":self.credential,"billing":"api_key","engine":null,"device_bindings":[]}],
+                "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":if name=="opening-timeout" {"1000"} else {"60000"},"repetition_window":"16"},"credential_id":self.credential,"billing":"api_key","engine":null,"device_bindings":[]}],
                 "roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
             }
         })).unwrap()).await.unwrap();
@@ -237,6 +284,19 @@ impl Fixture {
         );
         let providers: BTreeMap<ActorId, Arc<dyn Provider>> =
             BTreeMap::from([(id("fixture"), self.provider.clone() as Arc<dyn Provider>)]);
+        let opening = name
+            .starts_with("opening-")
+            .then(|| Arc::new(OpeningGate::default()));
+        if let Some(gate) = &opening {
+            *self.provider.opening.lock().unwrap() = Some(OpeningContext {
+                backend: self.backend.clone(),
+                session: self.session.clone(),
+                endpoint: configured.endpoints[0].clone(),
+                grants: self.grants.clone(),
+                gate: gate.clone(),
+                before_resolve: name == "opening-cancel",
+            });
+        }
         let task = self.backend.clone().start_role_response(
             claim.clone(),
             WorkerId::new(format!("worker-{name}")).unwrap(),
@@ -256,6 +316,7 @@ impl Fixture {
             models: serde_json::to_value(&configured.models).unwrap(),
             revision: configured.revision,
             request,
+            opening,
             claim,
             task,
         }
@@ -356,17 +417,93 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
     let provider = Arc::new(HeldProvider {
         requests: sender,
         streams: Mutex::new(BTreeMap::new()),
+        opening: Mutex::new(None),
     });
     let mut fixture = Fixture {
         store: store.clone(),
         backend: backend.clone(),
         session: session.clone(),
+        grants: grants.clone(),
         node,
         root,
         credential,
         provider,
         requests,
     };
+    let timeout = fixture.case("opening-timeout").await;
+    let gate = timeout.opening.as_ref().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), timeout.task)
+        .await
+        .expect("deadline must drop the actual credential guard before recording cancellation")
+        .unwrap();
+    assert!(matches!(result, Err(ServiceError::Unavailable)));
+    assert!(!gate.resolved.load(Ordering::SeqCst));
+    *grants.opening_gate.lock().unwrap() = None;
+    assert!(
+        store
+            .uncertain_claims(&fixture.node, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|claim| claim.assignment_id == timeout.claim.assignment_id)
+    );
+    let observation = sqlx::PgPool::connect(
+        &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
+    )
+    .await
+    .unwrap();
+    let heartbeat = fixture.case("opening-heartbeat").await;
+    let gate = heartbeat.opening.as_ref().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    // Observe the real heartbeat waiting on the opening guard's dispatch row; releasing the
+    // asynchronous authority fixture must still allow the opening future to make progress.
+    tokio::time::timeout(Duration::from_secs(15),async {
+        loop {
+            let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND query LIKE 'UPDATE ironloom.dispatch SET lease_expires_at=%' AND wait_event_type='Lock')").fetch_one(&observation).await.unwrap();
+            if blocked {break;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("actual heartbeat reached the credential guard's dispatch lock");
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.resolved.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("opening remains polled while heartbeat waits");
+    fixture
+        .provider
+        .streams
+        .lock()
+        .unwrap()
+        .remove(&heartbeat.request.inference_id);
+    let _ = tokio::time::timeout(Duration::from_secs(5), heartbeat.task)
+        .await
+        .unwrap();
+    observation.close().await;
+    let cancelled = fixture.case("opening-cancel").await;
+    let gate = cancelled.opening.as_ref().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let snapshot = backend
+        .snapshot(session.clone(), cancelled.conversation.clone())
+        .await
+        .unwrap();
+    backend.command(session.clone(),serde_json::from_value(json!({"command_id":"cancel-opening","project_id":cancelled.project,"expected_revision":snapshot.revision,
+        "action":{"type":"control","data":{"assignment_id":cancelled.request.assignment_id,"action":"cancel"}}})).unwrap()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(15), cancelled.task)
+        .await
+        .expect("committed cancellation must end a still-opening response")
+        .unwrap();
+    assert!(matches!(result, Err(ServiceError::Unavailable)));
+    assert!(!gate.resolved.load(Ordering::SeqCst));
     let live = fixture.case("live-grants").await;
     let endpoint_case = fixture.case("changed-endpoint").await;
     let profile_case = fixture.case("changed-profile").await;
