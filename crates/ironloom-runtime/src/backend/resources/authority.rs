@@ -1118,6 +1118,43 @@ pub(super) fn capacity_demand(
 }
 
 impl FactoryBackend {
+    /// Finds only an idle Ready original owned selection; this is a non-admitting wake hint.
+    pub(crate) async fn resource_wait_ready_resident(
+        &self,
+        load: &EngineLoadRequest,
+        binding: &ironloom_config::factory::LocalModelBinding,
+    ) -> Result<Option<ResidentModelId>, ServiceError> {
+        let key = LoadRecord::selection_key(
+            load,
+            &binding.inventory_id,
+            &binding.weights,
+            &binding.tokenizer,
+            &binding.template,
+        )
+        .map_err(ServiceError::Validation)?;
+        let mut transaction = self.store.resource_observation().await.map_err(database)?;
+        let (_, catalog) = resource_state(&mut transaction).await?;
+        let now = Counter::new(transaction.database_time_ms().await.map_err(database)?);
+        let ready = catalog
+            .ledger
+            .residents
+            .iter()
+            .find(|resident| {
+                resident.key == key
+                    && resident.state == ResidentState::Ready
+                    && resident.active.is_empty()
+                    && resident.owner.node_id == self.infrastructure.node_id
+                    && resident.owner.expires_at_ms > now
+                    && catalog.loads.iter().any(|original| {
+                        original.resident_id == resident.resident_id
+                            && super::ownership::require_current(&original.process_owner).is_ok()
+                    })
+            })
+            .map(|resident| resident.resident_id.clone());
+        transaction.commit().await.map_err(database)?;
+        Ok(ready)
+    }
+
     /// Reads central capacity only; this creates no reservation, claim or execution authority.
     pub(in crate::backend) async fn resource_wait_capacity(
         &self,

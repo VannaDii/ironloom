@@ -1592,7 +1592,7 @@ async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_b
 async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadmitted_assignment() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
-    for original_session in ["active", "automatic", "revoked", "expired"] {
+    for original_session in ["active", "automatic", "ready-reuse", "revoked", "expired"] {
         let (mut fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
         let controller = database.auth.register(
         decode(json!({"username":"resource-controller","password":"fixture-controller-password"})),
@@ -1717,6 +1717,14 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             let unchanged = fixture.state().await;
             assert!(fixture.backend.command(controller.clone(), decode(json!({"command_id":"inactive-origin-resume","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.is_err(), "a live controller cannot replace an inactive original session");
             assert_eq!(fixture.state().await, unchanged);
+            let automatic = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(automatic.requeued.is_empty());
+            assert_eq!(
+                automatic.blocked,
+                vec![next.claim.assignment_id.clone()],
+                "service wake also retains the original inactive session boundary"
+            );
+            assert_eq!(fixture.state().await, unchanged);
             let retained = fixture
                 .store
                 .get("assignment", &id(next.claim.assignment_id.as_str()))
@@ -1733,7 +1741,7 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             database.cleanup(fixture).await;
             continue;
         }
-        if original_session == "automatic" {
+        if matches!(original_session, "automatic" | "ready-reuse") {
             let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
             assert!(progress.requeued.is_empty() && progress.blocked.is_empty());
             let checked = fixture
@@ -1772,7 +1780,21 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
                 .await
                 .unwrap()
         );
-        if original_session == "automatic" {
+        if original_session == "ready-reuse" {
+            let replacement = fixture.case("slots-ready", "2048").await;
+            let prepared = owners
+                .prepare_role(
+                    fixture.backend.clone(),
+                    replacement.claim,
+                    replacement.worker_id,
+                    replacement.role_id,
+                    "Synthetic local role preparation",
+                )
+                .await
+                .unwrap();
+            drop(prepared);
+        }
+        if matches!(original_session, "automatic" | "ready-reuse") {
             let interaction: String = sqlx::query_scalar("SELECT last_human_interaction_at::text FROM ironloom.conversations WHERE conversation_id=$1").bind(conversation.as_str()).fetch_one(&database.pool).await.unwrap();
             fixture.grants.deny_worker.store(true, Ordering::SeqCst);
             let denied = fixture.backend.wake_resource_waits(None).await.unwrap();
@@ -1808,7 +1830,7 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             .await
             .unwrap()
             .unwrap();
-        if original_session == "automatic" {
+        if matches!(original_session, "automatic" | "ready-reuse") {
             assert_eq!(resumed_run.body["control_operator"], Value::Null);
             assert!(
                 resumed_run.body["control_command"]

@@ -518,7 +518,27 @@ impl FactoryBackend {
         if wait.checked_revision == Some(revision) {
             return Ok(false);
         }
-        if capacity == Err(AdmissionFailure::Unknown) && revision != wait.capacity.refused_revision
+        let ready = if revision != wait.capacity.refused_revision {
+            let (_, profile) = ironloom_supervisor::workflow::configured_role(
+                &original.roles,
+                &original.models,
+                &wait.role,
+            )
+            .map_err(ServiceError::Validation)?;
+            match (self.local_engines.upgrade(), profile.local_binding.as_ref()) {
+                (Some(owners), Some(binding)) => {
+                    owners
+                        .has_ready_owner(self, &wait.capacity.load, binding)
+                        .await?
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !ready
+            && capacity == Err(AdmissionFailure::Unknown)
+            && revision != wait.capacity.refused_revision
         {
             let owners = self
                 .local_engines
@@ -554,7 +574,7 @@ impl FactoryBackend {
         } else {
             false
         };
-        let can_wake = capacity.is_ok() || reclaimable;
+        let can_wake = capacity.is_ok() || reclaimable || ready;
         let check = CommandId::new(format!(
             "resource-check-{}-{}-{}",
             assignment.as_str(),

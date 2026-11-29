@@ -166,6 +166,19 @@ impl LocalEngineOwners {
         Ok(false)
     }
 
+    /// Requires both central original ownership and the same retained physical handle for reuse.
+    pub(crate) async fn has_ready_owner(
+        &self,
+        backend: &FactoryBackend,
+        load: &ironloom_models::factory::EngineLoadRequest,
+        binding: &ironloom_config::factory::LocalModelBinding,
+    ) -> Result<bool, ServiceError> {
+        let Some(resident) = backend.resource_wait_ready_resident(load, binding).await? else {
+            return Ok(false);
+        };
+        Ok(self.residents.lock().await.contains_key(&resident))
+    }
+
     /// Refreshes invalidated wait pressure through this service's existing selected observer.
     pub(crate) async fn refresh_wait_pressure(
         &self,
