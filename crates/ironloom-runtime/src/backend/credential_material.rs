@@ -5,6 +5,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const ACCOUNT_ISSUER: &str = "https://auth.openai.com";
 const ACCOUNT_CLAIMS: &str = "https://api.openai.com/auth";
+const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
+const REFRESH_WINDOW_MS: u64 = 5 * 60 * 1000;
+const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const MAX_REFRESH_BYTES: usize = 64 * 1024;
 const MAX_LOGIN_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -31,6 +35,8 @@ pub(super) struct AccountMaterial {
     pub expires_at_ms: Counter,
     /// Actual recorded completed-login or refresh timestamp.
     pub last_refresh_ms: Counter,
+    /// A sent or interrupted rotation cannot be retried without an explicit replacement.
+    pub refresh_pending: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -133,6 +139,7 @@ fn account(input: &SecretInput) -> Result<AccountMaterial, ServiceError> {
         user_id: id(user)?,
         expires_at_ms: Counter::new(expires),
         last_refresh_ms: Counter::new(refreshed),
+        refresh_pending: false,
     })
 }
 impl Material {
@@ -177,6 +184,125 @@ impl Material {
             Self::Token { value } => Ok(value.expose().as_bytes().to_vec()),
             _ => Err(forbidden()),
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct RefreshResponse {
+    id_token: Option<SecretInput>,
+    access_token: Option<SecretInput>,
+    refresh_token: Option<SecretInput>,
+}
+impl AccountMaterial {
+    /// Preserves the recorded current login identity; local JWT data never establishes authorization.
+    pub(super) fn validate(&self) -> Result<(), ServiceError> {
+        if self.issuer != ACCOUNT_ISSUER || self.last_refresh_ms.get() == 0 {
+            return Err(invalid());
+        }
+        let identity = claims(&self.id_token)?;
+        let auth = &identity[ACCOUNT_CLAIMS];
+        let user = match (auth.get("chatgpt_user_id"), auth.get("user_id")) {
+            (Some(current), Some(other)) if current != other => return Err(invalid()),
+            (Some(current), _) | (_, Some(current)) => current,
+            _ => return Err(invalid()),
+        };
+        if id(&auth["chatgpt_account_id"])? != self.account_id || id(user)? != self.user_id {
+            return Err(invalid());
+        }
+        if !auth["chatgpt_account_is_fedramp"].is_null()
+            && auth["chatgpt_account_is_fedramp"].as_bool() != Some(false)
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        let access = claims(&self.access_token)?;
+        if access["exp"]
+            .as_u64()
+            .and_then(|seconds| seconds.checked_mul(1000))
+            != Some(self.expires_at_ms.get())
+        {
+            return Err(invalid());
+        }
+        let access_auth = &access[ACCOUNT_CLAIMS];
+        for (field, expected) in [
+            ("chatgpt_account_id", &self.account_id),
+            ("chatgpt_user_id", &self.user_id),
+        ] {
+            if let Some(actual) = access_auth.get(field)
+                && id(actual)? != *expected
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+    /// Uses the pinned supported-login proactive expiry window, without a missing-expiry fallback.
+    pub(super) fn refresh_due(&self, now: u64) -> bool {
+        self.expires_at_ms.get() <= now.saturating_add(REFRESH_WINDOW_MS)
+    }
+    /// Refreshes only through the recorded supported issuer. Redirects and alternate endpoints fail.
+    pub(super) async fn refresh(&self, now: u64) -> Result<Self, ServiceError> {
+        self.refresh_at(now, REFRESH_URL).await
+    }
+    async fn refresh_at(&self, now: u64, endpoint: &str) -> Result<Self, ServiceError> {
+        self.validate()?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REFRESH_TIMEOUT)
+            .build()
+            .map_err(|_| ServiceError::Unavailable)?;
+        let mut response=client.post(endpoint).json(&serde_json::json!({
+            "grant_type":"refresh_token","client_id":self.client_id,"refresh_token":self.refresh_token.expose(),"refresh_reason":"proactive_expiry"
+        })).send().await.map_err(|_|ServiceError::Unavailable)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            || response.status() == reqwest::StatusCode::BAD_REQUEST
+        {
+            return Err(forbidden());
+        }
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|length| length > MAX_REFRESH_BYTES as u64)
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| ServiceError::Unavailable)?
+        {
+            if body
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|size| size > MAX_REFRESH_BYTES)
+            {
+                return Err(ServiceError::Unavailable);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let refreshed: RefreshResponse =
+            serde_json::from_slice(&body).map_err(|_| ServiceError::Unavailable)?;
+        let access_token = refreshed
+            .access_token
+            .unwrap_or_else(|| self.access_token.clone());
+        let expires = claims(&access_token)?["exp"]
+            .as_u64()
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .filter(|value| *value > 0)
+            .ok_or_else(invalid)?;
+        let mut next = self.clone();
+        next.access_token = access_token;
+        if let Some(id) = refreshed.id_token {
+            next.id_token = id;
+        }
+        if let Some(refresh) = refreshed.refresh_token {
+            next.refresh_token = refresh;
+        }
+        next.expires_at_ms = Counter::new(expires);
+        next.last_refresh_ms = Counter::new(now);
+        next.refresh_pending = false;
+        next.validate()?;
+        Ok(next)
     }
 }
 

@@ -3,7 +3,7 @@ use super::*;
 use ironloom_policy::live::Relationship;
 
 /// Owning current credential metadata record kind.
-pub(super) const KIND: &str = "credential";
+pub(super) const KIND: &str = CREDENTIAL_RECORD_KIND;
 const PAGE: i64 = 100;
 const PERMISSIONS: [Permission; 5] = [
     Permission::View,
@@ -49,6 +49,12 @@ pub(super) fn material_kind(
 ) -> Result<Option<CredentialMaterialKind>, ServiceError> {
     let state = stored(record, id)?;
     Ok((!state.deleted).then_some(state.material_kind))
+}
+fn reconnect_required() -> ServiceError {
+    ServiceError::Validation(validation::ValidationErrors::field(
+        "credential_id",
+        "completed_login_replacement_required",
+    ))
 }
 fn resource(id: &CredentialId) -> Result<Resource, ServiceError> {
     Resource::new(ResourceData {
@@ -155,16 +161,26 @@ impl FactoryBackend {
             credential_material::Material::token_bytes(&secret, state.material_kind)?,
         ))
     }
-    /// Opens only the current selected credential while its mutation scope and metadata are held.
+    /// Resolves typed inference material under the existing execution and credential locks.
     pub(super) async fn inference_credential_material(
         &self,
-        guard: &mut ironloom_storage::postgres::requests::InferenceCredentials,
-        operator: &OperatorId,
+        mut guard: ironloom_storage::postgres::requests::InferenceCredentials,
+        session: &AuthenticatedSession,
         credential: &CredentialId,
-    ) -> Result<Vec<u8>, ServiceError> {
+        billing: ironloom_observability::factory::BillingMode,
+        project: &ProjectId,
+        conversation: &ConversationId,
+    ) -> Result<ironloom_models::providers::http::Secret, ServiceError> {
+        use credential_material::Material;
+        use ironloom_models::providers::http::Secret;
+        use ironloom_observability::factory::BillingMode;
         guard.lock_credential(credential).await.map_err(database)?;
-        self.require(operator, resource(credential)?, Permission::UseCredential)
-            .await?;
+        self.require(
+            &session.operator_id,
+            resource(credential)?,
+            Permission::UseCredential,
+        )
+        .await?;
         let record = guard
             .get(KIND, &actor(credential.as_str())?)
             .await
@@ -182,14 +198,176 @@ impl FactoryBackend {
         if protected.owner != state.owner || protected.revision != state.revision.get() {
             return Err(ServiceError::Conflict);
         }
-        self.require(operator, resource(credential)?, Permission::UseCredential)
-            .await?;
-        guard.require_active().await.map_err(database)?;
         let bytes = self
             .authentication
             .open_credential(&state.owner, credential, &protected.ciphertext)
             .map_err(ServiceError::Authentication)?;
-        credential_material::Material::token_bytes(&bytes, state.material_kind)
+        let material: Material =
+            serde_json::from_slice(&bytes).map_err(|_| ServiceError::Unavailable)?;
+        if material.kind() != state.material_kind {
+            return Err(ServiceError::Conflict);
+        }
+        self.require(
+            &session.operator_id,
+            resource(credential)?,
+            Permission::UseCredential,
+        )
+        .await?;
+        guard.require_active().await.map_err(database)?;
+        match (billing, material) {
+            (BillingMode::ApiKey, Material::Token { value }) => {
+                guard.commit().await.map_err(database)?;
+                Secret::new(value.expose().to_owned()).map_err(|_| ServiceError::Unavailable)
+            }
+            (BillingMode::Account, Material::ChatgptOauth { account }) => {
+                account.validate()?;
+                if account.refresh_pending {
+                    return Err(reconnect_required());
+                }
+                let now = guard.database_time_ms().await.map_err(database)?;
+                if !account.refresh_due(now) {
+                    guard.commit().await.map_err(database)?;
+                    return Secret::account(
+                        account.access_token.expose().to_owned(),
+                        account.account_id.as_str().to_owned(),
+                    )
+                    .map_err(|_| ServiceError::Unavailable);
+                }
+                // Once rotation starts, caller loss must not discard a potentially rotated token.
+                let backend = self.clone();
+                let session = session.clone();
+                let project = project.clone();
+                let conversation = conversation.clone();
+                tokio::spawn(async move {
+                    backend
+                        .refresh_inference_account(
+                            guard,
+                            state,
+                            account,
+                            session,
+                            project,
+                            conversation,
+                        )
+                        .await
+                })
+                .await
+                .map_err(|_| ServiceError::Unavailable)?
+            }
+            _ => Err(forbidden()),
+        }
+    }
+    async fn save_account_material(
+        &self,
+        guard: &mut ironloom_storage::postgres::requests::InferenceCredentials,
+        state: &mut CredentialState,
+        account: &credential_material::AccountMaterial,
+    ) -> Result<(), ServiceError> {
+        let previous = state.revision.get();
+        state.revision = Counter::new(previous.checked_add(1).ok_or(ServiceError::Unavailable)?);
+        let secret = credential_material::Material::ChatgptOauth {
+            account: account.clone(),
+        }
+        .protected_input()?;
+        let protected = self
+            .authentication
+            .protect_credential(&state.owner, &state.credential_id, &secret)
+            .map_err(ServiceError::Authentication)?;
+        guard
+            .rotate_credential(
+                &state.credential_id,
+                &state.owner,
+                previous,
+                &protected,
+                &value(state)?,
+            )
+            .await
+            .map_err(database)
+    }
+    async fn refresh_inference_account(
+        &self,
+        mut guard: ironloom_storage::postgres::requests::InferenceCredentials,
+        mut state: CredentialState,
+        mut account: credential_material::AccountMaterial,
+        session: AuthenticatedSession,
+        project: ProjectId,
+        conversation: ConversationId,
+    ) -> Result<ironloom_models::providers::http::Secret, ServiceError> {
+        let inference = guard.record().inference.clone();
+        let worker = guard.record().worker.clone();
+        let assignment = guard.record().assignment.clone();
+        // Commit intent before the external mutation. A crash/lost response leaves correction required.
+        account.refresh_pending = true;
+        self.save_account_material(&mut guard, &mut state, &account)
+            .await?;
+        guard.commit().await.map_err(database)?;
+        let mut guard = self
+            .store
+            .inference_credentials(
+                &session.operator_id,
+                &session.session_id,
+                &inference,
+                &conversation,
+            )
+            .await
+            .map_err(database)?;
+        guard
+            .lock_credential(&state.credential_id)
+            .await
+            .map_err(database)?;
+        let current = guard
+            .get(KIND, &actor(state.credential_id.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        if stored(&current, &state.credential_id)?.revision != state.revision {
+            return Err(ServiceError::Conflict);
+        }
+        self.require(
+            &session.operator_id,
+            resource(&state.credential_id)?,
+            Permission::UseCredential,
+        )
+        .await?;
+        guard.require_active().await.map_err(database)?;
+        let now = guard.database_time_ms().await.map_err(database)?;
+        let refreshed = account.refresh(now).await?;
+        // Save observed rotation even if the original execution lease expired during the request.
+        self.save_account_material(&mut guard, &mut state, &refreshed)
+            .await?;
+        let admitted = async {
+            guard.require_active().await.map_err(database)?;
+            self.require(
+                &session.operator_id,
+                resource(&state.credential_id)?,
+                Permission::UseCredential,
+            )
+            .await?;
+            self.require(
+                &session.operator_id,
+                Resource::new(ResourceData {
+                    kind: ResourceKind::Assignment,
+                    id: actor(assignment.as_str())?,
+                    project_id: Some(project.clone()),
+                })
+                .map_err(ServiceError::Validation)?,
+                Permission::Operate,
+            )
+            .await?;
+            self.require_worker(&session.operator_id, &worker, &assignment, &project)
+                .await?;
+            if refreshed.expires_at_ms.get() <= guard.database_time_ms().await.map_err(database)? {
+                return Err(reconnect_required());
+            }
+            Ok(())
+        }
+        .await;
+        guard.commit().await.map_err(database)?;
+        admitted?;
+        ironloom_models::providers::http::Secret::account(
+            refreshed.access_token.expose().to_owned(),
+            refreshed.account_id.as_str().to_owned(),
+        )
+        .map_err(|_| ServiceError::Unavailable)
     }
     /// Lists only current opaque metadata available through present credential-operation grants.
     pub async fn credentials(
