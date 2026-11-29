@@ -81,3 +81,41 @@ fn authenticated_service_and_explicit_initializer_require_selected_database() {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_contained_release_guard_rejects_eof_invalid_and_repeated_input() {
+    use std::{io::Write, process::Stdio};
+    for (input, admitted) in [
+        (&b""[..], false),
+        (&b"x"[..], false),
+        (&b"rr"[..], false),
+        (&b"r"[..], true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("admitted");
+        // The real private guard runs here without namespace setup solely to test its
+        // input/exec boundary. This does not qualify containment or expose a service route.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+            .args([
+                ironloom_core::SANDBOX_RELEASE_EXEC,
+                "/bin/sh",
+                "-c",
+                "printf admitted > \"$1\"",
+                "guard",
+            ])
+            .arg(&marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), admitted);
+        assert_eq!(marker.exists(), admitted);
+        if admitted {
+            assert_eq!(std::fs::read(marker).unwrap(), b"admitted");
+        }
+    }
+}
