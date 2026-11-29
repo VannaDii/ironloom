@@ -1,10 +1,7 @@
 //! Current source-account composition and query-bound catalog pagination.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ironloom_models::{
-    factory::{SourcePage, SourcePageData, SourceQuery},
-    sources::hubs::HubHttp,
-};
+use ironloom_models::factory::{SourcePage, SourcePageData, SourceQuery};
 use sha2::{Digest, Sha256};
 
 #[derive(Serialize, Deserialize)]
@@ -25,6 +22,21 @@ impl FactoryBackend {
         project: Option<ProjectId>,
         query: SourceQuery,
     ) -> Result<SourcePage, ServiceError> {
+        self.source_search_with(
+            session,
+            project,
+            query,
+            &crate::source_downloads::OfficialSourceCatalogs,
+        )
+        .await
+    }
+    pub(crate) async fn source_search_with(
+        &self,
+        session: AuthenticatedSession,
+        project: Option<ProjectId>,
+        query: SourceQuery,
+        catalogs: &dyn crate::source_downloads::SourceCatalogs,
+    ) -> Result<SourcePage, ServiceError> {
         let selected = self
             .source_search_bindings(&session, project.as_ref(), &query)
             .await?;
@@ -37,7 +49,8 @@ impl FactoryBackend {
             if &access.binding != original {
                 return Err(ServiceError::Conflict);
             }
-            let page = HubHttp::official(access.hub, access.credentials)
+            let page = catalogs
+                .catalog(access)
                 .map_err(|_| ServiceError::Unavailable)?
                 .search(
                     SourceQuery::new(ironloom_models::factory::SourceQueryData {
