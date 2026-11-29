@@ -98,6 +98,7 @@ impl FactoryBackend {
             };
             // Only an actual prepared reviewer acquires this boundary. A completed original
             // response may still resolve its immutable historical Review call after drift.
+            #[cfg(target_os = "linux")]
             if needs_provider
                 && self
                     .store

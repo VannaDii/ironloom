@@ -41,6 +41,7 @@ enum Effect {
         brief: String,
         paths: ironloom_worktrees::factory::WorkerPaths,
     },
+    #[cfg(target_os = "linux")]
     Review {
         target: Box<AssignmentReview>,
         decision: ironloom_gates::factory::ReviewDecision,
@@ -66,6 +67,7 @@ impl validation::Validate for CallIntent {
             Effect::Delegate { worker, paths, .. } => {
                 paths.worker_id == *worker && paths.assignment_id == self.assignment
             }
+            #[cfg(target_os = "linux")]
             Effect::Review { target, decision, summary } => {
                 target.worker() == &self.worker
                     && target.content().content.assignment_id == self.assignment
@@ -468,6 +470,7 @@ impl FactoryBackend {
                     )
                     .await?;
                 }
+                #[cfg(target_os = "linux")]
                 Effect::Review {
                     target,
                     decision,
@@ -530,6 +533,7 @@ impl FactoryBackend {
     }
     /// Requires the exact actual original Review call and its immutable service-bound target.
     /// Historical target capture never grants current review eligibility or retargets this call.
+    #[cfg(target_os = "linux")]
     async fn require_original_review_intent(
         &self,
         run: &AssignmentRun,
@@ -677,14 +681,24 @@ impl FactoryBackend {
                     brief,
                 }
             }
-            WorkflowAction::Review { decision, summary } => Effect::Review {
-                target: Box::new(
-                    self.assignment_review_target(claim, &dialog.worker_id)
-                        .await?,
-                ),
-                decision,
-                summary,
-            },
+            WorkflowAction::Review { decision, summary } => {
+                #[cfg(target_os = "linux")]
+                {
+                    Effect::Review {
+                        target: Box::new(
+                            self.assignment_review_target(claim, &dialog.worker_id)
+                                .await?,
+                        ),
+                        decision,
+                        summary,
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (decision, summary);
+                    return Err(ServiceError::Unavailable);
+                }
+            }
             WorkflowAction::Complete { summary } => Effect::Complete(summary),
         };
         let mut intent = CallIntent {
