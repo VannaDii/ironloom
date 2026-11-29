@@ -75,7 +75,7 @@ impl EngineAuthority for EngineCallbacks {
             }
             let resident = self
                 .backend
-                .engine_load(&self.binding, request, reservations)
+                .engine_load_owned(&self.binding, &self.admission)
                 .await
                 .map_err(adapter)?;
             if resident != self.admission.resident_id {

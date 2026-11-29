@@ -13,7 +13,21 @@ impl FactoryBackend {
     ) -> Result<(), ServiceError> {
         let mut transaction = self.store.resource_observation().await.map_err(database)?;
         let (previous, catalog) = resource_state(&mut transaction).await?;
-        original_resident(&catalog, admission, &self.infrastructure.node_id)?;
+        let resident = original_resident(&catalog, admission, &self.infrastructure.node_id)?;
+        let load = catalog
+            .loads
+            .iter()
+            .find(|load| load.resident_id == admission.resident_id)
+            .ok_or(ServiceError::Conflict)?;
+        if !load.dispatched_inferences.contains(inference) {
+            return Err(ServiceError::Conflict);
+        }
+        // Only original once-dispatched IDs can already be inactive: a previous completion
+        // or confirmed original engine stop removed them, while the once-only fence remains.
+        if !resident.active.contains(inference) {
+            transaction.commit().await.map_err(database)?;
+            return Ok(());
+        }
         let now = Counter::new(transaction.database_time_ms().await.map_err(database)?);
         let ledger = catalog
             .ledger
@@ -30,6 +44,93 @@ impl FactoryBackend {
             .map_err(database)?;
         transaction.commit().await.map_err(database)
     }
+    /// Keeps original physical execution protected after its owned stream ends without confirmation.
+    /// An ID rejected before dispatch has no execution to mark; confirmed stopped/completed IDs
+    /// remain inactive. This never creates an inference or clears its once-only dispatch fence.
+    pub async fn engine_inference_uncertain(
+        &self,
+        admission: &EngineLoadAdmission,
+        inference: &InferenceId,
+    ) -> Result<(), ServiceError> {
+        let mut transaction = self.store.resource_observation().await.map_err(database)?;
+        let (previous, catalog) = resource_state(&mut transaction).await?;
+        let resident = original_resident(&catalog, admission, &self.infrastructure.node_id)?;
+        if !resident.active.contains(inference) {
+            transaction.commit().await.map_err(database)?;
+            return Ok(());
+        }
+        let ledger = catalog
+            .ledger
+            .uncertain(&admission.resident_id, &admission.owner)
+            .map_err(|_| ServiceError::Conflict)?;
+        let catalog = ResourceCatalog::new(ResourceCatalogData {
+            ledger,
+            loads: catalog.loads.clone(),
+        })
+        .map_err(ServiceError::Validation)?;
+        transaction
+            .save(previous, &value(&catalog)?)
+            .await
+            .map_err(database)?;
+        transaction.commit().await.map_err(database)
+    }
+
+    /// Returns a renewal cadence derived only from this service's explicit residency lease.
+    /// It is independent of assignment deadlines, human activity and model-use timestamps.
+    pub fn engine_residency_renewal_interval(&self) -> Result<std::time::Duration, ServiceError> {
+        const RENEWALS_PER_LEASE: u64 = 3;
+        let local = self
+            .local_resources
+            .as_ref()
+            .ok_or(ServiceError::Unavailable)?;
+        Ok(std::time::Duration::from_millis(
+            (local.owner_lease_ms.get() / RENEWALS_PER_LEASE).max(1),
+        ))
+    }
+
+    /// Records confirmed stop of the original engine after its trusted adapter finished unloading.
+    /// Helper-backed engines must also have their original process stop recorded; no new owner
+    /// or lease expiry can stand in for observed termination.
+    pub async fn engine_unloaded(
+        &self,
+        admission: &EngineLoadAdmission,
+    ) -> Result<(), ServiceError> {
+        let mut transaction = self.store.resource_observation().await.map_err(database)?;
+        let (previous, catalog) = resource_state(&mut transaction).await?;
+        let resident = original_resident(&catalog, admission, &self.infrastructure.node_id)?;
+        if resident.state == ResidentState::Stopped {
+            transaction.commit().await.map_err(database)?;
+            return Ok(());
+        }
+        let load = catalog
+            .loads
+            .iter()
+            .find(|load| load.resident_id == admission.resident_id)
+            .ok_or(ServiceError::Conflict)?;
+        if !resident.active.is_empty()
+            || load
+                .helper
+                .as_ref()
+                .is_some_and(|helper| helper.phase != super::state::HelperPhase::Stopped)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let ledger = catalog
+            .ledger
+            .stopped(&admission.resident_id, &admission.owner)
+            .map_err(|_| ServiceError::Conflict)?;
+        let catalog = ResourceCatalog::new(ResourceCatalogData {
+            ledger,
+            loads: catalog.loads.clone(),
+        })
+        .map_err(ServiceError::Validation)?;
+        transaction
+            .save(previous, &value(&catalog)?)
+            .await
+            .map_err(database)?;
+        transaction.commit().await.map_err(database)
+    }
+
     /// Records an actual owned engine load result before checking whether its caller may use it.
     /// Only the trusted load task may supply this result. Revocation does not erase loaded weights;
     /// expired ownership retains uncertain reservations instead of publishing reusable readiness.

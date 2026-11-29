@@ -99,11 +99,7 @@ impl FactoryBackend {
         if launch.command.as_std().get_current_dir() != Some(artifact.root.as_path()) {
             return Err(ServiceError::Conflict);
         }
-        if self
-            .engine_load(binding, &binding.load, &admission.reservations)
-            .await?
-            != admission.resident_id
-        {
+        if self.engine_load_owned(binding, admission).await? != admission.resident_id {
             return Err(ServiceError::Conflict);
         }
         let executable = pinned_file(&policy.executable, &policy.sha256).await?;
@@ -214,8 +210,7 @@ impl FactoryBackend {
         };
         let released = async {
             started?;
-            self.engine_load(binding, &binding.load, &admission.reservations)
-                .await?;
+            self.engine_load_owned(binding, admission).await?;
             let mut input = child.stdin.take().ok_or(ServiceError::Unavailable)?;
             input
                 .write_all(b"r")
