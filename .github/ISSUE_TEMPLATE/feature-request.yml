@@ -20,7 +20,7 @@ body:
         - Rust runtime
         - Process graph
         - Worker registry
-        - Discord operator adapter
+        - Web/native operator adapters
         - GitHub source-of-truth adapter
         - SonarCloud quality gate
         - Docker or Helm delivery
@@ -38,7 +38,7 @@ body:
     id: operator_impact
     attributes:
       label: Operator and audit impact
-      description: Explain any GitHub, Discord, SonarCloud, or audit-trail impact.
+      description: Explain any GitHub, web/native, SonarCloud, or audit-trail impact.
   - type: textarea
     id: constraints
     attributes:

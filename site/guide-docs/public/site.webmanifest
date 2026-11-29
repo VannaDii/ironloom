@@ -1,7 +1,7 @@
 {
   "name": "Ironloom",
   "short_name": "Ironloom",
-  "description": "Auditable engineering operations for Discord, GitHub, SonarCloud, and k3s.",
+  "description": "Ironloom is a Rust service for authorized engineering workflows through web and native remote-host control, with GitHub source-of-truth state and SonarCloud quality checks.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

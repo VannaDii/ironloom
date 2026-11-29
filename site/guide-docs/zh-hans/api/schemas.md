@@ -19,9 +19,8 @@ cargo run -p ironloom-schemas
 ## 运行时配置模式
 
 - `crates/ironloom-config/schemas/runtime-config.schema.json`
-- `crates/ironloom-config/schemas/stored-setup-config.schema.json`
 
-这些文件描述解析后的运行时配置和加密设置载荷形状。
+runtime-config 架构仅描述显式 GitHub/SonarCloud 探测。旧设置、Discord 和线程绑定 supervisor 架构已移除。当前产物没有线程字段；旧输入格式直接拒绝，不作转换。
 
 ## 工厂契约候选版本
 

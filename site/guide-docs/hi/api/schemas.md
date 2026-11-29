@@ -19,9 +19,8 @@ cargo run -p ironloom-schemas
 ## Runtime Config Schemas
 
 - `crates/ironloom-config/schemas/runtime-config.schema.json`
-- `crates/ironloom-config/schemas/stored-setup-config.schema.json`
 
-ये resolved runtime configuration और encrypted setup payload shape का वर्णन करते हैं।
+runtime-config स्कीमा केवल स्पष्ट GitHub/SonarCloud प्रोब का वर्णन करता है। पुराने सेटअप, Discord और थ्रेड-आधारित supervisor स्कीमा हटाए गए हैं। वर्तमान आर्टिफ़ैक्ट में थ्रेड फ़ील्ड नहीं है; पुराने इनपुट बिना रूपांतरण अस्वीकार होते हैं।
 
 ## फ़ैक्टरी अनुबंध का प्रस्तावित संस्करण
 
