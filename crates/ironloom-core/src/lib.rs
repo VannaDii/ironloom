@@ -233,3 +233,5 @@ pub const CONFIGURATION_SCOPE: &str = "configuration";
 
 /// Explicit separately owned PostgreSQL storage selected for a managed authorization service.
 pub const OPENFGA_DATABASE_URL_ENV: &str = "IRONLOOM_OPENFGA_DATABASE_URL";
+/// Maximum UTF-8 file content carried by one workspace tool operation, bounding memory and results.
+pub const MAX_WORKSPACE_FILE_BYTES: usize = 1024 * 1024;

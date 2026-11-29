@@ -7,7 +7,12 @@ use nix::{
     sys::stat::{Mode, SFlag, fchmod, fstat},
     unistd::{UnlinkatFlags, unlinkat},
 };
-use std::{fs::File, io::Write, os::fd::OwnedFd, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    os::fd::OwnedFd,
+    path::Path,
+};
 
 /// Pinned workspace root; no symlink component is followed during any operation.
 pub struct Files {
@@ -59,6 +64,34 @@ impl Files {
             Err(nix::errno::Errno::ENOENT) if missing => Ok(()),
             _ => Err(SandboxError),
         }
+    }
+    /// Reads one bounded ordinary UTF-8 file through pinned non-following descriptors.
+    /// Hard-link aliases, devices, directories, oversized files and invalid text are unavailable.
+    pub fn read(&self, path: &str) -> Result<String, SandboxError> {
+        if !ironloom_worktrees::files::ordinary_path(path) {
+            return Err(SandboxError);
+        }
+        let (parent, name) = self.parent(path)?;
+        let fd = openat(
+            &parent,
+            name.as_str(),
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| SandboxError)?;
+        let stat = fstat(&fd).map_err(|_| SandboxError)?;
+        if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG || stat.st_nlink != 1 {
+            return Err(SandboxError);
+        }
+        let mut bytes = Vec::new();
+        File::from(fd)
+            .take((ironloom_core::MAX_WORKSPACE_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| SandboxError)?;
+        if bytes.len() > ironloom_core::MAX_WORKSPACE_FILE_BYTES {
+            return Err(SandboxError);
+        }
+        String::from_utf8(bytes).map_err(|_| SandboxError)
     }
     /// Applies one scope-checked action. Exact-file grants never expose a writable parent mount.
     /// Atomic replacement detaches an existing hard-link alias rather than modifying its inode.

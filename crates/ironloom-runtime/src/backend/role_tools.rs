@@ -119,6 +119,13 @@ impl FactoryBackend {
                 &run.project_id,
             )
             .await?;
+            if call.name.as_str() == ironloom_supervisor::workspace_tools::FILE_TOOL {
+                self.clone()
+                    .start_role_file(claim, run, dialog, call)
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)??;
+                return Ok(RoleStep::Progress);
+            }
             let intent = self.role_call_intent(&claim, &run, &dialog, &call).await?;
             match &intent.effect {
                 Effect::Question(question) => {
@@ -532,17 +539,9 @@ impl FactoryBackend {
             }
         }
         for path in paths.write_files.iter().chain(&paths.write_directories) {
-            self.require(
-                &run.operator_id,
-                Resource::new(ResourceData {
-                    kind: ResourceKind::File,
-                    id: actor(&format!("{}/{}", run.project_id.as_str(), path))?,
-                    project_id: Some(run.project_id.clone()),
-                })
-                .map_err(ServiceError::Validation)?,
-                Permission::Operate,
-            )
-            .await?;
+            let resource = self.workspace_file_resource(&run, path).await?;
+            self.require(&run.operator_id, resource, Permission::Operate)
+                .await?;
         }
         let body = serde_json::json!({"role_id":role,"paths":paths,"plan":snapshot.plan.as_ref().map(|plan|serde_json::json!({"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash}))});
         batch
@@ -595,6 +594,22 @@ impl FactoryBackend {
             content,
         })
         .map_err(ServiceError::Validation)?;
+        self.role_tool_result_value(claim, run, dialog, call, result, summary)
+            .await
+    }
+    /// Persists the exact correlated success or failure without inventing a replacement call identity.
+    pub(super) async fn role_tool_result_value(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &mut RoleDialog,
+        call: &ToolInvocation,
+        result: ToolResult,
+        summary: Option<&String>,
+    ) -> Result<(), ServiceError> {
+        if result.tool_call_id != call.tool_call_id {
+            return Err(ServiceError::Conflict);
+        }
         let message = InferenceMessage::new(InferenceMessageData {
             role: MessageRole::Tool,
             text: None,

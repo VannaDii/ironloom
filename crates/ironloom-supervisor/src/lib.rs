@@ -177,3 +177,6 @@ pub mod response;
 
 /// Typed model workflow proposals checked before service-side authority and effects.
 pub mod tools;
+
+/// Validated bounded workspace file proposals, independent from transport and execution authority.
+pub mod workspace_tools;
