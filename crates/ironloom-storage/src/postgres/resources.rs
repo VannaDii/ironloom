@@ -191,7 +191,15 @@ impl ResourceTransaction {
         value.parse().map_err(|_| DatabaseError::Corrupt)
     }
     /// Commits a short decision only. Helper startup, allocation and unload happen after commit.
-    pub async fn commit(mut self) -> Result<(), DatabaseError> {
+    pub async fn commit(self) -> Result<(), DatabaseError> {
+        self.commit_with_changes(&[]).await
+    }
+    /// Appends all scoped changes, then rechecks the retained live session/claim before commit.
+    pub async fn commit_with_changes(
+        mut self,
+        changes: &[changes::ChangeInput],
+    ) -> Result<(), DatabaseError> {
+        changes::append(&mut self.tx, changes).await?;
         if self.claim.is_some() && self.session.is_none() {
             return Err(DatabaseError::Conflict);
         }

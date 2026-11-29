@@ -10,6 +10,8 @@ const CONNECTIONS: u32 = 16;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNIQUE_VIOLATION: &str = "23505";
 const CREDENTIAL_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM ironloom.credentials WHERE credential_id=$1 AND deleted_at IS NULL)";
+/// Scoped durable changes and shared push subscriptions.
+pub mod changes;
 /// Durable dispatch claims and explicit recovery fencing.
 pub mod dispatch;
 /// Original-writer download callbacks without fabricated commands or enrollment authority.
@@ -128,6 +130,7 @@ pub struct SessionWindow<'a> {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    change_pump: changes::SharedPump,
 }
 impl Store {
     /// Connects only to the configured server; no fallback server or schema is created.
@@ -137,11 +140,14 @@ impl Store {
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect(url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool))
     }
     /// Builds a handle around a runtime-owned pool, useful for disposable functional fixtures.
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            change_pump: Default::default(),
+        }
     }
     /// Returns the installation identity; unavailable/corrupt storage never means first-time setup.
     pub async fn installation(&self) -> Result<(ActorId, Option<OperatorId>, bool), DatabaseError> {
@@ -728,9 +734,10 @@ impl Store {
         .await?;
         Ok(AuthorizationInitialization { tx, body })
     }
-    /// Stops pool clients without stopping a database potentially serving other nodes.
+    /// Stops pool clients and the shared listener without stopping a database serving other nodes.
     pub async fn close(&self) {
         self.pool.close().await;
+        changes::close(&self.change_pump).await;
     }
 }
 /// Result of a globally serialized command identity check.
@@ -1136,7 +1143,16 @@ impl Batch {
         .await?;
         Ok(())
     }
+    /// Appends the complete scope set once, after owning writes and before final authority checks.
+    /// All scope locks remain held for those checks and the original commit; denial rolls back both.
+    pub async fn append_changes(
+        &mut self,
+        changes: &[changes::ChangeInput],
+    ) -> Result<(), DatabaseError> {
+        changes::append(&mut self.tx, changes).await
+    }
     /// Commits durable state and the replayable command outcome together; no dispatch before this.
+    /// Append all changes before final caller-owned authority/session/claim checks, then commit.
     pub async fn commit(mut self, receipt: &Value) -> Result<(), DatabaseError> {
         sqlx::query(
             "UPDATE ironloom.commands SET receipt=$1 WHERE operator_id=$2 AND command_id=$3",
