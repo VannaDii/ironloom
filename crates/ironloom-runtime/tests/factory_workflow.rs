@@ -57,7 +57,69 @@ impl ironloom_models::providers::Provider for ScriptedResponse {
         Box::pin(async { Ok(()) })
     }
 }
-struct ScriptedWorkflow(Arc<std::sync::Mutex<Vec<ironloom_models::factory::InferenceRequest>>>);
+struct ScriptedWorkflow(
+    Arc<std::sync::Mutex<Vec<ironloom_models::factory::InferenceRequest>>>,
+    Arc<std::sync::atomic::AtomicU8>,
+    Arc<std::sync::Mutex<Option<ActorId>>>,
+);
+struct FileGrantFixture {
+    authority: Arc<dyn Authority>,
+    failure: Arc<std::sync::atomic::AtomicU8>,
+    completed_effect: Arc<std::sync::Mutex<Option<ActorId>>>,
+    store: Store,
+}
+impl Authority for FileGrantFixture {
+    fn check(
+        &self,
+        request: ironloom_policy::factory::AuthorityCheck,
+    ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
+        Box::pin(async move {
+            use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            let failure = self.failure.load(std::sync::atomic::Ordering::SeqCst);
+            if failure == 5
+                && request.worker_id.is_some()
+                && request.resource.kind == ResourceKind::Assignment
+            {
+                let target = self.completed_effect.lock().unwrap().clone();
+                if let Some(target) = target
+                    && self
+                        .store
+                        .get("file_outcome", &target)
+                        .await
+                        .unwrap()
+                        .is_some()
+                {
+                    return AuthorizationOutcome::Denied;
+                }
+            }
+            if request.resource.kind == ResourceKind::File {
+                let destination = request.resource.id.as_str().ends_with("/tool-two.txt");
+                let source = request.resource.id.as_str().ends_with("/tool-one.txt");
+                match failure {
+                    1 if destination => return AuthorizationOutcome::Denied,
+                    2 if destination => return AuthorizationOutcome::Unavailable,
+                    3 if destination => return AuthorizationOutcome::ApprovalRequired,
+                    4 if source => return AuthorizationOutcome::Denied,
+                    _ => {}
+                }
+            }
+            self.authority.check(request).await
+        })
+    }
+    fn write(
+        &self,
+        writes: Vec<Relationship>,
+        deletes: Vec<Relationship>,
+    ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
+        self.authority.write(writes, deletes)
+    }
+    fn bootstrap(
+        &self,
+        operator: OperatorId,
+    ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
+        self.authority.bootstrap(operator)
+    }
+}
 impl ironloom_models::providers::Provider for ScriptedWorkflow {
     fn stream(
         &self,
@@ -88,24 +150,65 @@ impl ironloom_models::providers::Provider for ScriptedWorkflow {
                 })
                 .count();
             let args = if brief == "Independent child context" {
-                json!({"action":"complete","summary":"Child reviewed only its focused context"})
+                match results {
+                    0 => json!({"action":"read","path":"before-restart.txt"}),
+                    1 => json!({"action":"read","path":"../private"}),
+                    2 => {
+                        json!({"action":"write","path":"tool-one.txt","contents":"owned file result"})
+                    }
+                    3 => json!({"action":"move","from":"tool-one.txt","to":"outside-owned.txt"}),
+                    4 => json!({"action":"move","from":"outside-owned.txt","to":"tool-two.txt"}),
+                    5..=9 => json!({"action":"move","from":"tool-one.txt","to":"tool-two.txt"}),
+                    10 => json!({"action":"read","path":"tool-two.txt"}),
+                    11 => json!({"action":"remove","path":"tool-two.txt"}),
+                    _ => {
+                        json!({"action":"complete","summary":"Child reviewed only its focused context"})
+                    }
+                }
             } else {
                 match results {
                     0 => {
                         json!({"action":"ask","text":"Which exact scope?","choices":["small"],"allow_multiple":false,"allow_text":true})
                     }
                     1 => {
-                        json!({"action":"plan","scope":"Implement the selected small scope","assumptions":[],"acceptance_criteria":["Scripted role flow passes"],"model_assignments":["fixture-profile"],"allowed_permissions":[]})
+                        json!({"action":"plan","scope":"Implement the selected small scope","assumptions":[],"acceptance_criteria":["Scripted role flow passes"],"model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})
                     }
                     2 => {
-                        json!({"action":"delegate","role_id":"product-manager","brief":"Independent child context","write_files":[],"write_directories":[]})
+                        json!({"action":"delegate","role_id":"product-manager","brief":"Independent child context","write_files":["tool-one.txt","tool-two.txt"],"write_directories":[]})
                     }
                     _ => {
                         json!({"action":"complete","summary":"Root task accounted for the child outcome"})
                     }
                 }
             };
-            let call = json!({"tool_call_id":format!("{}-call-{results}",request.worker_id.as_str()),"name":"workflow","arguments":args});
+            self.1.store(
+                if brief == "Independent child context" {
+                    match results {
+                        2 => 5,
+                        5 => 1,
+                        6 => 2,
+                        7 => 3,
+                        8 => 4,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                },
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            let name = if brief == "Independent child context" && results < 12 {
+                "files"
+            } else {
+                "workflow"
+            };
+            let call = json!({"tool_call_id":format!("{}-call-{results}",request.worker_id.as_str()),"name":name,"arguments":args});
+            if brief == "Independent child context" && results == 2 {
+                *self.2.lock().unwrap() = Some(id(&format!(
+                    "file-{}-{}",
+                    request.worker_id.as_str(),
+                    call["tool_call_id"].as_str().unwrap()
+                )));
+            }
             let (sender, receiver) = tokio::sync::mpsc::channel(3);
             if results == 0 && brief != "Independent child context" {
                 let early = json!({"tool_call_id":"early-outcome","name":"workflow","arguments":{"action":"complete","summary":"An early report cannot discard my following question"}});
@@ -1859,6 +1962,29 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         .unwrap()
         .unwrap();
     // Owned scheduling drives actual questions, exact approval and focused child tool results.
+    let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let completed_effect = Arc::new(std::sync::Mutex::new(None));
+    let file_authority = Arc::new(FileGrantFixture {
+        authority: authority.clone(),
+        failure: file_failure.clone(),
+        completed_effect: completed_effect.clone(),
+        store: store.clone(),
+    });
+    let backend = FactoryBackend::new(
+        store.clone(),
+        auth.clone(),
+        file_authority.clone(),
+        BackendInfrastructure {
+            node_id: node.clone(),
+            providers: BTreeSet::from([id("fixture")]),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: true,
+            projects_root: root.path().into(),
+        },
+    )
+    .await
+    .unwrap();
     let protocol = backend
         .create_conversation(
             alice.session.clone(),
@@ -1894,8 +2020,11 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
     let protocol_providers: BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>> =
         BTreeMap::from([(
             id("fixture"),
-            Arc::new(ScriptedWorkflow(protocol_requests.clone()))
-                as Arc<dyn ironloom_models::providers::Provider>,
+            Arc::new(ScriptedWorkflow(
+                protocol_requests.clone(),
+                file_failure.clone(),
+                completed_effect.clone(),
+            )) as Arc<dyn ironloom_models::providers::Provider>,
         )]);
     let running = Arc::new(backend.clone())
         .start_assignment(protocol_claim.clone(), protocol_providers.clone());
@@ -2205,6 +2334,50 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         .await
         .unwrap()
         .unwrap();
+    let interrupted = Arc::new(backend.clone())
+        .start_assignment(protocol_claim.clone(), protocol_providers.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(interrupted, Err(ServiceError::Authentication(_))),
+        "fixture must interrupt result delivery after confirmed file persistence"
+    );
+    let committed_effect = completed_effect.lock().unwrap().clone().unwrap();
+    assert!(
+        store
+            .get("file_outcome", &committed_effect)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        tokio::fs::read(recovered_workspace.root().join("tool-one.txt"))
+            .await
+            .unwrap(),
+        b"owned file result"
+    );
+    tokio::fs::write(
+        recovered_workspace.root().join("tool-one.txt"),
+        b"retained after lost result delivery",
+    )
+    .await
+    .unwrap();
+    file_failure.store(0, std::sync::atomic::Ordering::SeqCst);
+    let backend = FactoryBackend::new(
+        store.clone(),
+        auth.clone(),
+        file_authority,
+        BackendInfrastructure {
+            node_id: node.clone(),
+            providers: BTreeSet::from([id("fixture")]),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: true,
+            projects_root: root.path().into(),
+        },
+    )
+    .await
+    .unwrap();
     let result = Arc::new(backend.clone())
         .start_assignment(protocol_claim.clone(), protocol_providers)
         .await
@@ -2215,7 +2388,71 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
     };
     assert_eq!(summary, "Root task accounted for the child outcome");
     let requests = protocol_requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 17);
+    let child_final = requests
+        .iter()
+        .rev()
+        .find(|request| request.worker_id != root_worker)
+        .unwrap();
+    let file_results = child_final
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_result.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(file_results.len(), 12);
+    assert_eq!(file_results[0].content, "retained interrupted work");
+    assert_eq!(
+        file_results[1].status,
+        ironloom_models::factory::ToolResultStatus::Failed
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&file_results[1].content).unwrap()["outcome"],
+        "invalid_arguments"
+    );
+    for index in [3, 4, 5, 8] {
+        assert_eq!(
+            file_results[index].status,
+            ironloom_models::factory::ToolResultStatus::Failed
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&file_results[index].content).unwrap()["outcome"],
+            "denied"
+        );
+    }
+    for (index, expected) in [(6, "unavailable"), (7, "approval_required")] {
+        assert_eq!(
+            file_results[index].status,
+            ironloom_models::factory::ToolResultStatus::Failed
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&file_results[index].content).unwrap()["outcome"],
+            expected
+        );
+    }
+    assert_eq!(
+        file_results[10].content,
+        "retained after lost result delivery"
+    );
+    for index in [0, 2, 9, 10, 11] {
+        assert_eq!(
+            file_results[index].status,
+            ironloom_models::factory::ToolResultStatus::Succeeded
+        );
+    }
+    assert!(!recovered_workspace.root().join("tool-one.txt").exists());
+    assert!(!recovered_workspace.root().join("tool-two.txt").exists());
+    assert!(
+        !recovered_workspace
+            .root()
+            .join("outside-owned.txt")
+            .exists()
+    );
+    assert_eq!(
+        tokio::fs::read(recovered_workspace.root().join("before-restart.txt"))
+            .await
+            .unwrap(),
+        b"retained interrupted work"
+    );
     assert!(
         requests[1]
             .messages
