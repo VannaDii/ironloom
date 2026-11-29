@@ -35,6 +35,8 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?;
             // Only the task that newly prepared this request owns its cleanup. A duplicate
             // admission failure must never cancel or fence the original active response.
+            self.authorize_response_worker(&claim, &role, &request)
+                .await?;
             let run = self.prepare_response(&claim, &role, &request).await?;
             let result = self.drive_response(&claim, &run, &request, provider).await;
             if result.is_err() {
