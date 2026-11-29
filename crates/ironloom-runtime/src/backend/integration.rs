@@ -55,7 +55,168 @@ impl CommitRecord {
     }
 }
 
+/// Exact historical service commit selected by the authorized source assignment's current HEAD.
+/// Source claims are provenance only; every destination use needs current independent authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BoundSourceCommit {
+    pub(super) selection: ironloom_process_graph::factory::PlanIntegration,
+    pub(super) operation: ActorId,
+    pub(super) commit: SourceCommit,
+}
+const SOURCE_RECORD_PAGE: i64 = 100;
+
 impl FactoryBackend {
+    /// Resolves one exact Applied record at the existing source assignment HEAD. The caller holds
+    /// the project Git lock and has checked the current destination task. Older commits remain
+    /// normal history; duplicate matches, manual HEADs and mismatched provenance fail closed.
+    pub(super) async fn bound_source_commit(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        destination: &AssignmentRun,
+        worker: &WorkerId,
+        selection: &ironloom_process_graph::factory::PlanIntegration,
+    ) -> Result<BoundSourceCommit, ServiceError> {
+        if selection.source_assignment == claim.assignment_id {
+            return Err(ServiceError::Conflict);
+        }
+        let check = AuthorityCheck::new(AuthorityCheckData {
+            operator_id: destination.operator_id.clone(),
+            worker_id: Some(worker.clone()),
+            assignment_id: Some(destination.assignment_id.clone()),
+            resource: Resource::new(ResourceData {
+                kind: ResourceKind::Assignment,
+                id: actor(selection.source_assignment.as_str())?,
+                project_id: Some(destination.project_id.clone()),
+            })
+            .map_err(ServiceError::Validation)?,
+            permission: Permission::View,
+            authorization_model: model_revision(),
+        })
+        .map_err(ServiceError::Validation)?;
+        match self.authority.check(check).await {
+            AuthorizationOutcome::Allowed => {}
+            AuthorizationOutcome::Denied => return Err(forbidden()),
+            AuthorizationOutcome::ApprovalRequired => return Err(ServiceError::ApprovalRequired),
+            AuthorizationOutcome::Unavailable => return Err(ServiceError::Unavailable),
+        }
+        // Do not expose a foreign assignment's existence or metadata before the actual View check.
+        let source = stored_run(
+            batch
+                .get("assignment", &actor(selection.source_assignment.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &selection.source_assignment,
+        )?;
+        if source.project_id != claim.project_id || source.owner_node != claim.node_id {
+            return Err(ServiceError::Unavailable);
+        }
+        let saved = batch
+            .get(
+                workspaces::WORKSPACE_KIND,
+                &actor(source.assignment_id.as_str())?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let workspace_binding: ironloom_worktrees::factory::AssignmentWorkspace = read(saved.body)?;
+        if workspace_binding.base_revision != selection.source_start_revision {
+            return Err(ServiceError::Conflict);
+        }
+        let workspace = self
+            .attach_recorded_workspace(batch, &source, &claim.node_id)
+            .await?;
+        let head = workspace.observed_revision().await.map_err(commit_error)?;
+        let mut selected = None;
+        let mut after = None;
+        loop {
+            let rows = batch
+                .assigned_records(
+                    COMMIT_KIND,
+                    &source.assignment_id,
+                    after.as_ref(),
+                    SOURCE_RECORD_PAGE,
+                )
+                .await
+                .map_err(database)?;
+            if rows.is_empty() {
+                break;
+            }
+            for (id, saved) in rows {
+                after = Some(id.clone());
+                if saved.project.as_ref() != Some(&claim.project_id)
+                    || saved.assignment.as_ref() != Some(&source.assignment_id)
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                let record: CommitRecord =
+                    serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+                validation::Validate::validate(&record.task).map_err(ServiceError::Validation)?;
+                let Some(result) = &record.result else {
+                    continue;
+                };
+                if result.native.commit() != &head {
+                    continue;
+                }
+                if selected.is_some()
+                    || result.operation != id
+                    || result.request != record.request
+                    || record.task.plan.project_id != claim.project_id
+                    || record.task.worker != record.request.worker
+                    || !source_plan_matches(selection, &record.task.plan)
+                    || record.request.review.target().plan() != &record.task.plan
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                let mutation = self
+                    .store
+                    .mutation(&id)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Conflict)?;
+                let content = record.request.review.target().content();
+                if content.content.assignment_id != source.assignment_id
+                    || mutation.assignment_id != source.assignment_id
+                    || mutation.fence != content.content.mutation_fence
+                    || mutation.operation.as_str()
+                        != ironloom_storage::postgres::source_commits::SOURCE_COMMIT_OPERATION
+                    || mutation.state != MutationState::Applied
+                    || mutation.body
+                        != serde_json::json!({"freeze_revision":content.freeze_revision,"inputs":record.inputs()?})
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                workspace
+                    .verify_source_commit_object(
+                        &record.original,
+                        record.staged.as_ref().ok_or(ServiceError::Conflict)?,
+                        &result.native,
+                    )
+                    .await
+                    .map_err(commit_error)?;
+                selected = Some(BoundSourceCommit {
+                    selection: selection.clone(),
+                    operation: id,
+                    commit: result.native.clone(),
+                });
+            }
+        }
+        if workspace.observed_revision().await.map_err(commit_error)? != head {
+            return Err(ServiceError::Conflict);
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active(&destination.origin_session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        selected.ok_or(ServiceError::Unavailable)
+    }
+
     /// Commits only explicit approved task paths over exact frozen, gated and independently reviewed
     /// content. The original inputs commit before native staging. Caller loss does not abandon the
     /// owned continuation; a pending/uncertain retry never stages or commits again. Existing unrelated
@@ -298,7 +459,7 @@ impl FactoryBackend {
         Ok(())
     }
 
-    async fn commit_batch(
+    pub(super) async fn commit_batch(
         &self,
         claim: &DispatchLease,
         worker: &WorkerId,
@@ -591,9 +752,18 @@ async fn put_commit(
         .map_err(database)?;
     Ok(())
 }
-fn commit_error(error: ironloom_worktrees::commits::CommitError) -> ServiceError {
+pub(super) fn commit_error(error: ironloom_worktrees::commits::CommitError) -> ServiceError {
     match error {
         ironloom_worktrees::commits::CommitError::Unavailable => ServiceError::Unavailable,
         _ => ServiceError::Conflict,
     }
+}
+
+fn source_plan_matches(
+    selection: &ironloom_process_graph::factory::PlanIntegration,
+    plan: &ironloom_process_graph::factory::PlanRevision,
+) -> bool {
+    plan.plan_id == selection.source_plan_id
+        && plan.revision == selection.source_plan_revision
+        && plan.content_hash == selection.source_plan_hash
 }

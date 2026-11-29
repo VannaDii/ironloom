@@ -7,7 +7,8 @@ use ironloom_worktrees::{
     factory::AssignmentWorkspace, factory::AssignmentWorkspaceData, lifecycle::Workspace,
 };
 
-const WORKSPACE_KIND: &str = "assignment_workspace";
+/// Durable original assignment-workspace provenance, shared only by sibling orchestration.
+pub(super) const WORKSPACE_KIND: &str = "assignment_workspace";
 const CREATE_WORKSPACE: &str = "workspace.create";
 impl FactoryBackend {
     /// Creates or reattaches the one shared assignment worktree under current node/human/worker grants.
@@ -189,6 +190,21 @@ impl FactoryBackend {
             .require_mutation_observer(claim)
             .await
             .map_err(database)?;
+        if run.assignment_id != claim.assignment_id || run.project_id != claim.project_id {
+            return Err(ServiceError::Conflict);
+        }
+        self.attach_recorded_workspace(batch, run, &claim.node_id)
+            .await
+    }
+
+    /// Attaches immutable existing workspace provenance only after the caller establishes current
+    /// View authority. The caller holds the project Git lock; no old source lease is adopted.
+    pub(super) async fn attach_recorded_workspace(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        node: &NodeId,
+    ) -> Result<Workspace, ServiceError> {
         let saved = batch
             .get(WORKSPACE_KIND, &actor(run.assignment_id.as_str())?)
             .await
@@ -209,10 +225,11 @@ impl FactoryBackend {
             .await
             .map_err(database)?
             .ok_or(ServiceError::Conflict)?;
-        if binding.project_id != claim.project_id
-            || binding.assignment_id != claim.assignment_id
-            || binding.owner_node != claim.node_id
-            || binding.branch.as_str() != format!("assignment/{}", claim.assignment_id.as_str())
+        if binding.project_id != run.project_id
+            || binding.assignment_id != run.assignment_id
+            || binding.owner_node != *node
+            || run.owner_node != *node
+            || binding.branch.as_str() != format!("assignment/{}", run.assignment_id.as_str())
             || original.assignment_id != binding.assignment_id
             || original.fence != binding.mutation_fence
             || original.operation.as_str() != CREATE_WORKSPACE

@@ -65,6 +65,12 @@ mod integration;
 #[cfg(target_os = "linux")]
 pub use integration::AssignmentSourceCommit;
 #[cfg(target_os = "linux")]
+mod integration_order;
+#[cfg(target_os = "linux")]
+pub use integration_order::{
+    AssignmentIntegrationMaterialization, AssignmentIntegrationResult, AssignmentIntegrationTarget,
+};
+#[cfg(target_os = "linux")]
 mod review;
 #[cfg(target_os = "linux")]
 pub use review::{AssignmentReview, AssignmentReviewResult};
