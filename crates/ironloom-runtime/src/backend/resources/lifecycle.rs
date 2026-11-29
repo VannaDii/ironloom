@@ -4,6 +4,32 @@ use ironloom_models::factory::Residency;
 use ironloom_policy::resources::ledger::{ResidentOwner, ResidentRecord, ResidentState};
 
 impl FactoryBackend {
+    /// Records confirmed completion of the original local kernel request before delivering output.
+    /// This preserves physical facts after revocation; EOF or lost transport is not completion.
+    pub async fn engine_inference_completed(
+        &self,
+        admission: &EngineLoadAdmission,
+        inference: &InferenceId,
+    ) -> Result<(), ServiceError> {
+        let mut transaction = self.store.resource_observation().await.map_err(database)?;
+        let (previous, catalog) = resource_state(&mut transaction).await?;
+        original_resident(&catalog, admission, &self.infrastructure.node_id)?;
+        let now = Counter::new(transaction.database_time_ms().await.map_err(database)?);
+        let ledger = catalog
+            .ledger
+            .finish_inference(&admission.resident_id, &admission.owner, inference, now)
+            .map_err(|_| ServiceError::Conflict)?;
+        let catalog = ResourceCatalog::new(ResourceCatalogData {
+            ledger,
+            loads: catalog.loads.clone(),
+        })
+        .map_err(ServiceError::Validation)?;
+        transaction
+            .save(previous, &value(&catalog)?)
+            .await
+            .map_err(database)?;
+        transaction.commit().await.map_err(database)
+    }
     /// Records an actual owned engine load result before checking whether its caller may use it.
     /// Only the trusted load task may supply this result. Revocation does not erase loaded weights;
     /// expired ownership retains uncertain reservations instead of publishing reusable readiness.

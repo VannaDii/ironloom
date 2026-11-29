@@ -86,6 +86,78 @@ struct Fixture {
     root: tempfile::TempDir,
     profile: Value,
 }
+struct LocalRequest {
+    backend: Arc<FactoryBackend>,
+    binding: EngineRequestBinding,
+    resident: Residency,
+}
+impl ironloom_models::providers::Provider for LocalRequest {
+    fn stream(
+        &self,
+        request: InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            let admission = self
+                .backend
+                .engine_inference(&self.binding, &request, &self.resident)
+                .await
+                .map_err(|_| ironloom_models::providers::AdapterError::Unavailable)?;
+            assert!(
+                self.backend
+                    .engine_inference(&self.binding, &request, &self.resident)
+                    .await
+                    .is_err(),
+                "a persisted active request cannot dispatch twice"
+            );
+            self.backend
+                .engine_inference_completed(&admission, &request.inference_id)
+                .await
+                .unwrap();
+            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            for (kind, text) in [
+                (
+                    ironloom_workers::factory::StreamKind::TextDelta,
+                    "Scripted local response",
+                ),
+                (ironloom_workers::factory::StreamKind::Completed, ""),
+            ] {
+                sender
+                    .send(
+                        ironloom_workers::factory::WorkerEvent::new(
+                            ironloom_workers::factory::WorkerEventData {
+                                worker_id: request.worker_id.clone(),
+                                turn_id: request.turn_id.clone(),
+                                item_id: request.item_id.clone(),
+                                usage: None,
+                                assignment_id: request.assignment_id.clone(),
+                                inference_id: Some(request.inference_id.clone()),
+                                tool_call_id: None,
+                                kind,
+                                text: text.into(),
+                                state: None,
+                            },
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl Fixture {
     async fn case(&self, name: &str, context: &str) -> EngineRequestBinding {
         let project = ProjectId::new(name).unwrap();
@@ -583,6 +655,51 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         .unwrap();
     assert_eq!(third_admission.reservations[0].bytes, Counter::new(50));
     assert_ne!(third_admission.resident_id, admission.resident_id);
+    let local_resident: Residency = decode(json!({
+        "resident_id":third_admission.resident_id,"selection":third.load.selection,
+        "draft":third.load.options.draft,"observed_cache_bytes":null,"active_requests":"0",
+        "last_used_at_ms":"1","reserved_bytes":"50"
+    }));
+    fixture
+        .backend
+        .engine_loaded(&third_admission, &local_resident)
+        .await
+        .unwrap();
+    let provider: Arc<dyn ironloom_models::providers::Provider> = Arc::new(LocalRequest {
+        backend: fixture.backend.clone(),
+        binding: third.clone(),
+        resident: local_resident,
+    });
+    let response = fixture
+        .backend
+        .clone()
+        .start_role_response(
+            third.claim.clone(),
+            third.worker_id.clone(),
+            third.role_id.clone(),
+            "Synthetic local role preparation".into(),
+            BTreeMap::from([(id("scripted"), provider)]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.text.as_deref(), Some("Scripted local response"));
+    let used = fixture.state().await;
+    let used_resident = used.1["ledger"]["residents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resident| resident["resident_id"] == json!(third_admission.resident_id))
+        .unwrap();
+    assert_eq!(used_resident["active"], json!([]));
+    assert!(
+        used_resident["last_used_at_ms"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 1
+    );
     let admitted = fixture.state().await;
     let mut forged = admission.reservations.clone();
     let mut claim = (*forged[0]).clone();

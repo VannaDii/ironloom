@@ -37,7 +37,7 @@ impl FactoryBackend {
             let request = match dialog.request.clone() {
                 Some(request) => request,
                 None => {
-                    let request = self.role_request(&run, &dialog).await?;
+                    let request = self.role_request(&claim, &run, &dialog).await?;
                     dialog.request = Some(request.clone());
                     self.save_role_dialog(&claim, &run, &mut dialog).await?;
                     request
@@ -315,6 +315,7 @@ impl FactoryBackend {
     }
     async fn role_request(
         &self,
+        claim: &DispatchLease,
         run: &AssignmentRun,
         dialog: &RoleDialog,
     ) -> Result<InferenceRequest, ServiceError> {
@@ -463,6 +464,39 @@ impl FactoryBackend {
             .map_err(ServiceError::Validation)?,
         );
         messages.extend(dialog.messages.clone());
+        let local = if profile.engine.is_some() {
+            self.authorize_role_worker(claim, run, &dialog.role_id, &dialog.worker_id)
+                .await?;
+            Some(
+                Box::pin(self.bind_engine_request(
+                    run.origin_session.clone(),
+                    claim.clone(),
+                    dialog.worker_id.clone(),
+                    dialog.role_id.clone(),
+                ))
+                .await?,
+            )
+        } else {
+            None
+        };
+        let selection = if let Some(binding) = &local {
+            binding.load.selection.clone()
+        } else {
+            ModelSelection::new(ModelSelectionData {
+                profile_id: profile.profile_id.clone(),
+                provider: profile.provider.clone(),
+                billing: profile.billing.clone(),
+                model_id: profile.model_id.clone(),
+                revision: None,
+                quantization: None,
+                checkpoint_hash: None,
+                engine: None,
+                credential_id: profile.credential_id.clone(),
+                reasoning_effort: configured.reasoning_effort.clone(),
+                devices: vec![],
+            })
+            .map_err(ServiceError::Validation)?
+        };
         InferenceRequest::new(InferenceRequestData {
             inference_id: InferenceId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| ServiceError::Unavailable)?,
@@ -471,22 +505,9 @@ impl FactoryBackend {
             turn_id: run.turn_id.clone(),
             item_id: ItemId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| ServiceError::Unavailable)?,
-            selection: ModelSelection::new(ModelSelectionData {
-                profile_id: profile.profile_id.clone(),
-                provider: profile.provider.clone(),
-                billing: profile.billing.clone(),
-                model_id: profile.model_id.clone(),
-                revision: None,
-                quantization: None,
-                checkpoint_hash: None,
-                engine: profile.engine.clone(),
-                credential_id: profile.credential_id.clone(),
-                reasoning_effort: configured.reasoning_effort.clone(),
-                devices: vec![],
-            })
-            .map_err(ServiceError::Validation)?,
+            selection,
             controls: profile.generation_controls.clone(),
-            engine_options: None,
+            engine_options: local.map(|binding| binding.load.options.clone()),
             messages,
             tools: vec![
                 ironloom_supervisor::tools::definition().map_err(ServiceError::Validation)?,

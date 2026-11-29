@@ -97,7 +97,8 @@ pub struct InferenceRecord {
     /// Final/uncertain normalized result metadata when observed.
     pub outcome: Option<Value>,
 }
-fn row(row: sqlx::postgres::PgRow) -> Result<InferenceRecord, DatabaseError> {
+/// Decodes the owning persisted inference record for transaction-bound readers.
+pub(super) fn row(row: sqlx::postgres::PgRow) -> Result<InferenceRecord, DatabaseError> {
     Ok(InferenceRecord {
         inference: InferenceId::new(row.get::<String, _>("inference_id"))
             .map_err(|_| DatabaseError::Corrupt)?,

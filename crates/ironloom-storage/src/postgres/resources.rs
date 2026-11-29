@@ -85,6 +85,19 @@ async fn resource_transaction(
     })
 }
 impl ResourceTransaction {
+    /// Reads the original admitted inference under the existing dispatch and resource locks.
+    /// Observation transactions cannot grant a request or borrow another assignment's identity.
+    pub async fn inference_record(
+        &mut self,
+        inference: &ironloom_core::InferenceId,
+    ) -> Result<super::requests::InferenceRecord, DatabaseError> {
+        let claim = self.claim.as_ref().ok_or(DatabaseError::Conflict)?;
+        let record = sqlx::query("SELECT * FROM ironloom.inference_requests WHERE inference_id=$1 AND assignment_id=$2 FOR SHARE")
+            .bind(inference.as_str()).bind(claim.assignment_id.as_str())
+            .fetch_optional(&mut *self.tx).await?
+            .ok_or(DatabaseError::NotFound)?;
+        super::requests::row(record)
+    }
     /// Existing installation identity, never a node or container identity.
     pub fn installation(&self) -> &ActorId {
         &self.installation
