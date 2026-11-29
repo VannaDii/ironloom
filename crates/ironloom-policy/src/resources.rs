@@ -99,12 +99,12 @@ pub fn admit(
                 .checked_add(reservation.concurrency.get())
                 .ok_or(AdmissionFailure::Concurrency)?;
         }
-        // Explicit external attribution can tighten the bound. Without it, total observed
-        // allocation and cooperative reservations overlap, so count their maximum, not sum.
+        // Retained claims may still be entirely unallocated. Neither total observed use nor
+        // external attribution establishes which original claims cover an existing allocation.
+        // Count both until exact coverage is established; a maximum can overcommit pending loads.
         let pressure = bytes
-            .checked_add(pool.external_used_bytes.unwrap_or(0))
-            .ok_or(AdmissionFailure::Memory)?
-            .max(observed);
+            .checked_add(observed)
+            .ok_or(AdmissionFailure::Memory)?;
         if pressure
             .checked_add(pool.headroom_bytes)
             .and_then(|value| value.checked_add(requested.bytes))
@@ -207,11 +207,33 @@ mod tests {
             admit(&[pool()], &claims, &demand(21)),
             Err(AdmissionFailure::Memory)
         );
+        let mut no_observed_use = pool();
+        no_observed_use.used_bytes = Some(0);
         assert_eq!(
-            admit(&[pool()], &claims, &demand(20)),
+            admit(&[no_observed_use], &claims, &demand(20)),
             Err(AdmissionFailure::Concurrency)
         );
-        assert_eq!(admit(&[pool()], &claims[..1], &demand(40)), Ok(()));
+        assert_eq!(admit(&[pool()], &claims[..1], &demand(20)), Ok(()));
+    }
+    #[test]
+    fn pending_load_and_unattributed_pressure_are_both_retained() {
+        // The first claim has not allocated any memory yet; all observed use can be unrelated.
+        // max(60,20)+10+30 would incorrectly admit a combined 120-byte commitment into 100.
+        let pending = reservation("pending-load", 60);
+        assert_eq!(
+            admit(&[pool()], std::slice::from_ref(&pending), &demand(30)),
+            Err(AdmissionFailure::Memory)
+        );
+        assert_eq!(
+            admit(&[pool()], std::slice::from_ref(&pending), &demand(10)),
+            Ok(())
+        );
+        let mut attributed = pool();
+        attributed.external_used_bytes = Some(20);
+        assert_eq!(
+            admit(&[attributed], &[pending], &demand(30)),
+            Err(AdmissionFailure::Memory)
+        );
     }
     #[test]
     fn observations_and_external_pressure_never_turn_unknown_into_zero() {
