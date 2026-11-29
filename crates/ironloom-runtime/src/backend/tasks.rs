@@ -116,8 +116,20 @@ impl FactoryBackend {
         run: &AssignmentRun,
         delegator: &WorkerId,
         task_id: &WorkItemId,
+        decision: &roles::RoleDecisionContext,
     ) -> Result<Option<ApprovedTaskContext>, ServiceError> {
         let plan = self.current_task_plan(batch, claim, run).await?;
+        let current = conversations::stored_snapshot(
+            batch
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        if decision.plan.as_ref() != Some(&plan) || decision.approval != current.approval {
+            return Err(ServiceError::ApprovalRequired);
+        }
         self.require_worker(
             &run.operator_id,
             delegator,
