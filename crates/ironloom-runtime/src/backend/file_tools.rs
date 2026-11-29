@@ -296,6 +296,14 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(repair) = dialog
+            .call_contexts
+            .get(&call.tool_call_id)
+            .and_then(|context| context.repair.as_deref())
+        {
+            self.require_repair_context(batch, claim, repair).await?;
+        }
         let run = &current_run;
         self.role_authority(claim, run).await?;
         self.require_worker(

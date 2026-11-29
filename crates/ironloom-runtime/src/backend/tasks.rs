@@ -188,7 +188,16 @@ impl FactoryBackend {
             if context.plan != plan || context.task != task || context.worker == *delegator {
                 return Err(ServiceError::Conflict);
             }
+            #[cfg(target_os = "linux")]
+            if let Some(repair) = &decision.repair {
+                self.enroll_repair_task(batch, claim, repair, &context)
+                    .await?;
+            }
             return Ok(Some(context));
+        }
+        #[cfg(target_os = "linux")]
+        if decision.repair.is_some() {
+            return Err(ServiceError::Conflict);
         }
         let context = ApprovedTaskContext {
             plan,

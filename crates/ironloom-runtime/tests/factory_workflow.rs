@@ -4,6 +4,9 @@ mod command_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finalization_cases.rs"]
 mod finalization_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/finite_repair_cases.rs"]
+mod finite_repair_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -2798,6 +2801,27 @@ async fn workflow_fixture() {
         async move {
             Box::pin(approved_task_fixture(
                 &backend, &store, &session, &project, &node, &gate,
+            ))
+            .await;
+        }
+    })
+    .await
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    tokio::spawn({
+        let backend = backend.clone();
+        let store = store.clone();
+        let session = alice.session.clone();
+        let project = project.clone();
+        let node = node.clone();
+        let restart = finite_repair_cases::Restart::new(
+            auth.clone(),
+            file_authority.clone(),
+            root.path().into(),
+        );
+        async move {
+            Box::pin(finite_repair_cases::run(
+                &backend, &store, &session, &project, &node, restart,
             ))
             .await;
         }

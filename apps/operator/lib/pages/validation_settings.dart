@@ -23,11 +23,15 @@ class ValidationSettings extends StatefulWidget {
 class _ValidationSettingsState extends State<ValidationSettings> {
   String? reviewer;
   late List<GateSpec> gates;
+  late TextEditingController repairs;
   int? editing;
   bool adding = false;
   @override
   void initState() {
     super.initState();
+    repairs = TextEditingController(
+      text: widget.value?.maxRepairRounds?.toString() ?? '',
+    );
     reviewer = widget.value?.reviewerRoleId.value;
     gates = [...?widget.value?.requiredGates];
   }
@@ -36,11 +40,18 @@ class _ValidationSettingsState extends State<ValidationSettings> {
   void didUpdateWidget(covariant ValidationSettings oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.value, widget.value)) {
+      repairs.text = widget.value?.maxRepairRounds?.toString() ?? '';
       reviewer = widget.value?.reviewerRoleId.value;
       gates = [...?widget.value?.requiredGates];
       editing = null;
       adding = false;
     }
+  }
+
+  @override
+  void dispose() {
+    repairs.dispose();
+    super.dispose();
   }
 
   @override
@@ -76,6 +87,14 @@ class _ValidationSettingsState extends State<ValidationSettings> {
               ),
           ],
           onChanged: (value) => setState(() => reviewer = value),
+        ),
+        TextField(
+          controller: repairs,
+          decoration: const InputDecoration(
+            labelText: 'Maximum automatic repair rounds',
+            helperText: 'Leave empty to require a role or operator decision after failed validation.',
+          ),
+          keyboardType: TextInputType.number,
         ),
         for (var i = 0; i < gates.length; i++)
           Card(
@@ -160,6 +179,9 @@ class _ValidationSettingsState extends State<ValidationSettings> {
               : () async {
                   await widget.onSave(
                     ProjectValidation(
+                      maxRepairRounds: repairs.text.trim().isEmpty
+                          ? null
+                          : Counter.fromJson(repairs.text.trim()),
                       requiredGates: gates,
                       reviewerRoleId: ActorId(reviewer!),
                     ),
@@ -292,6 +314,11 @@ class PlanValidationSummary extends StatelessWidget {
       children: [
         Text('Validation settings revision ${plan.validationRevision}'),
         Text('Reviewer role: ${policy.reviewerRoleId.value}'),
+        Text(
+          policy.maxRepairRounds == null
+              ? 'Automatic repair: disabled'
+              : 'Maximum automatic repair rounds: ${policy.maxRepairRounds}',
+        ),
         if (policy.requiredGates.isEmpty)
           const Text(
             'Explicitly configured checks: none. Repository requirements still apply.',
