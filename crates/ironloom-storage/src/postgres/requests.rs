@@ -21,7 +21,8 @@ pub enum InferenceState {
     NotStarted,
 }
 impl InferenceState {
-    fn name(self) -> &'static str {
+    /// Stable current-state spelling shared by trusted durable observation records.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Prepared => "prepared",
             Self::Running => "running",

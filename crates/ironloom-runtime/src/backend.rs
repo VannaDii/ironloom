@@ -45,6 +45,8 @@ mod model_files;
 mod projects;
 mod source_access;
 pub use source_access::SourceAccessBinding;
+mod execution;
+mod workflow;
 /// Trusted current execution bindings supplied by runtime/adapter composition, never browser claims.
 #[derive(Clone)]
 pub struct BackendInfrastructure {
@@ -274,7 +276,7 @@ impl FactoryBackend {
     }
     async fn effective_configuration(
         &self,
-        session: &AuthenticatedSession,
+        operator: &OperatorId,
         project: Option<&ProjectId>,
         global: Option<&StoredConfiguration>,
         local: Option<&StoredConfiguration>,
@@ -313,7 +315,7 @@ impl FactoryBackend {
         };
         let mut available = self
             .usable_profiles(
-                &session.operator_id,
+                operator,
                 &effective.models,
                 &effective.endpoints,
                 &effective.device_preferences,
@@ -378,7 +380,7 @@ impl FactoryBackend {
         .await?;
         let (global, local) = self.configuration_records(project.as_ref()).await?;
         self.effective_configuration(
-            &session,
+            &session.operator_id,
             project.as_ref(),
             global.as_ref(),
             local.as_ref(),
@@ -488,7 +490,7 @@ impl FactoryBackend {
         };
         let before = self
             .effective_configuration(
-                &session,
+                &session.operator_id,
                 request.project_id.as_ref(),
                 if request.project_id.is_some() {
                     global
@@ -505,7 +507,7 @@ impl FactoryBackend {
             .await?;
         let snapshot = self
             .effective_configuration(
-                &session,
+                &session.operator_id,
                 request.project_id.as_ref(),
                 global,
                 local,

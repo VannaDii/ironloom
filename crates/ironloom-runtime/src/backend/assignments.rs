@@ -199,7 +199,7 @@ impl FactoryBackend {
             .transpose()?;
         let configuration = self
             .effective_configuration(
-                &session,
+                &session.operator_id,
                 Some(&command.project_id),
                 global.as_ref(),
                 local.as_ref(),

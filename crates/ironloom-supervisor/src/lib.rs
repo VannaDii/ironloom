@@ -171,3 +171,6 @@ pub mod routing;
 
 /// Pure exact-approval and configured-role workflow checks.
 pub mod workflow;
+
+/// Pure normalized response validation before any workflow/tool dispatch.
+pub mod response;

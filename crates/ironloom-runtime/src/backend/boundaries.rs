@@ -113,6 +113,7 @@ impl FactoryBackend {
                 command_id: command,
                 project_id: run.project_id,
                 human_interaction: false,
+                worker_event: None,
             },
             &snapshot,
             next,

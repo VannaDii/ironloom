@@ -14,6 +14,8 @@ ironloom-core = { path = "../ironloom-core", version = "0.1.0" }
 ironloom-policy = { path = "../ironloom-policy", version = "0.1.0" }
 schemars.workspace = true
 serde.workspace = true
+sha2.workspace = true
+hex.workspace = true
 thiserror.workspace = true
 
 [lints]

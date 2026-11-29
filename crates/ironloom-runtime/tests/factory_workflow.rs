@@ -16,6 +16,47 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+struct ScriptedResponse(Arc<std::sync::atomic::AtomicUsize>);
+impl ironloom_models::providers::Provider for ScriptedResponse {
+    fn stream(
+        &self,
+        request: ironloom_models::factory::InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                for (kind, text) in [
+                    ("text_delta", "A scripted scoped response."),
+                    ("completed", ""),
+                ] {
+                    let event = serde_json::from_value(json!({
+                        "worker_id":if request.inference_id.as_str()=="scripted-foreign-response" {"foreign-worker"} else {request.worker_id.as_str()},"turn_id":request.turn_id,"item_id":request.item_id,
+                        "usage":null,"assignment_id":request.assignment_id,"inference_id":request.inference_id,
+                        "tool_call_id":null,"kind":kind,"text":text,"state":null
+                    })).unwrap();
+                    if sender.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 fn id(text: &str) -> ActorId {
     ActorId::new(text).unwrap()
 }
@@ -977,6 +1018,538 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         .await
         .unwrap()
         .unwrap();
+    // A complete scripted response can yield a question without retaining an executor claim.
+    let questions = backend
+        .create_conversation(
+            alice.session.clone(),
+            CreateConversation::new(CreateConversationData {
+                command_id: CommandId::new("question-conversation").unwrap(),
+                project_id: project.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let question_conversation = questions.session.conversation_id.clone();
+    let input: Command = serde_json::from_value(json!({
+        "command_id":"question-idea","project_id":project,"expected_revision":"1",
+        "action":{"type":"input","data":{"conversation_id":question_conversation,"text":"Ask about the exact scope before continuing."}}
+    })).unwrap();
+    backend.command(alice.session.clone(), input).await.unwrap();
+    let waiting = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    let question_assignment = waiting.active_assignment_id.clone().unwrap();
+    let question_turn = waiting.session.active_turn_id.clone().unwrap();
+    let question_claim = store
+        .claim_next(
+            &node,
+            &id("question-runner"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(question_claim.assignment_id, question_assignment);
+    let copies = backend
+        .instruction_copies(alice.session.clone(), question_assignment.clone())
+        .await
+        .unwrap();
+    let inference = InferenceId::new("scripted-owned-response").unwrap();
+    let request: ironloom_models::factory::InferenceRequest = serde_json::from_value(json!({
+        "inference_id":inference,"assignment_id":question_assignment,"worker_id":"question-role-worker",
+        "turn_id":question_turn,"item_id":"question-assistant-item",
+        "selection":{"profile_id":"fixture-profile","provider":"fixture","billing":"api_key",
+            "model_id":"scripted","revision":null,"quantization":null,"checkpoint_hash":null,
+            "engine":null,"credential_id":credential,"reasoning_effort":null,"devices":[]},
+        "controls":{"max_output_tokens":"128","max_duration_ms":"1000","repetition_window":"16"},
+        "engine_options":null,"messages":[
+            {"role":"developer","text":copies[0].content,"tool_calls":[],"tool_result":null},
+            {"role":"user","text":"Ask about exact scope.","tool_calls":[],"tool_result":null}
+        ],"tools":[]
+    })).unwrap();
+    let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let providers: BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>> =
+        BTreeMap::from([(
+            id("fixture"),
+            Arc::new(ScriptedResponse(provider_calls.clone()))
+                as Arc<dyn ironloom_models::providers::Provider>,
+        )]);
+    // Dropping the waiting handle must not tie request draining to a viewer/caller lifetime.
+    drop(Arc::new(backend.clone()).start_response(
+        question_claim.clone(),
+        id("product-manager"),
+        request.clone(),
+        providers.clone(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if store.inference_record(&inference).await.unwrap().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .start_response(
+                question_claim.clone(),
+                id("product-manager"),
+                request.clone(),
+                providers.clone()
+            )
+            .await
+            .unwrap(),
+        Err(ServiceError::Conflict)
+    ));
+    assert!(
+        !store
+            .uncertain_claims(&node, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|claim| claim.assignment_id == question_assignment)
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if store
+                .inference_record(&inference)
+                .await
+                .unwrap()
+                .is_some_and(|record| {
+                    record.state == ironloom_storage::postgres::requests::InferenceState::Completed
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let response_snapshot = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        response_snapshot.execution_state,
+        Some(ironloom_queue::factory::ExecutionState::Running)
+    );
+    assert_eq!(
+        response_snapshot.active_assignment_id.as_ref(),
+        Some(&question_assignment)
+    );
+    let response_history = backend
+        .history(
+            alice.session.clone(),
+            serde_json::from_value(json!({
+                "as_of":response_snapshot.cursor,"direction":"forward","before":null,"after":null,
+                "turn_id":question_turn,"limit":"10"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response_history
+            .items
+            .last()
+            .unwrap()
+            .message
+            .text
+            .as_deref(),
+        Some("A scripted scoped response.")
+    );
+    assert_eq!(
+        backend
+            .instruction_copies(alice.session.clone(), question_assignment.clone())
+            .await
+            .unwrap()[0]
+            .acknowledged_revision,
+        copies[0].revision
+    );
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .start_response(
+                question_claim.clone(),
+                id("product-manager"),
+                request.clone(),
+                providers.clone()
+            )
+            .await
+            .unwrap(),
+        Err(ServiceError::Conflict)
+    ));
+    assert_eq!(provider_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let question: ironloom_workers::factory::PendingQuestion = serde_json::from_value(json!({
+        "question_id":"scope-question","assignment_id":question_assignment,"conversation_id":question_conversation,
+        "turn_id":question_turn,"item_id":"question-assistant-item","revision":"1",
+        "text":"Which scope should the implementation preserve?","choices":["small","large"],
+        "allow_multiple":false,"allow_text":true,"resolved_by":null
+    })).unwrap();
+    backend
+        .publish_question(&question_claim, question.clone())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_next(
+                &node,
+                &id("another-question-runner"),
+                std::time::Duration::from_secs(30)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let waiting = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    assert_eq!(waiting.pending_questions, vec![question]);
+    assert_eq!(
+        waiting.execution_state,
+        Some(ironloom_queue::factory::ExecutionState::WaitingForHuman)
+    );
+    let answer = |key: &str, revision: u64, choice: &str| -> Command {
+        serde_json::from_value(json!({"command_id":key,"project_id":project,"expected_revision":revision.to_string(),
+            "action":{"type":"answer","data":{"question_id":"scope-question","turn_id":question_turn,
+            "item_id":"question-assistant-item","expected_revision":"1","choices":[choice],"text":"Preserve this exact answer wording."}}
+        })).unwrap()
+    };
+    assert!(matches!(
+        backend
+            .command(alice.session.clone(), answer("stale-answer", 2, "small"))
+            .await,
+        Err(ServiceError::Conflict)
+    ));
+    assert!(matches!(
+        backend
+            .command(
+                alice.session.clone(),
+                answer("invalid-choice", waiting.revision.get(), "unoffered")
+            )
+            .await,
+        Err(ServiceError::Validation(_))
+    ));
+    // Answering a paused assignment records the answer without silently resuming it.
+    backend
+        .command(
+            alice.session.clone(),
+            control(
+                "pause-question",
+                &project,
+                &question_assignment,
+                waiting.revision.get(),
+                "pause",
+            ),
+        )
+        .await
+        .unwrap();
+    let paused_question = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    let accepted_answer = answer("answer-scope", paused_question.revision.get(), "small");
+    backend
+        .command(alice.session.clone(), accepted_answer.clone())
+        .await
+        .unwrap();
+    let answered = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    assert!(answered.pending_questions.is_empty());
+    assert_eq!(
+        answered.execution_state,
+        Some(ironloom_queue::factory::ExecutionState::Paused)
+    );
+    assert_eq!(
+        backend
+            .command(alice.session.clone(), accepted_answer)
+            .await
+            .unwrap()
+            .disposition,
+        CommandDisposition::Replayed
+    );
+    let resolved = store
+        .get("question", &id("scope-question"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.revision, 2);
+    let resolved: ironloom_workers::factory::PendingQuestion =
+        serde_json::from_value(resolved.body).unwrap();
+    let remembered = store
+        .get(
+            "remembered_answer",
+            &id(resolved.resolved_by.as_ref().unwrap().as_str()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        remembered.body["question"],
+        "Which scope should the implementation preserve?"
+    );
+    assert_eq!(
+        remembered.body["answer"],
+        "small\nPreserve this exact answer wording."
+    );
+    assert!(
+        store
+            .claim_next(
+                &node,
+                &id("paused-answer-runner"),
+                std::time::Duration::from_secs(30)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    backend
+        .command(
+            alice.session.clone(),
+            control(
+                "resume-answer",
+                &project,
+                &question_assignment,
+                answered.revision.get(),
+                "resume",
+            ),
+        )
+        .await
+        .unwrap();
+    let resumed_claim = store
+        .claim_next(
+            &node,
+            &id("resumed-question-runner"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let draft_plan: ironloom_process_graph::factory::PlanRevision = serde_json::from_value(json!({
+        "plan_id":"exact-work-plan","revision":"1","project_id":project,"scope":"The exact scoped work.",
+        "assumptions":[],"acceptance_criteria":["The scripted workflow passes."],"content_hash":"untrusted-draft-hash",
+        "model_assignments":["fixture-profile"],"allowed_permissions":["workspace.read:v1"]
+    })).unwrap();
+    backend
+        .publish_plan(&resumed_claim, draft_plan.clone())
+        .await
+        .unwrap();
+    let proposed = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    let published = proposed.plan.as_ref().unwrap();
+    assert_ne!(published.content_hash, draft_plan.content_hash);
+    assert_eq!(
+        published.content_hash,
+        ironloom_process_graph::plan::content_hash(published).unwrap()
+    );
+    let approval = |key: &str,
+                    revision: u64,
+                    plan: &ironloom_process_graph::factory::PlanRevision,
+                    operator: &OperatorId,
+                    hash: &ActorId|
+     -> Command {
+        serde_json::from_value(json!({"command_id":key,"project_id":project,"expected_revision":revision.to_string(),
+            "action":{"type":"approve","data":{"plan":{"plan_id":plan.plan_id,"revision":plan.revision,
+                "content_hash":hash,"approved_by":operator}}}
+        })).unwrap()
+    };
+    assert!(matches!(
+        backend
+            .command(
+                alice.session.clone(),
+                approval(
+                    "wrong-plan-hash",
+                    proposed.revision.get(),
+                    published,
+                    &alice.session.operator_id,
+                    &id("changed-scope")
+                )
+            )
+            .await,
+        Err(ServiceError::Validation(_))
+    ));
+    assert!(matches!(
+        backend
+            .command(
+                alice.session.clone(),
+                approval(
+                    "forged-plan-human",
+                    proposed.revision.get(),
+                    published,
+                    &bob.session.operator_id,
+                    &published.content_hash
+                )
+            )
+            .await,
+        Err(ServiceError::Validation(_))
+    ));
+    let approve_first = approval(
+        "approve-exact-plan",
+        proposed.revision.get(),
+        published,
+        &alice.session.operator_id,
+        &published.content_hash,
+    );
+    backend
+        .command(alice.session.clone(), approve_first.clone())
+        .await
+        .unwrap();
+    let revision_claim = store
+        .claim_next(
+            &node,
+            &id("plan-refinement-runner"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut revised = (**published).clone();
+    revised.revision = Counter::new(2);
+    revised.scope = "The explicitly revised scoped work.".into();
+    backend
+        .publish_plan(
+            &revision_claim,
+            ironloom_process_graph::factory::PlanRevision::new(revised).unwrap(),
+        )
+        .await
+        .unwrap();
+    let changed_plan = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    assert!(changed_plan.approval.is_none());
+    assert!(matches!(
+        backend
+            .command(
+                alice.session.clone(),
+                approval(
+                    "old-approval-cannot-approve-revision",
+                    changed_plan.revision.get(),
+                    published,
+                    &alice.session.operator_id,
+                    &published.content_hash
+                )
+            )
+            .await,
+        Err(ServiceError::Validation(_))
+    ));
+    assert_eq!(
+        backend
+            .command(alice.session.clone(), approve_first)
+            .await
+            .unwrap()
+            .disposition,
+        CommandDisposition::Replayed
+    );
+    assert!(
+        backend
+            .snapshot(alice.session.clone(), question_conversation.clone())
+            .await
+            .unwrap()
+            .approval
+            .is_none()
+    );
+    let exact = changed_plan.plan.as_ref().unwrap();
+    backend
+        .command(
+            alice.session.clone(),
+            approval(
+                "approve-revised-plan",
+                changed_plan.revision.get(),
+                exact,
+                &alice.session.operator_id,
+                &exact.content_hash,
+            ),
+        )
+        .await
+        .unwrap();
+    let approved_plan = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    backend.command(alice.session.clone(), serde_json::from_value(json!({
+        "command_id":"independent-monetary-budget-edit","project_id":project,"expected_revision":approved_plan.revision,
+        "action":{"type":"budget","data":{"conversation_id":question_conversation,"budget":{
+            "revision":"1","limit_micros":null,"currency":"USD","incurred_micros":"0","reserved_micros":"0","uncertain_usage":false
+        }}}
+    })).unwrap()).await.unwrap();
+    let edited_budget = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    assert_eq!(edited_budget.plan, approved_plan.plan);
+    assert_eq!(edited_budget.approval, approved_plan.approval);
+    let resumed_claim = store
+        .claim_next(
+            &node,
+            &id("approved-plan-runner"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut foreign = (*request).clone();
+    foreign.inference_id = InferenceId::new("scripted-foreign-response").unwrap();
+    foreign.item_id = ItemId::new("foreign-event-item").unwrap();
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .start_response(
+                resumed_claim.clone(),
+                id("product-manager"),
+                ironloom_models::factory::InferenceRequest::new(foreign).unwrap(),
+                providers
+            )
+            .await
+            .unwrap(),
+        Err(ServiceError::Validation(_))
+    ));
+    assert_eq!(
+        store
+            .inference_record(&InferenceId::new("scripted-foreign-response").unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ironloom_storage::postgres::requests::InferenceState::Uncertain
+    );
+    assert!(
+        store
+            .uncertain_claims(&node, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|claim| claim.assignment_id == question_assignment)
+    );
+    let interrupted_question = backend
+        .snapshot(alice.session.clone(), question_conversation.clone())
+        .await
+        .unwrap();
+    backend
+        .command(
+            alice.session.clone(),
+            control(
+                "cancel-question",
+                &project,
+                &question_assignment,
+                interrupted_question.revision.get(),
+                "cancel",
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend.reconcile_control_boundary(&resumed_claim).await,
+        Err(ServiceError::Conflict)
+    ));
     // Accepted command replay is independent from later editable model/team configuration.
     backend.configure(alice.session.clone(),serde_json::from_value(json!({"command_id":"disable-team","project_id":null,"expected_revision":"4","changes":{"roles":[],"models":[]}})).unwrap()).await.unwrap();
     let replay = backend
