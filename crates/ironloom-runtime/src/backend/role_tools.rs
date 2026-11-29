@@ -78,6 +78,37 @@ impl Wire for CallIntent {
     }
 }
 impl FactoryBackend {
+    /// Checks publication against the immutable service-bound intent and its actual producer.
+    pub(super) async fn require_original_plan_intent(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        plan: &PlanRevision,
+        origin: &PlanRoleOrigin,
+    ) -> Result<(), ServiceError> {
+        let key = actor(&format!(
+            "{}:{}",
+            origin.worker.as_str(),
+            origin.tool_call.as_str()
+        ))?;
+        let record = batch
+            .get(ROLE_CALL, &key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(record.body)?;
+        if record.project.as_ref() != Some(&run.project_id)
+            || record.assignment.as_ref() != Some(&run.assignment_id)
+            || intent.worker != origin.worker
+            || intent.assignment != run.assignment_id
+            || intent.invocation.tool_call_id != origin.tool_call
+            || !matches!(&intent.effect, Effect::Plan(original) if original == plan)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Records correction for the actual plan-producing dialog/call, preserving its original intent.
     pub(super) async fn request_plan_replan(
         &self,
