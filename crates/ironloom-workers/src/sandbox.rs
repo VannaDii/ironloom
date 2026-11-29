@@ -143,6 +143,7 @@ impl Runner {
             child,
             bytes,
             staged: false,
+            namespace_exit: None,
         })
     }
     /// Starts containment immediately for a caller already owning its launch boundary.
@@ -161,6 +162,7 @@ pub struct PendingLaunch {
     child: tokio::process::Child,
     bytes: Vec<u8>,
     staged: bool,
+    namespace_exit: Option<crate::process::ExitObservation>,
 }
 impl PendingLaunch {
     /// Original newly spawned child handle, used for PID identity and confirmed-stop monitoring.
@@ -197,11 +199,32 @@ impl PendingLaunch {
                     .and_then(|pid| u32::try_from(pid).ok())
                     .ok_or(SandboxError)?;
                 let namespace = crate::process::child_identity(pid, original)?;
+                let observation = crate::process::observe_exit(&namespace)?;
+                if crate::process::child_identity(pid, original)? != namespace {
+                    return Err(SandboxError);
+                }
+                self.namespace_exit = Some(observation);
                 self.staged = true;
                 return Ok(namespace);
             }
         }
         Err(SandboxError)
+    }
+    /// Transfers the exact namespace handle captured while its payload was blocked.
+    /// Missing or different identity leaves stop/monitor completion uncertain.
+    pub fn take_namespace_exit(
+        &mut self,
+        namespace: &crate::process::Identity,
+    ) -> Result<crate::process::ExitObservation, SandboxError> {
+        if self
+            .namespace_exit
+            .as_ref()
+            .map(crate::process::ExitObservation::identity)
+            != Some(namespace)
+        {
+            return Err(SandboxError);
+        }
+        self.namespace_exit.take().ok_or(SandboxError)
     }
     /// Releases the blocked payload only after its namespace identity and live authority are durable.
     pub async fn release(&mut self) -> Result<(), SandboxError> {

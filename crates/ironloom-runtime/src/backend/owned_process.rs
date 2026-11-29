@@ -48,8 +48,9 @@ pub(super) async fn stop_namespace(
     original: &process::Identity,
     namespace: &process::Identity,
 ) -> bool {
+    let Ok(observation) = pending.take_namespace_exit(namespace) else {
+        return false;
+    };
     process::stop(pending.child(), original).await.is_ok()
-        && process::wait_gone(namespace, NAMESPACE_TIMEOUT)
-            .await
-            .is_ok()
+        && observation.wait_gone(NAMESPACE_TIMEOUT).await.is_ok()
 }
