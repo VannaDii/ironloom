@@ -1,0 +1,86 @@
+//! Fixed Git metadata operations may continue their own journal without reopening frozen source.
+use super::{dispatch::DispatchLease, validation::SourceFreeze, *};
+
+const SOURCE_COMMIT_OPERATION: &str = "source.commit";
+
+fn body(revision: u64, inputs: &Value) -> Result<Value, DatabaseError> {
+    if revision == 0 || !inputs.is_object() {
+        return Err(DatabaseError::Conflict);
+    }
+    Ok(serde_json::json!({"freeze_revision":revision, "inputs":inputs}))
+}
+impl Batch {
+    /// Records one exact fixed source-commit operation before staging or native commit effects.
+    /// This never authorizes source edits. False means observe the original operation, not retry it.
+    /// Current human/task/plan/content/review authority remains the runtime caller's responsibility.
+    pub async fn prepare_source_commit(
+        &mut self,
+        claim: &DispatchLease,
+        freeze_revision: u64,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<bool, DatabaseError> {
+        self.require_dispatch(claim).await?;
+        let expected = body(freeze_revision, inputs)?;
+        let existing = sqlx::query("SELECT assignment_id,fence,operation,state,body FROM ironloom.external_mutations WHERE mutation_id=$1 FOR UPDATE")
+            .bind(id.as_str()).fetch_optional(&mut *self.tx).await?;
+        if let Some(existing) = existing {
+            matches_original(&existing, claim, &expected)?;
+            match existing.get::<String, _>("state").as_str() {
+                "pending" => {
+                    self.require_source_frozen_for_commit(claim, freeze_revision, id)
+                        .await?;
+                }
+                "applied" | "not_applied" => {
+                    self.require_source_frozen(claim, freeze_revision).await?;
+                }
+                // Uncertainty cannot permit a new native effect or silently reopen the source.
+                "uncertain" => return Err(DatabaseError::Conflict),
+                _ => return Err(DatabaseError::Corrupt),
+            }
+            return Ok(false);
+        }
+        self.require_source_frozen(claim, freeze_revision).await?;
+        sqlx::query("INSERT INTO ironloom.external_mutations(mutation_id,assignment_id,fence,operation,state,body) VALUES($1,$2,$3,$4,'pending',$5)")
+            .bind(id.as_str()).bind(claim.assignment_id.as_str())
+            .bind(i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?)
+            .bind(SOURCE_COMMIT_OPERATION).bind(expected).execute(&mut *self.tx).await?;
+        Ok(true)
+    }
+    /// Rechecks the exact pending original metadata operation and frozen source before continuation.
+    /// Only that verified journal is excluded from drain. Ordinary validation and resume exclude none.
+    /// An uncertain, foreign, changed or expired operation never gains continuation permission.
+    pub async fn require_frozen_source_commit(
+        &mut self,
+        claim: &DispatchLease,
+        freeze_revision: u64,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<SourceFreeze, DatabaseError> {
+        self.require_dispatch(claim).await?;
+        let expected = body(freeze_revision, inputs)?;
+        let original = sqlx::query("SELECT assignment_id,fence,operation,state,body FROM ironloom.external_mutations WHERE mutation_id=$1 FOR UPDATE")
+            .bind(id.as_str()).fetch_optional(&mut *self.tx).await?.ok_or(DatabaseError::Conflict)?;
+        matches_original(&original, claim, &expected)?;
+        if original.get::<String, _>("state") != "pending" {
+            return Err(DatabaseError::Conflict);
+        }
+        self.require_source_frozen_for_commit(claim, freeze_revision, id)
+            .await
+    }
+}
+fn matches_original(
+    original: &sqlx::postgres::PgRow,
+    claim: &DispatchLease,
+    expected: &Value,
+) -> Result<(), DatabaseError> {
+    if original.get::<String, _>("assignment_id") != claim.assignment_id.as_str()
+        || original.get::<i64, _>("fence")
+            != i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?
+        || original.get::<String, _>("operation") != SOURCE_COMMIT_OPERATION
+        || original.get::<Value, _>("body") != *expected
+    {
+        return Err(DatabaseError::Conflict);
+    }
+    Ok(())
+}

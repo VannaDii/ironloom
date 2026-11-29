@@ -28,6 +28,8 @@ pub mod projects;
 pub mod requests;
 /// Atomic canonical resource ownership shared across nodes and engines.
 pub mod resources;
+/// Fixed source-commit metadata journal under an exact drained source freeze.
+pub mod source_commits;
 /// Historical turn outcomes and exact item lookup at durable service watermarks.
 pub mod turns;
 /// Dispatch-fenced source freezes and mutation drain observations.
