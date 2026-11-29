@@ -424,7 +424,12 @@ impl FactoryBackend {
                 && dialog
                     .call_contexts
                     .get(&call.tool_call_id)
-                    .is_some_and(|context| context.commit_round.is_some())
+                    .is_some_and(|context| {
+                        context
+                            .commit_round
+                            .as_ref()
+                            .is_some_and(|round| !round.is_integration_repair())
+                    })
                 && decode::<ironloom_supervisor::workspace_tools::FileProposal>(
                     &serde_json::to_vec(&call.arguments).map_err(|_| ServiceError::Unavailable)?,
                 )
@@ -447,7 +452,12 @@ impl FactoryBackend {
                 && dialog
                     .call_contexts
                     .get(&call.tool_call_id)
-                    .is_some_and(|context| context.commit_round.is_some())
+                    .is_some_and(|context| {
+                        context
+                            .commit_round
+                            .as_ref()
+                            .is_some_and(|round| !round.is_integration_repair())
+                    })
             {
                 self.role_tool_result_value(
                     &claim,

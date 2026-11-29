@@ -484,12 +484,14 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Conflict)?;
             self.require_commit_round_record(&mut batch, claim, original)
                 .await?;
-            self.require_validation_record(
-                &mut batch,
-                claim,
-                &original.review().target().content(),
-            )
-            .await?;
+            if !original.is_integration_repair() {
+                self.require_validation_record(
+                    &mut batch,
+                    claim,
+                    &original.review().target().content(),
+                )
+                .await?;
+            }
         }
         let copy_key = actor(&format!(
             "{}:{}",
