@@ -642,7 +642,7 @@ impl FactoryBackend {
 }
 
 impl FactoryBackend {
-    async fn register_role_child(
+    pub(super) async fn register_role_child(
         &self,
         claim: &DispatchLease,
         original: &AssignmentRun,
