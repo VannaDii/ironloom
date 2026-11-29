@@ -48,13 +48,26 @@ impl FactoryBackend {
                 let decision = self
                     .clone()
                     .advance_role(claim.clone(), worker, providers.clone());
-                tokio::pin!(decision);
-                let step = loop {
+                // Renewal can wait for a dispatch row held by this inline decision.
+                // Keep both futures polled, and drop the pending renewal before handling
+                // a decision that may have released its claim for a human wait.
+                let step = {
+                    let maintenance = Box::pin(async {
+                        loop {
+                            heartbeat.tick().await;
+                            match self.store.renew_claim(&lease, ASSIGNMENT_LEASE).await {
+                                Ok(renewed) => lease = renewed,
+                                Err(error) => break Err::<(), ServiceError>(database(error)),
+                            }
+                        }
+                    });
+                    tokio::pin!(decision, maintenance);
                     tokio::select! {
                         biased;
-                        result=&mut decision=>break result?,
-                        _=heartbeat.tick()=>{
-                            lease=self.store.renew_claim(&lease,ASSIGNMENT_LEASE).await.map_err(database)?;
+                        result = &mut decision => result?,
+                        result = &mut maintenance => {
+                            result?;
+                            return Err(ServiceError::Unavailable);
                         }
                     }
                 };
