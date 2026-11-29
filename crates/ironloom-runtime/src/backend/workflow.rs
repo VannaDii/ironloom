@@ -180,11 +180,17 @@ impl FactoryBackend {
                 next.pending_questions.push(question);
             }
             HumanWait::Plan(plan) => {
-                let bound = self.bind_plan_validation(&mut batch, &plan).await?;
-                if origin.is_some() && bound != plan {
-                    return Err(ServiceError::ApprovalRequired);
-                }
-                let plan = bound;
+                // A role intent already captured its immutable policy before commit. Publishing
+                // that historical proposal grants no execution authority: current approval still
+                // checks the policy epoch. Even a now-stale proposal must reach its original human
+                // wait so Steer can ask that actual dialog for a new decision, without rebinding.
+                let plan = if let Some(origin) = origin.as_ref() {
+                    self.require_original_plan_intent(&mut batch, &run, &plan, origin)
+                        .await?;
+                    plan
+                } else {
+                    self.bind_plan_validation(&mut batch, &plan).await?
+                };
                 let expected = snapshot
                     .plan
                     .as_ref()
