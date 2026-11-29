@@ -218,6 +218,13 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         .release_paths(&claim, &PathOperation::Mutation(mutation.clone()))
         .await
         .unwrap();
+    assert!(
+        matches!(
+            observe.require_source_frozen(&claim, frozen.revision).await,
+            Err(DatabaseError::Conflict)
+        ),
+        "the original process still owns source paths"
+    );
     // Prepared with no PID has a genuine no-launch outcome; never fabricate a stopped process.
     observe
         .observe_process(&claim, &process, ProcessState::NotStarted)
@@ -248,6 +255,14 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         )
         .await
         .unwrap();
+    assert!(
+        outputs
+            .require_source_frozen(&claim, frozen.revision)
+            .await
+            .unwrap()
+            .drained,
+        "read-only source with artifact-only output does not reopen source mutation"
+    );
     outputs
         .observe_process(&claim, &output, ProcessState::NotStarted)
         .await

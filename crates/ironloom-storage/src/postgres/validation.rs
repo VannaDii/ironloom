@@ -17,7 +17,8 @@ pub struct SourceFreeze {
     pub revision: u64,
     /// Whether new source mutations are prohibited.
     pub frozen: bool,
-    /// Whether all previously admitted mutations/processes/path owners are confirmed terminal.
+    /// Whether all source mutation journals and source path owners are confirmed drained.
+    /// Artifact-only/read-only-source processes are not source writers.
     pub drained: bool,
 }
 #[derive(Serialize, Deserialize)]
@@ -140,7 +141,7 @@ impl Batch {
         revision: u64,
         frozen: bool,
     ) -> Result<SourceFreeze, DatabaseError> {
-        let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.external_mutations WHERE assignment_id=$1 AND state IN ('pending','uncertain')) OR EXISTS(SELECT 1 FROM ironloom.processes WHERE assignment_id=$1 AND state NOT IN ('stopped','not_started')) OR EXISTS(SELECT 1 FROM ironloom.file_owners WHERE assignment_id=$1 AND area='workspace')")
+        let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.external_mutations WHERE assignment_id=$1 AND state IN ('pending','uncertain')) OR EXISTS(SELECT 1 FROM ironloom.file_owners WHERE assignment_id=$1 AND area='workspace')")
             .bind(claim.assignment_id.as_str()).fetch_one(&mut *self.tx).await?;
         Ok(SourceFreeze {
             assignment_id: claim.assignment_id.clone(),
