@@ -10,6 +10,8 @@ const CONNECTIONS: u32 = 16;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNIQUE_VIOLATION: &str = "23505";
 const CREDENTIAL_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM ironloom.credentials WHERE credential_id=$1 AND deleted_at IS NULL)";
+/// Scoped durable changes and shared push subscriptions.
+pub mod changes;
 /// Durable dispatch claims and explicit recovery fencing.
 pub mod dispatch;
 /// Original-writer download callbacks without fabricated commands or enrollment authority.
@@ -128,6 +130,7 @@ pub struct SessionWindow<'a> {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    change_pump: changes::SharedPump,
 }
 impl Store {
     /// Connects only to the configured server; no fallback server or schema is created.
@@ -137,11 +140,14 @@ impl Store {
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect(url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool))
     }
     /// Builds a handle around a runtime-owned pool, useful for disposable functional fixtures.
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            change_pump: Default::default(),
+        }
     }
     /// Returns the installation identity; unavailable/corrupt storage never means first-time setup.
     pub async fn installation(&self) -> Result<(ActorId, Option<OperatorId>, bool), DatabaseError> {
@@ -1137,7 +1143,15 @@ impl Batch {
         Ok(())
     }
     /// Commits durable state and the replayable command outcome together; no dispatch before this.
-    pub async fn commit(mut self, receipt: &Value) -> Result<(), DatabaseError> {
+    pub async fn commit(self, receipt: &Value) -> Result<(), DatabaseError> {
+        self.commit_with_changes(receipt, &[]).await
+    }
+    /// Commits owning state and scoped changes atomically after final caller authority checks.
+    pub async fn commit_with_changes(
+        mut self,
+        receipt: &Value,
+        changes: &[changes::ChangeInput],
+    ) -> Result<(), DatabaseError> {
         sqlx::query(
             "UPDATE ironloom.commands SET receipt=$1 WHERE operator_id=$2 AND command_id=$3",
         )
@@ -1146,6 +1160,7 @@ impl Batch {
         .bind(self.command.as_str())
         .execute(&mut *self.tx)
         .await?;
+        changes::append(&mut self.tx, changes).await?;
         self.tx.commit().await?;
         Ok(())
     }
