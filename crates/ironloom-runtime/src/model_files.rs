@@ -72,19 +72,20 @@ pub(crate) async fn model_files(
     page(selected, &query, files)
 }
 
-fn selection_identity(selected: &ModelFilesSelection) -> Result<Vec<u8>, ServiceError> {
+fn selection_identity(selected: &ModelFilesSelection) -> Result<String, ServiceError> {
     let inventory_files = match &selected.origin {
         ModelFilesOrigin::Inventory(files) => Some(files),
         ModelFilesOrigin::Source { .. } => None,
     };
-    serde_json::to_vec(&(
+    let bytes = serde_json::to_vec(&(
         &selected.binding,
         &selected.source,
         &selected.repository_id,
         &selected.inventory_id,
         inventory_files,
     ))
-    .map_err(|_| ServiceError::Unavailable)
+    .map_err(|_| ServiceError::Unavailable)?;
+    Ok(hex::encode(Sha256::digest(bytes)))
 }
 
 fn page(
