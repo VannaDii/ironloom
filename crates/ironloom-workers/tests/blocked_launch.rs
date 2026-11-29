@@ -1,51 +1,110 @@
 #![cfg(target_os = "linux")]
 use ironloom_core::{AssignmentId, WorkerId};
-use ironloom_workers::sandbox::{Launch, Runner};
+use ironloom_workers::{
+    process,
+    sandbox::{Launch, Runner},
+};
 use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use std::os::unix::fs::PermissionsExt;
 
+fn launch(root: &std::path::Path) -> Launch {
+    Launch::new(
+        root.into(),
+        root.into(),
+        WorkerPaths::new(WorkerPathsData {
+            assignment_id: AssignmentId::new("assignment").unwrap(),
+            worker_id: WorkerId::new("worker").unwrap(),
+            write_files: vec![],
+            write_directories: vec![],
+            artifact_area: "role".into(),
+        })
+        .unwrap(),
+        vec!["/bin/true".into()],
+    )
+    .unwrap()
+}
 #[tokio::test]
-async fn original_helper_cannot_execute_before_durable_identity_release() {
+async fn original_helper_cannot_execute_before_both_durable_identity_releases() {
     let root = tempfile::tempdir().unwrap();
     let marker = root.path().join("released");
     let helper = root.path().join("fixture-helper");
-    // This scripted helper tests the launch barrier only; it never substitutes for containment.
+    // This scripted helper tests both barriers, not containment.
     std::fs::write(
         &helper,
         format!(
-            "#!/bin/sh\nIFS= read -r request\nprintf released > '{}'\n",
-            marker.display()
+            r#"#!/usr/bin/python3
+import json,os,sys
+json.loads(sys.stdin.buffer.readline())
+read,write=os.pipe()
+pid=os.fork()
+if pid==0:
+    os.close(0)
+    os.close(write)
+    if os.read(read,1)!=b'r': os._exit(1)
+    open({},'w').write('released')
+    os._exit(0)
+os.close(read)
+print(json.dumps({{'child-pid':pid}}),flush=True)
+if sys.stdin.buffer.read(1)==b'r': os.write(write,b'r')
+else: os.kill(pid,9)
+os.close(write)
+_,status=os.waitpid(pid,0)
+os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
+"#,
+            serde_json::to_string(marker.to_str().unwrap()).unwrap()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let paths = WorkerPaths::new(WorkerPathsData {
-        assignment_id: AssignmentId::new("assignment").unwrap(),
-        worker_id: WorkerId::new("worker").unwrap(),
-        write_files: vec![],
-        write_directories: vec![],
-        artifact_area: "role".into(),
-    })
-    .unwrap();
-    let launch = Launch::new(
-        root.path().into(),
-        root.path().into(),
-        paths,
-        vec!["/bin/true".into()],
-    )
-    .unwrap();
     let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
-    let mut pending = runner.prepare(launch).await.unwrap();
-    let identity = ironloom_workers::process::identity(pending.child().id().unwrap()).unwrap();
+    let mut pending = runner.prepare(launch(root.path())).await.unwrap();
+    let identity = process::identity(pending.child().id().unwrap()).unwrap();
     assert!(!marker.exists());
-    assert!(pending.child().try_wait().unwrap().is_none());
-    assert!(identity.start.get() > 0);
-    pending.release().await.unwrap();
     assert!(
         pending.release().await.is_err(),
-        "one launch request cannot be released twice"
+        "payload cannot bypass namespace capture"
     );
+    let namespace = pending.stage(&identity).await.unwrap();
+    assert_ne!(namespace.pid, identity.pid);
+    assert_eq!(
+        process::child_identity(namespace.pid, &identity).unwrap(),
+        namespace
+    );
+    assert!(
+        !marker.exists(),
+        "namespace capture must leave the payload blocked"
+    );
+    assert!(pending.stage(&identity).await.is_err());
+    pending.release().await.unwrap();
+    assert!(pending.release().await.is_err());
     let mut child = pending.into_child();
     assert!(child.wait().await.unwrap().success());
+    process::wait_gone(&namespace, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(marker).unwrap(), b"released");
+}
+#[tokio::test]
+async fn missing_malformed_or_unbounded_namespace_report_cannot_release_payload() {
+    let root = tempfile::tempdir().unwrap();
+    for (index, report) in [
+        "{}\n".to_string(),
+        "{\"child-pid\":\"other\"}\n".into(),
+        "{\"child-pid\":0}\n".into(),
+        "not-json\n".into(),
+        "x".repeat(4097),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let helper = root.path().join(format!("invalid-helper-{index}"));
+        std::fs::write(&helper,format!("#!/usr/bin/python3\nimport sys\nsys.stdin.buffer.readline()\nsys.stdout.write({})\nsys.stdout.flush()\n",serde_json::to_string(&report).unwrap())).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
+        let mut pending = runner.prepare(launch(root.path())).await.unwrap();
+        let original = process::identity(pending.child().id().unwrap()).unwrap();
+        assert!(pending.stage(&original).await.is_err());
+        assert!(pending.release().await.is_err());
+        let _ = pending.child().wait().await.unwrap();
+    }
 }

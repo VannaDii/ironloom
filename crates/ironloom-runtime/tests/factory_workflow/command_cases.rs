@@ -52,6 +52,9 @@ impl Provider for CommandProvider {
                     "replay" | "revoked" => {
                         "printf protected-output; printf once >> command-owned/executions"
                     }
+                    "release-failure" => {
+                        "# release-failure\nprintf must-not-run >> command-owned/executions"
+                    }
                     "uncertain" => "printf once >> command-owned/executions; sleep 3 & exit 0",
                     "timeout" | "cancel" => "printf waiting; sleep 30",
                     _ => "printf must-not-run >> command-owned/executions",
@@ -121,13 +124,43 @@ impl CommandFixture {
             let helper = temporary.path().join("scripted-contained-child");
             // This trusted fixture runs only the supplied deterministic shell snippets.
             // Production Runner still requires the real containment helper without fallback.
-            tokio::fs::write(&helper, b"#!/usr/bin/python3\nimport json,os,sys\nr=json.load(sys.stdin)['launch']\nos.chdir(r['worktree'])\nos.execve(r['command'][0],r['command'],{})\n").await.unwrap();
+            tokio::fs::write(
+                &helper,
+                br#"#!/usr/bin/python3
+import json,os,sys
+r=json.loads(sys.stdin.buffer.readline())['launch']
+read,write=os.pipe()
+pid=os.fork()
+if pid==0:
+    os.close(0)
+    os.close(write)
+    if os.read(read,1)!=b'r': os._exit(1)
+    os.close(read)
+    os.chdir(r['worktree'])
+    os.execve(r['command'][0],r['command'],{})
+os.close(read)
+if 'release-failure' in r['command'][-1]:
+    os.close(0)
+    print(json.dumps({'child-pid':pid}),flush=True)
+    os.waitpid(pid,0)
+    os._exit(1)
+print(json.dumps({'child-pid':pid}),flush=True)
+if sys.stdin.buffer.read(1)!=b'r': os.kill(pid,9)
+else: os.write(write,b'r')
+os.close(write)
+_,status=os.waitpid(pid,0)
+os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
+"#,
+            )
+            .await
+            .unwrap();
             tokio::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))
                 .await
                 .unwrap();
             for mode in [
                 "denied",
                 "unavailable",
+                "release-failure",
                 "success",
                 "timeout",
                 "cancel",
@@ -275,6 +308,7 @@ impl CommandFixture {
                 assert_eq!(original.instance, claim.instance);
                 assert_eq!(original.node, claim.node_id);
                 assert!(original.pid.is_some() && original.start.is_some());
+                assert!(original.namespace_pid.is_some() && original.namespace_start.is_some());
                 assert!(
                     self.store
                         .get("command_outcome", &key)
@@ -486,11 +520,15 @@ impl CommandFixture {
                         ironloom_storage::postgres::processes::ProcessState::Stopped
                     );
                     assert!(process.pid.is_some() && process.start.is_some());
+                    assert!(process.namespace_pid.is_some() && process.namespace_start.is_some());
+                    assert_ne!(process.namespace_pid, process.pid);
                     let content: serde_json::Value =
                         serde_json::from_value(outcome.body["content"].clone())
                             .and_then(|text: String| serde_json::from_str(&text))
                             .unwrap();
-                    if mode == "success" {
+                    if mode == "release-failure" {
+                        assert_eq!(content["outcome"], "unavailable");
+                    } else if mode == "success" {
                         assert_eq!(content["stdout"]["bytes"], "131078");
                         assert_eq!(content["stderr"]["bytes"], "131077");
                         assert_eq!(content["stdout"]["truncated"], true);

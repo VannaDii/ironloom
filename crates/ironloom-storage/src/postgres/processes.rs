@@ -96,7 +96,9 @@ fn row(row: sqlx::postgres::PgRow) -> Result<ProcessRecord, DatabaseError> {
     if pid.is_some() != body.start.is_some()
         || pid == Some(0)
         || body.namespace_pid.is_some() != body.namespace_start.is_some()
-        || body.namespace_pid == Some(0)
+        || body.namespace_pid.is_some_and(|namespace| {
+            namespace == 0 || namespace > i32::MAX as u32 || Some(namespace) == pid
+        })
         || body.namespace_start.is_some_and(|start| start.get() == 0)
         || body.namespace_pid.is_some() && pid.is_none()
     {
@@ -242,6 +244,7 @@ impl Batch {
     ) -> Result<(), DatabaseError> {
         let previous = self.process_owned(claim, id).await?;
         if pid == 0
+            || pid > i32::MAX as u32
             || start.get() == 0
             || previous.pid == Some(pid)
             || previous.state != ProcessState::Running

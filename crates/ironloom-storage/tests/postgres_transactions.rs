@@ -768,6 +768,46 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         .await
         .unwrap();
     assert!(matches!(
+        observed
+            .process_namespace(
+                &forged,
+                &owned_process,
+                4243,
+                ironloom_core::Counter::new(9880)
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    observed
+        .process_namespace(
+            &claim,
+            &owned_process,
+            4243,
+            ironloom_core::Counter::new(9880),
+        )
+        .await
+        .unwrap();
+    observed
+        .process_namespace(
+            &claim,
+            &owned_process,
+            4243,
+            ironloom_core::Counter::new(9880),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        observed
+            .process_namespace(
+                &claim,
+                &owned_process,
+                4244,
+                ironloom_core::Counter::new(9881)
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
         observed.require_dispatch(&claim).await,
         Err(DatabaseError::Conflict)
     ));
@@ -775,6 +815,8 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     let saved = store.process(&owned_process).await.unwrap().unwrap();
     assert_eq!(saved.pid, Some(4242));
     assert_eq!(saved.start.unwrap().get(), 9876);
+    assert_eq!(saved.namespace_pid, Some(4243));
+    assert_eq!(saved.namespace_start.unwrap().get(), 9880);
     assert_eq!(saved.boot, boot);
     assert_eq!(saved.instance, claim.instance);
     let Operation::Write(mut stopped) = store
