@@ -6198,6 +6198,7 @@ final class DownloadCommand implements WireModel {
   factory DownloadCommand({
     required CommandId commandId,
     ProjectId? projectId,
+    required ActorId host,
     required ActorId repositoryId,
     required ActorId revision,
     ActorId? downloadId,
@@ -6205,6 +6206,7 @@ final class DownloadCommand implements WireModel {
   }) => DownloadCommand.fromJson({
     'command_id': _json(commandId),
     'project_id': _json(projectId),
+    'host': _json(host),
     'repository_id': _json(repositoryId),
     'revision': _json(revision),
     'download_id': _json(downloadId),
@@ -6213,6 +6215,7 @@ final class DownloadCommand implements WireModel {
   DownloadCommand._(
     this.commandId,
     this.projectId,
+    this.host,
     this.repositoryId,
     this.revision,
     this.downloadId,
@@ -6222,6 +6225,7 @@ final class DownloadCommand implements WireModel {
     final r = _Reader(json, [
       "command_id",
       "project_id",
+      "host",
       "repository_id",
       "revision",
       "download_id",
@@ -6230,6 +6234,7 @@ final class DownloadCommand implements WireModel {
     final value = DownloadCommand._(
       r.read('command_id', CommandId.fromJson),
       r.optional('project_id', ProjectId.fromJson),
+      r.read('host', ActorId.fromJson),
       r.read('repository_id', ActorId.fromJson),
       r.read('revision', ActorId.fromJson),
       r.optional('download_id', ActorId.fromJson),
@@ -6240,6 +6245,7 @@ final class DownloadCommand implements WireModel {
   }
   final CommandId commandId;
   final ProjectId? projectId;
+  final ActorId host;
   final ActorId repositoryId;
   final ActorId revision;
   final ActorId? downloadId;
@@ -6253,6 +6259,7 @@ final class DownloadCommand implements WireModel {
   Map<String, Object?> toJson() => {
     'command_id': _json(commandId),
     'project_id': _json(projectId),
+    'host': _json(host),
     'repository_id': _json(repositoryId),
     'revision': _json(revision),
     'download_id': _json(downloadId),
