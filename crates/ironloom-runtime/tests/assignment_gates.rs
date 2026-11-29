@@ -1675,43 +1675,88 @@ async fn approved_frozen_source_commit_preserves_dirty_source_and_replays_only_o
 #[ignore = "requires disposable PostgreSQL; preserve actual unrelated staged ownership"]
 async fn frozen_commit_denies_unrelated_staged_state_without_record_or_index_change() {
     let fixture = Fixture::open().await;
-    let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "staged-commit")).await;
-    let root = case.source.parent().unwrap();
-    commit_git(root, &["add", "--", "unrelated.txt"]).await;
-    let before = commit_git(root, &["ls-files", "--stage", "-z"]).await;
-    let head = commit_git(root, &["rev-parse", "HEAD"]).await;
-    assert!(
-        fixture
+    for gitlink in [false, true] {
+        let (case, worker, review) = Box::pin(prepared_commit_case(
+            &fixture,
+            if gitlink {
+                "hidden-gitlink"
+            } else {
+                "staged-commit"
+            },
+        ))
+        .await;
+        let root = case.source.parent().unwrap();
+        if gitlink {
+            commit_git(root, &["config", "diff.ignoreSubmodules", "all"]).await;
+            let parent = commit_git(root, &["rev-parse", "HEAD"]).await;
+            let parent = std::str::from_utf8(&parent).unwrap().trim();
+            commit_git(
+                root,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{parent},unrelated-module"),
+                ],
+            )
+            .await;
+        } else {
+            commit_git(root, &["add", "--", "unrelated.txt"]).await;
+        }
+        let digest = fixture
             .backend
-            .clone()
-            .commit_assignment_source(
-                case.claim.clone(),
-                worker,
-                review,
-                vec!["inspected.txt".into()],
-                "feat: keep existing index".into()
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        commit_git(root, &["ls-files", "--stage", "-z"]).await,
-        before
-    );
-    assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
-    assert!(
-        fixture
-            .store
-            .assignment_records(
-                "assignment_source_commit",
-                &case.claim.assignment_id,
-                None,
-                10
-            )
+            .assignment_workspace(&case.claim, &case.worker)
             .await
             .unwrap()
-            .is_empty()
-    );
+            .source_digest()
+            .await
+            .unwrap();
+        let before = commit_git(root, &["ls-files", "--stage", "-z"]).await;
+        let head = commit_git(root, &["rev-parse", "HEAD"]).await;
+        assert!(
+            fixture
+                .backend
+                .clone()
+                .commit_assignment_source(
+                    case.claim.clone(),
+                    worker,
+                    review,
+                    vec!["inspected.txt".into()],
+                    "feat: keep existing index".into()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            commit_git(root, &["ls-files", "--stage", "-z"]).await,
+            before
+        );
+        assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+        assert!(
+            fixture
+                .store
+                .assignment_records(
+                    "assignment_source_commit",
+                    &case.claim.assignment_id,
+                    None,
+                    10
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fixture
+                .backend
+                .assignment_workspace(&case.claim, &case.worker)
+                .await
+                .unwrap()
+                .source_digest()
+                .await
+                .unwrap(),
+            digest
+        );
+    }
     fixture.close().await;
 }
 #[tokio::test]

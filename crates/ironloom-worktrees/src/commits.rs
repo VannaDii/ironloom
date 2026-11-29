@@ -122,6 +122,9 @@ impl Workspace {
                 "diff",
                 "--cached",
                 "--quiet",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--ita-visible-in-index",
                 "HEAD",
                 "--",
@@ -495,6 +498,142 @@ mod tests {
         .unwrap();
         (root, workspace)
     }
+    #[tokio::test]
+    async fn configured_submodule_diff_cannot_hide_unrelated_staged_gitlink() {
+        let (_temporary, workspace) = workspace().await;
+        git(
+            workspace.root(),
+            &["config", "diff.ignoreSubmodules", "all"],
+        )
+        .await;
+        let head = git(workspace.root(), &["rev-parse", "HEAD"]).await;
+        let head = std::str::from_utf8(&head).unwrap().trim();
+        git(
+            workspace.root(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},unrelated-module"),
+            ],
+        )
+        .await;
+        tokio::fs::write(workspace.root().join("approved.txt"), "approved new source")
+            .await
+            .unwrap();
+        let index = git(workspace.root(), &["ls-files", "--stage", "-z"]).await;
+        let digest = workspace.source_digest().await.unwrap();
+        assert_eq!(
+            workspace
+                .inspect_commit(
+                    &digest,
+                    &["approved.txt".into()],
+                    "fix: approved source only"
+                )
+                .await
+                .unwrap_err(),
+            CommitError::StagedChanges,
+            "repository diff settings must not hide an unrelated staged gitlink"
+        );
+        assert_eq!(
+            git(workspace.root(), &["ls-files", "--stage", "-z"]).await,
+            index,
+            "denial must preserve the exact unrelated staged entry"
+        );
+        assert_eq!(
+            git(workspace.root(), &["rev-parse", "HEAD"]).await,
+            format!("{head}\n").as_bytes()
+        );
+        assert_eq!(workspace.source_digest().await.unwrap(), digest);
+        // Later phases compare raw original index entries, not configured porcelain diff output.
+        git(
+            workspace.root(),
+            &["update-index", "--force-remove", "unrelated-module"],
+        )
+        .await;
+        let original = workspace
+            .inspect_commit(
+                &digest,
+                &["approved.txt".into()],
+                "fix: approved source only",
+            )
+            .await
+            .unwrap();
+        git(
+            workspace.root(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},unrelated-module"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            workspace.stage_frozen_commit(&original).await.unwrap_err(),
+            CommitError::Changed
+        );
+        assert_eq!(
+            git(workspace.root(), &["ls-files", "--stage", "-z"]).await,
+            index
+        );
+        git(
+            workspace.root(),
+            &["update-index", "--force-remove", "unrelated-module"],
+        )
+        .await;
+        let staged = workspace.stage_frozen_commit(&original).await.unwrap();
+        git(
+            workspace.root(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},unrelated-module"),
+            ],
+        )
+        .await;
+        let retained = git(workspace.root(), &["ls-files", "--stage", "-z"]).await;
+        assert_eq!(
+            workspace.commit_frozen(&staged).await.unwrap_err(),
+            CommitError::Changed
+        );
+        assert_eq!(
+            git(workspace.root(), &["ls-files", "--stage", "-z"]).await,
+            retained
+        );
+        assert_eq!(
+            git(workspace.root(), &["rev-parse", "HEAD"]).await,
+            format!("{head}\n").as_bytes()
+        );
+        git(
+            workspace.root(),
+            &["update-index", "--force-remove", "unrelated-module"],
+        )
+        .await;
+        workspace.commit_frozen(&staged).await.unwrap();
+        git(
+            workspace.root(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},unrelated-module"),
+            ],
+        )
+        .await;
+        let committed = git(workspace.root(), &["rev-parse", "HEAD"]).await;
+        assert_eq!(
+            workspace.observe_frozen_commit(&staged).await.unwrap_err(),
+            CommitError::Changed
+        );
+        assert_eq!(
+            git(workspace.root(), &["rev-parse", "HEAD"]).await,
+            committed
+        );
+        assert_eq!(workspace.source_digest().await.unwrap(), digest);
+    }
+
     #[tokio::test]
     async fn fixed_commit_preserves_all_inspected_source_but_only_commits_approved_paths() {
         let (temporary, workspace) = workspace().await;
