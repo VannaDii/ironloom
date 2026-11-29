@@ -6002,6 +6002,434 @@
           "code": "invalid_structure"
         }
       ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "exact-template-facts-unknown-efforts",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": null
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "exact-template-known-no-efforts",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "unknown",
+        "reasoning_efforts": []
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "exact-template-explicit-efforts",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": [
+          "low",
+          "explicit-publisher-label"
+        ]
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-digest-short",
+      "input": {
+        "template_sha256": "abc",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": null
+      },
+      "expected_errors": [
+        {
+          "field": "template_sha256",
+          "code": "invalid_sha256"
+        }
+      ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-digest-nonhex",
+      "input": {
+        "template_sha256": "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": null
+      },
+      "expected_errors": [
+        {
+          "field": "template_sha256",
+          "code": "invalid_sha256"
+        }
+      ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-duplicate-effort",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": [
+          "low",
+          "low"
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "reasoning_efforts",
+          "code": "duplicate_effort"
+        }
+      ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-required-engine",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": null,
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": null
+      },
+      "expected_errors": [
+        {
+          "field": "engine",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-required-interpreter",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": null,
+        "tools": "supported",
+        "reasoning_efforts": null
+      },
+      "expected_errors": [
+        {
+          "field": "interpreter",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-required-tools",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": null,
+        "reasoning_efforts": null
+      },
+      "expected_errors": [
+        {
+          "field": "tools",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-required-template_sha256",
+      "input": {
+        "template_sha256": null,
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": null
+      },
+      "expected_errors": [
+        {
+          "field": "template_sha256",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "template_capabilities",
+      "name": "template-strict-unknown-field",
+      "input": {
+        "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+        "engine": {
+          "name": "scripted",
+          "version": "pinned",
+          "backend": "cpu",
+          "configuration_hash": "fixture-config"
+        },
+        "interpreter": "jinja-pinned-build",
+        "tools": "supported",
+        "reasoning_efforts": null,
+        "unexpected": true
+      },
+      "expected_errors": [
+        {
+          "field": "unexpected",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "model_card",
+      "name": "template-nested-engine-unknown",
+      "input": {
+        "repository_id": "publisher/model",
+        "model_id": "model",
+        "source": {
+          "publisher": "publisher",
+          "host": "huggingface",
+          "repository_url": "https://huggingface.co/publisher/model",
+          "revision": "pinned",
+          "access": "accessible"
+        },
+        "architecture": null,
+        "format": null,
+        "quantization": null,
+        "weight_bytes": null,
+        "context_tokens": null,
+        "template_capabilities": {
+          "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+          "engine": {
+            "name": "scripted",
+            "version": "pinned",
+            "backend": "cpu",
+            "configuration_hash": "fixture-config",
+            "unexpected": true
+          },
+          "interpreter": "jinja-pinned-build",
+          "tools": "supported",
+          "reasoning_efforts": null
+        }
+      },
+      "expected_errors": [
+        {
+          "field": "template_capabilities.engine.unexpected",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "model_card",
+      "name": "template-nested-digest-invariant",
+      "input": {
+        "repository_id": "publisher/model",
+        "model_id": "model",
+        "source": {
+          "publisher": "publisher",
+          "host": "huggingface",
+          "repository_url": "https://huggingface.co/publisher/model",
+          "revision": "pinned",
+          "access": "accessible"
+        },
+        "architecture": null,
+        "format": null,
+        "quantization": null,
+        "weight_bytes": null,
+        "context_tokens": null,
+        "template_capabilities": {
+          "template_sha256": "invalid",
+          "engine": {
+            "name": "scripted",
+            "version": "pinned",
+            "backend": "cpu",
+            "configuration_hash": "fixture-config"
+          },
+          "interpreter": "jinja-pinned-build",
+          "tools": "supported",
+          "reasoning_efforts": null
+        }
+      },
+      "expected_errors": [
+        {
+          "field": "template_capabilities.template_sha256",
+          "code": "invalid_sha256"
+        }
+      ]
+    },
+    {
+      "contract": "source_page",
+      "name": "template-deep-effort-invariant",
+      "input": {
+        "models": [
+          {
+            "repository_id": "publisher/model",
+            "model_id": "model",
+            "source": {
+              "publisher": "publisher",
+              "host": "huggingface",
+              "repository_url": "https://huggingface.co/publisher/model",
+              "revision": "pinned",
+              "access": "accessible"
+            },
+            "architecture": null,
+            "format": null,
+            "quantization": null,
+            "weight_bytes": null,
+            "context_tokens": null,
+            "template_capabilities": {
+              "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+              "engine": {
+                "name": "scripted",
+                "version": "pinned",
+                "backend": "cpu",
+                "configuration_hash": "fixture-config"
+              },
+              "interpreter": "jinja-pinned-build",
+              "tools": "supported",
+              "reasoning_efforts": [
+                "high",
+                "high"
+              ]
+            }
+          }
+        ],
+        "next_after": null
+      },
+      "expected_errors": [
+        {
+          "field": "models.0.template_capabilities.reasoning_efforts",
+          "code": "duplicate_effort"
+        }
+      ]
+    },
+    {
+      "contract": "model_card",
+      "name": "model-template-facts-unknown",
+      "input": {
+        "repository_id": "publisher/model",
+        "model_id": "model",
+        "source": {
+          "publisher": "publisher",
+          "host": "huggingface",
+          "repository_url": "https://huggingface.co/publisher/model",
+          "revision": "pinned",
+          "access": "accessible"
+        },
+        "architecture": null,
+        "format": null,
+        "quantization": null,
+        "weight_bytes": null,
+        "context_tokens": null,
+        "template_capabilities": null
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "model_card",
+      "name": "model-template-facts-absent",
+      "input": {
+        "repository_id": "publisher/model",
+        "model_id": "model",
+        "source": {
+          "publisher": "publisher",
+          "host": "huggingface",
+          "repository_url": "https://huggingface.co/publisher/model",
+          "revision": "pinned",
+          "access": "accessible"
+        },
+        "architecture": null,
+        "format": null,
+        "quantization": null,
+        "weight_bytes": null,
+        "context_tokens": null
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "model_card",
+      "name": "model-template-facts-preserve-identities",
+      "input": {
+        "repository_id": "publisher/model",
+        "model_id": "model",
+        "source": {
+          "publisher": "publisher",
+          "host": "huggingface",
+          "repository_url": "https://huggingface.co/publisher/model",
+          "revision": "pinned",
+          "access": "accessible"
+        },
+        "architecture": null,
+        "format": null,
+        "quantization": null,
+        "weight_bytes": null,
+        "context_tokens": null,
+        "template_capabilities": {
+          "template_sha256": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+          "engine": {
+            "name": "scripted",
+            "version": "pinned",
+            "backend": "cpu",
+            "configuration_hash": "fixture-config"
+          },
+          "interpreter": "jinja-pinned-build",
+          "tools": "supported",
+          "reasoning_efforts": null
+        }
+      },
+      "expected_errors": []
     }
   ]
 }

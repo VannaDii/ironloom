@@ -373,6 +373,17 @@ void _validateModel(WireModel model) {
       }
       if (v.tokenizer case final path?) _modelFilePath('tokenizer', path);
       if (v.template case final path?) _modelFilePath('template', path);
+    case TemplateCapabilities v:
+      if (v.templateSha256.value.length != 64 ||
+          !_sha256.hasMatch(v.templateSha256.value)) {
+        _fail('template_sha256', 'invalid_sha256');
+      }
+      if (v.reasoningEfforts case final efforts?) {
+        if (efforts.map((effort) => effort.value).toSet().length !=
+            efforts.length) {
+          _fail('reasoning_efforts', 'duplicate_effort');
+        }
+      }
     case ModelFileMetadata v:
       _modelFilePath('path', v.path);
       if (v.sha256 case final digest?) {
