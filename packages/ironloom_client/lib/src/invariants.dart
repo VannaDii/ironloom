@@ -257,6 +257,10 @@ void _validateModel(WireModel model) {
         _fail('acknowledged_revision', 'future_revision');
       }
     case PlanRevision v:
+      if ((v.validation != null) != (v.validationRevision != null))
+        _fail('validation_revision', 'validation_pair_required');
+      if (v.validationRevision case final revision?)
+        _positive('validation_revision', revision);
       _positive('revision', v.revision);
       _required('scope', v.scope);
       if (v.acceptanceCriteria.isEmpty) {
@@ -694,6 +698,13 @@ void _validateModel(WireModel model) {
                 !models.contains(r.modelProfileId!.value)),
       )) {
         _fail('roles', 'unknown_model_profile');
+      }
+      if ((v.validation != null) != (v.validationRevision != null))
+        _fail('validation_revision', 'validation_pair_required');
+      if (v.validationRevision case final revision?) {
+        _positive('validation_revision', revision);
+        if (revision > v.revision)
+          _fail('validation_revision', 'future_revision');
       }
       if (v.validation case final validation?) {
         if (v.projectId == null) _fail('validation', 'project_scope_required');

@@ -1853,38 +1853,6 @@ final class DownloadLimits implements WireModel {
   };
 }
 
-final class ProjectValidation implements WireModel {
-  factory ProjectValidation({
-    required List<GateSpec> requiredGates,
-    required ActorId reviewerRoleId,
-  }) => ProjectValidation.fromJson({
-    'required_gates': _json(requiredGates),
-    'reviewer_role_id': _json(reviewerRoleId),
-  });
-  ProjectValidation._(this.requiredGates, this.reviewerRoleId);
-  factory ProjectValidation.fromJson(Object? json) {
-    final r = _Reader(json, ["required_gates", "reviewer_role_id"]);
-    final value = ProjectValidation._(
-      r.read('required_gates', (v) => _list(v, GateSpec.fromJson)),
-      r.read('reviewer_role_id', ActorId.fromJson),
-    );
-    value.validate();
-    return value;
-  }
-  final List<GateSpec> requiredGates;
-  final ActorId reviewerRoleId;
-  @override
-  void validate() {
-    _validateModel(this);
-  }
-
-  @override
-  Map<String, Object?> toJson() => {
-    'required_gates': _json(requiredGates),
-    'reviewer_role_id': _json(reviewerRoleId),
-  };
-}
-
 final class ValidationContent implements WireModel {
   factory ValidationContent({
     required AssignmentId assignmentId,
@@ -1972,6 +1940,38 @@ final class GateSpec implements WireModel {
     'gate_id': _json(gateId),
     'argv': _json(argv),
     'timeout_ms': _json(timeoutMs),
+  };
+}
+
+final class ProjectValidation implements WireModel {
+  factory ProjectValidation({
+    required List<GateSpec> requiredGates,
+    required ActorId reviewerRoleId,
+  }) => ProjectValidation.fromJson({
+    'required_gates': _json(requiredGates),
+    'reviewer_role_id': _json(reviewerRoleId),
+  });
+  ProjectValidation._(this.requiredGates, this.reviewerRoleId);
+  factory ProjectValidation.fromJson(Object? json) {
+    final r = _Reader(json, ["required_gates", "reviewer_role_id"]);
+    final value = ProjectValidation._(
+      r.read('required_gates', (v) => _list(v, GateSpec.fromJson)),
+      r.read('reviewer_role_id', ActorId.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final List<GateSpec> requiredGates;
+  final ActorId reviewerRoleId;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'required_gates': _json(requiredGates),
+    'reviewer_role_id': _json(reviewerRoleId),
   };
 }
 
@@ -4027,6 +4027,8 @@ final class InstructionCopy implements WireModel {
 
 final class PlanRevision implements WireModel {
   factory PlanRevision({
+    ProjectValidation? validation,
+    Counter? validationRevision,
     required PlanId planId,
     required Counter revision,
     required ProjectId projectId,
@@ -4037,6 +4039,8 @@ final class PlanRevision implements WireModel {
     required List<ModelProfileId> modelAssignments,
     required List<ActorId> allowedPermissions,
   }) => PlanRevision.fromJson({
+    'validation': _json(validation),
+    'validation_revision': _json(validationRevision),
     'plan_id': _json(planId),
     'revision': _json(revision),
     'project_id': _json(projectId),
@@ -4048,6 +4052,8 @@ final class PlanRevision implements WireModel {
     'allowed_permissions': _json(allowedPermissions),
   });
   PlanRevision._(
+    this.validation,
+    this.validationRevision,
     this.planId,
     this.revision,
     this.projectId,
@@ -4060,6 +4066,8 @@ final class PlanRevision implements WireModel {
   );
   factory PlanRevision.fromJson(Object? json) {
     final r = _Reader(json, [
+      "validation",
+      "validation_revision",
       "plan_id",
       "revision",
       "project_id",
@@ -4071,6 +4079,8 @@ final class PlanRevision implements WireModel {
       "allowed_permissions",
     ]);
     final value = PlanRevision._(
+      r.optional('validation', ProjectValidation.fromJson),
+      r.optional('validation_revision', Counter.fromJson),
       r.read('plan_id', PlanId.fromJson),
       r.read('revision', Counter.fromJson),
       r.read('project_id', ProjectId.fromJson),
@@ -4084,6 +4094,8 @@ final class PlanRevision implements WireModel {
     value.validate();
     return value;
   }
+  final ProjectValidation? validation;
+  final Counter? validationRevision;
   final PlanId planId;
   final Counter revision;
   final ProjectId projectId;
@@ -4100,6 +4112,8 @@ final class PlanRevision implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'validation': _json(validation),
+    'validation_revision': _json(validationRevision),
     'plan_id': _json(planId),
     'revision': _json(revision),
     'project_id': _json(projectId),
@@ -5262,6 +5276,7 @@ final class ConfigurationCommand implements WireModel {
 
 final class ConfigurationSnapshot implements WireModel {
   factory ConfigurationSnapshot({
+    Counter? validationRevision,
     ProjectValidation? validation,
     ProjectId? projectId,
     required Counter revision,
@@ -5275,6 +5290,7 @@ final class ConfigurationSnapshot implements WireModel {
     required bool executionReady,
     required List<ActorId> unmetPrerequisites,
   }) => ConfigurationSnapshot.fromJson({
+    'validation_revision': _json(validationRevision),
     'validation': _json(validation),
     'project_id': _json(projectId),
     'revision': _json(revision),
@@ -5289,6 +5305,7 @@ final class ConfigurationSnapshot implements WireModel {
     'unmet_prerequisites': _json(unmetPrerequisites),
   });
   ConfigurationSnapshot._(
+    this.validationRevision,
     this.validation,
     this.projectId,
     this.revision,
@@ -5304,6 +5321,7 @@ final class ConfigurationSnapshot implements WireModel {
   );
   factory ConfigurationSnapshot.fromJson(Object? json) {
     final r = _Reader(json, [
+      "validation_revision",
       "validation",
       "project_id",
       "revision",
@@ -5318,6 +5336,7 @@ final class ConfigurationSnapshot implements WireModel {
       "unmet_prerequisites",
     ]);
     final value = ConfigurationSnapshot._(
+      r.optional('validation_revision', Counter.fromJson),
       r.optional('validation', ProjectValidation.fromJson),
       r.optional('project_id', ProjectId.fromJson),
       r.read('revision', Counter.fromJson),
@@ -5334,6 +5353,7 @@ final class ConfigurationSnapshot implements WireModel {
     value.validate();
     return value;
   }
+  final Counter? validationRevision;
   final ProjectValidation? validation;
   final ProjectId? projectId;
   final Counter revision;
@@ -5354,6 +5374,7 @@ final class ConfigurationSnapshot implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'validation_revision': _json(validationRevision),
     'validation': _json(validation),
     'project_id': _json(projectId),
     'revision': _json(revision),

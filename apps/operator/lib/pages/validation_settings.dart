@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:ironloom_client/ironloom_client.dart';
 
@@ -28,6 +30,17 @@ class _ValidationSettingsState extends State<ValidationSettings> {
     super.initState();
     reviewer = widget.value?.reviewerRoleId.value;
     gates = [...?widget.value?.requiredGates];
+  }
+
+  @override
+  void didUpdateWidget(covariant ValidationSettings oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.value, widget.value)) {
+      reviewer = widget.value?.reviewerRoleId.value;
+      gates = [...?widget.value?.requiredGates];
+      editing = null;
+      adding = false;
+    }
   }
 
   @override
@@ -117,10 +130,11 @@ class _ValidationSettingsState extends State<ValidationSettings> {
                 (entry) =>
                     entry.key != editing &&
                     entry.value.gateId.value == gate.gateId.value,
-              ))
+              )) {
                 throw ValidationErrors([
                   const FieldError('gate_id', 'duplicate_gate'),
                 ]);
+              }
               setState(() {
                 if (editing case final index?) {
                   gates[index] = gate;
@@ -245,4 +259,45 @@ class _GateEditorState extends State<_GateEditor> {
       ),
     ],
   );
+}
+
+/// Compares only the current authoritative policy snapshot, never conferring execution authority.
+bool matchesPlanValidation(PlanRevision plan, ConfigurationSnapshot? current) =>
+    plan.validation != null &&
+    plan.validationRevision != null &&
+    current != null &&
+    current.projectId?.value == plan.projectId.value &&
+    current.validationRevision?.compareTo(plan.validationRevision!) == 0 &&
+    current.validation != null &&
+    jsonEncode(current.validation!.toJson()) ==
+        jsonEncode(plan.validation!.toJson());
+
+/// Displays the exact material requirements included in the human-approved plan hash.
+class PlanValidationSummary extends StatelessWidget {
+  const PlanValidationSummary({super.key, required this.plan});
+  final PlanRevision plan;
+  @override
+  Widget build(BuildContext context) {
+    final policy = plan.validation;
+    if (policy == null) {
+      return const Notice(
+        'Project validation is unknown. This plan cannot authorize implementation until requirements are configured and a new bound plan is approved.',
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Validation settings revision ${plan.validationRevision}'),
+        Text('Reviewer role: ${policy.reviewerRoleId.value}'),
+        if (policy.requiredGates.isEmpty)
+          const Text(
+            'Explicitly configured checks: none. Repository requirements still apply.',
+          ),
+        for (final gate in policy.requiredGates) ...[
+          Text('Required check: ${gate.gateId.value} · ${gate.timeoutMs} ms'),
+          SelectableText(jsonEncode(gate.argv)),
+        ],
+      ],
+    );
+  }
 }

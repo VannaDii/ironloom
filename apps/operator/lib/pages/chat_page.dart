@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 import '../platform/journal.dart';
 import '../widgets.dart';
 import 'assignment_instructions.dart';
+import 'validation_settings.dart';
 
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key, required this.client, required this.session});
@@ -272,6 +273,9 @@ class _ChatPageState extends State<ChatPage> {
       steering = false,
       sendBusy = false,
       budgetEnabled = false;
+  ConfigurationSnapshot? planConfiguration;
+  ActorId? policyPlanHash;
+  int policyRead = 0;
   ExecutionState? execution;
   AssignmentId? assignment;
   @override
@@ -299,6 +303,9 @@ class _ChatPageState extends State<ChatPage> {
           assignment = chat.snapshot?.activeAssignmentId;
           if (chat.snapshot?.session.activeTurnId == null) steering = false;
         });
+        if (policyPlanHash?.value != chat.snapshot?.plan?.contentHash.value) {
+          unawaited(refreshPlanValidation());
+        }
       }
     });
     load();
@@ -307,6 +314,7 @@ class _ChatPageState extends State<ChatPage> {
   Future<void> load() async {
     try {
       await chat.connect(widget.id);
+      await refreshPlanValidation();
       if (mounted) {
         setState(() {
           items = chat.history!.items;
@@ -379,9 +387,30 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  Future<void> refreshPlanValidation() async {
+    final read = ++policyRead;
+    final plan = chat.snapshot?.plan;
+    policyPlanHash = plan?.contentHash;
+    if (mounted) setState(() => planConfiguration = null);
+    if (plan == null) return;
+    try {
+      final current = await widget.client.configuration(
+        project: plan.projectId,
+      );
+      if (mounted &&
+          read == policyRead &&
+          chat.snapshot?.plan?.contentHash.value == plan.contentHash.value) {
+        setState(() => planConfiguration = current);
+      }
+    } on Object {
+      /* Unknown current policy never enables approval. */
+    }
+  }
+
   Future<void> refreshState() async {
     try {
       await chat.refresh();
+      await refreshPlanValidation();
       if (mounted) {
         setState(() {
           execution = chat.snapshot?.executionState;
@@ -593,28 +622,59 @@ class _ChatPageState extends State<ChatPage> {
                           'Acceptance criteria\n${state.plan!.acceptanceCriteria.join('\n')}',
                         ),
                         const SizedBox(height: 12),
+                        Text(
+                          'Model profiles: ${state.plan!.modelAssignments.map((id) => id.value).join(', ')}',
+                        ),
+                        Text(
+                          'Requested permissions: ${state.plan!.allowedPermissions.map((id) => id.value).join(', ')}',
+                        ),
+                        SelectableText(
+                          'Plan hash: ${state.plan!.contentHash.value}',
+                        ),
+                        PlanValidationSummary(plan: state.plan!),
+                        if (!matchesPlanValidation(
+                          state.plan!,
+                          planConfiguration,
+                        ))
+                          const Notice(
+                            'Current validation requirements are missing, changed or unavailable. Refresh before approval; a changed policy requires a new plan revision.',
+                          ),
                         if (state.approval != null)
-                          const Text('This plan revision is approved.')
+                          Text(
+                            matchesPlanValidation(
+                                  state.plan!,
+                                  planConfiguration,
+                                )
+                                ? 'Recorded approval matches validation settings at the last refresh.'
+                                : 'Recorded approval is historical and does not authorize the current validation settings.',
+                          )
                         else
                           AsyncAction(
                             label: 'Approve this exact revision',
-                            action: () async {
-                              final plan = state.plan!;
-                              await chat.send(
-                                CommandAction(
-                                  'approve',
-                                  ApprovalCommand(
-                                    plan: PlanApproval(
-                                      planId: plan.planId,
-                                      revision: plan.revision,
-                                      contentHash: plan.contentHash,
-                                      approvedBy: widget.session.operatorId,
-                                    ),
-                                  ),
-                                ),
-                              );
-                              await refreshState();
-                            },
+                            action:
+                                !matchesPlanValidation(
+                                  state.plan!,
+                                  planConfiguration,
+                                )
+                                ? null
+                                : () async {
+                                    final plan = state.plan!;
+                                    await chat.send(
+                                      CommandAction(
+                                        'approve',
+                                        ApprovalCommand(
+                                          plan: PlanApproval(
+                                            planId: plan.planId,
+                                            revision: plan.revision,
+                                            contentHash: plan.contentHash,
+                                            approvedBy:
+                                                widget.session.operatorId,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                    await refreshState();
+                                  },
                           ),
                       ],
                     ),

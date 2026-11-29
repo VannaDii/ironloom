@@ -202,7 +202,9 @@ class _SettingsPageState extends State<SettingsPage> {
         Instructions(client: widget.client, project: widget.project),
         if (widget.project != null && settings != null)
           ValidationSettings(
-            key: ValueKey('validation:${settings.revision}'),
+            key: ValueKey(
+              'validation:${widget.project?.value}:${settings.revision}',
+            ),
             value: settings.validation,
             roles: settings.roles,
             onSave: (value) => save(ConfigurationChange(validation: value)),

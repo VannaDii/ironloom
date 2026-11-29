@@ -6573,7 +6573,7 @@
       },
       "expected_errors": [
         {
-          "field": "reviewer_role_id",
+          "field": "$",
           "code": "invalid_structure"
         }
       ]
@@ -6597,7 +6597,7 @@
       },
       "expected_errors": [
         {
-          "field": "required_gates[0].worker_id",
+          "field": "required_gates.0.worker_id",
           "code": "invalid_structure"
         }
       ]
@@ -6656,6 +6656,186 @@
         }
       },
       "expected_errors": []
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-bound-explicit-validation",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-validation-missing-epoch",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": null
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "validation_pair_required"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-epoch-without-policy",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": null,
+        "validation_revision": "3"
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "validation_pair_required"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-zero-policy-epoch",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "0"
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "must_be_positive"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-validation-unknown",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": null,
+        "validation_revision": null
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "configuration_snapshot",
+      "name": "snapshot-epoch-without-policy",
+      "input": {
+        "project_id": "project",
+        "revision": "4",
+        "setup": null,
+        "roles": [],
+        "models": [],
+        "device_preferences": [],
+        "discovered_devices": [],
+        "execution_ready": false,
+        "unmet_prerequisites": [
+          "lesson_handling"
+        ],
+        "endpoints": [],
+        "source_accounts": [],
+        "validation_revision": "3"
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "validation_pair_required"
+        }
+      ]
     }
   ]
 }

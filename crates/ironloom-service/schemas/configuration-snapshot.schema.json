@@ -124,6 +124,17 @@
               "type": "null"
             }
           ]
+        },
+        "validation_revision": {
+          "description": "Existing project configuration CAS revision at the last material validation change.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
