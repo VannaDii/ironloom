@@ -1,7 +1,47 @@
 //! Authorized project catalog. Filesystem loss does not remove metadata or create replacement roots.
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ironloom_policy::live::Relationship;
 use ironloom_storage::postgres::projects::ProjectMetadata;
+
+pub(super) const ACCESS_KIND: &str = "project_access";
+const CREATION_KIND: &str = "project_creation";
+const PROJECT_PERMISSIONS: [Permission; 4] = [
+    Permission::Operate,
+    Permission::Approve,
+    Permission::Manage,
+    Permission::SelfGrant,
+];
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectAccess {
+    project: ProjectId,
+    owner: OperatorId,
+    viewers: BTreeSet<OperatorId>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectCreation {
+    project: ProjectId,
+    owner: OperatorId,
+    node: NodeId,
+    request: CreateProject,
+    native: ironloom_worktrees::projects::ProjectRepository,
+}
+
+fn access(record: Record, metadata: &ProjectMetadata) -> Result<ProjectAccess, ServiceError> {
+    let state: ProjectAccess =
+        serde_json::from_value(record.body).map_err(|_| ServiceError::Unavailable)?;
+    if record.project.as_ref() != Some(&metadata.project)
+        || record.assignment.is_some()
+        || state.project != metadata.project
+        || state.owner != metadata.owner
+    {
+        return Err(ServiceError::Unavailable);
+    }
+    Ok(state)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,12 +131,7 @@ impl FactoryBackend {
                     .map_err(ServiceError::Validation);
                 }
                 let mut permissions = vec![Permission::View];
-                for permission in [
-                    Permission::Operate,
-                    Permission::Approve,
-                    Permission::Manage,
-                    Permission::SelfGrant,
-                ] {
+                for permission in PROJECT_PERMISSIONS {
                     match self
                         .require(&session.operator_id, resource.clone(), permission.clone())
                         .await
@@ -182,4 +217,434 @@ async fn project_directory_available(root: &std::path::Path, project: &ProjectId
     tokio::time::timeout(std::time::Duration::from_secs(2), command.status())
         .await
         .is_ok_and(|result| result.is_ok_and(|status| status.success()))
+}
+
+impl FactoryBackend {
+    /// Creates one creator-owned local repository through the existing durable command identity.
+    /// Caller loss does not abandon native initialization. Replays only observe that original
+    /// repository; partial or missing native state is never replaced. No initial commit is made.
+    pub async fn create_project(
+        self: Arc<Self>,
+        session: AuthenticatedSession,
+        request: CreateProject,
+    ) -> Result<ProjectSummary, ServiceError> {
+        tokio::spawn(async move { self.create_project_owned(session, request).await })
+            .await
+            .map_err(|_| ServiceError::Unavailable)?
+    }
+
+    async fn create_project_owned(
+        &self,
+        session: AuthenticatedSession,
+        request: CreateProject,
+    ) -> Result<ProjectSummary, ServiceError> {
+        self.authenticated(&session).await?;
+        self.require(
+            &session.operator_id,
+            self.resource(None).await?,
+            Permission::Operate,
+        )
+        .await?;
+        // Existing-source materialization is a distinct unfinished adapter boundary. Do not
+        // create an empty repository and claim that it is the requested GitHub checkout.
+        if request.repository.is_some() || request.source_credential_id.is_some() {
+            if let Some(credential) = &request.source_credential_id {
+                self.require(
+                    &session.operator_id,
+                    Resource::new(ResourceData {
+                        kind: ResourceKind::Credential,
+                        id: actor(credential.as_str())?,
+                        project_id: None,
+                    })
+                    .map_err(ServiceError::Validation)?,
+                    Permission::UseCredential,
+                )
+                .await?;
+            }
+            return Err(ServiceError::Unavailable);
+        }
+        let project = ProjectId::new(format!("project-{}", uuid::Uuid::new_v4().simple()))
+            .map_err(|_| ServiceError::Unavailable)?;
+        let key = actor(project.as_str())?;
+        let payload = serde_json::json!({"operation":"create_project","request":request});
+        let (original, initialize) = match self
+            .store
+            .begin(
+                &session.operator_id,
+                &request.command_id,
+                &payload,
+                &actor(&format!("{ACCESS_KIND}:{project}"))?,
+            )
+            .await
+            .map_err(database)?
+        {
+            Operation::Replay(receipt) => {
+                let project: ProjectId = serde_json::from_value(
+                    receipt
+                        .get("project_id")
+                        .cloned()
+                        .ok_or(ServiceError::Unavailable)?,
+                )
+                .map_err(|_| ServiceError::Unavailable)?;
+                let saved = self
+                    .store
+                    .get(CREATION_KIND, &actor(project.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Unavailable)?;
+                let original: ProjectCreation =
+                    serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+                if saved.project.as_ref() != Some(&project)
+                    || saved.assignment.is_some()
+                    || original.project != project
+                    || original.owner != session.operator_id
+                    || original.request != request
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                (original, false)
+            }
+            Operation::Write(mut batch) => {
+                let native = ironloom_worktrees::projects::ProjectRepository::prepare(
+                    &self.infrastructure.projects_root,
+                    project.clone(),
+                    actor(&format!("project-create-{}", uuid::Uuid::new_v4().simple()))?,
+                )
+                .await
+                .map_err(|_| ServiceError::Unavailable)?;
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(forbidden());
+                }
+                self.require(
+                    &session.operator_id,
+                    self.resource(None).await?,
+                    Permission::Operate,
+                )
+                .await?;
+                let original = ProjectCreation {
+                    project: project.clone(),
+                    owner: session.operator_id.clone(),
+                    node: self.infrastructure.node_id.clone(),
+                    request: request.clone(),
+                    native,
+                };
+                batch
+                    .create_project(
+                        &project,
+                        &request.name,
+                        Some(&actor(self.infrastructure.node_id.as_str())?),
+                    )
+                    .await
+                    .map_err(database)?;
+                batch
+                    .insert_record(
+                        CREATION_KIND,
+                        &key,
+                        Some(&project),
+                        None,
+                        1,
+                        &value(&original)?,
+                    )
+                    .await
+                    .map_err(database)?;
+                let state = ProjectAccess {
+                    project: project.clone(),
+                    owner: session.operator_id.clone(),
+                    viewers: BTreeSet::new(),
+                };
+                batch
+                    .insert_record(ACCESS_KIND, &key, Some(&project), None, 1, &value(&state)?)
+                    .await
+                    .map_err(database)?;
+                batch
+                    .grant_intent(
+                        &actor(&format!("project-owner:{project}"))?,
+                        &serde_json::json!({"resource_kind":ACCESS_KIND,"resource_id":project}),
+                    )
+                    .await
+                    .map_err(database)?;
+                batch.audit(Some(&project), "project.created", &serde_json::json!({"project_id":project,"owner":session.operator_id,"node":self.infrastructure.node_id,"repository":null})).await.map_err(database)?;
+                (*batch)
+                    .commit(&serde_json::json!({"project_id":project}))
+                    .await
+                    .map_err(database)?;
+                (original, true)
+            }
+        };
+        self.synchronize_project_access(&original.project).await?;
+        self.initialize_original_project(&session, &original, initialize)
+            .await?;
+        self.project_summary(&session, &original.project).await
+    }
+
+    async fn initialize_original_project(
+        &self,
+        session: &AuthenticatedSession,
+        original: &ProjectCreation,
+        initialize: bool,
+    ) -> Result<(), ServiceError> {
+        if original.node != self.infrastructure.node_id
+            || original.native.path()
+                != self
+                    .infrastructure
+                    .projects_root
+                    .join(original.project.as_str())
+                    .join("repository")
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        let command = CommandId::new(format!("project-native-{}", original.project.as_str()))
+            .map_err(|_| ServiceError::Unavailable)?;
+        match self
+            .store
+            .begin(
+                &original.owner,
+                &command,
+                &value(original)?,
+                &workspaces::workspace_scope(&original.project)?,
+            )
+            .await
+            .map_err(database)?
+        {
+            Operation::Replay(_) => original
+                .native
+                .observe()
+                .await
+                .map_err(|_| ServiceError::Unavailable),
+            Operation::Write(mut batch) => {
+                if initialize {
+                    if !batch
+                        .session_active(&session.session_id)
+                        .await
+                        .map_err(database)?
+                    {
+                        return Err(forbidden());
+                    }
+                    self.require(
+                        &session.operator_id,
+                        self.resource(None).await?,
+                        Permission::Operate,
+                    )
+                    .await?;
+                    original
+                        .native
+                        .initialize()
+                        .await
+                        .map_err(|_| ServiceError::Unavailable)?;
+                } else {
+                    original
+                        .native
+                        .observe()
+                        .await
+                        .map_err(|_| ServiceError::Unavailable)?;
+                }
+                // Physical observation is persisted independently of later delivery authorization.
+                batch.audit(Some(&original.project), "project.repository_initialized", &serde_json::json!({"project_id":original.project,"node":original.node,"has_initial_commit":false})).await.map_err(database)?;
+                (*batch)
+                    .commit(&serde_json::json!({"project_id":original.project,"initialized":true}))
+                    .await
+                    .map_err(database)
+            }
+        }
+    }
+
+    /// Records an explicit administrator viewer grant before exposing private project content.
+    /// Installation administration alone never grants project View, Operate, Approve or Manage.
+    pub async fn self_grant_project(
+        &self,
+        session: AuthenticatedSession,
+        project: ProjectId,
+        command: CommandId,
+    ) -> Result<ProjectSummary, ServiceError> {
+        self.authenticated(&session).await?;
+        self.require(
+            &session.operator_id,
+            self.resource(Some(&project)).await?,
+            Permission::SelfGrant,
+        )
+        .await?;
+        let metadata = self
+            .store
+            .project_metadata(&project)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let key = actor(project.as_str())?;
+        match self
+            .store
+            .begin(
+                &session.operator_id,
+                &command,
+                &serde_json::json!({"operation":"project_self_grant","project_id":project}),
+                &actor(&format!("{ACCESS_KIND}:{project}"))?,
+            )
+            .await
+            .map_err(database)?
+        {
+            Operation::Replay(_) => {}
+            Operation::Write(mut batch) => {
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(forbidden());
+                }
+                self.require(
+                    &session.operator_id,
+                    self.resource(Some(&project)).await?,
+                    Permission::SelfGrant,
+                )
+                .await?;
+                let prior = batch.get(ACCESS_KIND, &key).await.map_err(database)?;
+                let revision = prior.as_ref().map(|row| row.revision);
+                let mut state = match prior {
+                    Some(row) => access(row, &metadata)?,
+                    None => ProjectAccess {
+                        project: project.clone(),
+                        owner: metadata.owner,
+                        viewers: BTreeSet::new(),
+                    },
+                };
+                state.viewers.insert(session.operator_id.clone());
+                batch
+                    .put(
+                        ACCESS_KIND,
+                        &key,
+                        Some(&project),
+                        None,
+                        revision,
+                        &value(&state)?,
+                    )
+                    .await
+                    .map_err(database)?;
+                batch
+                    .grant_intent(
+                        &actor(&format!(
+                            "project-self-grant:{}:{}",
+                            session.operator_id, command
+                        ))?,
+                        &serde_json::json!({"resource_kind":ACCESS_KIND,"resource_id":project}),
+                    )
+                    .await
+                    .map_err(database)?;
+                batch
+                    .audit(
+                        Some(&project),
+                        "project.self_granted",
+                        &serde_json::json!({"project_id":project,"permission":Permission::View}),
+                    )
+                    .await
+                    .map_err(database)?;
+                (*batch)
+                    .commit(&serde_json::json!({"project_id":project}))
+                    .await
+                    .map_err(database)?;
+            }
+        }
+        self.synchronize_project_access(&project).await?;
+        self.project_summary(&session, &project).await
+    }
+
+    pub(super) async fn synchronize_project_access(
+        &self,
+        project: &ProjectId,
+    ) -> Result<(), ServiceError> {
+        let guard = self
+            .store
+            .resource_grants(ACCESS_KIND, &actor(project.as_str())?)
+            .await
+            .map_err(database)?;
+        let metadata = self
+            .store
+            .project_metadata(project)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let state = access(
+            guard.current().cloned().ok_or(ServiceError::Unavailable)?,
+            &metadata,
+        )?;
+        if !guard.pending() {
+            return Ok(());
+        }
+        let object = format!("project:{project}");
+        let mut writes = vec![
+            Relationship::new(
+                format!("installation:{}", self.installation),
+                "installation",
+                object.clone(),
+            )
+            .map_err(|_| ServiceError::Unavailable)?,
+            Relationship::new(format!("operator:{}", state.owner), "owner", object.clone())
+                .map_err(|_| ServiceError::Unavailable)?,
+        ];
+        for viewer in state.viewers {
+            writes.push(
+                Relationship::new(format!("operator:{viewer}"), "viewer", object.clone())
+                    .map_err(|_| ServiceError::Unavailable)?,
+            );
+        }
+        const GRANT_BATCH: usize = 100;
+        for chunk in writes.chunks(GRANT_BATCH) {
+            self.authority
+                .write(chunk.to_vec(), vec![])
+                .await
+                .map_err(|_| ServiceError::Unavailable)?;
+        }
+        guard.complete().await.map_err(database)
+    }
+
+    async fn project_summary(
+        &self,
+        session: &AuthenticatedSession,
+        project: &ProjectId,
+    ) -> Result<ProjectSummary, ServiceError> {
+        self.authenticated(session).await?;
+        let resource = self.resource(Some(project)).await?;
+        self.require(&session.operator_id, resource.clone(), Permission::View)
+            .await?;
+        let row = self
+            .store
+            .project_metadata(project)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let mut permissions = vec![Permission::View];
+        for permission in PROJECT_PERMISSIONS {
+            match self
+                .require(&session.operator_id, resource.clone(), permission.clone())
+                .await
+            {
+                Ok(()) => permissions.push(permission),
+                Err(
+                    ServiceError::Authentication(AuthenticationError::Forbidden)
+                    | ServiceError::ApprovalRequired,
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let node = row.node.ok_or(ServiceError::Unavailable)?;
+        let storage = if node == self.infrastructure.node_id
+            && project_directory_available(&self.infrastructure.projects_root, project).await
+        {
+            ProjectStorageState::Available
+        } else {
+            ProjectStorageState::Unavailable
+        };
+        ProjectSummary::new(ProjectSummaryData {
+            project_id: project.clone(),
+            name: row.name,
+            owner: row.owner,
+            owner_node: node,
+            storage,
+            last_human_interaction_ms: Counter::new(row.interacted_ms),
+            permissions,
+        })
+        .map_err(ServiceError::Validation)
+    }
 }
