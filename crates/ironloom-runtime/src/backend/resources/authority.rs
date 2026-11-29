@@ -11,7 +11,7 @@ use ironloom_models::factory::{
 use ironloom_policy::{
     factory::ResourceReservation,
     resources::{
-        PoolDemand,
+        AdmissionFailure, PoolDemand,
         ledger::{LoadIntent, PoolAllocation, ResidentOwner, ResidentState},
     },
 };
@@ -46,6 +46,12 @@ pub struct EngineLoadAdmission {
     pub owner: ResidentOwner,
     /// Exact atomic claims against physical pools, not separately counted aliases.
     pub reservations: Vec<ResourceReservation>,
+}
+/// Internal admission outcome keeps capacity shortage distinct from stale authority or CAS.
+pub(crate) enum EngineReservation {
+    Admitted(EngineLoadAdmission),
+    Missing,
+    Capacity(AdmissionFailure),
 }
 impl FactoryBackend {
     /// Returns the exact currently bound driver manifest without starting a device or model.
@@ -221,9 +227,11 @@ impl FactoryBackend {
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
     ) -> Result<EngineLoadAdmission, ServiceError> {
-        self.reserve_engine_with(binding, requirements, true)
-            .await?
-            .ok_or(ServiceError::Unavailable)
+        match self.reserve_engine_capacity(binding, requirements).await? {
+            EngineReservation::Admitted(admission) => Ok(admission),
+            EngineReservation::Capacity(_) => Err(ServiceError::Conflict),
+            EngineReservation::Missing => Err(ServiceError::Unavailable),
+        }
     }
 
     /// Resolves only an already Ready original allocation; it never tests fit or reserves bytes.
@@ -233,7 +241,24 @@ impl FactoryBackend {
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
     ) -> Result<Option<EngineLoadAdmission>, ServiceError> {
-        self.reserve_engine_with(binding, requirements, false).await
+        match self
+            .reserve_engine_with(binding, requirements, false)
+            .await?
+        {
+            EngineReservation::Admitted(admission) => Ok(Some(admission)),
+            EngineReservation::Missing => Ok(None),
+            EngineReservation::Capacity(_) => Err(ServiceError::Conflict),
+        }
+    }
+
+    /// Preserves only the central capacity refusal; authority/configuration/ownership failures
+    /// remain errors and never authorize eviction or a resource-wait transition.
+    pub(crate) async fn reserve_engine_capacity(
+        &self,
+        binding: &EngineRequestBinding,
+        requirements: &EngineRequirements,
+    ) -> Result<EngineReservation, ServiceError> {
+        self.reserve_engine_with(binding, requirements, true).await
     }
 
     async fn reserve_engine_with(
@@ -241,7 +266,7 @@ impl FactoryBackend {
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
         create: bool,
-    ) -> Result<Option<EngineLoadAdmission>, ServiceError> {
+    ) -> Result<EngineReservation, ServiceError> {
         let mut context = self.checked_engine_context(binding).await?;
         if requirements.compatibility != Compatibility::Supported {
             return Err(ServiceError::Unavailable);
@@ -324,11 +349,11 @@ impl FactoryBackend {
             super::ownership::require_current(&load.process_owner)?;
             let result = allocation(&context.catalog.ledger, existing)?;
             context.transaction.commit().await.map_err(database)?;
-            return Ok(Some(result));
+            return Ok(EngineReservation::Admitted(result));
         }
         if !create {
             context.transaction.commit().await.map_err(database)?;
-            return Ok(None);
+            return Ok(EngineReservation::Missing);
         }
         let selected = &context.load.selection.devices[0];
         let pool_id = selected
@@ -359,6 +384,15 @@ impl FactoryBackend {
                 .as_ref()
                 .map(|_| selected.device_id.clone()),
         }];
+        let demand: Vec<_> = requested.iter().map(|item| item.demand.clone()).collect();
+        if let Err(reason) = context
+            .catalog
+            .ledger
+            .check_capacity(&demand, Counter::new(now))
+        {
+            context.transaction.commit().await.map_err(database)?;
+            return Ok(EngineReservation::Capacity(reason));
+        }
         let ledger = context
             .catalog
             .ledger
@@ -390,7 +424,7 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         context.transaction.commit().await.map_err(database)?;
-        Ok(Some(result))
+        Ok(EngineReservation::Admitted(result))
     }
     /// Rechecks the exact service-issued reservation set and returns its original resident identity.
     /// This does not allocate, launch, silently reuse an uncertain owner, or extend an expired lease.

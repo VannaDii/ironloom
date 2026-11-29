@@ -324,3 +324,27 @@ fn helper_intent_is_immutable_and_cannot_be_replaced_after_startup() {
             .is_err()
     );
 }
+
+#[test]
+fn typed_capacity_refusal_matches_reservation_without_changing_ownership() {
+    let (state, _) = loaded();
+    let memory = intent("next", "distinct", 40);
+    assert_eq!(
+        state.check_capacity(&[memory.requested[0].demand.clone()], Counter::new(150)),
+        Err(AdmissionFailure::Memory)
+    );
+    assert!(state.reserve(&memory, Counter::new(150)).is_err());
+    let mut slots = intent("next", "distinct", 1);
+    slots.requested[0].demand.concurrency = 3;
+    assert_eq!(
+        state.check_capacity(&[slots.requested[0].demand.clone()], Counter::new(150)),
+        Err(AdmissionFailure::Concurrency)
+    );
+    assert!(state.reserve(&slots, Counter::new(150)).is_err());
+    assert_eq!(
+        state.check_capacity(&[slots.requested[0].demand.clone()], Counter::new(1101)),
+        Err(AdmissionFailure::Unknown)
+    );
+    assert_eq!(state.reservations.len(), 1);
+    assert_eq!(state.residents.len(), 1);
+}

@@ -333,6 +333,12 @@ struct FixtureDatabase {
     installation_root: std::path::PathBuf,
 }
 async fn fresh_fixture(owner_lease_ms: u64) -> (Fixture, FixtureDatabase) {
+    fresh_fixture_with_slots(owner_lease_ms, 2).await
+}
+async fn fresh_fixture_with_slots(
+    owner_lease_ms: u64,
+    pool_slots: u64,
+) -> (Fixture, FixtureDatabase) {
     let options = sqlx::postgres::PgConnectOptions::from_str(
         &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
     )
@@ -435,7 +441,7 @@ async fn fresh_fixture(owner_lease_ms: u64) -> (Fixture, FixtureDatabase) {
             .as_millis(),
     )
     .unwrap();
-    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(2),observation_max_age_ms:Counter::new(120_000)}],Counter::new(owner_lease_ms)).unwrap();
+    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(pool_slots),observation_max_age_ms:Counter::new(120_000)}],Counter::new(owner_lease_ms)).unwrap();
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
@@ -1431,6 +1437,428 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
     drop(driver);
     database.cleanup(fixture).await;
 }
+#[cfg(target_os = "linux")]
+struct LargeInstallation(Arc<ScriptDriver>);
+#[cfg(target_os = "linux")]
+impl ironloom_runtime::local_engines::LocalEngineInstallation for LargeInstallation {
+    fn capabilities(&self) -> EngineCapabilities {
+        self.0.capabilities.clone()
+    }
+    fn requirements(
+        &self,
+        _: &ironloom_models::engines::runtime::Artifact,
+    ) -> Result<EngineRequirements, ironloom_models::providers::AdapterError> {
+        Ok(decode(
+            json!({"compatibility":"supported","reason":"Explicit synthetic 600000-byte demand","target_weight_bytes":"40","draft_weight_bytes":"0","cache_bytes":"10","runtime_overhead_bytes":"599950","accelerator_bytes":"0"}),
+        ))
+    }
+    fn driver(
+        &self,
+        _: Arc<dyn ironloom_models::engines::runtime::EngineAuthority>,
+    ) -> Result<
+        Arc<dyn ironloom_models::engines::runtime::Driver>,
+        ironloom_models::providers::AdapterError,
+    > {
+        Ok(self.0.clone())
+    }
+    fn helper(&self) -> Option<ironloom_runtime::backend::EngineHelperPolicy> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn finish_configured_local(
+    task: tokio::task::JoinHandle<
+        Result<ironloom_runtime::backend::AssignmentProgress, ServiceError>,
+    >,
+    driver: &ScriptDriver,
+) {
+    const WAIT: Duration = Duration::from_secs(5);
+    tokio::time::timeout(WAIT, async {
+        while driver.kernel.requests.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = driver
+        .kernel
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    let call = json!({"tool_call_id":"capacity-complete","name":"workflow","arguments":{"action":"complete","summary":"Scripted capacity result"}});
+    let sender = driver
+        .kernel
+        .outputs
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    sender.send(decode(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"tool_call_id":"capacity-complete","kind":"tool_ready","text":call.to_string(),"usage":null,"state":null}))).await.unwrap();
+    driver
+        .kernel
+        .finish(Some(ironloom_workers::factory::StreamKind::Completed))
+        .await;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        ironloom_runtime::backend::AssignmentProgress::RoleWorkFinished(_)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; bounded pressure eviction uses scripted kernels only"]
+async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_before_retry() {
+    use ironloom_runtime::local_engines::LocalEngineOwners;
+    let (mut fixture, database) = fresh_fixture(60_000).await;
+    let first = fixture.case("pressure-original", "4096").await;
+    let driver = scripted_driver(&first);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.release.add_permits(3);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        first.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(LargeInstallation(driver.clone()))])
+            .unwrap()
+            .with_observer(observer),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    driver.release.add_permits(2);
+    let original = owners
+        .prepare_role(
+            fixture.backend.clone(),
+            first.claim.clone(),
+            first.worker_id.clone(),
+            first.role_id.clone(),
+            "Synthetic local role preparation",
+        )
+        .await
+        .unwrap();
+    let resident = fixture.state().await.1["ledger"]["residents"][0]["resident_id"].clone();
+    let next = fixture.case("pressure-new", "2048").await;
+    let task = fixture
+        .backend
+        .clone()
+        .start_configured_assignment(next.claim.clone());
+    finish_configured_local(task, &driver).await;
+    let state = fixture.state().await;
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        3,
+        "new fit, failed fit and post-stop fit each require their actual capture"
+    );
+    assert_eq!(driver.entered.available_permits(), 2);
+    assert_eq!(
+        state.1["ledger"]["residents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["resident_id"] == resident)
+            .unwrap()["state"],
+        "stopped"
+    );
+    assert_eq!(
+        state.1["ledger"]["reservations"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    drop(original);
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; resource waiting and resume use actual public commands"]
+async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadmitted_assignment() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    const WAIT: Duration = Duration::from_secs(5);
+    let (mut fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
+    let first = fixture.case("slots-original", "4096").await;
+    let driver = scripted_driver(&first);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.release.add_permits(4);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        first.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+            driver: driver.clone(),
+            complete: true,
+        })])
+        .unwrap()
+        .with_observer(observer),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    driver.release.add_permits(2);
+    let original = owners
+        .prepare_role(
+            fixture.backend.clone(),
+            first.claim.clone(),
+            first.worker_id.clone(),
+            first.role_id.clone(),
+            "Synthetic local role preparation",
+        )
+        .await
+        .unwrap();
+    let next = fixture.case("slots-new", "2048").await;
+    let result = tokio::time::timeout(
+        WAIT,
+        fixture
+            .backend
+            .clone()
+            .start_configured_assignment(next.claim.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(matches!(result, AssignmentProgress::WaitingForResources));
+    assert!(
+        driver.kernel.alive.load(Ordering::SeqCst),
+        "concurrency shortage cannot evict idle weights"
+    );
+    assert!(driver.kernel.requests.lock().unwrap().is_empty());
+    assert_eq!(driver.entered.available_permits(), 1);
+    let state = fixture.state().await;
+    assert_eq!(
+        state.1["ledger"]["reservations"].as_array().unwrap().len(),
+        1
+    );
+    let run = fixture
+        .store
+        .get("assignment", &id(next.claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.body["state"], "waiting_for_resources");
+    let conversation: ConversationId =
+        serde_json::from_value(run.body["conversation_id"].clone()).unwrap();
+    let waiting = fixture
+        .backend
+        .snapshot(fixture.session.clone(), conversation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting.execution_state,
+        Some(ironloom_queue::factory::ExecutionState::WaitingForResources)
+    );
+    assert!(
+        waiting.plan.is_none(),
+        "a read-only planning model has no fabricated approval"
+    );
+    let saved = fixture
+        .store
+        .get(
+            "assignment_resource_wait",
+            &id(next.claim.assignment_id.as_str()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.body["reason"], "concurrency");
+    assert_eq!(saved.body["released"], true);
+    let unchanged = fixture.state().await;
+    fixture.grants.deny_worker.store(true, Ordering::SeqCst);
+    assert!(fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"denied-resource-resume","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.is_err());
+    fixture.grants.deny_worker.store(false, Ordering::SeqCst);
+    assert_eq!(fixture.state().await, unchanged);
+    let denied = fixture
+        .backend
+        .snapshot(fixture.session.clone(), conversation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        denied.revision, waiting.revision,
+        "denied resume cannot requeue or mutate the original wait"
+    );
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"resume-resource-wait","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
+    let resumed = fixture
+        .store
+        .claim_next(
+            &fixture.node,
+            &id("shared-service-instance"),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.assignment_id, next.claim.assignment_id);
+    assert!(resumed.fence > next.claim.fence);
+    finish_configured_local(
+        fixture.backend.clone().start_configured_assignment(resumed),
+        &driver,
+    )
+    .await;
+    assert_eq!(driver.entered.available_permits(), 2);
+    assert_eq!(
+        driver.kernel.requests.lock().unwrap().len(),
+        1,
+        "waiting never dispatched or replayed an inference"
+    );
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    drop(original);
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; unreachable original handles remain protected"]
+async fn configured_memory_wait_never_adopts_a_missing_original_owner_handle() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    let (mut fixture, database) = fresh_fixture(60_000).await;
+    let first = fixture.case("unreachable-original", "4096").await;
+    let driver = scripted_driver(&first);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.release.add_permits(4);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        first.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(LargeInstallation(driver.clone()))])
+            .unwrap()
+            .with_observer(observer.clone()),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    driver.release.add_permits(2);
+    let original = owners
+        .prepare_role(
+            fixture.backend.clone(),
+            first.claim.clone(),
+            first.worker_id.clone(),
+            first.role_id.clone(),
+            "Synthetic local role preparation",
+        )
+        .await
+        .unwrap();
+    let next = fixture.case("unreachable-new", "2048").await;
+    let reconstructed = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(LargeInstallation(driver.clone()))])
+            .unwrap()
+            .with_observer(observer),
+    );
+    fixture.backend = Arc::new(
+        (*fixture.backend)
+            .clone()
+            .with_local_engines(&reconstructed),
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .backend
+            .clone()
+            .start_configured_assignment(next.claim.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(matches!(result, AssignmentProgress::WaitingForResources));
+    assert!(driver.kernel.alive.load(Ordering::SeqCst));
+    assert_eq!(
+        driver.entered.available_permits(),
+        1,
+        "a missing physical handle cannot authorize a replacement load"
+    );
+    assert!(driver.kernel.requests.lock().unwrap().is_empty());
+    let state = fixture.state().await;
+    assert_eq!(state.1["ledger"]["residents"][0]["state"], "ready");
+    assert_eq!(
+        state.1["ledger"]["reservations"].as_array().unwrap().len(),
+        1
+    );
+    let row = fixture
+        .store
+        .get(
+            "assignment_resource_wait",
+            &id(next.claim.assignment_id.as_str()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.body["reason"], "memory");
+    assert_eq!(row.body["released"], true);
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    let run = fixture
+        .store
+        .get("assignment", &id(next.claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let conversation = serde_json::from_value(run.body["conversation_id"].clone()).unwrap();
+    let snapshot = fixture
+        .backend
+        .snapshot(fixture.session.clone(), conversation)
+        .await
+        .unwrap();
+    fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"resume-original-owner-route","project_id":next.claim.project_id,"expected_revision":snapshot.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
+    let resumed = fixture
+        .store
+        .claim_next(
+            &fixture.node,
+            &id("shared-service-instance"),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.assignment_id, next.claim.assignment_id);
+    finish_configured_local(
+        fixture.backend.clone().start_configured_assignment(resumed),
+        &driver,
+    )
+    .await;
+    assert_eq!(driver.entered.available_permits(), 2);
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 4);
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    drop(original);
+    drop(reconstructed);
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; service observation and kernels are scripted"]
