@@ -27,12 +27,23 @@ impl FactoryBackend {
             .credential_id
             .as_ref()
             .ok_or_else(forbidden)?;
+        // Resolve immutable conversation identity before entering its existing control scope.
+        // All mutable authority and the same mapping are rechecked inside the read-only guard.
+        let original = stored_run(
+            self.store
+                .get("assignment", &actor(request.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or_else(forbidden)?,
+            &request.assignment_id,
+        )?;
         let mut guard = self
             .store
             .inference_credentials(
                 &session.operator_id,
                 &session.session_id,
                 &request.inference_id,
+                &original.conversation_id,
             )
             .await
             .map_err(database)?;
@@ -52,7 +63,9 @@ impl FactoryBackend {
                 .ok_or_else(forbidden)?,
             &request.assignment_id,
         )?;
-        if run.operator_id != session.operator_id
+        if run.conversation_id != original.conversation_id
+            || run.project_id != original.project_id
+            || run.operator_id != session.operator_id
             || run.owner_node != self.infrastructure.node_id
             || run.turn_id != request.turn_id
             || run.state != ExecutionState::Running
