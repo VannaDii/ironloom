@@ -144,6 +144,8 @@ impl FactoryBackend {
             );
             let key = integration_key(claim, &task.plan, position)?;
             if let Some(saved) = batch.get(INTEGRATION_KIND, &key).await.map_err(database)? {
+                self.require_integration_source_view(&run, worker, &selection.source_assignment)
+                    .await?;
                 let record = integration_record(saved, claim)?;
                 let result = record.result.as_ref().ok_or(ServiceError::Conflict)?;
                 if record.target.position != position
@@ -259,6 +261,8 @@ impl FactoryBackend {
                     .ok_or(ServiceError::Unavailable)?,
             );
             let key = integration_key(claim, &expected.task.plan, position)?;
+            self.require_integration_source_view(&run, worker, &selection.source_assignment)
+                .await?;
             let record = integration_record(
                 batch
                     .get(INTEGRATION_KIND, &key)
@@ -736,6 +740,13 @@ impl FactoryBackend {
         if record.materialized.as_ref() != Some(expected) {
             return Err(ServiceError::Conflict);
         }
+        if let Some(result) = &record.result {
+            let result = result.clone();
+            drop(batch);
+            return self
+                .require_assignment_integration_result(claim, worker, &result)
+                .await;
+        }
         let mutation = self
             .store
             .mutation(&expected.operation)
@@ -990,6 +1001,23 @@ impl FactoryBackend {
             || request.review.target().plan() != &materialized.target.task.plan
         {
             return Err(ServiceError::ApprovalRequired);
+        }
+        if let Some(saved) = self
+            .store
+            .get(INTEGRATION_KIND, &materialized.operation)
+            .await
+            .map_err(database)?
+        {
+            let record = integration_record(saved, claim)?;
+            if let Some(original) = &record.finalization_request {
+                if original != &request || record.materialized.as_ref() != Some(materialized) {
+                    return Err(ServiceError::Conflict);
+                }
+                let result = record.result.ok_or(ServiceError::Conflict)?;
+                self.require_assignment_integration_result(claim, worker, &result)
+                    .await?;
+                return Ok(result);
+            }
         }
         self.require_assignment_integration_materialization(claim, worker, materialized)
             .await?;

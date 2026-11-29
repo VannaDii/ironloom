@@ -81,26 +81,8 @@ impl FactoryBackend {
         if selection.source_assignment == claim.assignment_id {
             return Err(ServiceError::Conflict);
         }
-        let check = AuthorityCheck::new(AuthorityCheckData {
-            operator_id: destination.operator_id.clone(),
-            worker_id: Some(worker.clone()),
-            assignment_id: Some(destination.assignment_id.clone()),
-            resource: Resource::new(ResourceData {
-                kind: ResourceKind::Assignment,
-                id: actor(selection.source_assignment.as_str())?,
-                project_id: Some(destination.project_id.clone()),
-            })
-            .map_err(ServiceError::Validation)?,
-            permission: Permission::View,
-            authorization_model: model_revision(),
-        })
-        .map_err(ServiceError::Validation)?;
-        match self.authority.check(check).await {
-            AuthorizationOutcome::Allowed => {}
-            AuthorizationOutcome::Denied => return Err(forbidden()),
-            AuthorizationOutcome::ApprovalRequired => return Err(ServiceError::ApprovalRequired),
-            AuthorizationOutcome::Unavailable => return Err(ServiceError::Unavailable),
-        }
+        self.require_integration_source_view(destination, worker, &selection.source_assignment)
+            .await?;
         // Do not expose a foreign assignment's existence or metadata before the actual View check.
         let source = stored_run(
             batch
@@ -215,6 +197,36 @@ impl FactoryBackend {
             return Err(forbidden());
         }
         selected.ok_or(ServiceError::Unavailable)
+    }
+
+    /// Rechecks current importing human/worker View independently from historical source leases.
+    pub(super) async fn require_integration_source_view(
+        &self,
+        destination: &AssignmentRun,
+        worker: &WorkerId,
+        source: &AssignmentId,
+    ) -> Result<(), ServiceError> {
+        let check = AuthorityCheck::new(AuthorityCheckData {
+            operator_id: destination.operator_id.clone(),
+            worker_id: Some(worker.clone()),
+            assignment_id: Some(destination.assignment_id.clone()),
+            resource: Resource::new(ResourceData {
+                kind: ResourceKind::Assignment,
+                id: actor(source.as_str())?,
+                project_id: Some(destination.project_id.clone()),
+            })
+            .map_err(ServiceError::Validation)?,
+            permission: Permission::View,
+            authorization_model: model_revision(),
+        })
+        .map_err(ServiceError::Validation)?;
+        match self.authority.check(check).await {
+            AuthorizationOutcome::Allowed => {}
+            AuthorizationOutcome::Denied => return Err(forbidden()),
+            AuthorizationOutcome::ApprovalRequired => return Err(ServiceError::ApprovalRequired),
+            AuthorizationOutcome::Unavailable => return Err(ServiceError::Unavailable),
+        }
+        Ok(())
     }
 
     /// Commits only explicit approved task paths over exact frozen, gated and independently reviewed
