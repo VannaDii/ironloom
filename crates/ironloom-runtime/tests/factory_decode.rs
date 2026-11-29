@@ -74,6 +74,9 @@ fn rust_and_dart_shared_decode_fixtures() {
                 check::<ironloom_models::factory::DeviceResourceObservation>(case)
             }
             "plan_revision" => check::<ironloom_process_graph::factory::PlanRevision>(case),
+            "review_decision" => check::<
+                ironloom_core::validation::Validated<ironloom_gates::factory::ReviewDecision>,
+            >(case),
             "gate_spec" => check::<ironloom_gates::factory::GateSpec>(case),
             "project_validation" => check::<ironloom_gates::factory::ProjectValidation>(case),
             "configuration_command" => {

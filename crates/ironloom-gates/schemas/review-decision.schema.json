@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReviewDecision",
+  "description": "The configured independent reviewer's explicit decision on one exact inspected target.\nNeither decision grants human plan approval, source writes, GitHub merge or deployment rights.",
+  "oneOf": [
+    {
+      "description": "The exact current content satisfies the approved requirements and configured checks.",
+      "type": "string",
+      "const": "approve"
+    },
+    {
+      "description": "The exact target needs corrections; this does not automatically reopen frozen source.",
+      "type": "string",
+      "const": "changes_requested"
+    }
+  ]
+}

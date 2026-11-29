@@ -41,6 +41,12 @@ enum Effect {
         brief: String,
         paths: ironloom_worktrees::factory::WorkerPaths,
     },
+    #[cfg(target_os = "linux")]
+    Review {
+        target: Box<AssignmentReview>,
+        decision: ironloom_gates::factory::ReviewDecision,
+        summary: String,
+    },
     Complete(String),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -60,6 +66,14 @@ impl validation::Validate for CallIntent {
             Effect::Question(question) => question.assignment_id == self.assignment,
             Effect::Delegate { worker, paths, .. } => {
                 paths.worker_id == *worker && paths.assignment_id == self.assignment
+            }
+            #[cfg(target_os = "linux")]
+            Effect::Review { target, decision, summary } => {
+                target.worker() == &self.worker
+                    && target.content().content.assignment_id == self.assignment
+                    && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| {
+                        matches!(&*action, WorkflowAction::Review {decision: original, summary: explanation} if original == decision && explanation == summary)
+                    })
             }
             Effect::Complete(summary) => !summary.trim().is_empty(),
         };
@@ -456,6 +470,49 @@ impl FactoryBackend {
                     )
                     .await?;
                 }
+                #[cfg(target_os = "linux")]
+                Effect::Review {
+                    target,
+                    decision,
+                    summary,
+                } => {
+                    self.require_original_review_intent(
+                        &run, &dialog, &call, target, *decision, summary,
+                    )
+                    .await?;
+                    let original = self
+                        .assignment_review_target(&claim, &dialog.worker_id)
+                        .await?;
+                    if original != **target {
+                        return Err(ServiceError::Conflict);
+                    }
+                    let observed = self
+                        .record_assignment_review(&claim, &dialog.worker_id, *decision, summary)
+                        .await?;
+                    if observed.result.target() != target.as_ref() {
+                        return Err(ServiceError::Conflict);
+                    }
+                    let current = observed.eligibility == review::ReviewEligibility::Current;
+                    self.role_tool_result_value(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        ToolResult::new(ToolResultData {
+                            tool_call_id: call.tool_call_id.clone(),
+                            status: if current {
+                                ToolResultStatus::Succeeded
+                            } else {
+                                ToolResultStatus::Failed
+                            },
+                            content: serde_json::to_string(&observed)
+                                .map_err(|_| ServiceError::Unavailable)?,
+                        })
+                        .map_err(ServiceError::Validation)?,
+                        None,
+                    )
+                    .await?;
+                }
                 Effect::Complete(summary) => {
                     self.role_tool_result(
                         &claim,
@@ -474,6 +531,44 @@ impl FactoryBackend {
             Ok(RoleStep::Progress)
         })
     }
+    /// Requires the exact actual original Review call and its immutable service-bound target.
+    /// Historical target capture never grants current review eligibility or retargets this call.
+    #[cfg(target_os = "linux")]
+    async fn require_original_review_intent(
+        &self,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        call: &ToolInvocation,
+        target: &AssignmentReview,
+        decision: ironloom_gates::factory::ReviewDecision,
+        summary: &str,
+    ) -> Result<(), ServiceError> {
+        let row = self
+            .store
+            .get(
+                ROLE_CALL,
+                &actor(&format!(
+                    "{}:{}",
+                    dialog.worker_id.as_str(),
+                    call.tool_call_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(row.body)?;
+        if row.project.as_ref() != Some(&run.project_id)
+            || row.assignment.as_ref() != Some(&run.assignment_id)
+            || intent.assignment != run.assignment_id
+            || intent.worker != dialog.worker_id
+            || intent.invocation != *call
+            || !matches!(intent.effect, Effect::Review {target: original, decision: recorded, summary: explanation} if original.as_ref() == target && recorded == decision && explanation == summary)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+
     async fn role_call_intent(
         &self,
         claim: &DispatchLease,
@@ -487,8 +582,7 @@ impl FactoryBackend {
             call.tool_call_id.as_str()
         ))?;
         if let Some(record) = self.store.get(ROLE_CALL, &key).await.map_err(database)? {
-            let intent: CallIntent =
-                serde_json::from_value(record.body).map_err(|_| ServiceError::Unavailable)?;
+            let intent: CallIntent = read(record.body)?;
             if intent.worker != dialog.worker_id
                 || intent.assignment != run.assignment_id
                 || intent.invocation != *call
@@ -587,6 +681,24 @@ impl FactoryBackend {
                     brief,
                 }
             }
+            WorkflowAction::Review { decision, summary } => {
+                #[cfg(target_os = "linux")]
+                {
+                    Effect::Review {
+                        target: Box::new(
+                            self.assignment_review_target(claim, &dialog.worker_id)
+                                .await?,
+                        ),
+                        decision,
+                        summary,
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (decision, summary);
+                    return Err(ServiceError::Unavailable);
+                }
+            }
             WorkflowAction::Complete { summary } => Effect::Complete(summary),
         };
         let mut intent = CallIntent {
@@ -612,9 +724,7 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         match operation {
-            Operation::Replay(value) => {
-                serde_json::from_value(value).map_err(|_| ServiceError::Unavailable)
-            }
+            Operation::Replay(value) => read(value),
             Operation::Write(mut batch) => {
                 batch.lock_configuration().await.map_err(database)?;
                 batch.require_dispatch(claim).await.map_err(database)?;
@@ -642,7 +752,7 @@ impl FactoryBackend {
 }
 
 impl FactoryBackend {
-    async fn register_role_child(
+    pub(super) async fn register_role_child(
         &self,
         claim: &DispatchLease,
         original: &AssignmentRun,

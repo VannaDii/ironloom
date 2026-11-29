@@ -103,3 +103,53 @@ mod project_validation_tests {
         assert!(ProjectValidation::new((*value).clone()).is_ok());
     }
 }
+
+/// The configured independent reviewer's explicit decision on one exact inspected target.
+/// Neither decision grants human plan approval, source writes, GitHub merge or deployment rights.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    /// The exact current content satisfies the approved requirements and configured checks.
+    Approve,
+    /// The exact target needs corrections; this does not automatically reopen frozen source.
+    ChangesRequested,
+}
+
+impl ironloom_core::validation::Validate for ReviewDecision {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::ReviewDecision;
+    #[test]
+    fn review_decisions_are_explicit_and_do_not_decode_completion_prose() {
+        assert_eq!(
+            *ironloom_core::validation::decode::<
+                ironloom_core::validation::Validated<ReviewDecision>,
+            >(br#""approve""#)
+            .unwrap(),
+            ReviewDecision::Approve
+        );
+        assert_eq!(
+            *ironloom_core::validation::decode::<
+                ironloom_core::validation::Validated<ReviewDecision>,
+            >(br#""changes_requested""#)
+            .unwrap(),
+            ReviewDecision::ChangesRequested
+        );
+        for invalid in ["null", "\"complete\"", "{}", "true"] {
+            assert!(
+                ironloom_core::validation::decode::<
+                    ironloom_core::validation::Validated<ReviewDecision>,
+                >(invalid.as_bytes())
+                .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+}
