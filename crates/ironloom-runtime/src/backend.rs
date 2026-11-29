@@ -106,6 +106,8 @@ pub struct FactoryBackend {
     reader_shutdown: tokio::sync::watch::Sender<bool>,
     local_resources: Option<Arc<LocalResources>>,
     #[cfg(target_os = "linux")]
+    local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
+    #[cfg(target_os = "linux")]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -190,6 +192,8 @@ impl FactoryBackend {
             reader_shutdown: tokio::sync::watch::channel(false).0,
             local_resources: None,
             #[cfg(target_os = "linux")]
+            local_engines: std::sync::Weak::new(),
+            #[cfg(target_os = "linux")]
             command_runner: None,
         })
     }
@@ -198,6 +202,17 @@ impl FactoryBackend {
     /// this neither registers bare provider IDs nor chooses a model, endpoint or credential.
     pub fn with_remote_http(mut self) -> Self {
         self.remote_http = true;
+        self
+    }
+
+    /// Installs the service's retained physical handle owner without creating a reference cycle.
+    /// The composition root must retain the strong owner; a missing owner never triggers fallback.
+    #[cfg(target_os = "linux")]
+    pub fn with_local_engines(
+        mut self,
+        owners: &Arc<crate::local_engines::LocalEngineOwners>,
+    ) -> Self {
+        self.local_engines = Arc::downgrade(owners);
         self
     }
     /// Binds trusted containment executables; construction performs no capability probe or launch.
