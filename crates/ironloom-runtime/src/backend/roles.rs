@@ -121,8 +121,8 @@ impl FactoryBackend {
                         .local_engines
                         .upgrade()
                         .ok_or(ServiceError::Unavailable)?;
-                    let provider = owner
-                        .prepare_role(
+                    let preparation = owner
+                        .prepare_role_state(
                             self.clone(),
                             claim.clone(),
                             worker.clone(),
@@ -130,6 +130,14 @@ impl FactoryBackend {
                             &brief,
                         )
                         .await?;
+                    let provider = match preparation {
+                        crate::local_engines::LocalPreparation::Ready(provider) => provider,
+                        crate::local_engines::LocalPreparation::Waiting(reason) => {
+                            self.wait_for_role_resources(&claim, &worker, &role, reason)
+                                .await?;
+                            return Err(ServiceError::Unavailable);
+                        }
+                    };
                     providers.insert(profile.provider.clone(), provider);
                 }
                 #[cfg(not(target_os = "linux"))]

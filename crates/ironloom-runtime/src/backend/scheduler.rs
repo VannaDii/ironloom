@@ -16,6 +16,8 @@ pub enum AssignmentProgress {
     WaitingForHuman,
     /// A requested pause/cancellation reached its actual quiescent boundary.
     Controlled,
+    /// Exact unadmitted work is suspended at a confirmed quiescent resource boundary.
+    WaitingForResources,
     /// The root role reported its result. Final gates and delivery still require their own authority.
     RoleWorkFinished(String),
 }
@@ -110,6 +112,10 @@ impl FactoryBackend {
                 let step = match step {
                     Ok(step) => step,
                     Err(error) => {
+                        #[cfg(target_os = "linux")]
+                        if self.assignment_waited_for_resources(&claim).await? {
+                            return Ok(AssignmentProgress::WaitingForResources);
+                        }
                         // An owned tool may confirm stop but withhold its result after
                         // pause/cancel. Reconcile only actual quiescence, never an error as stop proof.
                         if self.reconcile_control_boundary(&claim).await?.is_some() {

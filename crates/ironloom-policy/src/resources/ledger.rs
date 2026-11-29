@@ -1,6 +1,6 @@
 //! Current resource ownership. Lease expiry fences execution but never frees reservations.
 use super::{
-    PoolCapacity, PoolDemand, admit,
+    AdmissionFailure, PoolCapacity, PoolDemand, admit,
     identity::{DeviceMapping, validate_registry},
 };
 use crate::factory::{ResourceReservation, ResourceReservationData};
@@ -239,6 +239,38 @@ impl ResourceLedgerData {
             residents: vec![],
         })
     }
+    /// Reports the exact pure capacity refusal without allocating or changing ownership.
+    /// Expired observations remain unknown; every retained reservation still counts. Callers must
+    /// reserve in the same owning transaction, since this check alone grants no allocation.
+    pub fn check_capacity(
+        &self,
+        demand: &[PoolDemand],
+        now_ms: Counter,
+    ) -> Result<(), AdmissionFailure> {
+        self.validate().map_err(|_| AdmissionFailure::Invalid)?;
+        let pools: Vec<_> = self
+            .pools
+            .iter()
+            .map(|pool| {
+                let fresh = now_ms
+                    .get()
+                    .checked_sub(pool.observed_at_ms.get())
+                    .is_some_and(|age| age <= pool.max_age_ms.get());
+                PoolCapacity {
+                    device_id: pool.device_id.clone(),
+                    total_bytes: fresh
+                        .then_some(pool.total_bytes)
+                        .flatten()
+                        .map(Counter::get),
+                    used_bytes: fresh.then_some(pool.used_bytes).flatten().map(Counter::get),
+                    external_used_bytes: pool.external_used_bytes.map(Counter::get),
+                    headroom_bytes: pool.headroom_bytes.get(),
+                    concurrency: pool.concurrency.get(),
+                }
+            })
+            .collect();
+        admit(&pools, &self.reservations, demand)
+    }
     /// Atomically adds one new exact load after current authority and metadata were checked.
     /// Existing keys/identities conflict rather than causing another load or claiming reuse.
     pub fn reserve(
@@ -264,32 +296,8 @@ impl ResourceLedgerData {
         {
             return Err(invalid());
         }
-        let pools: Vec<_> = self
-            .pools
-            .iter()
-            .map(|pool| {
-                let fresh = now_ms
-                    .get()
-                    .checked_sub(pool.observed_at_ms.get())
-                    .is_some_and(|age| age <= pool.max_age_ms.get());
-                PoolCapacity {
-                    device_id: pool.device_id.clone(),
-                    total_bytes: fresh
-                        .then_some(pool.total_bytes)
-                        .flatten()
-                        .map(Counter::get),
-                    used_bytes: fresh.then_some(pool.used_bytes).flatten().map(Counter::get),
-                    external_used_bytes: pool.external_used_bytes.map(Counter::get),
-                    headroom_bytes: pool.headroom_bytes.get(),
-                    concurrency: pool.concurrency.get(),
-                }
-            })
-            .collect();
-        let demand: Vec<_> = requested
-            .iter()
-            .map(|allocation| allocation.demand.clone())
-            .collect();
-        admit(&pools, &self.reservations, &demand)
+        let demand: Vec<_> = requested.iter().map(|item| item.demand.clone()).collect();
+        self.check_capacity(&demand, now_ms)
             .map_err(|_| ValidationErrors::field("resources", "capacity_unavailable"))?;
         let mut next = self.clone();
         next.fence = Counter::new(self.fence.get().checked_add(1).ok_or_else(invalid)?);

@@ -65,6 +65,9 @@ mod owned_process;
 #[cfg(target_os = "linux")]
 pub use gates::{AssignmentGateResults, RequiredGateResult};
 mod resources;
+pub(crate) use resources::EngineReservation;
+#[cfg(target_os = "linux")]
+mod resource_wait;
 pub(crate) use resources::InferenceAdmission;
 mod role_authority;
 #[cfg(target_os = "linux")]
