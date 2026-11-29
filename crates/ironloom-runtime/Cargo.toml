@@ -24,6 +24,7 @@ futures-util.workspace = true
 jsonwebtoken.workspace = true
 argon2.workspace = true
 ironloom-service.workspace = true
+ironloom-gates = { path = "../ironloom-gates", version = "0.1.0" }
 ironloom-worktrees = { path = "../ironloom-worktrees", version = "0.1.0" }
 base64.workspace = true
 axum.workspace = true
