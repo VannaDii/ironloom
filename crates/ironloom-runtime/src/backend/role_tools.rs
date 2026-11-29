@@ -51,7 +51,128 @@ struct CallIntent {
     invocation: ToolInvocation,
     effect: Effect,
 }
+impl validation::Validate for CallIntent {
+    fn validate(&self) -> Result<(), validation::ValidationErrors> {
+        let valid = match &self.effect {
+            Effect::Plan(plan) => {
+                ironloom_process_graph::plan::content_hash(plan)? == plan.content_hash
+            }
+            Effect::Question(question) => question.assignment_id == self.assignment,
+            Effect::Delegate { worker, paths, .. } => {
+                paths.worker_id == *worker && paths.assignment_id == self.assignment
+            }
+            Effect::Complete(summary) => !summary.trim().is_empty(),
+        };
+        if !valid {
+            return Err(validation::ValidationErrors::field(
+                "intent",
+                "original_effect_binding_required",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Wire for CallIntent {
+    fn decode(bytes: &[u8]) -> Result<Self, validation::ValidationErrors> {
+        Ok((*decode::<validation::Validated<Self>>(bytes)?).clone())
+    }
+}
 impl FactoryBackend {
+    /// Records correction for the actual plan-producing dialog/call, preserving its original intent.
+    pub(super) async fn request_plan_replan(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        plan: &PlanRevision,
+        text: &str,
+    ) -> Result<(), ServiceError> {
+        let record = batch
+            .get("workflow_plan", &actor(plan.plan_id.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let origin: PlanOrigin = read(record.body)?;
+        if record.project.as_ref() != Some(&run.project_id)
+            || record.assignment.as_ref() != Some(&run.assignment_id)
+            || origin.conversation_id != run.conversation_id
+            || origin.revision != Some(plan.revision)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let origin = origin.role.ok_or(ServiceError::Conflict)?;
+        let record = batch
+            .get(
+                ROLE_CALL,
+                &actor(&format!(
+                    "{}:{}",
+                    origin.worker.as_str(),
+                    origin.tool_call.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(record.body)?;
+        if record.project.as_ref() != Some(&run.project_id)
+            || record.assignment.as_ref() != Some(&run.assignment_id)
+            || intent.worker != origin.worker
+            || intent.assignment != run.assignment_id
+            || intent.invocation.tool_call_id != origin.tool_call
+            || !matches!(&intent.effect, Effect::Plan(original) if original == plan)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let record = batch
+            .get("role_dialog", &actor(origin.worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let dialog: RoleDialog = read(record.body)?;
+        if record.project.as_ref() != Some(&run.project_id)
+            || record.assignment.as_ref() != Some(&run.assignment_id)
+            || dialog.assignment_id != run.assignment_id
+            || dialog.worker_id != origin.worker
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let mut pending = Vec::new();
+        for message in &dialog.messages {
+            pending.extend(
+                message
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.tool_call_id.clone()),
+            );
+            if let Some(result) = &message.tool_result {
+                pending.retain(|call| call != &result.tool_call_id);
+            }
+        }
+        if !pending.contains(&origin.tool_call) {
+            return Err(ServiceError::Conflict);
+        }
+        let key = actor(&format!(
+            "{}:{}",
+            plan.plan_id.as_str(),
+            plan.revision.get()
+        ))?;
+        let previous = batch.get("plan_replan", &key).await.map_err(database)?;
+        batch
+            .put(
+                "plan_replan",
+                &key,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                previous.map(|record| record.revision),
+                &value(&PlanReplan {
+                    plan: plan.clone(),
+                    origin,
+                    text: text.to_owned(),
+                })?,
+            )
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
     /// Advances one durable role decision. All tool calls come from its completed stored response.
     /// This method never infers assignment success from a provider completion or a role report.
     pub fn advance_role(
@@ -187,15 +308,53 @@ impl FactoryBackend {
                 }
                 Effect::Plan(plan) => {
                     let snapshot = self.role_snapshot(&run).await?;
-                    if snapshot.plan.as_ref() != Some(plan) {
-                        self.publish_plan(&claim, plan.clone()).await?;
-                        return Ok(RoleStep::Waiting);
+                    let correction = self
+                        .store
+                        .get(
+                            "plan_replan",
+                            &actor(&format!(
+                                "{}:{}",
+                                plan.plan_id.as_str(),
+                                plan.revision.get()
+                            ))?,
+                        )
+                        .await
+                        .map_err(database)?;
+                    if let Some(record) = correction {
+                        let correction: PlanReplan = read(record.body)?;
+                        if record.project.as_ref() != Some(&run.project_id)
+                            || record.assignment.as_ref() != Some(&run.assignment_id)
+                            || correction.origin.worker != dialog.worker_id
+                            || correction.origin.tool_call != call.tool_call_id
+                            || correction.plan != *plan
+                        {
+                            return Err(ServiceError::Conflict);
+                        }
+                        self.role_tool_result_value(&claim, &run, &mut dialog, &call,
+                            ToolResult::new(ToolResultData { tool_call_id: call.tool_call_id.clone(), status: ToolResultStatus::Failed,
+                                content: format!("Human requested a revised plan. The old proposal is not approved: {}",correction.text),
+                            }).map_err(ServiceError::Validation)?,None).await?;
+                        return Ok(RoleStep::Progress);
                     }
+                    let Some(published) = snapshot
+                        .plan
+                        .as_ref()
+                        .filter(|published| *published == plan)
+                    else {
+                        self.publish_role_plan(
+                            &claim,
+                            plan.clone(),
+                            &dialog.worker_id,
+                            &call.tool_call_id,
+                        )
+                        .await?;
+                        return Ok(RoleStep::Waiting);
+                    };
                     let Some(approval) = snapshot.approval.as_ref() else {
                         return Ok(RoleStep::Waiting);
                     };
                     ironloom_supervisor::workflow::approve(
-                        plan,
+                        published,
                         approval,
                         &approval.approved_by,
                         &run.project_id,
@@ -376,7 +535,7 @@ impl FactoryBackend {
             }
             WorkflowAction::Complete { summary } => Effect::Complete(summary),
         };
-        let intent = CallIntent {
+        let mut intent = CallIntent {
             worker: dialog.worker_id.clone(),
             assignment: run.assignment_id.clone(),
             invocation: call.clone(),
@@ -388,7 +547,6 @@ impl FactoryBackend {
             call.tool_call_id.as_str()
         ))
         .map_err(|_| ServiceError::Unavailable)?;
-        let body = serde_json::to_value(&intent).map_err(|_| ServiceError::Unavailable)?;
         let operation = self
             .store
             .begin(
@@ -407,6 +565,10 @@ impl FactoryBackend {
                 batch.lock_configuration().await.map_err(database)?;
                 batch.require_dispatch(claim).await.map_err(database)?;
                 self.role_authority(claim, run).await?;
+                if let Effect::Plan(plan) = &mut intent.effect {
+                    *plan = self.bind_plan_validation(&mut batch, plan).await?;
+                }
+                let body = serde_json::to_value(&intent).map_err(|_| ServiceError::Unavailable)?;
                 batch
                     .put(
                         ROLE_CALL,
@@ -662,6 +824,23 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &run.conversation_id,
         )?;
+        if message
+            .tool_result
+            .as_ref()
+            .is_some_and(|result| result.status == ToolResultStatus::Succeeded)
+            && ironloom_supervisor::tools::action(call)
+                .ok()
+                .is_some_and(|action| matches!(*action, WorkflowAction::Plan { .. }))
+        {
+            self.require_current_plan_validation(
+                &mut batch,
+                snapshot
+                    .plan
+                    .as_ref()
+                    .ok_or(ServiceError::ApprovalRequired)?,
+            )
+            .await?;
+        }
         let current = assignments::stored_run(
             batch
                 .get("assignment", &actor(run.assignment_id.as_str())?)
