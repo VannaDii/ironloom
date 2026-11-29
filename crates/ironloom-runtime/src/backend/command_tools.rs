@@ -17,8 +17,6 @@ const COMMAND_OUTCOME: &str = "command_outcome";
 const CONTROL_INTERVAL: Duration = Duration::from_secs(1);
 const LEASE_INTERVAL: Duration = Duration::from_secs(10);
 const COMMAND_LEASE: Duration = Duration::from_secs(30);
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
-const NAMESPACE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,12 +233,8 @@ impl FactoryBackend {
                 return Ok(failed);
             }
         };
-        let identity = match pending
-            .child()
-            .id()
-            .and_then(|pid| process::identity(pid).ok())
-        {
-            Some(identity) if identity.boot == boot => identity,
+        let identity = match owned_process::original_identity(&mut pending, &boot) {
+            Ok(identity) => identity,
             _ => {
                 // A created child with unconfirmed identity is never reported as not started.
                 self.finish_command(claim, run, call, &key, ProcessState::Uncertain, None)
@@ -254,18 +248,17 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
-        let namespace =
-            match tokio::time::timeout(NAMESPACE_TIMEOUT, pending.stage(&identity)).await {
-                Ok(Ok(namespace)) => namespace,
-                _ => {
-                    // Namespace setup may already exist. Outer reap alone cannot prove it stopped.
-                    let _ = process::stop(pending.child(), &identity).await;
-                    self.finish_command(claim, run, call, &key, ProcessState::Uncertain, None)
-                        .await?;
-                    let _ = self.store.uncertain_claim(claim).await;
-                    return Err(ServiceError::Unavailable);
-                }
-            };
+        let namespace = match owned_process::stage_namespace(&mut pending, &identity).await {
+            Ok(namespace) => namespace,
+            _ => {
+                // Namespace setup may already exist. Outer reap alone cannot prove it stopped.
+                let _ = process::stop(pending.child(), &identity).await;
+                self.finish_command(claim, run, call, &key, ProcessState::Uncertain, None)
+                    .await?;
+                let _ = self.store.uncertain_claim(claim).await;
+                return Err(ServiceError::Unavailable);
+            }
+        };
         let mut batch = self.file_batch(run, call).await?;
         batch
             .process_namespace(claim, &key, namespace.pid, namespace.start)
@@ -279,21 +272,15 @@ impl FactoryBackend {
                 .command_authority(&mut batch, claim, run, dialog, call)
                 .await;
             let released = match authority {
-                Ok(_) => match tokio::time::timeout(RELEASE_TIMEOUT, pending.release()).await {
-                    Ok(Ok(())) => Ok(()),
-                    _ => Err(ServiceError::Unavailable),
-                },
+                Ok(_) => owned_process::release_payload(&mut pending).await,
                 Err(error) => Err(error),
             };
             drop(batch);
             released
         };
         if let Err(error) = released {
-            let stopped = process::stop(pending.child(), &identity).await;
-            let quiescent = stopped.is_ok()
-                && process::wait_gone(&namespace, NAMESPACE_TIMEOUT)
-                    .await
-                    .is_ok();
+            let quiescent =
+                owned_process::stop_namespace(&mut pending, &identity, &namespace).await;
             let state = if quiescent {
                 ProcessState::Stopped
             } else {

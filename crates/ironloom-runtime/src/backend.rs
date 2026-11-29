@@ -54,6 +54,8 @@ pub use source_access::SourceAccessBinding;
 mod command_tools;
 mod execution;
 mod file_tools;
+#[cfg(target_os = "linux")]
+mod owned_process;
 mod resources;
 pub(crate) use resources::InferenceAdmission;
 mod role_authority;
