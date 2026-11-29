@@ -917,6 +917,119 @@ async fn exercise() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL; no physical child execution"]
+async fn frozen_content_changes_notify_only_the_original_assignment_and_committed_writes() {
+    use ironloom_storage::postgres::changes::{Change, ChangeCursor, ChangeScope};
+    let fixture = Box::pin(Fixture::open()).await;
+    let case = Box::pin(fixture.case(
+        "source-events",
+        "printf unused",
+        10_000,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let cursor = ChangeCursor {
+        scope: ChangeScope::Assignment(case.claim.assignment_id.clone()),
+        sequence: 0,
+    };
+    let initial = fixture.store.changes(&cursor, 100).await.unwrap().len();
+    let frozen = fixture
+        .backend
+        .freeze_assignment_source(&case.claim, &case.worker)
+        .await
+        .unwrap();
+    assert_eq!(frozen.revision, case.content.freeze_revision);
+    fixture
+        .backend
+        .require_assignment_validation_content(&case.claim, &case.worker, &case.content)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.store.changes(&cursor, 100).await.unwrap().len(),
+        initial,
+        "read-only validation and repeated freeze do not generate wake churn"
+    );
+    fixture
+        .backend
+        .capture_assignment_validation_content(&case.claim, &case.worker, frozen.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.store.changes(&cursor, 100).await.unwrap().len(),
+        initial + 1,
+        "the accepted persisted capture revision has one atomic event"
+    );
+    std::fs::write(&case.source, b"actual content drift").unwrap();
+    assert!(
+        fixture
+            .backend
+            .require_assignment_validation_content(&case.claim, &case.worker, &case.content)
+            .await
+            .is_err()
+    );
+    let changes = fixture.store.changes(&cursor, 100).await.unwrap();
+    assert_eq!(changes.len(), initial + 2);
+    assert_eq!(changes.last().unwrap().change, Change::StateChanged {});
+    std::fs::write(&case.source, b"exact dirty content").unwrap();
+    assert!(
+        fixture
+            .backend
+            .require_assignment_validation_content(&case.claim, &case.worker, &case.content)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.store.changes(&cursor, 100).await.unwrap().len(),
+        initial + 2,
+        "historically invalid content stays invalid without duplicate writes"
+    );
+    let resumed = fixture
+        .backend
+        .resume_assignment_source(&case.claim, &case.worker, frozen.revision)
+        .await
+        .unwrap();
+    assert!(!resumed.frozen);
+    assert_eq!(
+        fixture.store.changes(&cursor, 100).await.unwrap().len(),
+        initial + 3
+    );
+    let fresh = fixture
+        .backend
+        .freeze_assignment_source(&case.claim, &case.worker)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.store.changes(&cursor, 100).await.unwrap().len(),
+        initial + 4
+    );
+    fixture.grants.set(true);
+    assert!(
+        fixture
+            .backend
+            .resume_assignment_source(&case.claim, &case.worker, fresh.revision)
+            .await
+            .is_err()
+    );
+    fixture.grants.set(false);
+    let mut foreign = case.claim.clone();
+    foreign.fence = Counter::new(foreign.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .freeze_assignment_source(&foreign, &case.worker)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.store.changes(&cursor, 100).await.unwrap().len(),
+        initial + 4,
+        "denied or stale producers emit no committed change"
+    );
+    assert_eq!(fixture.launches(), 0);
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires disposable PostgreSQL; ordinary scripted process only"]
 async fn source_stop_drains_the_original_gate_while_a_control_guard_is_pending() {
     let fixture = Box::pin(Fixture::open()).await;

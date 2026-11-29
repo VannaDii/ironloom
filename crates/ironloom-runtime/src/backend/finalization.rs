@@ -883,6 +883,24 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
+        batch
+            .append_changes(&[ChangeInput {
+                scope: ChangeScope::Assignment(claim.assignment_id.clone()),
+                change: Change::StateChanged {},
+            }])
+            .await
+            .map_err(database)?;
+        self.require_finalization_plan(&mut batch, &run, &record.plan, &record.approval)
+            .await?;
+        self.workspace_authority(claim, root, &run).await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active_for(&run.origin_session.session_id, &run.operator_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
         (*batch)
             .commit(&serde_json::json!({"repair_round":ordinal}))
             .await
