@@ -4,6 +4,13 @@ use assignments::{AssignmentRun, stored_run};
 use ironloom_gates::factory::{ValidationContent, ValidationContentData};
 use ironloom_storage::postgres::{dispatch::DispatchLease, validation::SourceFreeze};
 
+fn source_change(claim: &DispatchLease) -> ChangeInput {
+    ChangeInput {
+        scope: ChangeScope::Assignment(claim.assignment_id.clone()),
+        change: Change::StateChanged {},
+    }
+}
+
 const CONTENT_KIND: &str = "validation_content";
 
 /// Exact inspected source content and the frozen revision that keeps it eligible for validation.
@@ -40,7 +47,19 @@ impl FactoryBackend {
         worker: &WorkerId,
     ) -> Result<SourceFreeze, ServiceError> {
         let mut batch = self.source_validation_batch(claim, worker).await?;
+        let previous = batch
+            .source_freeze_revision(claim)
+            .await
+            .map_err(database)?;
         let frozen = batch.freeze_source(claim).await.map_err(database)?;
+        if previous != Some(frozen.revision) {
+            batch
+                .append_changes(&[source_change(claim)])
+                .await
+                .map_err(database)?;
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.require_source_session(&mut batch, claim).await?;
         (*batch)
             .commit(&serde_json::json!({"revision":frozen.revision}))
             .await
@@ -61,6 +80,12 @@ impl FactoryBackend {
             .resume_source(claim, freeze_revision)
             .await
             .map_err(database)?;
+        batch
+            .append_changes(&[source_change(claim)])
+            .await
+            .map_err(database)?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.require_source_session(&mut batch, claim).await?;
         (*batch)
             .commit(&serde_json::json!({"revision":resumed.revision}))
             .await
@@ -110,6 +135,7 @@ impl FactoryBackend {
         let id = actor(claim.assignment_id.as_str())?;
         let previous = batch.get(CONTENT_KIND, &id).await.map_err(database)?;
         let mut valid = token.is_some();
+        let mut changed = false;
         if let Some(record) = &previous {
             let old = content_record(record, claim)?;
             if old.freeze_revision == freeze_revision
@@ -131,6 +157,7 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
+                changed = true;
             }
         }
         if valid {
@@ -149,6 +176,13 @@ impl FactoryBackend {
                     previous.as_ref().map(|record| record.revision),
                     &value(&body)?,
                 )
+                .await
+                .map_err(database)?;
+            changed = true;
+        }
+        if changed {
+            batch
+                .append_changes(&[source_change(claim)])
                 .await
                 .map_err(database)?;
         }
@@ -231,6 +265,12 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
         }
+        if !valid {
+            batch
+                .append_changes(&[source_change(claim)])
+                .await
+                .map_err(database)?;
+        }
         batch.require_dispatch(claim).await.map_err(database)?;
         self.require_source_session(&mut batch, claim).await?;
         (*batch)
@@ -242,6 +282,58 @@ impl FactoryBackend {
         } else {
             Err(ServiceError::Conflict)
         }
+    }
+
+    /// Invalidates only the exact original frozen content after a native source notification.
+    /// Restoring bytes cannot turn an already observed mutation into a valid historical token.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn invalidate_observed_source(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        expected: &SourceValidationContent,
+    ) -> Result<(), ServiceError> {
+        let mut batch = self.source_validation_batch(claim, worker).await?;
+        batch
+            .require_source_frozen(claim, expected.freeze_revision)
+            .await
+            .map_err(database)?;
+        let id = actor(claim.assignment_id.as_str())?;
+        let record = batch
+            .get(CONTENT_KIND, &id)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let mut body = content_record(&record, claim)?;
+        if body.matches(expected) {
+            body.valid = false;
+            batch
+                .put(
+                    CONTENT_KIND,
+                    &id,
+                    Some(&claim.project_id),
+                    Some(&id),
+                    Some(record.revision),
+                    &value(&body)?,
+                )
+                .await
+                .map_err(database)?;
+            batch
+                .append_changes(&[source_change(claim)])
+                .await
+                .map_err(database)?;
+        } else if body.content != expected.content
+            || body.freeze_revision != expected.freeze_revision
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.require_source_session(&mut batch, claim).await?;
+        (*batch)
+            .commit(&serde_json::json!({"content_valid":false}))
+            .await
+            .map_err(database)?;
+        Ok(())
     }
 
     /// Checks the exact persisted content token and drained freeze under the caller's existing

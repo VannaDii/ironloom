@@ -14,7 +14,6 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 const COMMAND_OUTCOME: &str = "command_outcome";
-const CONTROL_INTERVAL: Duration = Duration::from_secs(1);
 const LEASE_INTERVAL: Duration = Duration::from_secs(10);
 const COMMAND_LEASE: Duration = Duration::from_secs(30);
 
@@ -158,6 +157,7 @@ impl FactoryBackend {
             Ok(proposal) => proposal,
             Err(_) => return Ok(command_failure(run, dialog, call, "invalid_arguments")),
         };
+        let control = owner_control::OwnedControl::register(&self, claim, run).await?;
         let mut batch = self.file_batch(run, call).await?;
         if let Err(error) = self
             .command_authority(&mut batch, claim, run, dialog, call)
@@ -317,6 +317,7 @@ impl FactoryBackend {
             identity,
             namespace_exit,
             proposal,
+            control,
         )
         .await
     }
@@ -403,6 +404,7 @@ impl FactoryBackend {
         identity: process::Identity,
         namespace: process::ExitObservation,
         proposal: CommandProposal,
+        control: owner_control::OwnedControl,
     ) -> Result<CommandOutcome, ServiceError> {
         let (sink, chunks) = output::channel();
         let (cancel, cancelled) = watch::channel(false);
@@ -419,6 +421,7 @@ impl FactoryBackend {
         ));
         let maintenance = tokio::spawn(self.clone().maintain_command(
             execution.clone(),
+            control,
             cancel.clone(),
             completed.clone(),
         ));
@@ -471,58 +474,99 @@ impl FactoryBackend {
     async fn maintain_command(
         self: Arc<Self>,
         execution: CommandExecution,
+        mut control: owner_control::OwnedControl,
         cancel: watch::Sender<bool>,
         mut done: watch::Receiver<bool>,
     ) {
-        let mut interval = tokio::time::interval(CONTROL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+        use owner_control::OwnerWake;
+        enum Work {
+            Guard(Result<(), ServiceError>),
+            Renew(Result<DispatchLease, ServiceError>),
+            Recorded,
+            Expired,
+        }
+        let mut work = FuturesUnordered::new();
+        let mut checking = false;
+        let mut dirty = true;
+        let mut stopping = false;
+        let mut renewal_pending = false;
+        let mut renew_at = tokio::time::Instant::now() + LEASE_INTERVAL;
         let mut lease = execution.claim.clone();
-        let mut renewed = tokio::time::Instant::now();
         loop {
-            tokio::select! {
-                changed = done.changed() => { let _ = changed; return; },
-                _ = interval.tick() => {},
-            }
-            let check = async {
-                let mut batch = self.file_batch(&execution.run, &execution.call).await?;
-                self.command_authority(
-                    &mut batch,
-                    &execution.claim,
-                    &execution.run,
-                    &execution.dialog,
-                    &execution.call,
-                )
-                .await?;
-                drop(batch);
-                if renewed.elapsed() >= LEASE_INTERVAL {
-                    lease = self
-                        .store
-                        .renew_claim(&lease, COMMAND_LEASE)
-                        .await
-                        .map_err(database)?;
-                    renewed = tokio::time::Instant::now();
-                }
-                Ok::<(), ServiceError>(())
-            };
-            let checked = tokio::select! {
-                changed = done.changed() => { let _ = changed; return; },
-                checked = check => checked,
-            };
-            if checked.is_err() {
-                cancel.send_replace(true);
-                let record = self.finish_command(
-                    &execution.claim,
-                    &execution.run,
-                    &execution.call,
-                    &execution.key,
-                    ProcessState::CancellationRequested,
-                    None,
+            if dirty && !checking && !stopping {
+                dirty = false;
+                checking = true;
+                let service = self.clone();
+                let execution = execution.clone();
+                work.push(
+                    async move {
+                        let checked = async {
+                            let mut batch =
+                                service.file_batch(&execution.run, &execution.call).await?;
+                            service
+                                .command_authority(
+                                    &mut batch,
+                                    &execution.claim,
+                                    &execution.run,
+                                    &execution.dialog,
+                                    &execution.call,
+                                )
+                                .await?;
+                            Ok(())
+                        }
+                        .await;
+                        Work::Guard(checked)
+                    }
+                    .boxed(),
                 );
-                tokio::select! {
-                    _ = done.changed() => {},
-                    _ = record => {},
-                }
-                return;
+            }
+            let stop = tokio::select! {
+                _ = done.changed() => return,
+                wake = control.next() => match wake {
+                    OwnerWake::Recheck => { dirty=true; false },
+                    OwnerWake::Stop => true,
+                    OwnerWake::Expired(original) => {
+                        let store=self.store.clone();
+                        work.push(async move { let _=store.expire_claim(&original).await; Work::Expired }.boxed());
+                        true
+                    },
+                },
+                _ = tokio::time::sleep_until(renew_at), if !renewal_pending => {
+                    renewal_pending=true;
+                    let store=self.store.clone();
+                    let original=lease.clone();
+                    work.push(async move { Work::Renew(store.renew_claim(&original,COMMAND_LEASE).await.map_err(database)) }.boxed());
+                    false
+                },
+                result = work.next(), if !work.is_empty() => match result {
+                    Some(Work::Guard(result)) => { checking=false; result.is_err() },
+                    Some(Work::Renew(Ok(current))) => { lease=current; renewal_pending=false; renew_at=tokio::time::Instant::now()+LEASE_INTERVAL; false },
+                    Some(Work::Renew(Err(_))) => { /* No more writes under a lost or uncertain owner. */ true },
+                    Some(Work::Recorded | Work::Expired) | None => false,
+                },
+            };
+            if stop && !stopping {
+                stopping = true;
+                cancel.send_replace(true);
+                let service = self.clone();
+                let execution = execution.clone();
+                work.push(
+                    async move {
+                        let _ = service
+                            .finish_command(
+                                &execution.claim,
+                                &execution.run,
+                                &execution.call,
+                                &execution.key,
+                                ProcessState::CancellationRequested,
+                                None,
+                            )
+                            .await;
+                        Work::Recorded
+                    }
+                    .boxed(),
+                );
             }
         }
     }

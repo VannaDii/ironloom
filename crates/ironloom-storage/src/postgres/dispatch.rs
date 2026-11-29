@@ -22,6 +22,17 @@ pub struct DispatchLease {
     /// Owning runtime's validated durable job; decode before dispatch.
     pub body: Value,
 }
+/// One statement's original-owner deadline, database clock and committed assignment watermark.
+/// Register change delivery before this snapshot; facts at or below its cursor are historical.
+#[derive(Clone, Debug)]
+pub struct ClaimObservation {
+    /// Actual current original owner, including its database deadline.
+    pub claim: DispatchLease,
+    /// Conservatively rounded-up database clock used to schedule the known deadline.
+    pub database_now_ms: Counter,
+    /// Assignment watermark read in the same statement snapshot as the owner.
+    pub cursor: changes::ChangeCursor,
+}
 impl DispatchLease {
     /// Exact assignment deadline fact; renewal facts never notify unrelated resource/queue scopes.
     pub fn change(&self, transition: LeaseTransition) -> ChangeInput {
@@ -92,6 +103,34 @@ async fn locked_lease(
         .bind(claim.assignment_id.as_str()).bind(claim.project_id.as_str()).bind(claim.node_id.as_str()).bind(claim.instance.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).fetch_optional(&mut **tx).await?.ok_or(DatabaseError::Conflict).and_then(lease)
 }
 impl Store {
+    /// Reads the current exact live owner and its watermark once after listener registration.
+    /// A replacement, suspended or reconciling owner is never adopted by this observation.
+    pub async fn observe_claim(
+        &self,
+        claim: &DispatchLease,
+    ) -> Result<ClaimObservation, DatabaseError> {
+        let scope = ChangeScope::Assignment(claim.assignment_id.clone());
+        let key = serde_json::to_string(&scope).map_err(|_| DatabaseError::Corrupt)?;
+        let row = sqlx::query("SELECT d.*,floor(extract(epoch from d.lease_expires_at)*1000)::text AS expires_ms,ceil(extract(epoch from clock_timestamp())*1000)::text AS database_now_ms,COALESCE((SELECT sequence FROM ironloom.change_heads WHERE scope=$6),0)::text AS change_sequence FROM ironloom.dispatch d WHERE assignment_id=$1 AND project_id=$2 AND owner_node_id=$3 AND claim_node_id=$3 AND claim_instance=$4 AND fence=$5 AND state='claimed' AND NOT suspended AND NOT requires_reconciliation AND lease_expires_at>clock_timestamp()")
+            .bind(claim.assignment_id.as_str()).bind(claim.project_id.as_str())
+            .bind(claim.node_id.as_str()).bind(claim.instance.as_str())
+            .bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?)
+            .bind(key).fetch_optional(&self.pool).await?.ok_or(DatabaseError::Conflict)?;
+        let database_now_ms = Counter::new(
+            row.get::<String, _>("database_now_ms")
+                .parse()
+                .map_err(|_| DatabaseError::Corrupt)?,
+        );
+        let sequence = row
+            .get::<String, _>("change_sequence")
+            .parse()
+            .map_err(|_| DatabaseError::Corrupt)?;
+        Ok(ClaimObservation {
+            claim: lease(row)?,
+            database_now_ms,
+            cursor: changes::ChangeCursor { scope, sequence },
+        })
+    }
     /// Atomically claims one queued job on the selected owning node. Concurrent instances use
     /// SKIP LOCKED; a leased or expired-but-unreconciled job is never silently stolen or retried.
     pub async fn claim_next(

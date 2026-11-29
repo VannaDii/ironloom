@@ -58,6 +58,8 @@ mod command_tools;
 #[cfg(target_os = "linux")]
 mod finalization;
 #[cfg(target_os = "linux")]
+mod owner_control;
+#[cfg(target_os = "linux")]
 pub use finalization::{AssignmentFinalization, FinalizationFeedback};
 #[cfg(target_os = "linux")]
 mod decision_rounds;
