@@ -17,6 +17,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        #[cfg(target_os = "linux")]
+        Some(ironloom_core::SANDBOX_RELEASE_EXEC) => {
+            if ironloom_workers::sandbox::release_main(args.collect()).is_err() {
+                eprintln!("required command release unavailable or invalid");
+                std::process::exit(1);
+            }
+        }
         Some("serve") => {
             let bind_addr =
                 std::env::var("IRONLOOM_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());

@@ -237,3 +237,6 @@ pub const CONFIGURATION_SCOPE: &str = "configuration";
 pub const OPENFGA_DATABASE_URL_ENV: &str = "IRONLOOM_OPENFGA_DATABASE_URL";
 /// Maximum UTF-8 file content carried by one workspace tool operation, bounding memory and results.
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 1024 * 1024;
+
+/// Private trusted-helper entrypoint used only after command containment is established.
+pub const SANDBOX_RELEASE_EXEC: &str = "sandbox-exec";

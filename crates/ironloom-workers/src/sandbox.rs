@@ -23,6 +23,8 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_STATUS_BYTES: usize = 4096;
 const WORKSPACE: &str = "/workspace";
 const ARTIFACTS: &str = "/artifacts";
+const TRUSTED_HELPER: &str = "/ironloom-release-helper";
+const RELEASE_BYTE: u8 = b'r';
 const SYSTEM_ROOTS: [&str; 4] = ["/usr", "/bin", "/lib", "/lib64"];
 /// Redacted containment failure, without command text, output or host paths.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -326,12 +328,7 @@ pub fn child_main() -> Result<(), SandboxError> {
     let status = nix::unistd::dup(std::io::stdout()).map_err(|_| SandboxError)?;
     fcntl(&status, FcntlArg::F_SETFD(FdFlag::empty())).map_err(|_| SandboxError)?;
     let mut command = Command::new(request.bwrap);
-    command.args([
-        "--info-fd",
-        &status.as_raw_fd().to_string(),
-        "--block-fd",
-        "0",
-    ]);
+    command.args(["--info-fd", &status.as_raw_fd().to_string()]);
     command.env_clear().args([
         "--unshare-user",
         "--unshare-pid",
@@ -368,7 +365,13 @@ pub fn child_main() -> Result<(), SandboxError> {
         "--chdir",
         WORKSPACE,
     ]);
-    let mut mounts = vec![workspace, artifact];
+    let executable = File::open("/proc/self/exe").map_err(|_| SandboxError)?;
+    command.args([
+        "--ro-bind-fd",
+        &executable.as_raw_fd().to_string(),
+        TRUSTED_HELPER,
+    ]);
+    let mut mounts = vec![workspace, artifact, executable.into()];
     command.args([
         "--ro-bind-fd",
         &mounts[0].as_raw_fd().to_string(),
@@ -400,9 +403,32 @@ pub fn child_main() -> Result<(), SandboxError> {
         .map_err(|_| SandboxError)?;
     fcntl(&read, FcntlArg::F_SETFD(FdFlag::empty())).map_err(|_| SandboxError)?;
     command
-        .args(["--seccomp", &read.as_raw_fd().to_string(), "--"])
+        .args([
+            "--seccomp",
+            &read.as_raw_fd().to_string(),
+            "--",
+            TRUSTED_HELPER,
+            ironloom_core::SANDBOX_RELEASE_EXEC,
+        ])
         .args(&request.launch.command);
     let _error = command.exec();
+    Err(SandboxError)
+}
+/// Executes the original argv only after an explicit one-byte release and pipe closure.
+/// This private entrypoint runs from the exact read-only helper inside established containment,
+/// before any service runtime starts. EOF or invalid input never admits the payload.
+pub fn release_main(argv: Vec<String>) -> Result<(), SandboxError> {
+    if argv.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+        return Err(SandboxError);
+    }
+    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL).map_err(|_| SandboxError)?;
+    let mut release = [0_u8; 1];
+    let mut input = std::io::stdin().lock();
+    input.read_exact(&mut release).map_err(|_| SandboxError)?;
+    if release[0] != RELEASE_BYTE || input.read(&mut release).map_err(|_| SandboxError)? != 0 {
+        return Err(SandboxError);
+    }
+    let _error = Command::new(&argv[0]).args(&argv[1..]).exec();
     Err(SandboxError)
 }
 fn filter() -> Result<Vec<u8>, SandboxError> {
