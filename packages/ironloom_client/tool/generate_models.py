@@ -29,6 +29,12 @@ for path in SOURCES:
         if '(' not in body and '{' not in body:
             enums[name] = re.findall(r'\b(\w+)\s*,', body)
 
+# The command tool uses a directly declared validated record outside factory.rs.
+command_source = (ROOT / 'crates/ironloom-supervisor/src/commands.rs').read_text()
+for name, fields in re.findall(r'pub struct (CommandProposal)Data \{(.*?)\n\}', command_source, re.S):
+    fields = re.sub(r'\s*///[^\n]*', '', fields)
+    records[name] = (re.findall(r'pub (\w+): ([^,\n]+),', fields), '')
+
 schemas = {}
 for path in (ROOT / 'crates').glob('*/schemas/*.schema.json'):
     schema = json.loads(path.read_text())
