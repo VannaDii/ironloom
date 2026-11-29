@@ -154,7 +154,8 @@ impl FactoryBackend {
     }
 }
 
-fn original_resident<'a>(
+/// Finds only the original service residency generation, ignoring untrusted caller deadlines.
+pub(super) fn original_resident<'a>(
     catalog: &'a ResourceCatalogData,
     admission: &EngineLoadAdmission,
     node: &NodeId,

@@ -58,6 +58,9 @@ pub struct OwnedHelper {
     pub child: tokio::process::Child,
     /// Service-owned process record including node, boot/start identity and residency fence.
     pub process_id: ActorId,
+    /// Read-only original executable descriptors retained through the owned helper lifetime.
+    /// Keeping them open avoids reopening a path or borrowing replacement executable content.
+    pub executable_pins: Vec<std::fs::File>,
 }
 /// Trusted current inventory/reservation/session callbacks supplied by the service.
 pub trait EngineAuthority: Send + Sync {

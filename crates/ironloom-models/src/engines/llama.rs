@@ -79,6 +79,7 @@ struct Inner {
     facts: Mutex<Facts>,
     provider: HttpProvider,
     _key_file: tempfile::NamedTempFile,
+    _executable_pins: Vec<std::fs::File>,
 }
 struct LlamaKernel(Arc<Inner>);
 impl Driver for LlamaDriver {
@@ -235,6 +236,7 @@ impl Driver for LlamaDriver {
                 }),
                 provider,
                 _key_file: key_file,
+                _executable_pins: owned.executable_pins,
             });
             // This task owns partial startup even if the load caller disconnects.
             let startup = inner.clone();

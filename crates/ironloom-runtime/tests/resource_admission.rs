@@ -644,6 +644,81 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         admission.resident_id,
         "the original Loading owner remains authorized"
     );
+    #[cfg(target_os = "linux")]
+    let (mut owned_helper, _key_file) = {
+        use ironloom_models::engines::runtime::{EngineAuthority, HelperLaunch};
+        use ironloom_runtime::backend::{EngineCallbacks, EngineHelperPolicy};
+        let key = tempfile::NamedTempFile::new().unwrap();
+        let executable = std::path::PathBuf::from("/bin/sleep");
+        let digest: [u8; 32] =
+            <sha2::Sha256 as sha2::Digest>::digest(std::fs::read(&executable).unwrap()).into();
+        let policy = EngineHelperPolicy::new(
+            winner.load.selection.engine.clone().unwrap(),
+            executable.clone(),
+            digest,
+            env!("CARGO_BIN_EXE_ironloom").into(),
+        )
+        .unwrap();
+        let callbacks =
+            EngineCallbacks::new(fixture.backend.clone(), winner.clone(), admission.clone())
+                .with_helper(policy);
+        assert_eq!(
+            callbacks.artifact(&winner.load).await.unwrap().root,
+            artifact.root
+        );
+        assert_eq!(
+            callbacks
+                .resources(winner.load.selection.engine.clone().unwrap())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            callbacks
+                .load(&winner.load, &admission.reservations)
+                .await
+                .unwrap(),
+            admission.resident_id
+        );
+        let mut changed_request = (*winner.load).clone();
+        changed_request.options = other_assignment.load.options.clone();
+        let mut selection = (*changed_request.selection).clone();
+        selection.model_id = id("foreign-model");
+        changed_request.selection =
+            ironloom_models::factory::ModelSelection::new(selection).unwrap();
+        let changed_request = EngineLoadRequest::new(changed_request).unwrap();
+        assert!(callbacks.artifact(&changed_request).await.is_err());
+        let mut command = tokio::process::Command::new(executable);
+        command.arg("60").env_clear().current_dir(&artifact.root);
+        let helper = callbacks
+            .spawn_helper(
+                &winner.load,
+                admission.resident_id.clone(),
+                HelperLaunch {
+                    command,
+                    endpoint: url::Url::parse("http://127.0.0.1:32123/v1/").unwrap(),
+                    credential_file: key.path().to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let saved = fixture.state().await;
+        let load = saved.1["loads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|load| load["resident_id"] == json!(admission.resident_id))
+            .unwrap();
+        assert_eq!(load["helper"]["id"], json!(helper.process_id));
+        assert_eq!(load["helper"]["phase"], "running");
+        assert_eq!(
+            load["helper"]["child"]["pid"],
+            helper.child.id().unwrap().to_string()
+        );
+        assert_eq!(helper.executable_pins.len(), 2);
+        (helper, key)
+    };
     let mut fitting = (*requirements()).clone();
     fitting.cache_bytes = Some(Counter::new(5));
     fitting.runtime_overhead_bytes = Some(Counter::new(5));
@@ -700,6 +775,32 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             .unwrap()
             > 1
     );
+    {
+        use ironloom_models::engines::runtime::EngineAuthority;
+        use ironloom_runtime::backend::EngineCallbacks;
+        let callbacks = EngineCallbacks::new(
+            fixture.backend.clone(),
+            third.clone(),
+            third_admission.clone(),
+        );
+        let observed: Residency = decode(json!({
+            "resident_id":third_admission.resident_id,"selection":third.load.selection,
+            "draft":third.load.options.draft,"observed_cache_bytes":null,"active_requests":"0",
+            "last_used_at_ms":"1","reserved_bytes":"50"
+        }));
+        callbacks.unload(&observed).await.unwrap();
+        let unloading = fixture.state().await;
+        assert_eq!(
+            unloading.1["ledger"]["reservations"],
+            used.1["ledger"]["reservations"]
+        );
+        callbacks.unload(&observed).await.unwrap();
+        assert_eq!(
+            fixture.state().await,
+            unloading,
+            "unload retry retains original claims until confirmed stop"
+        );
+    }
     let admitted = fixture.state().await;
     let mut forged = admission.reservations.clone();
     let mut claim = (*forged[0]).clone();
@@ -811,6 +912,41 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         uncertain,
         "uncertainty cannot reclaim or renew ownership"
     );
+    #[cfg(target_os = "linux")]
+    {
+        owned_helper.child.start_kill().unwrap();
+        owned_helper.child.wait().await.unwrap();
+        fixture
+            .backend
+            .engine_helper_stopped(&renewed, &owned_helper.process_id)
+            .await
+            .unwrap();
+        let stopped = fixture.state().await;
+        let resident = stopped.1["ledger"]["residents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|resident| resident["resident_id"] == json!(admission.resident_id))
+            .unwrap();
+        assert_eq!(resident["state"], "stopped");
+        assert_eq!(
+            stopped.1["ledger"]["reservations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        fixture
+            .backend
+            .engine_helper_stopped(&renewed, &owned_helper.process_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.state().await,
+            stopped,
+            "confirmed original helper stop is idempotent"
+        );
+    }
     drop(fixture);
     drop(auth);
     pool.close().await;

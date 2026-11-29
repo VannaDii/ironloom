@@ -290,6 +290,7 @@ impl ironloom_models::engines::runtime::EngineAuthority for Authority {
                 return Err(AdapterError::Unavailable);
             }
             Ok(ironloom_models::engines::runtime::OwnedHelper {
+                executable_pins: vec![],
                 child,
                 process_id: process,
             })

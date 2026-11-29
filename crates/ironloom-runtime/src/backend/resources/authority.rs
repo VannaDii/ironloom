@@ -233,6 +233,7 @@ impl FactoryBackend {
             worker_id: binding.worker_id.clone(),
             role_id: binding.role_id.clone(),
             dispatch_fence: binding.claim.fence,
+            helper: None,
         };
         let key = origin.key().map_err(ServiceError::Validation)?;
         if let Some(existing) = context
@@ -491,6 +492,113 @@ impl FactoryBackend {
             .map_err(database)?;
         context.transaction.commit().await.map_err(database)?;
         Ok(admission)
+    }
+    /// Admits an idle unload without releasing reservations before actual engine/helper stop.
+    /// A repeated attempt may continue the same Unloading resident; it never adopts another owner.
+    pub async fn engine_unload(
+        &self,
+        binding: &EngineRequestBinding,
+        residency: &ironloom_models::factory::Residency,
+    ) -> Result<EngineLoadAdmission, ServiceError> {
+        let mut context = self.checked_engine_context(binding).await?;
+        let key = LoadRecord::selection_key(
+            &binding.load,
+            &context.binding.inventory_id,
+            &context.binding.weights,
+            &context.binding.tokenizer,
+            &context.binding.template,
+        )
+        .map_err(ServiceError::Validation)?;
+        let resident = context
+            .catalog
+            .ledger
+            .residents
+            .iter()
+            .find(|resident| {
+                resident.resident_id == residency.resident_id
+                    && resident.key == key
+                    && resident.owner.node_id == binding.claim.node_id
+                    && resident.owner.instance == binding.claim.instance
+            })
+            .ok_or(ServiceError::Conflict)?;
+        let now = Counter::new(
+            context
+                .transaction
+                .database_time_ms()
+                .await
+                .map_err(database)?,
+        );
+        if residency.active_requests.get() != 0
+            || !resident.active.is_empty()
+            || resident.owner.expires_at_ms <= now
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let admission = allocation(&context.catalog.ledger, resident)?;
+        if resident.state == ResidentState::Unloading {
+            context.transaction.commit().await.map_err(database)?;
+            return Ok(admission);
+        }
+        let ledger = context
+            .catalog
+            .ledger
+            .unloading(&admission.resident_id, &admission.owner, now)
+            .map_err(|_| ServiceError::Conflict)?;
+        let catalog = ResourceCatalog::new(ResourceCatalogData {
+            ledger,
+            loads: context.catalog.loads.clone(),
+        })
+        .map_err(ServiceError::Validation)?;
+        context
+            .transaction
+            .save(context.previous, &value(&catalog)?)
+            .await
+            .map_err(database)?;
+        context.transaction.commit().await.map_err(database)?;
+        Ok(admission)
+    }
+
+    /// Returns only selected canonical pools from the cached authorized catalog, without probes.
+    pub async fn engine_resources(
+        &self,
+        binding: &EngineRequestBinding,
+        engine: &EngineIdentity,
+    ) -> Result<Vec<DeviceResourceObservation>, ServiceError> {
+        if binding.load.selection.engine.as_ref() != Some(engine) {
+            return Err(ServiceError::Conflict);
+        }
+        let context = self.checked_engine_context(binding).await?;
+        let selected: BTreeSet<_> = binding
+            .load
+            .selection
+            .devices
+            .iter()
+            .map(|device| device.parent_id.as_ref().unwrap_or(&device.device_id))
+            .collect();
+        let observations = context
+            .catalog
+            .ledger
+            .pools
+            .iter()
+            .filter(|pool| selected.contains(&pool.device_id))
+            .map(|pool| {
+                ironloom_models::factory::DeviceResourceObservation::new(
+                    ironloom_models::factory::DeviceResourceObservationData {
+                        device_id: pool.device_id.clone(),
+                        total_bytes: pool.total_bytes,
+                        used_bytes: pool.used_bytes,
+                        external_used_bytes: pool.external_used_bytes,
+                        observed_at_ms: pool.observed_at_ms,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ServiceError::Validation)?;
+        if observations.len() != selected.len() {
+            return Err(ServiceError::Unavailable);
+        }
+        context.transaction.commit().await.map_err(database)?;
+        Ok(observations)
     }
     async fn checked_engine_context(
         &self,
