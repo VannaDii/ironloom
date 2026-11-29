@@ -6,6 +6,14 @@ use ironloom_storage::postgres::{dispatch::DispatchLease, requests::InferenceSta
 
 const ROLE_DIALOG: &str = "role_dialog";
 
+/// Existing injected adapters or configured-service composition for one original role decision.
+pub(super) struct RoleProviders {
+    /// Already captured remote adapters; local service dispatch never falls back to these.
+    pub(super) adapters: BTreeMap<ActorId, Arc<dyn Provider>>,
+    /// Selects the existing configured entrypoint rather than the explicit fixture injection port.
+    pub(super) configured: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Current focused worker context and its prepared response, independent from viewer history.
@@ -53,8 +61,66 @@ impl FactoryBackend {
     ) -> tokio::task::JoinHandle<
         Result<ironloom_supervisor::response::CompletedResponse, ServiceError>,
     > {
+        self.start_role_response_with(
+            claim,
+            worker,
+            role,
+            brief,
+            RoleProviders {
+                adapters: providers,
+                configured: false,
+            },
+        )
+    }
+
+    /// Preserves explicit injection while composing local ownership only for configured dispatch.
+    pub(super) fn start_role_response_with(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        role: ActorId,
+        brief: String,
+        dispatch: RoleProviders,
+    ) -> tokio::task::JoinHandle<
+        Result<ironloom_supervisor::response::CompletedResponse, ServiceError>,
+    > {
         tokio::spawn(async move {
             let (run, mut dialog) = self.role_dialog(&claim, &worker, &role, &brief).await?;
+            let mut providers = dispatch.adapters;
+            let needs_provider = match dialog.request.as_ref() {
+                Some(request) => self
+                    .store
+                    .inference_record(&request.inference_id)
+                    .await
+                    .map_err(database)?
+                    .is_none(),
+                None => true,
+            };
+            let (_, profile) =
+                ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
+                    .map_err(ServiceError::Validation)?;
+            // Saved completed/uncertain requests never acquire or launch another physical load.
+            if dispatch.configured && needs_provider && profile.engine.is_some() {
+                #[cfg(target_os = "linux")]
+                {
+                    let owner = self
+                        .local_engines
+                        .upgrade()
+                        .ok_or(ServiceError::Unavailable)?;
+                    let provider = owner
+                        .prepare_role(
+                            self.clone(),
+                            claim.clone(),
+                            worker.clone(),
+                            role.clone(),
+                            &brief,
+                        )
+                        .await?;
+                    providers.insert(profile.provider.clone(), provider);
+                }
+                #[cfg(not(target_os = "linux"))]
+                return Err(ServiceError::Unavailable);
+            }
             let request = match dialog.request.clone() {
                 Some(request) => request,
                 None => {
