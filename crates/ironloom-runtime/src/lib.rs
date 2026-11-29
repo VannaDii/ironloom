@@ -1726,3 +1726,6 @@ pub mod dependencies;
 
 /// Fenced durable model-download callback bindings.
 pub mod downloads;
+
+/// Request-scoped trusted provider credential resolution.
+pub mod provider_credentials;
