@@ -24,6 +24,14 @@ struct CredentialState {
     // Retain empty entries to remove previously projected grants during delayed recovery.
     grants: BTreeMap<OperatorId, Vec<Permission>>,
 }
+struct AccountRefresh {
+    guard: ironloom_storage::postgres::requests::InferenceCredentials,
+    state: CredentialState,
+    account: credential_material::AccountMaterial,
+    session: AuthenticatedSession,
+    project: ProjectId,
+    conversation: ConversationId,
+}
 fn stored(record: &Record, id: &CredentialId) -> Result<CredentialState, ServiceError> {
     let state: CredentialState =
         serde_json::from_value(record.body.clone()).map_err(|_| ServiceError::Unavailable)?;
@@ -241,12 +249,15 @@ impl FactoryBackend {
                 tokio::spawn(async move {
                     backend
                         .refresh_inference_account(
-                            guard,
-                            state,
-                            account,
-                            session,
-                            project,
-                            conversation,
+                            AccountRefresh {
+                                guard,
+                                state,
+                                account,
+                                session,
+                                project,
+                                conversation,
+                            },
+                            credential_material::REFRESH_URL,
                         )
                         .await
                 })
@@ -285,13 +296,29 @@ impl FactoryBackend {
     }
     async fn refresh_inference_account(
         &self,
-        mut guard: ironloom_storage::postgres::requests::InferenceCredentials,
-        mut state: CredentialState,
-        mut account: credential_material::AccountMaterial,
-        session: AuthenticatedSession,
-        project: ProjectId,
-        conversation: ConversationId,
+        job: AccountRefresh,
+        endpoint: &str,
     ) -> Result<ironloom_models::providers::http::Secret, ServiceError> {
+        let AccountRefresh {
+            mut guard,
+            mut state,
+            mut account,
+            session,
+            project,
+            conversation,
+        } = job;
+        let global_key = configuration_key(None)?;
+        let local_key = configuration_key(Some(&project))?;
+        let mut configuration = Vec::new();
+        for key in [&global_key, &local_key] {
+            configuration.push(
+                guard
+                    .get(CONFIGURATION_KIND, key)
+                    .await
+                    .map_err(database)?
+                    .map(|r| (r.revision, r.body)),
+            );
+        }
         let inference = guard.record().inference.clone();
         let worker = guard.record().worker.clone();
         let assignment = guard.record().assignment.clone();
@@ -300,6 +327,44 @@ impl FactoryBackend {
         self.save_account_material(&mut guard, &mut state, &account)
             .await?;
         guard.commit().await.map_err(database)?;
+        // Refresh owns only the credential. Heartbeats and explicit controls stay live during HTTP.
+        let mut rotation = self
+            .store
+            .credential_rotation(
+                &session.operator_id,
+                &state.credential_id,
+                state.revision.get(),
+            )
+            .await
+            .map_err(database)?;
+        let current = stored(rotation.record(), &state.credential_id)?;
+        if current.deleted
+            || current.owner != state.owner
+            || current.material_kind != CredentialMaterialKind::ChatgptOauth
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let now = rotation.database_time_ms().await.map_err(database)?;
+        let refreshed = account.refresh_at(now, endpoint).await?;
+        let previous = state.revision.get();
+        state.revision = Counter::new(previous.checked_add(1).ok_or(ServiceError::Unavailable)?);
+        let protected = self
+            .authentication
+            .protect_credential(
+                &state.owner,
+                &state.credential_id,
+                &credential_material::Material::ChatgptOauth {
+                    account: refreshed.clone(),
+                }
+                .protected_input()?,
+            )
+            .map_err(ServiceError::Authentication)?;
+        rotation
+            .rotate(&state.owner, previous, &protected, &value(&state)?)
+            .await
+            .map_err(database)?;
+        // Observations remain durable even if cancellation/grants/lease changed during HTTP.
+        rotation.commit().await.map_err(database)?;
         let mut guard = self
             .store
             .inference_credentials(
@@ -322,18 +387,17 @@ impl FactoryBackend {
         if stored(&current, &state.credential_id)?.revision != state.revision {
             return Err(ServiceError::Conflict);
         }
-        self.require(
-            &session.operator_id,
-            resource(&state.credential_id)?,
-            Permission::UseCredential,
-        )
-        .await?;
-        guard.require_active().await.map_err(database)?;
-        let now = guard.database_time_ms().await.map_err(database)?;
-        let refreshed = account.refresh(now).await?;
-        // Save observed rotation even if the original execution lease expired during the request.
-        self.save_account_material(&mut guard, &mut state, &refreshed)
-            .await?;
+        for (key, expected) in [&global_key, &local_key].into_iter().zip(configuration) {
+            if guard
+                .get(CONFIGURATION_KIND, key)
+                .await
+                .map_err(database)?
+                .map(|r| (r.revision, r.body))
+                != expected
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
         let admitted = async {
             guard.require_active().await.map_err(database)?;
             self.require(
@@ -678,3 +742,6 @@ impl FactoryBackend {
         guard.complete().await.map_err(database)
     }
 }
+
+#[cfg(test)]
+mod refresh_tests;

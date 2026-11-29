@@ -5,7 +5,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const ACCOUNT_ISSUER: &str = "https://auth.openai.com";
 const ACCOUNT_CLAIMS: &str = "https://api.openai.com/auth";
-const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
+/// Fixed supported OAuth token endpoint; callers cannot redirect protected refresh material.
+pub(super) const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const REFRESH_WINDOW_MS: u64 = 5 * 60 * 1000;
 const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 const MAX_REFRESH_BYTES: usize = 64 * 1024;
@@ -128,7 +129,7 @@ fn account(input: &SecretInput) -> Result<AccountMaterial, ServiceError> {
     if refreshed == 0 {
         return Err(invalid());
     }
-    Ok(AccountMaterial {
+    let account = AccountMaterial {
         access_token,
         refresh_token: token(&tokens["refresh_token"])?,
         id_token,
@@ -140,7 +141,9 @@ fn account(input: &SecretInput) -> Result<AccountMaterial, ServiceError> {
         expires_at_ms: Counter::new(expires),
         last_refresh_ms: Counter::new(refreshed),
         refresh_pending: false,
-    })
+    };
+    account.validate()?;
+    Ok(account)
 }
 impl Material {
     /// Validates the explicitly selected current input before encrypting any material.
@@ -239,11 +242,7 @@ impl AccountMaterial {
     pub(super) fn refresh_due(&self, now: u64) -> bool {
         self.expires_at_ms.get() <= now.saturating_add(REFRESH_WINDOW_MS)
     }
-    /// Refreshes only through the recorded supported issuer. Redirects and alternate endpoints fail.
-    pub(super) async fn refresh(&self, now: u64) -> Result<Self, ServiceError> {
-        self.refresh_at(now, REFRESH_URL).await
-    }
-    async fn refresh_at(&self, now: u64, endpoint: &str) -> Result<Self, ServiceError> {
+    pub(super) async fn refresh_at(&self, now: u64, endpoint: &str) -> Result<Self, ServiceError> {
         self.validate()?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())

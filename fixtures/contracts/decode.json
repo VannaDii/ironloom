@@ -5804,6 +5804,66 @@
           "code": "invalid_structure"
         }
       ]
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "token-cross-variant-null",
+      "input": {
+        "type": "token",
+        "value": "fixture-only",
+        "completed_login": null
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "account-cross-variant-null",
+      "input": {
+        "type": "chatgpt_oauth",
+        "completed_login": "fixture-only",
+        "inference_consent": true,
+        "value": null
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "account-null-consent",
+      "input": {
+        "type": "chatgpt_oauth",
+        "completed_login": "fixture-only",
+        "inference_consent": null
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "account-missing-consent",
+      "input": {
+        "type": "chatgpt_oauth",
+        "completed_login": "fixture-only"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
     }
   ]
 }
