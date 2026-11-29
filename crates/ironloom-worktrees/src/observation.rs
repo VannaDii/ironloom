@@ -1,0 +1,188 @@
+//! Native first-change observation for a single existing source tree.
+//!
+//! Register before validating or admitting frozen work. Notifications supplement the existing
+//! digest checks; they do not make writable source immutable. In particular, Linux inotify does
+//! not report mmap/msync changes or remote network-filesystem writes. There is no polling fallback.
+//! macOS uses native vnode notifications, but this implementation has no macOS qualification claim.
+
+use crate::lifecycle::WorkspaceError;
+use nix::{
+    dir::Dir,
+    fcntl::{AtFlags, OFlag, open, openat},
+    sys::stat::{Mode, SFlag, fstat, fstatat},
+};
+use std::{
+    fs::File,
+    os::unix::{fs::MetadataExt, net::UnixStream},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+#[cfg(target_os = "linux")]
+#[path = "observation/linux.rs"]
+mod native;
+#[cfg(target_os = "macos")]
+#[path = "observation/macos.rs"]
+mod native;
+
+/// One native observation, retaining the original watched objects until change, error or closure.
+///
+/// `changed` latches its first result. An error, deadline or missing notification capability must
+/// deny use, never select a timed status-read fallback. Drop wakes cancellation; `close` also joins
+/// the bounded owned waiter. This type neither freezes source nor authorizes any process effect.
+pub struct SourceObservation {
+    cancel: Option<UnixStream>,
+    receiver: oneshot::Receiver<Result<(), WorkspaceError>>,
+    waiter: Option<JoinHandle<()>>,
+    result: Option<Result<(), WorkspaceError>>,
+}
+
+impl SourceObservation {
+    pub(super) async fn register(root: PathBuf, deadline: Instant) -> Result<Self, WorkspaceError> {
+        let (cancel, cancelled) = UnixStream::pair().map_err(|_| WorkspaceError)?;
+        let backend = tokio::task::spawn_blocking(move || {
+            let mut backend = native::Observation::new(cancelled, deadline)?;
+            let parent = root.parent().ok_or(WorkspaceError)?;
+            let parent_file = open_directory(parent)?;
+            backend.watch(parent, &parent_file, true, &root)?;
+            backend.retain(parent_file);
+            let original_root = open_directory(&root)?;
+            register_tree(
+                &root,
+                original_root.try_clone().map_err(|_| WorkspaceError)?,
+                &mut backend,
+                deadline,
+            )?;
+            if !same_object(
+                &original_root.metadata().map_err(|_| WorkspaceError)?,
+                &std::fs::symlink_metadata(&root).map_err(|_| WorkspaceError)?,
+            ) {
+                return Err(WorkspaceError);
+            }
+            Ok::<_, WorkspaceError>(backend)
+        })
+        .await
+        .map_err(|_| WorkspaceError)??;
+        let (sender, receiver) = oneshot::channel();
+        let waiter = tokio::task::spawn_blocking(move || {
+            let _ = sender.send(backend.wait(deadline));
+        });
+        Ok(Self {
+            cancel: Some(cancel),
+            receiver,
+            waiter: Some(waiter),
+            result: None,
+        })
+    }
+
+    /// Awaits and retains the first relevant native change, or a fail-closed observation error.
+    /// Cancellation of this future does not lose an already queued native notification.
+    pub async fn changed(&mut self) -> Result<(), WorkspaceError> {
+        if let Some(result) = self.result {
+            return result;
+        }
+        let result = (&mut self.receiver).await.unwrap_or(Err(WorkspaceError));
+        self.result = Some(result);
+        result
+    }
+
+    /// Cancels observation and waits until its retained descriptors have actually been released.
+    pub async fn close(mut self) -> Result<(), WorkspaceError> {
+        self.cancel.take();
+        if let Some(waiter) = self.waiter.take() {
+            waiter.await.map_err(|_| WorkspaceError)?;
+        }
+        Ok(())
+    }
+}
+
+fn open_directory(path: &Path) -> Result<File, WorkspaceError> {
+    open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| WorkspaceError)
+}
+
+fn same_object(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino() && a.mode() == b.mode()
+}
+
+fn register_tree(
+    root: &Path,
+    original_root: File,
+    backend: &mut native::Observation,
+    deadline: Instant,
+) -> Result<(), WorkspaceError> {
+    let mut pending = vec![(root.to_path_buf(), original_root)];
+    while let Some((path, file)) = pending.pop() {
+        if Instant::now() >= deadline {
+            return Err(WorkspaceError);
+        }
+        backend.watch(&path, &file, false, root)?;
+        let metadata = file.metadata().map_err(|_| WorkspaceError)?;
+        if metadata.is_dir() {
+            // Use original directory descriptors, never a replaced intermediate pathname.
+            let mut directory = Dir::openat(
+                &file,
+                ".",
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| WorkspaceError)?;
+            for entry in directory.iter() {
+                let entry = entry.map_err(|_| WorkspaceError)?;
+                let name = entry.file_name().to_str().map_err(|_| WorkspaceError)?;
+                if matches!(name, "." | "..") {
+                    continue;
+                }
+                let child = path.join(name);
+                let relative = child.strip_prefix(root).map_err(|_| WorkspaceError)?;
+                let relative = relative.to_str().ok_or(WorkspaceError)?;
+                if relative != ".git" && !crate::files::ordinary_path(relative) {
+                    return Err(WorkspaceError);
+                }
+                let before = fstatat(&file, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                    .map_err(|_| WorkspaceError)?;
+                let kind = SFlag::from_bits_truncate(before.st_mode);
+                if relative == ".git" && (kind != SFlag::S_IFREG || before.st_nlink != 1) {
+                    return Err(WorkspaceError);
+                }
+                if kind == SFlag::S_IFLNK {
+                    // Parent notifications cover link replacement; the digest still owns link
+                    // containment/cycle validation. Never follow a link to install watches.
+                    continue;
+                }
+                if kind != SFlag::S_IFDIR && (kind != SFlag::S_IFREG || before.st_nlink != 1) {
+                    return Err(WorkspaceError);
+                }
+                let child_file = File::from(
+                    openat(
+                        &file,
+                        name,
+                        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|_| WorkspaceError)?,
+                );
+                let after = fstat(&child_file).map_err(|_| WorkspaceError)?;
+                if before.st_dev != after.st_dev
+                    || before.st_ino != after.st_ino
+                    || before.st_mode != after.st_mode
+                {
+                    return Err(WorkspaceError);
+                }
+                pending.push((child, child_file));
+            }
+        }
+        // Keep actual registered descriptors, not aliases with different descriptor IDs.
+        backend.retain(file);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
