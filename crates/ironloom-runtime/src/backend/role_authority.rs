@@ -33,8 +33,27 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
-        let worker = actor(request.worker_id.as_str())?;
-        let body = serde_json::json!({"worker_id":request.worker_id,"assignment_id":run.assignment_id,"role_id":role,"profile_id":profile.profile_id});
+        self.authorize_role_worker(claim, &run, role, &request.worker_id)
+            .await
+    }
+    /// Establishes the actual configured worker before local loading or inference preparation.
+    /// This uses the same original grant intent as response admission and never restores revocation.
+    pub(super) async fn authorize_role_worker(
+        &self,
+        claim: &DispatchLease,
+        run: &assignments::AssignmentRun,
+        role: &ActorId,
+        worker_id: &WorkerId,
+    ) -> Result<(), ServiceError> {
+        self.role_authority(claim, run).await?;
+        let (_, profile) =
+            ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, role)
+                .map_err(ServiceError::Validation)?;
+        if !run.next_roles.contains(role) {
+            return Err(ServiceError::Conflict);
+        }
+        let worker = actor(worker_id.as_str())?;
+        let body = serde_json::json!({"worker_id":worker_id,"assignment_id":run.assignment_id,"role_id":role,"profile_id":profile.profile_id});
         if let Some(record) = self
             .store
             .get(WORKER_KIND, &worker)
@@ -48,7 +67,7 @@ impl FactoryBackend {
                 return Err(ServiceError::Conflict);
             }
         } else {
-            let command = CommandId::new(format!("worker-{}-register", request.worker_id.as_str()))
+            let command = CommandId::new(format!("worker-{}-register", worker_id.as_str()))
                 .map_err(|_| ServiceError::Unavailable)?;
             let operation = self
                 .store
@@ -62,7 +81,7 @@ impl FactoryBackend {
                 .map_err(database)?;
             if let Operation::Write(mut batch) = operation {
                 batch.require_dispatch(claim).await.map_err(database)?;
-                self.role_authority(claim, &run).await?;
+                self.role_authority(claim, run).await?;
                 batch
                     .put(
                         WORKER_KIND,
@@ -87,7 +106,7 @@ impl FactoryBackend {
         self.recover_worker_grants(&worker).await?;
         self.require_worker(
             &run.operator_id,
-            &request.worker_id,
+            worker_id,
             &run.assignment_id,
             &run.project_id,
         )

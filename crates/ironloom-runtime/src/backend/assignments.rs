@@ -17,6 +17,8 @@ pub(super) struct AssignmentRun {
     pub turn_id: TurnId,
     /// Authorizing human; browser disconnection does not revoke background ownership.
     pub operator_id: OperatorId,
+    /// Original nonsecret login context; recovery must recheck this exact current database session.
+    pub origin_session: AuthenticatedSession,
     /// Tools and workspace stay on this enrolled node.
     pub owner_node: NodeId,
     /// Durable optimistic assignment revision.
@@ -267,6 +269,7 @@ impl FactoryBackend {
             conversation_id: request.conversation_id.clone(),
             turn_id: turn.clone(),
             operator_id: session.operator_id.clone(),
+            origin_session: session.clone(),
             owner_node: owner.clone(),
             revision: Counter::new(1),
             state: ExecutionState::Queued,
@@ -505,7 +508,8 @@ fn terminal(state: &ExecutionState) -> bool {
 pub(super) fn stored_run(record: Record, id: &AssignmentId) -> Result<AssignmentRun, ServiceError> {
     let run: AssignmentRun =
         serde_json::from_value(record.body).map_err(|_| ServiceError::Unavailable)?;
-    if &run.assignment_id != id
+    if run.origin_session.operator_id != run.operator_id
+        || &run.assignment_id != id
         || record.project.as_ref() != Some(&run.project_id)
         || record.assignment.as_ref() != Some(id)
         || run.revision.get() == 0
