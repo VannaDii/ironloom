@@ -361,9 +361,9 @@ fn local_creation_http_cases<'a>(
             "project ownership elsewhere is not installation create authority"
         );
         let installation_operator = Relationship::new(
-            format!("operator:{}", creator.session.operator_id),
+            format!("operator:{}", creator.session.operator_id.as_str()),
             "operator",
-            format!("installation:{installation}"),
+            format!("installation:{}", installation.as_str()),
         )
         .unwrap();
         authority
@@ -461,7 +461,7 @@ fn local_creation_http_cases<'a>(
                 .any(|project| project.project_id == created.project_id),
             "administrator status must not reveal another creator's private project"
         );
-        let self_grant = format!("{endpoint}/{}/self-grant", created.project_id);
+        let self_grant = format!("{endpoint}/{}/self-grant", created.project_id.as_str());
         assert_eq!(
             post(&self_grant, creator)
                 .json("creator-cannot-self-grant-admin")
@@ -529,8 +529,8 @@ fn local_creation_http_cases<'a>(
             .await
             .unwrap()
             .projects
-            .into_iter()
-            .map(|project| project.project_id)
+            .iter()
+            .map(|project| project.project_id.clone())
             .collect::<Vec<_>>();
         let remote = json!({"command_id":"not-an-import","name":"Must not pretend to be a GitHub checkout","repository":"owner/repository","source_credential_id":null});
         assert_eq!(
@@ -559,8 +559,8 @@ fn local_creation_http_cases<'a>(
                 .await
                 .unwrap()
                 .projects
-                .into_iter()
-                .map(|project| project.project_id)
+                .iter()
+                .map(|project| project.project_id.clone())
                 .collect::<Vec<_>>(),
             ids,
             "unsupported or unauthorized source inputs must create no project metadata"
@@ -604,8 +604,8 @@ fn local_creation_http_cases<'a>(
                 .await
                 .unwrap()
                 .projects
-                .into_iter()
-                .map(|project| project.project_id)
+                .iter()
+                .map(|project| project.project_id.clone())
                 .collect::<Vec<_>>(),
             ids,
             "a missing configured root is not recreated and creates no metadata"

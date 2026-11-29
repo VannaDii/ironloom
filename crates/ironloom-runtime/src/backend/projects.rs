@@ -273,7 +273,7 @@ impl FactoryBackend {
                 &session.operator_id,
                 &request.command_id,
                 &payload,
-                &actor(&format!("{ACCESS_KIND}:{project}"))?,
+                &actor(&format!("{ACCESS_KIND}:{}", project.as_str()))?,
             )
             .await
             .map_err(database)?
@@ -305,11 +305,11 @@ impl FactoryBackend {
                 (original, false)
             }
             Operation::Write(mut batch) => {
-                if !batch
+                if batch
                     .node_enrollment(&self.infrastructure.node_id)
                     .await
                     .map_err(database)?
-                    .is_some_and(|node| node.installation_id.as_str() == self.installation.as_str())
+                    .is_none_or(|node| node.installation_id.as_str() != self.installation.as_str())
                 {
                     return Err(ServiceError::Unavailable);
                 }
@@ -370,7 +370,7 @@ impl FactoryBackend {
                     .map_err(database)?;
                 batch
                     .grant_intent(
-                        &actor(&format!("project-owner:{project}"))?,
+                        &actor(&format!("project-owner:{}", project.as_str()))?,
                         &serde_json::json!({"resource_kind":ACCESS_KIND,"resource_id":project}),
                     )
                     .await
@@ -488,7 +488,7 @@ impl FactoryBackend {
                 &session.operator_id,
                 &command,
                 &serde_json::json!({"operation":"project_self_grant","project_id":project}),
-                &actor(&format!("{ACCESS_KIND}:{project}"))?,
+                &actor(&format!("{ACCESS_KIND}:{}", project.as_str()))?,
             )
             .await
             .map_err(database)?
@@ -534,7 +534,8 @@ impl FactoryBackend {
                     .grant_intent(
                         &actor(&format!(
                             "project-self-grant:{}:{}",
-                            session.operator_id, command
+                            session.operator_id.as_str(),
+                            command.as_str()
                         ))?,
                         &serde_json::json!({"resource_kind":ACCESS_KIND,"resource_id":project}),
                     )
@@ -580,21 +581,29 @@ impl FactoryBackend {
         if !guard.pending() {
             return Ok(());
         }
-        let object = format!("project:{project}");
+        let object = format!("project:{}", project.as_str());
         let mut writes = vec![
             Relationship::new(
-                format!("installation:{}", self.installation),
+                format!("installation:{}", self.installation.as_str()),
                 "installation",
                 object.clone(),
             )
             .map_err(|_| ServiceError::Unavailable)?,
-            Relationship::new(format!("operator:{}", state.owner), "owner", object.clone())
-                .map_err(|_| ServiceError::Unavailable)?,
+            Relationship::new(
+                format!("operator:{}", state.owner.as_str()),
+                "owner",
+                object.clone(),
+            )
+            .map_err(|_| ServiceError::Unavailable)?,
         ];
         for viewer in state.viewers {
             writes.push(
-                Relationship::new(format!("operator:{viewer}"), "viewer", object.clone())
-                    .map_err(|_| ServiceError::Unavailable)?,
+                Relationship::new(
+                    format!("operator:{}", viewer.as_str()),
+                    "viewer",
+                    object.clone(),
+                )
+                .map_err(|_| ServiceError::Unavailable)?,
             );
         }
         const GRANT_BATCH: usize = 100;

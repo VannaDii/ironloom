@@ -224,6 +224,14 @@ async fn create_project(
         .map(Json)
         .map_err(HttpError)
 }
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ProjectGrantCommand(CommandId);
+impl ironloom_core::validation::Validate for ProjectGrantCommand {
+    fn validate(&self) -> Result<(), ironloom_core::validation::ValidationErrors> {
+        Ok(())
+    }
+}
 async fn self_grant_project(
     State(state): State<FactoryTransport>,
     headers: HeaderMap,
@@ -235,9 +243,11 @@ async fn self_grant_project(
         .authenticate(&headers, true)
         .await
         .map_err(HttpError)?;
+    let command: ironloom_core::validation::Validated<ProjectGrantCommand> =
+        body(&headers, &bytes)?;
     state
         .backend
-        .self_grant_project(session, project, body(&headers, &bytes)?)
+        .self_grant_project(session, project, command.0.clone())
         .await
         .map(Json)
         .map_err(HttpError)
