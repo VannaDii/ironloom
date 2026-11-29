@@ -82,6 +82,7 @@ impl LocalEngineInstallation for PinnedLlamaInstallation {
 /// cannot adopt a Ready record whose original handle is missing. Keep one instance per service.
 pub struct LocalEngineOwners {
     installations: Vec<Arc<dyn LocalEngineInstallation>>,
+    observer: Option<Arc<ironloom_models::devices::native::NativeDevices>>,
     residents: Mutex<BTreeMap<ResidentModelId, Arc<OwnedEngine>>>,
 }
 impl LocalEngineOwners {
@@ -97,8 +98,20 @@ impl LocalEngineOwners {
         }
         Ok(Self {
             installations,
+            observer: None,
             residents: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Captures the explicitly selected service metadata mechanism, never browser/worker input.
+    /// Construction starts no utility; new allocations require its fresh revision-bound capture.
+    /// Ready reuse continues to use the existing original handle without another capture.
+    pub fn with_observer(
+        mut self,
+        observer: Arc<ironloom_models::devices::native::NativeDevices>,
+    ) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Routes one centrally ordered idle victim to its retained original handle. No missing or
@@ -147,7 +160,14 @@ impl LocalEngineOwners {
         let requirements = installed
             .requirements(&artifact)
             .map_err(|_| ServiceError::Unavailable)?;
-        let admission = backend.reserve_engine(&binding, &requirements).await?;
+        let admission = match backend.reuse_ready_engine(&binding, &requirements).await? {
+            Some(admission) => admission,
+            None => {
+                let observer = self.observer.as_ref().ok_or(ServiceError::Unavailable)?;
+                backend.refresh_service_resource_catalog(observer).await?;
+                backend.reserve_engine(&binding, &requirements).await?
+            }
+        };
         let owner = {
             let mut residents = self.residents.lock().await;
             match residents.get(&admission.resident_id) {
