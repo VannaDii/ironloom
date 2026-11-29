@@ -45,5 +45,8 @@ pub mod files;
 /// Assignment Git worktree creation and safe reattachment under runtime mutation ownership.
 pub mod lifecycle;
 
+/// Fixed frozen-source commit operations; runtime retains original authority and journal ownership.
+pub mod commits;
+
 #[cfg(unix)]
 mod content;

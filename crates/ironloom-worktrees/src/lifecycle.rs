@@ -302,13 +302,19 @@ fn command(root: &Path) -> Command {
         .kill_on_drop(true);
     command
 }
-async fn output(mut command: Command) -> Result<std::process::Output, WorkspaceError> {
+pub(super) async fn output(mut command: Command) -> Result<std::process::Output, WorkspaceError> {
     tokio::time::timeout(GIT_TIMEOUT, command.output())
         .await
         .map_err(|_| WorkspaceError)?
         .map_err(|_| WorkspaceError)
 }
 async fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output, WorkspaceError> {
+    let mut command = configured_command(root).await?;
+    command.args(arguments);
+    output(command).await
+}
+/// Builds the same hardened Git command for fixed operations, without permitting arbitrary execution.
+pub(super) async fn configured_command(root: &Path) -> Result<Command, WorkspaceError> {
     // Checkout must never run a repository-configured filter outside the controlled tool gateway.
     let mut query = command(root);
     query.args([
@@ -339,8 +345,7 @@ async fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output, Wo
         };
         command.arg("-c").arg(format!("{key}={value}"));
     }
-    command.args(arguments);
-    output(command).await
+    Ok(command)
 }
 
 fn success(output: std::process::Output) -> Result<Vec<u8>, WorkspaceError> {

@@ -97,6 +97,34 @@ impl Batch {
         }
         Ok(status)
     }
+    /// Continues only a commit journal already verified by the fixed source-commit boundary.
+    /// All other unresolved effects and every source path owner still block this frozen token.
+    pub(super) async fn require_source_frozen_for_commit(
+        &mut self,
+        claim: &DispatchLease,
+        expected: u64,
+        commit: &ActorId,
+    ) -> Result<SourceFreeze, DatabaseError> {
+        self.require_dispatch(claim).await?;
+        let Some((revision, body)) = self.source_freeze_record(claim).await? else {
+            return Err(DatabaseError::Conflict);
+        };
+        if revision != expected || !body.frozen || body.fence != claim.fence {
+            return Err(DatabaseError::Conflict);
+        }
+        let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.external_mutations WHERE assignment_id=$1 AND mutation_id<>$2 AND state IN ('pending','uncertain')) OR EXISTS(SELECT 1 FROM ironloom.file_owners WHERE assignment_id=$1 AND area='workspace')")
+            .bind(claim.assignment_id.as_str()).bind(commit.as_str()).fetch_one(&mut *self.tx).await?;
+        if active {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(SourceFreeze {
+            assignment_id: claim.assignment_id.clone(),
+            dispatch_fence: claim.fence,
+            revision,
+            frozen: true,
+            drained: true,
+        })
+    }
     /// Reopens editing only for the same drained freeze, invalidating its result token atomically.
     /// Any stored gate/review result from the old revision must fail the frozen-token check.
     pub async fn resume_source(

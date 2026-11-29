@@ -31,11 +31,34 @@ fn id(text: &str) -> ActorId {
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).unwrap()
 }
+struct CommitGate {
+    store: Store,
+    assignment: AssignmentId,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 #[derive(Default)]
-struct Grants(AtomicBool);
+struct Grants(AtomicBool, std::sync::Mutex<Option<Arc<CommitGate>>>);
 impl Authority for Grants {
-    fn check(&self, _: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
+    fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
+            let gate = self.1.lock().unwrap().clone();
+            if let Some(gate) = gate
+                && request.assignment_id.as_ref() == Some(&gate.assignment)
+                && request.resource.kind == ironloom_policy::factory::ResourceKind::File
+                && request.permission == ironloom_policy::factory::Permission::Operate
+                && gate
+                    .store
+                    .assignment_records("assignment_source_commit", &gate.assignment, None, 10)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, row)| !row.body["staged"].is_null() && row.body["result"].is_null())
+                && self.1.lock().unwrap().take().is_some()
+            {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             if self.0.load(Ordering::SeqCst) {
                 AuthorizationOutcome::Denied
             } else {
@@ -306,6 +329,16 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
         timeout: u64,
         lease: Duration,
     ) -> Case {
+        Box::pin(self.case_with_tasks(name, scripts, timeout, lease, vec![])).await
+    }
+    async fn case_with_tasks(
+        &self,
+        name: &str,
+        scripts: &[&str],
+        timeout: u64,
+        lease: Duration,
+        tasks: Vec<ironloom_process_graph::factory::PlanTask>,
+    ) -> Case {
         let required_gates: Vec<_> = scripts.iter().enumerate().map(|(index, script)| {
             json!({"gate_id":format!("required-{index}"),"argv":["/bin/sh","-c",script],"timeout_ms":timeout.to_string()})
         }).collect();
@@ -336,7 +369,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
             .await
             .unwrap()
             .unwrap();
-        self.backend.publish_plan(&claim,decode(json!({"plan_id":format!("plan-{name}"),"revision":"1","project_id":self.project,"scope":"Check the exact inspected source","assumptions":[],"tasks":[],"acceptance_criteria":["Only confirmed current checks are eligible"],"content_hash":"untrusted","model_assignments":["fixture"],"allowed_permissions":[]}))).await.unwrap();
+        self.backend.publish_plan(&claim,decode(json!({"plan_id":format!("plan-{name}"),"revision":"1","project_id":self.project,"scope":"Check the exact inspected source","assumptions":[],"tasks":tasks,"acceptance_criteria":["Only confirmed current checks are eligible"],"content_hash":"untrusted","model_assignments":["fixture"],"allowed_permissions":if tasks.is_empty() {json!([])} else {json!(["workspace.write"])}}))).await.unwrap();
         let snapshot = self
             .backend
             .snapshot(
@@ -1379,5 +1412,985 @@ async fn source_drift_after_actual_review_response_cannot_retarget_or_revive_its
         "drift must not manufacture a fresh review worker or target"
     );
     assert_eq!(rows[0].1.body["result"]["eligibility"], "obsolete");
+    fixture.close().await;
+}
+
+async fn commit_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let result = tokio::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(root)
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+async fn prepared_commit_case(
+    fixture: &Fixture,
+    name: &str,
+) -> (
+    Case,
+    WorkerId,
+    ironloom_runtime::backend::AssignmentReviewResult,
+) {
+    let task = decode(
+        json!({"task_id":"local-commit","role_id":"product-manager","brief":"Inspect and commit only the approved local path","write_files":["inspected.txt"],"write_directories":[],"depends_on":[]}),
+    );
+    let mut case = Box::pin(fixture.case_with_tasks(
+        name,
+        &["printf inspected-check"],
+        10000,
+        Duration::from_secs(30),
+        vec![task],
+    ))
+    .await;
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(
+                case.claim.clone(),
+                case.worker.clone(),
+                workflow_provider(json!({"action":"delegate_task","task_id":"local-commit"}))
+            )
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    let ironloom_runtime::backend::RoleStep::Delegated(worker) = fixture
+        .backend
+        .clone()
+        .advance_role(case.claim.clone(), case.worker.clone(), BTreeMap::new())
+        .await
+        .unwrap()
+    else {
+        panic!("actual approved task worker required")
+    };
+    // This real task dialog stays active. There is no Complete outcome or invented Commit call.
+    assert!(
+        fixture
+            .store
+            .get("role_outcome", &id(worker.as_str()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fixture
+        .backend
+        .resume_assignment_source(&case.claim, &case.worker, case.content.freeze_revision)
+        .await
+        .unwrap();
+    let source_root = case.source.parent().unwrap();
+    std::fs::write(source_root.join("unrelated.txt"), "other dirty source").unwrap();
+    std::fs::write(source_root.join(".gitignore"), "private.bin\n").unwrap();
+    std::fs::write(
+        source_root.join("private.bin"),
+        "ignored source stays local",
+    )
+    .unwrap();
+    commit_git(source_root, &["config", "user.name", "Fixture Author"]).await;
+    commit_git(
+        source_root,
+        &["config", "user.email", "fixture@example.invalid"],
+    )
+    .await;
+    let frozen = fixture
+        .backend
+        .freeze_assignment_source(&case.claim, &case.worker)
+        .await
+        .unwrap();
+    assert!(frozen.drained);
+    case.content = fixture
+        .backend
+        .capture_assignment_validation_content(&case.claim, &case.worker, frozen.revision)
+        .await
+        .unwrap();
+    assert!(matches!(fixture.backend.clone().start_assignment(case.claim.clone(),workflow_provider(json!({"action":"complete","summary":"Original root hands off exact validation; this is not review or publication"}))).await.unwrap().unwrap(),ironloom_runtime::backend::AssignmentProgress::RoleWorkFinished(_)));
+    let root = fixture
+        .store
+        .get("assignment_root", &id(case.claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let root = WorkerId::new(root.body["worker"].as_str().unwrap()).unwrap();
+    let gates = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(case.claim.clone(), root.clone(), case.content.clone())
+        .await
+        .unwrap();
+    let target = fixture
+        .backend
+        .prepare_assignment_review(&case.claim, &root, &gates)
+        .await
+        .unwrap();
+    assert_ne!(target.worker(), &worker);
+    assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(),target.worker().clone(),workflow_provider(json!({"action":"review","decision":"approve","summary":"Independent approval of the exact frozen commit target"}))).await.unwrap(),ironloom_runtime::backend::RoleStep::Response(_)));
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), target.worker().clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    let dialog = fixture
+        .store
+        .get("role_dialog", &id(target.worker().as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = dialog.body["messages"].as_array().unwrap().last().unwrap()["tool_result"].clone();
+    assert_eq!(result["status"], "succeeded");
+    let recorded: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    let review = serde_json::from_value(recorded["result"].clone()).unwrap();
+    (case, worker, review)
+}
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; fixed local Git effects and scripted gate/review only"]
+async fn approved_frozen_source_commit_preserves_dirty_source_and_replays_only_observation() {
+    let fixture = Fixture::open().await;
+    let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "local-commit")).await;
+    let root = case.source.parent().unwrap();
+    let before = commit_git(root, &["rev-parse", "HEAD"]).await;
+    let unchanged = fixture
+        .store
+        .assignment_records(
+            "assignment_source_commit",
+            &case.claim.assignment_id,
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(unchanged.is_empty());
+    assert!(
+        fixture
+            .backend
+            .clone()
+            .commit_assignment_source(
+                case.claim.clone(),
+                worker.clone(),
+                review.clone(),
+                vec!["unrelated.txt".into()],
+                "feat: wrong scope".into()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .assignment_records(
+                "assignment_source_commit",
+                &case.claim.assignment_id,
+                None,
+                10
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let result = fixture
+        .backend
+        .clone()
+        .commit_assignment_source(
+            case.claim.clone(),
+            worker.clone(),
+            review.clone(),
+            vec!["inspected.txt".into()],
+            "feat: exact reviewed source".into(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(commit_git(root, &["rev-parse", "HEAD"]).await, before);
+    assert_eq!(
+        commit_git(root, &["show", "HEAD:inspected.txt"]).await,
+        b"exact dirty content"
+    );
+    assert_eq!(
+        commit_git(root, &["ls-tree", "--name-only", "HEAD"]).await,
+        b"inspected.txt\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("unrelated.txt")).unwrap(),
+        b"other dirty source"
+    );
+    assert_eq!(
+        std::fs::read(root.join("private.bin")).unwrap(),
+        b"ignored source stays local"
+    );
+    assert_eq!(
+        result.commit().source_digest(),
+        &case.content.content.source_digest
+    );
+    let head = commit_git(root, &["rev-parse", "HEAD"]).await;
+    let replay = fixture
+        .backend
+        .clone()
+        .commit_assignment_source(
+            case.claim.clone(),
+            worker.clone(),
+            review,
+            vec!["inspected.txt".into()],
+            "feat: exact reviewed source".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, replay);
+    assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+    fixture
+        .backend
+        .require_assignment_source_commit(&case.claim, &worker, &result)
+        .await
+        .unwrap();
+    let mut foreign = case.claim.clone();
+    foreign.fence = Counter::new(foreign.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .require_assignment_source_commit(&foreign, &worker, &result)
+            .await
+            .is_err()
+    );
+    fixture.grants.0.store(true, Ordering::SeqCst);
+    assert!(
+        fixture
+            .backend
+            .require_assignment_source_commit(&case.claim, &worker, &result)
+            .await
+            .is_err()
+    );
+    fixture.grants.0.store(false, Ordering::SeqCst);
+    fixture.close().await;
+}
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; preserve actual unrelated staged ownership"]
+async fn frozen_commit_denies_unrelated_staged_state_without_record_or_index_change() {
+    let fixture = Fixture::open().await;
+    for gitlink in [false, true] {
+        let (case, worker, review) = Box::pin(prepared_commit_case(
+            &fixture,
+            if gitlink {
+                "hidden-gitlink"
+            } else {
+                "staged-commit"
+            },
+        ))
+        .await;
+        let root = case.source.parent().unwrap();
+        if gitlink {
+            commit_git(root, &["config", "diff.ignoreSubmodules", "all"]).await;
+            let parent = commit_git(root, &["rev-parse", "HEAD"]).await;
+            let parent = std::str::from_utf8(&parent).unwrap().trim();
+            commit_git(
+                root,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{parent},unrelated-module"),
+                ],
+            )
+            .await;
+        } else {
+            commit_git(root, &["add", "--", "unrelated.txt"]).await;
+        }
+        let digest = fixture
+            .backend
+            .assignment_workspace(&case.claim, &case.worker)
+            .await
+            .unwrap()
+            .source_digest()
+            .await
+            .unwrap();
+        let before = commit_git(root, &["ls-files", "--stage", "-z"]).await;
+        let head = commit_git(root, &["rev-parse", "HEAD"]).await;
+        assert!(
+            fixture
+                .backend
+                .clone()
+                .commit_assignment_source(
+                    case.claim.clone(),
+                    worker,
+                    review,
+                    vec!["inspected.txt".into()],
+                    "feat: keep existing index".into()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            commit_git(root, &["ls-files", "--stage", "-z"]).await,
+            before
+        );
+        assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+        assert!(
+            fixture
+                .store
+                .assignment_records(
+                    "assignment_source_commit",
+                    &case.claim.assignment_id,
+                    None,
+                    10
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fixture
+                .backend
+                .assignment_workspace(&case.claim, &case.worker)
+                .await
+                .unwrap()
+                .source_digest()
+                .await
+                .unwrap(),
+            digest
+        );
+    }
+    fixture.close().await;
+}
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; owned fixed commit continues after caller loss"]
+async fn owned_commit_caller_loss_records_completion_but_revocation_retains_staged_ownership() {
+    let fixture = Fixture::open().await;
+    for revoke in [false, true] {
+        let (case, worker, review) = Box::pin(prepared_commit_case(
+            &fixture,
+            if revoke {
+                "revoked-commit"
+            } else {
+                "detached-commit"
+            },
+        ))
+        .await;
+        let root = case.source.parent().unwrap();
+        let head = commit_git(root, &["rev-parse", "HEAD"]).await;
+        let gate = Arc::new(CommitGate {
+            store: fixture.store.clone(),
+            assignment: case.claim.assignment_id.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *fixture.grants.1.lock().unwrap() = Some(gate.clone());
+        let task = tokio::spawn({
+            let backend = fixture.backend.clone();
+            let claim = case.claim.clone();
+            let worker = worker.clone();
+            let review = review.clone();
+            async move {
+                backend
+                    .commit_assignment_source(
+                        claim,
+                        worker,
+                        review,
+                        vec!["inspected.txt".into()],
+                        "feat: owned exact commit".into(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("commit did not reach its actually staged authority boundary");
+        task.abort();
+        assert!(matches!(task.await,Err(error) if error.is_cancelled()));
+        fixture.grants.0.store(revoke, Ordering::SeqCst);
+        gate.release.notify_one();
+        let record = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = fixture
+                    .store
+                    .assignment_records(
+                        "assignment_source_commit",
+                        &case.claim.assignment_id,
+                        None,
+                        10,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                let (id, row) = rows.into_iter().next().unwrap();
+                let state = fixture.store.mutation(&id).await.unwrap().unwrap().state;
+                if state != ironloom_storage::postgres::mutations::MutationState::Pending {
+                    break (id, row, state);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("owned commit did not persist original physical observation");
+        fixture.grants.0.store(false, Ordering::SeqCst);
+        if revoke {
+            assert_eq!(
+                record.2,
+                ironloom_storage::postgres::mutations::MutationState::Uncertain
+            );
+            assert!(record.1.body["result"].is_null());
+            assert!(!record.1.body["staged"].is_null());
+            assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+            assert!(
+                fixture
+                    .backend
+                    .reconcile_assignment_source_commit(
+                        &case.claim,
+                        &worker,
+                        &review,
+                        &["inspected.txt".into()],
+                        "feat: owned exact commit"
+                    )
+                    .await
+                    .is_err(),
+                "staged-only state is not an observed completed commit"
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .mutation(&record.0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ironloom_storage::postgres::mutations::MutationState::Uncertain
+            );
+            let index = commit_git(root, &["ls-files", "--stage", "-z"]).await;
+            assert!(
+                fixture
+                    .backend
+                    .clone()
+                    .commit_assignment_source(
+                        case.claim.clone(),
+                        worker,
+                        review,
+                        vec!["inspected.txt".into()],
+                        "feat: owned exact commit".into()
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                commit_git(root, &["ls-files", "--stage", "-z"]).await,
+                index
+            );
+            assert!(
+                fixture
+                    .backend
+                    .resume_assignment_source(
+                        &case.claim,
+                        &case.worker,
+                        case.content.freeze_revision
+                    )
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(
+                record.2,
+                ironloom_storage::postgres::mutations::MutationState::Applied
+            );
+            let result = serde_json::from_value(record.1.body["result"].clone()).unwrap();
+            fixture
+                .backend
+                .require_assignment_source_commit(&case.claim, &worker, &result)
+                .await
+                .unwrap();
+            assert_ne!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+        }
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; exact native observation after failed persistence"]
+async fn source_commit_recovery_observes_original_result_after_expiry_without_reexecution() {
+    let fixture = Fixture::open().await;
+    let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "recovered-commit")).await;
+    let root = case.source.parent().unwrap();
+    let initial = commit_git(root, &["rev-parse", "HEAD"]).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            (*fixture.admin.connect_options())
+                .clone()
+                .database(&fixture.name),
+        )
+        .await
+        .unwrap();
+    // Fail only the database persistence AFTER the original native commit/ref effect. The staged
+    // record and immutable journal already exist; no positive native outcome is fabricated.
+    sqlx::raw_sql("CREATE FUNCTION ironloom.reject_commit_result() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind='assignment_source_commit' AND NEW.body->'result' <> 'null'::jsonb THEN RAISE EXCEPTION 'fixture interrupted commit persistence'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_commit_result BEFORE UPDATE ON ironloom.records FOR EACH ROW EXECUTE FUNCTION ironloom.reject_commit_result();")
+        .execute(&pool).await.unwrap();
+    assert!(
+        fixture
+            .backend
+            .clone()
+            .commit_assignment_source(
+                case.claim.clone(),
+                worker.clone(),
+                review.clone(),
+                vec!["inspected.txt".into()],
+                "feat: observed original commit".into()
+            )
+            .await
+            .is_err()
+    );
+    let head = commit_git(root, &["rev-parse", "HEAD"]).await;
+    assert_ne!(
+        head, initial,
+        "the original native commit actually completed before persistence failed"
+    );
+    let mut records = fixture
+        .store
+        .assignment_records(
+            "assignment_source_commit",
+            &case.claim.assignment_id,
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let (key, record) = records.pop().unwrap();
+    assert!(record.body["result"].is_null());
+    assert!(!record.body["staged"].is_null());
+    assert_eq!(
+        fixture.store.mutation(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::mutations::MutationState::Uncertain
+    );
+    sqlx::raw_sql("DROP TRIGGER reject_commit_result ON ironloom.records; DROP FUNCTION ironloom.reject_commit_result();")
+        .execute(&pool).await.unwrap();
+    let expired = fixture
+        .store
+        .renew_claim(&case.claim, Duration::from_millis(20))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let now: String = sqlx::query_scalar(
+                "SELECT floor(extract(epoch from clock_timestamp())*1000)::text",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if now.parse::<u64>().unwrap() > expired.expires_at_ms.get() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.grants.0.store(true, Ordering::SeqCst);
+    let mut forged = case.claim.clone();
+    forged.fence = Counter::new(forged.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .reconcile_assignment_source_commit(
+                &forged,
+                &worker,
+                &review,
+                &["inspected.txt".into()],
+                "feat: observed original commit"
+            )
+            .await
+            .is_err()
+    );
+    fixture
+        .backend
+        .reconcile_assignment_source_commit(
+            &case.claim,
+            &worker,
+            &review,
+            &["inspected.txt".into()],
+            "feat: observed original commit",
+        )
+        .await
+        .unwrap();
+    let recovered = fixture
+        .store
+        .get("assignment_source_commit", &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = serde_json::from_value(recovered.body["result"].clone()).unwrap();
+    assert_eq!(
+        fixture.store.mutation(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::mutations::MutationState::Applied
+    );
+    assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+    assert!(
+        fixture
+            .backend
+            .require_assignment_source_commit(&case.claim, &worker, &result)
+            .await
+            .is_err(),
+        "physical recovery must not restore current delivery authority"
+    );
+    fixture
+        .backend
+        .reconcile_assignment_source_commit(
+            &case.claim,
+            &worker,
+            &review,
+            &["inspected.txt".into()],
+            "feat: observed original commit",
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+    pool.close().await;
+    fixture.close().await;
+}
+
+async fn complete_commit_task(fixture: &Fixture, case: &Case, worker: &WorkerId) {
+    assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(), worker.clone(),
+        workflow_provider(json!({"action":"complete", "summary":"Implementation is ready for its explicit reviewed commit decision"}))).await.unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)));
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Completed(_)
+    ));
+}
+async fn last_task_result(fixture: &Fixture, worker: &WorkerId) -> Value {
+    let dialog = fixture
+        .store
+        .get("role_dialog", &id(worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    dialog.body["messages"].as_array().unwrap().last().unwrap()["tool_result"].clone()
+}
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; genuine scripted same-worker commit decision only"]
+async fn completed_task_round_uses_genuine_source_read_commit_and_preserves_original_history() {
+    let fixture = Fixture::open().await;
+    let (case, worker, review) =
+        Box::pin(prepared_commit_case(&fixture, "actual-commit-round")).await;
+    complete_commit_task(&fixture, &case, &worker).await;
+    let prior = fixture
+        .store
+        .get("role_outcome", &id(worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let round = fixture
+        .backend
+        .prepare_assignment_commit_round(&case.claim, &worker, &review)
+        .await
+        .unwrap();
+    assert_eq!(round.number().get(), 1);
+    assert_eq!(round.worker(), &worker);
+    assert_eq!(round.review(), &review);
+    assert_eq!(
+        fixture
+            .backend
+            .prepare_assignment_commit_round(&case.claim, &worker, &review)
+            .await
+            .unwrap(),
+        round
+    );
+    assert_eq!(
+        fixture
+            .store
+            .get("role_outcome", &id(worker.as_str()))
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        prior.body
+    );
+    let read = BTreeMap::from([(
+        id("fixture"),
+        Arc::new(WorkflowResponse {
+            name: "files",
+            arguments: json!({"action":"read","path":"inspected.txt"}),
+        }) as Arc<dyn ironloom_models::providers::Provider>,
+    )]);
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), worker.clone(), read)
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    let read = last_task_result(&fixture, &worker).await;
+    assert_eq!(read["status"], "succeeded");
+    assert!(
+        read["content"]
+            .as_str()
+            .unwrap()
+            .contains("exact dirty content")
+    );
+    let head = commit_git(case.source.parent().unwrap(), &["rev-parse", "HEAD"]).await;
+    assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(),worker.clone(),workflow_provider(json!({"action":"commit_source","paths":["inspected.txt"],"message":"feat: genuinely reviewed commit"}))).await.unwrap(),ironloom_runtime::backend::RoleStep::Response(_)));
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    let result = last_task_result(&fixture, &worker).await;
+    assert_eq!(result["status"], "succeeded");
+    let result = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    fixture
+        .backend
+        .require_assignment_source_commit(&case.claim, &worker, &result)
+        .await
+        .unwrap();
+    let committed = commit_git(case.source.parent().unwrap(), &["rev-parse", "HEAD"]).await;
+    assert_ne!(committed, head);
+    assert_eq!(
+        fixture
+            .store
+            .assignment_records(
+                "assignment_source_commit",
+                &case.claim.assignment_id,
+                None,
+                10
+            )
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let dialog = fixture
+        .store
+        .get("role_dialog", &id(worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        dialog.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["tool_result"]["tool_call_id"].as_str()
+                == Some(round.prior_complete().as_str())),
+        "original Complete call/result must remain in actual history"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .get("role_outcome", &id(worker.as_str()))
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        prior.body
+    );
+    // An actual configured worker question still follows the existing durable human path.
+    assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(),worker.clone(),workflow_provider(json!({"action":"ask","text":"Should this local commit be published?","choices":["later","no"],"allow_multiple":false,"allow_text":false}))).await.unwrap(),ironloom_runtime::backend::RoleStep::Response(_)));
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Waiting
+    ));
+    assert_eq!(
+        commit_git(case.source.parent().unwrap(), &["rev-parse", "HEAD"]).await,
+        committed
+    );
+    assert_eq!(
+        fixture
+            .store
+            .assignment_records("question", &case.claim.assignment_id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; original reviewed response never retargets new content"]
+async fn commit_round_old_response_cannot_retarget_new_review_under_same_plan() {
+    let fixture = Fixture::open().await;
+    let (mut case, worker, review_a) =
+        Box::pin(prepared_commit_case(&fixture, "commit-target-race")).await;
+    complete_commit_task(&fixture, &case, &worker).await;
+    let round_a = fixture
+        .backend
+        .prepare_assignment_commit_round(&case.claim, &worker, &review_a)
+        .await
+        .unwrap();
+    assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(),worker.clone(),workflow_provider(json!({"action":"commit_source","paths":["inspected.txt"],"message":"feat: decision on original A"}))).await.unwrap(),ironloom_runtime::backend::RoleStep::Response(_)));
+    let original_dialog = fixture
+        .store
+        .get("role_dialog", &id(worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .backend
+        .resume_assignment_source(&case.claim, &case.worker, case.content.freeze_revision)
+        .await
+        .unwrap();
+    std::fs::write(
+        &case.source,
+        "new B content requires its own actual decision",
+    )
+    .unwrap();
+    let frozen = fixture
+        .backend
+        .freeze_assignment_source(&case.claim, &case.worker)
+        .await
+        .unwrap();
+    case.content = fixture
+        .backend
+        .capture_assignment_validation_content(&case.claim, &case.worker, frozen.revision)
+        .await
+        .unwrap();
+    let root = fixture
+        .store
+        .get("assignment_root", &id(case.claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let root = WorkerId::new(root.body["worker"].as_str().unwrap()).unwrap();
+    let gates = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(case.claim.clone(), root.clone(), case.content.clone())
+        .await
+        .unwrap();
+    let target_b = fixture
+        .backend
+        .prepare_assignment_review(&case.claim, &root, &gates)
+        .await
+        .unwrap();
+    assert_ne!(target_b.worker(), review_a.target().worker());
+    assert_eq!(
+        target_b.plan(),
+        review_a.target().plan(),
+        "this is a same-plan reviewed-content interleave"
+    );
+    assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(),target_b.worker().clone(),workflow_provider(json!({"action":"review","decision":"approve","summary":"Inspect exact new source B"}))).await.unwrap(),ironloom_runtime::backend::RoleStep::Response(_)));
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(
+                case.claim.clone(),
+                target_b.worker().clone(),
+                BTreeMap::new()
+            )
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    let observed = last_task_result(&fixture, target_b.worker()).await;
+    let observed: Value = serde_json::from_str(observed["content"].as_str().unwrap()).unwrap();
+    let review_b = serde_json::from_value(observed["result"].clone()).unwrap();
+    assert!(
+        fixture
+            .backend
+            .prepare_assignment_commit_round(&case.claim, &worker, &review_b)
+            .await
+            .is_err(),
+        "pending original A call cannot be skipped"
+    );
+    let head = commit_git(case.source.parent().unwrap(), &["rev-parse", "HEAD"]).await;
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    let denied = last_task_result(&fixture, &worker).await;
+    assert_eq!(denied["status"], "failed");
+    assert!(denied["content"].as_str().unwrap().contains("obsolete"));
+    assert_eq!(
+        commit_git(case.source.parent().unwrap(), &["rev-parse", "HEAD"]).await,
+        head
+    );
+    assert!(
+        fixture
+            .store
+            .assignment_records(
+                "assignment_source_commit",
+                &case.claim.assignment_id,
+                None,
+                10
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let dialog = fixture
+        .store
+        .get("role_dialog", &id(worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dialog.body["call_contexts"], original_dialog.body["call_contexts"],
+        "original response context must not be retargeted"
+    );
+    let round_b = fixture
+        .backend
+        .prepare_assignment_commit_round(&case.claim, &worker, &review_b)
+        .await
+        .unwrap();
+    assert_eq!(round_b.number().get(), round_a.number().get() + 1);
+    assert_eq!(round_b.worker(), &worker);
+    assert_eq!(round_b.review(), &review_b);
+    assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(),worker.clone(),workflow_provider(json!({"action":"commit_source","paths":["inspected.txt"],"message":"feat: explicit fresh B decision"}))).await.unwrap(),ironloom_runtime::backend::RoleStep::Response(_)));
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .advance_role(case.claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    assert_eq!(
+        last_task_result(&fixture, &worker).await["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        commit_git(
+            case.source.parent().unwrap(),
+            &["show", "HEAD:inspected.txt"]
+        )
+        .await,
+        b"new B content requires its own actual decision"
+    );
     fixture.close().await;
 }

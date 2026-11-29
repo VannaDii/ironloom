@@ -177,6 +177,35 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
             .is_err()
     );
     freezing.commit(&json!({})).await.unwrap();
+    let mut held_commit = batch(&store, &operator, "deny-commit-before-drain").await;
+    assert!(matches!(
+        held_commit
+            .prepare_source_commit(
+                &claim,
+                frozen.revision,
+                &id("fixed-commit"),
+                &json!({"paths":["source.rs"]})
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(
+        matches!(
+            held_commit
+                .require_frozen_source_commit(
+                    &claim,
+                    frozen.revision,
+                    &mutation,
+                    &json!({"path":"source.rs"})
+                )
+                .await,
+            Err(DatabaseError::Conflict)
+        ),
+        "a source-write journal never becomes a Git metadata exception"
+    );
+    drop(held_commit);
+    assert!(store.mutation(&id("fixed-commit")).await.unwrap().is_none());
+
     assert!(matches!(
         contender.await.unwrap(),
         Err(DatabaseError::Conflict)
@@ -263,6 +292,169 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         .unwrap();
     assert!(drained.drained);
     observe.commit(&json!({})).await.unwrap();
+    let commit_id = id("fixed-commit");
+    let commit_inputs =
+        json!({"paths":["source.rs"], "parent":"original-parent", "index":"original-tree"});
+    let mut metadata = batch(&store, &operator, "prepare-frozen-commit").await;
+    assert!(matches!(
+        metadata
+            .prepare_source_commit(&claim, frozen.revision + 1, &commit_id, &commit_inputs)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(
+        metadata
+            .prepare_source_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+            .await
+            .unwrap()
+    );
+    assert!(
+        metadata
+            .require_frozen_source_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+            .await
+            .unwrap()
+            .drained
+    );
+    assert!(
+        !metadata
+            .prepare_source_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+            .await
+            .unwrap(),
+        "pending replay is observation, never another native dispatch"
+    );
+    metadata.commit(&json!({})).await.unwrap();
+    let original_commit = store.mutation(&commit_id).await.unwrap().unwrap();
+    let mut continuation = batch(&store, &operator, "continue-frozen-commit").await;
+    for (key, revision, inputs) in [
+        (
+            commit_id.clone(),
+            frozen.revision,
+            json!({"paths":["outside.rs"]}),
+        ),
+        (
+            commit_id.clone(),
+            frozen.revision + 1,
+            commit_inputs.clone(),
+        ),
+        (id("unowned-commit"), frozen.revision, commit_inputs.clone()),
+    ] {
+        assert!(matches!(
+            continuation
+                .require_frozen_source_commit(&claim, revision, &key, &inputs)
+                .await,
+            Err(DatabaseError::Conflict)
+        ));
+    }
+    let mut forged = claim.clone();
+    forged.fence = Counter::new(claim.fence.get() + 1);
+    assert!(matches!(
+        continuation
+            .require_frozen_source_commit(&forged, frozen.revision, &commit_id, &commit_inputs)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        continuation
+            .require_source_frozen(&claim, frozen.revision)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        continuation.resume_source(&claim, frozen.revision).await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        continuation
+            .prepare_source_commit(
+                &claim,
+                frozen.revision,
+                &id("competing-commit"),
+                &commit_inputs
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        continuation
+            .prepare_mutation(
+                &claim,
+                &id("frozen-source-edit"),
+                &id("source-write"),
+                &json!({})
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(
+        continuation
+            .require_frozen_source_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+            .await
+            .unwrap()
+            .drained
+    );
+    continuation
+        .observe_mutation(&claim, &commit_id, MutationState::Uncertain)
+        .await
+        .unwrap();
+    assert!(matches!(
+        continuation
+            .require_frozen_source_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        continuation
+            .prepare_source_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(
+        matches!(
+            continuation.resume_source(&claim, frozen.revision).await,
+            Err(DatabaseError::Conflict)
+        ),
+        "uncertain native metadata cannot reopen source edits"
+    );
+    continuation.commit(&json!({})).await.unwrap();
+    assert_eq!(
+        store.mutation(&commit_id).await.unwrap().unwrap().body,
+        original_commit.body
+    );
+    assert!(
+        store
+            .mutation(&id("competing-commit"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .mutation(&id("frozen-source-edit"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut physical_result = batch(&store, &operator, "observe-frozen-commit").await;
+    physical_result
+        .observe_mutation(&claim, &commit_id, MutationState::Applied)
+        .await
+        .unwrap();
+    assert!(
+        physical_result
+            .require_source_frozen(&claim, frozen.revision)
+            .await
+            .unwrap()
+            .drained
+    );
+    assert!(
+        !physical_result
+            .prepare_source_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+            .await
+            .unwrap(),
+        "confirmed results are never redispatched"
+    );
+    physical_result.commit(&json!({})).await.unwrap();
+
     let mut outputs = batch(&store, &operator, "artifact-output").await;
     let output = id("artifact-process");
     outputs

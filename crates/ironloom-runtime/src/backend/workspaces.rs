@@ -177,6 +177,60 @@ impl FactoryBackend {
             }
         })
     }
+    /// Attaches only the already recorded original worktree while the caller holds the project
+    /// Git lock and original mutation-observer fence. This never creates or repairs native state.
+    pub(super) async fn observe_assignment_workspace(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+    ) -> Result<Workspace, ServiceError> {
+        batch
+            .require_mutation_observer(claim)
+            .await
+            .map_err(database)?;
+        let saved = batch
+            .get(WORKSPACE_KIND, &actor(run.assignment_id.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if saved.project.as_ref() != Some(&run.project_id)
+            || saved.assignment.as_ref() != Some(&run.assignment_id)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let binding: AssignmentWorkspace = read(saved.body)?;
+        let original = self
+            .store
+            .mutation(&actor(&format!(
+                "workspace-{}",
+                run.assignment_id.as_str()
+            ))?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if binding.project_id != claim.project_id
+            || binding.assignment_id != claim.assignment_id
+            || binding.owner_node != claim.node_id
+            || binding.branch.as_str() != format!("assignment/{}", claim.assignment_id.as_str())
+            || original.assignment_id != binding.assignment_id
+            || original.fence != binding.mutation_fence
+            || original.operation.as_str() != CREATE_WORKSPACE
+            || original.body != value(&binding)?
+            || original.state != MutationState::Applied
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Workspace::attach(
+            &self.infrastructure.projects_root,
+            &run.project_id,
+            &run.assignment_id,
+            &binding.base_revision,
+        )
+        .await
+        .map_err(|_| ServiceError::Unavailable)
+    }
+
     /// Reconciles only the original retained Git effect, even after claim expiry/uncertainty.
     /// It never creates a directory/branch, retries checkout, renews a lease or grants new dispatch.
     /// Missing, initializing, locked or falsely registered work retains its pending ownership.

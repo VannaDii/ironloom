@@ -262,6 +262,37 @@ impl FactoryBackend {
             .require_source_frozen(claim, expected.freeze_revision)
             .await
             .map_err(database)?;
+        self.require_content_record(batch, claim, expected).await
+    }
+
+    /// Checks the same durable content record for the fixed original commit continuation.
+    /// The caller must first validate its exact pending frozen Git journal, not an ordinary bypass.
+    pub(super) async fn require_source_commit_content(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &SourceValidationContent,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        batch
+            .require_frozen_source_commit(claim, expected.freeze_revision, id, inputs)
+            .await
+            .map_err(database)?;
+        self.require_content_record(batch, claim, expected).await
+    }
+
+    async fn require_content_record(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &SourceValidationContent,
+    ) -> Result<(), ServiceError> {
+        if expected.content.assignment_id != claim.assignment_id
+            || expected.content.mutation_fence != claim.fence
+        {
+            return Err(ServiceError::Conflict);
+        }
         let record = batch
             .get(CONTENT_KIND, &actor(claim.assignment_id.as_str())?)
             .await

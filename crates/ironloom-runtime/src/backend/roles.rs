@@ -21,6 +21,8 @@ pub(super) struct RoleDecisionContext {
     pub(super) inference: InferenceId,
     pub(super) plan: Option<ironloom_process_graph::factory::PlanRevision>,
     pub(super) approval: Option<ironloom_process_graph::factory::PlanApproval>,
+    #[cfg(target_os = "linux")]
+    pub(super) commit_round: Option<Box<AssignmentDecisionRound>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +170,16 @@ impl FactoryBackend {
                     .is_some()
             {
                 self.require_task_request(&claim, &run, &worker).await?;
+            }
+            #[cfg(target_os = "linux")]
+            if needs_provider {
+                let original = match &dialog.request_context {
+                    Some(context) => context.commit_round.as_deref().cloned(),
+                    None => self.assignment_commit_round(&claim, &worker).await?,
+                };
+                if let Some(round) = original {
+                    self.require_assignment_commit_round(&claim, &round).await?;
+                }
             }
             let (_, profile) =
                 ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
@@ -629,7 +641,24 @@ impl FactoryBackend {
         let snapshot = self.role_snapshot(run).await?;
         let original_plan = snapshot.plan.clone();
         let original_approval = snapshot.approval.clone();
+        #[cfg(target_os = "linux")]
+        let commit_round = self
+            .assignment_commit_round(claim, &dialog.worker_id)
+            .await?
+            .map(Box::new);
+        #[cfg(target_os = "linux")]
+        if let Some(round) = &commit_round {
+            self.require_assignment_commit_round(claim, round).await?;
+        }
         let context = serde_json::json!({"applicable_lessons":lessons,"assignment_answers":answers,"plan":original_plan,"approval":original_approval});
+        #[cfg(target_os = "linux")]
+        let context = {
+            let mut context = context;
+            if let Some(round) = &commit_round {
+                context["commit_round"] = value(round)?;
+            }
+            context
+        };
         messages.push(
             InferenceMessage::new(InferenceMessageData {
                 role: MessageRole::System,
@@ -697,6 +726,8 @@ impl FactoryBackend {
             inference: request.inference_id.clone(),
             plan: original_plan,
             approval: original_approval,
+            #[cfg(target_os = "linux")]
+            commit_round,
         });
         Ok((request, context))
     }
@@ -731,6 +762,8 @@ mod decision_context_tests {
             inference: InferenceId::new(inference).unwrap(),
             plan: None,
             approval: None,
+            #[cfg(target_os = "linux")]
+            commit_round: None,
         }
     }
     fn call(id: &str) -> ToolInvocation {

@@ -275,6 +275,33 @@
           ]
         },
         {
+          "description": "Commit explicit approved source paths in a service-prepared exact-content decision round.\nThe service supplies the original target and authority; this never permits publication.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "commit_source"
+            },
+            "message": {
+              "description": "Original commit message, retained before native Git effects.",
+              "type": "string"
+            },
+            "paths": {
+              "description": "Exact ordinary task paths to include, without ignored-file overrides.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "paths",
+            "message"
+          ]
+        },
+        {
           "description": "Report this role task's outcome; this alone never proves assignment gates or delivery.",
           "type": "object",
           "properties": {
