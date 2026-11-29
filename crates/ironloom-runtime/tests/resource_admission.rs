@@ -183,6 +183,15 @@ impl ironloom_models::providers::Provider for LocalRequest {
 }
 impl Fixture {
     async fn case(&self, name: &str, context: &str) -> EngineRequestBinding {
+        self.case_with_lease(name, context, Duration::from_secs(120))
+            .await
+    }
+    async fn case_with_lease(
+        &self,
+        name: &str,
+        context: &str,
+        lease: Duration,
+    ) -> EngineRequestBinding {
         let project = ProjectId::new(name).unwrap();
         let repository = self
             .root
@@ -257,11 +266,7 @@ impl Fixture {
         self.backend.command(self.session.clone(),decode(json!({"command_id":format!("input-{name}"),"project_id":project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":conversation.session.conversation_id,"text":"Synthetic resource admission only"}}}))).await.unwrap();
         let claim = self
             .store
-            .claim_next(
-                &self.node,
-                &id("shared-service-instance"),
-                Duration::from_secs(120),
-            )
+            .claim_next(&self.node, &id("shared-service-instance"), lease)
             .await
             .unwrap()
             .unwrap();
@@ -315,9 +320,15 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; synthetic metadata only"]
-async fn public_claimed_role_admission_preserves_capacity_and_original_authority() {
+struct FixtureDatabase {
+    auth: Arc<AuthenticationBackend>,
+    pool: sqlx::PgPool,
+    admin: sqlx::PgPool,
+    database: String,
+    manifest: Value,
+    installation_root: std::path::PathBuf,
+}
+async fn fresh_fixture(owner_lease_ms: u64) -> (Fixture, FixtureDatabase) {
     let options = sqlx::postgres::PgConnectOptions::from_str(
         &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
     )
@@ -420,7 +431,7 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             .as_millis(),
     )
     .unwrap();
-    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(2),observation_max_age_ms:Counter::new(120_000)}],Counter::new(120_000)).unwrap();
+    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(2),observation_max_age_ms:Counter::new(120_000)}],Counter::new(owner_lease_ms)).unwrap();
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
@@ -478,6 +489,33 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         root,
         profile,
     };
+    (
+        fixture,
+        FixtureDatabase {
+            auth,
+            pool,
+            admin,
+            database,
+            manifest,
+            installation_root,
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; synthetic metadata only"]
+async fn public_claimed_role_admission_preserves_capacity_and_original_authority() {
+    let (
+        fixture,
+        FixtureDatabase {
+            auth,
+            pool,
+            admin,
+            database,
+            manifest,
+            installation_root,
+        },
+    ) = fresh_fixture(120_000).await;
     let first = fixture.case("first", "4096").await;
     let second = fixture.case("second", "2048").await;
     let artifact = fixture.backend.engine_artifact(&first).await.unwrap();
@@ -1051,4 +1089,560 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         .await
         .unwrap();
     admin.close().await;
+}
+
+#[derive(Default)]
+struct ScriptKernel {
+    alive: AtomicBool,
+    active: std::sync::Mutex<Option<InferenceId>>,
+    requests: std::sync::Mutex<Vec<InferenceRequest>>,
+    outputs: std::sync::Mutex<
+        Vec<Option<tokio::sync::mpsc::Sender<ironloom_workers::factory::WorkerEvent>>>,
+    >,
+    cancelled: std::sync::Mutex<Vec<InferenceId>>,
+}
+impl ironloom_models::providers::Provider for ScriptKernel {
+    fn stream(
+        &self,
+        request: InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            *self.active.lock().unwrap() = Some(request.inference_id.clone());
+            self.requests.lock().unwrap().push(request);
+            let (sender, receiver) = tokio::sync::mpsc::channel(8);
+            self.outputs.lock().unwrap().push(Some(sender));
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        request: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async move {
+            self.cancelled.lock().unwrap().push(request);
+            Ok(())
+        })
+    }
+}
+impl ironloom_models::engines::runtime::Kernel for ScriptKernel {
+    fn state(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::engines::runtime::KernelState,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(ironloom_models::engines::runtime::KernelState {
+                alive: self.alive.load(Ordering::SeqCst),
+                active: Some(self.active.lock().unwrap().clone().into_iter().collect()),
+                cache_bytes: None,
+                last_used_at_ms: None,
+            })
+        })
+    }
+    fn stop(&self) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async move {
+            self.alive.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+struct ScriptDriver {
+    capabilities: EngineCapabilities,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    kernel: Arc<ScriptKernel>,
+}
+impl ironloom_models::engines::runtime::Driver for ScriptDriver {
+    fn capabilities(&self) -> EngineCapabilities {
+        self.capabilities.clone()
+    }
+    fn load<'a>(
+        &'a self,
+        _: &'a EngineLoadRequest,
+        _: ironloom_models::engines::runtime::Artifact,
+        _: ResidentModelId,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Arc<dyn ironloom_models::engines::runtime::Kernel>,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            self.kernel.alive.store(true, Ordering::SeqCst);
+            Ok(self.kernel.clone() as Arc<dyn ironloom_models::engines::runtime::Kernel>)
+        })
+    }
+}
+fn owned_fixture_engine(
+    fixture: &Fixture,
+    binding: &EngineRequestBinding,
+    admission: &ironloom_runtime::backend::EngineLoadAdmission,
+) -> (
+    Arc<ironloom_runtime::engine_lifetimes::OwnedEngine>,
+    Arc<ScriptDriver>,
+) {
+    let driver = Arc::new(ScriptDriver {
+        capabilities: decode(
+            json!({"engine":binding.load.selection.engine,"architectures":["fixture"],"formats":["gguf"],"quantizations":["q4"],"streaming":true,"tools":false,"draft_models":"unsupported","context_cache":"unsupported","batching":"unsupported","multi_gpu":"unsupported","accelerators":[],"max_context_tokens":"4096"}),
+        ),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+        kernel: Arc::new(ScriptKernel::default()),
+    });
+    let callbacks = Arc::new(ironloom_runtime::backend::EngineCallbacks::new(
+        fixture.backend.clone(),
+        binding.clone(),
+        admission.clone(),
+    ));
+    let engine = Arc::new(ironloom_models::engines::runtime::LocalEngine::new(
+        driver.clone(),
+        callbacks,
+    ));
+    (
+        ironloom_runtime::engine_lifetimes::OwnedEngine::new(
+            fixture.backend.clone(),
+            binding.clone(),
+            admission.clone(),
+            engine,
+        ),
+        driver,
+    )
+}
+impl FixtureDatabase {
+    async fn cleanup(self, fixture: Fixture) {
+        drop(fixture);
+        drop(self.auth);
+        self.pool.close().await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {}",
+            self.database
+        )))
+        .execute(&self.admin)
+        .await
+        .unwrap();
+        self.admin.close().await;
+    }
+}
+fn resident_row(state: &Value, resident: &ResidentModelId) -> Value {
+    state["ledger"]["residents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["resident_id"] == json!(resident))
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+async fn owned_load_renews_after_caller_loss_and_preserves_ready_before_delivery_denial() {
+    use ironloom_models::engines::runtime::EngineAuthority;
+    const OWNER_LEASE_MS: u64 = 900;
+    let (fixture, database) = fresh_fixture(OWNER_LEASE_MS).await;
+    let binding = fixture.case("held-owned-load", "4096").await;
+    let admission = fixture
+        .backend
+        .reserve_engine(&binding, &requirements())
+        .await
+        .unwrap();
+    let (owner, driver) = owned_fixture_engine(&fixture, &binding, &admission);
+    let caller = owner.clone();
+    let task = tokio::spawn(async move { caller.load().await });
+    tokio::time::timeout(Duration::from_secs(3), driver.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    task.abort();
+    let _ = task.await;
+    // More than one complete original lease passes while the physical load remains held.
+    tokio::time::sleep(Duration::from_millis(OWNER_LEASE_MS * 2)).await;
+    let renewed = fixture.state().await;
+    let resident = resident_row(&renewed.1, &admission.resident_id);
+    assert_eq!(resident["state"], "loading");
+    let original = serde_json::to_value(&admission.owner).unwrap();
+    assert_eq!(resident["owner"]["node_id"], original["node_id"]);
+    assert_eq!(resident["owner"]["instance"], original["instance"]);
+    assert_eq!(resident["owner"]["fence"], original["fence"]);
+    assert!(
+        resident["owner"]["expires_at_ms"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > admission.owner.expires_at_ms.get()
+    );
+    let callbacks = ironloom_runtime::backend::EngineCallbacks::new(
+        fixture.backend.clone(),
+        binding.clone(),
+        admission.clone(),
+    );
+    assert_eq!(
+        callbacks
+            .load(&binding.load, &admission.reservations)
+            .await
+            .unwrap(),
+        admission.resident_id
+    );
+    assert!(
+        fixture
+            .backend
+            .engine_load(&binding, &binding.load, &admission.reservations)
+            .await
+            .is_err(),
+        "strict snapshot API must still reject the now stale deadline"
+    );
+    let mut forged = admission.clone();
+    forged.owner.fence = Counter::new(forged.owner.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .engine_load_owned(&binding, &forged)
+            .await
+            .is_err()
+    );
+    fixture.grants.deny_human.store(true, Ordering::SeqCst);
+    driver.release.add_permits(1);
+    assert!(
+        owner.load().await.is_err(),
+        "current revoked delivery remains denied"
+    );
+    let ready = resident_row(&fixture.state().await.1, &admission.resident_id);
+    assert_eq!(
+        ready["state"], "ready",
+        "observed physical readiness survives revoked caller delivery"
+    );
+    fixture.grants.deny_human.store(false, Ordering::SeqCst);
+    assert_eq!(
+        owner.load().await.unwrap().resident_id,
+        admission.resident_id
+    );
+    owner.unload(binding).await.unwrap();
+    assert_eq!(
+        resident_row(&fixture.state().await.1, &admission.resident_id)["state"],
+        "stopped"
+    );
+    drop(owner);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
+
+impl ScriptKernel {
+    async fn finish(&self, terminal: Option<ironloom_workers::factory::StreamKind>) {
+        let sender = self.outputs.lock().unwrap()[0].take().unwrap();
+        if let Some(kind) = terminal {
+            let request = self.requests.lock().unwrap()[0].clone();
+            let state = (kind == ironloom_workers::factory::StreamKind::TerminationConfirmed)
+                .then_some(ironloom_queue::factory::ExecutionState::Terminated);
+            *self.active.lock().unwrap() = None;
+            if kind == ironloom_workers::factory::StreamKind::TerminationConfirmed {
+                self.alive.store(false, Ordering::SeqCst);
+            }
+            // Only the original kernel's explicit terminal event confirms physical completion.
+            sender
+                .send(
+                    ironloom_workers::factory::WorkerEvent::new(
+                        ironloom_workers::factory::WorkerEventData {
+                            worker_id: request.worker_id.clone(),
+                            turn_id: request.turn_id.clone(),
+                            item_id: request.item_id.clone(),
+                            assignment_id: request.assignment_id.clone(),
+                            inference_id: Some(request.inference_id.clone()),
+                            tool_call_id: None,
+                            kind,
+                            text: String::new(),
+                            usage: None,
+                            state,
+                        },
+                    )
+                    .unwrap(),
+                )
+                .await
+                .ok();
+        }
+        // No terminal event means raw EOF with the original physical request still active.
+    }
+}
+struct LostViewer(Arc<dyn ironloom_models::providers::Provider>);
+impl ironloom_models::providers::Provider for LostViewer {
+    fn stream(
+        &self,
+        request: InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            let original = self.0.stream(request).await?;
+            drop(original);
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            drop(sender);
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        request: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        self.0.cancel(request)
+    }
+}
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+async fn owned_output_drains_after_viewer_loss_and_distinguishes_confirmed_terminal_from_eof() {
+    use ironloom_models::providers::Provider;
+    use ironloom_workers::factory::StreamKind;
+    for terminal in [
+        Some(StreamKind::Completed),
+        Some(StreamKind::TerminationConfirmed),
+        None,
+    ] {
+        let (fixture, database) = fresh_fixture(120_000).await;
+        let binding = fixture.case("owned-output", "4096").await;
+        let admission = fixture
+            .backend
+            .reserve_engine(&binding, &requirements())
+            .await
+            .unwrap();
+        let (owner, driver) = owned_fixture_engine(&fixture, &binding, &admission);
+        driver.release.add_permits(1);
+        owner.load().await.unwrap();
+        let provider = owner.provider(binding.clone()).await.unwrap();
+        let viewer: Arc<dyn Provider> = Arc::new(LostViewer(provider.clone()));
+        let backend = fixture.backend.clone();
+        let original = binding.clone();
+        let response = tokio::spawn(async move {
+            backend
+                .start_role_response(
+                    original.claim,
+                    original.worker_id,
+                    original.role_id,
+                    "Synthetic local role preparation".into(),
+                    BTreeMap::from([(id("scripted"), viewer)]),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while driver.kernel.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let request = driver.kernel.requests.lock().unwrap()[0].clone();
+        let _ = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        let previously_cancelled = driver.kernel.cancelled.lock().unwrap().clone();
+        assert!(
+            provider
+                .cancel(InferenceId::new("foreign-request").unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *driver.kernel.cancelled.lock().unwrap(),
+            previously_cancelled
+        );
+        provider.cancel(request.inference_id.clone()).await.unwrap();
+        let cancellations = driver.kernel.cancelled.lock().unwrap().clone();
+        assert_eq!(cancellations.len(), previously_cancelled.len() + 1);
+        assert!(cancellations.iter().all(|id| id == &request.inference_id));
+        // The public response consumer has lost its stream; physical ownership remains held.
+        let running = resident_row(&fixture.state().await.1, &admission.resident_id);
+        assert_eq!(running["active"], json!([request.inference_id]));
+        let expected_state = match terminal {
+            Some(StreamKind::Completed) => "ready",
+            Some(StreamKind::TerminationConfirmed) => "stopped",
+            _ => "uncertain",
+        };
+        driver.kernel.finish(terminal.clone()).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let resident = resident_row(&fixture.state().await.1, &admission.resident_id);
+                if resident["state"] == expected_state
+                    && (terminal.is_none() || resident["active"] == json!([]))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let final_state = fixture.state().await;
+        assert!(
+            provider.stream(request.clone()).await.is_err(),
+            "original request cannot redispatch after terminal or uncertain EOF"
+        );
+        assert_eq!(driver.kernel.requests.lock().unwrap().len(), 1);
+        assert_eq!(fixture.state().await, final_state);
+        let resident = resident_row(&final_state.1, &admission.resident_id);
+        if terminal.is_some() {
+            assert_eq!(resident["active"], json!([]));
+            assert_eq!(resident["state"], expected_state);
+            assert_eq!(
+                final_state.1["ledger"]["reservations"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(expected_state == "ready")
+            );
+            // The real role runner observed viewer EOF and closed its dialog authority.
+            // Physical completion is retained even though this old facade cannot unload now.
+            assert!(owner.unload(binding).await.is_err());
+            ironloom_models::engines::runtime::Kernel::stop(driver.kernel.as_ref())
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(resident["active"], json!([request.inference_id]));
+            assert_eq!(resident["state"], "uncertain");
+            assert_eq!(
+                final_state.1["ledger"]["reservations"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                fixture
+                    .backend
+                    .renew_engine_residency(&admission)
+                    .await
+                    .is_err()
+            );
+            assert!(owner.unload(binding).await.is_err());
+        }
+        drop(provider);
+        drop(owner);
+        drop(driver);
+        database.cleanup(fixture).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+async fn idle_resident_renewal_does_not_extend_assignment_or_restore_logged_out_use() {
+    const OWNER_LEASE_MS: u64 = 900;
+    for logout in [false, true] {
+        let (fixture, database) = fresh_fixture(OWNER_LEASE_MS).await;
+        let assignment_lease = if logout {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_millis(OWNER_LEASE_MS)
+        };
+        let binding = fixture
+            .case_with_lease("idle-owner", "4096", assignment_lease)
+            .await;
+        let admission = fixture
+            .backend
+            .reserve_engine(&binding, &requirements())
+            .await
+            .unwrap();
+        let (owner, driver) = owned_fixture_engine(&fixture, &binding, &admission);
+        driver.release.add_permits(1);
+        owner.load().await.unwrap();
+        if logout {
+            database.auth.logout(fixture.session.clone()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(OWNER_LEASE_MS * 2)).await;
+        let physical = resident_row(&fixture.state().await.1, &admission.resident_id);
+        assert_eq!(physical["state"], "ready");
+        assert!(
+            physical["owner"]["expires_at_ms"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > admission.owner.expires_at_ms.get()
+        );
+        assert!(
+            owner.provider(binding.clone()).await.is_err(),
+            "resident maintenance cannot renew assignment authority or resurrect a logged-out session"
+        );
+        assert!(
+            fixture
+                .backend
+                .engine_load_owned(&binding, &admission)
+                .await
+                .is_err()
+        );
+        // These inert resources are disposed with this database. No revoked actor may claim a
+        // confirmed service unload merely because the synthetic kernel is locally stopped.
+        ironloom_models::engines::runtime::Kernel::stop(driver.kernel.as_ref())
+            .await
+            .unwrap();
+        drop(owner);
+        drop(driver);
+        database.cleanup(fixture).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+async fn expired_unstarted_owner_cannot_be_recovered_by_a_late_lifetime_handle() {
+    const OWNER_LEASE_MS: u64 = 900;
+    let (fixture, database) = fresh_fixture(OWNER_LEASE_MS).await;
+    let binding = fixture.case("expired-unstarted-owner", "4096").await;
+    let admission = fixture
+        .backend
+        .reserve_engine(&binding, &requirements())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(OWNER_LEASE_MS * 2)).await;
+    let expired = fixture.state().await;
+    assert!(
+        fixture
+            .backend
+            .renew_engine_residency(&admission)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.state().await,
+        expired,
+        "an expired owner is never renewed or replaced"
+    );
+    let (owner, driver) = owned_fixture_engine(&fixture, &binding, &admission);
+    driver.release.add_permits(1);
+    assert!(owner.load().await.is_err());
+    assert_eq!(
+        driver.entered.available_permits(),
+        0,
+        "expired authority must fail before driver loading"
+    );
+    assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+    let uncertain = fixture.state().await;
+    assert_eq!(
+        resident_row(&uncertain.1, &admission.resident_id)["state"],
+        "uncertain"
+    );
+    assert!(
+        fixture
+            .backend
+            .renew_engine_residency(&admission)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, uncertain);
+    drop(owner);
+    drop(driver);
+    database.cleanup(fixture).await;
 }
