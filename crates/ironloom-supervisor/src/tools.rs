@@ -135,6 +135,7 @@ impl Validate for WorkflowActionData {
             WorkflowActionData::Plan {
                 scope,
                 tasks,
+                integration_order,
                 assumptions,
                 acceptance_criteria,
                 model_assignments,
@@ -142,6 +143,10 @@ impl Validate for WorkflowActionData {
             } => {
                 required("scope", scope)?;
                 ironloom_process_graph::plan::validate_tasks(tasks)?;
+                ironloom_process_graph::plan::validate_integration_selections(
+                    tasks,
+                    integration_order,
+                )?;
                 if acceptance_criteria.is_empty() {
                     return Err(ValidationErrors::field("acceptance_criteria", "required"));
                 }
@@ -223,6 +228,56 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn bound_integration_construction_and_serde_reject_missing_or_invented_provenance() {
+        use ironloom_process_graph::factory::PlanIntegration;
+        let valid = serde_json::json!({"source_assignment":"source","source_start_revision":"exact-start","source_plan_id":"source-plan","source_plan_revision":"1","source_plan_hash":"source-hash","task_id":"integrate"});
+        let bound: PlanIntegration = serde_json::from_value(valid.clone()).unwrap();
+        assert!(PlanIntegration::new((*bound).clone()).is_ok());
+        for field in ["revision", "missing", "destination"] {
+            let mut invalid = valid.clone();
+            match field {
+                "revision" => invalid["source_plan_revision"] = serde_json::json!("0"),
+                "missing" => {
+                    invalid.as_object_mut().unwrap().remove("source_plan_hash");
+                }
+                _ => invalid["destination_assignment"] = serde_json::json!("other"),
+            }
+            assert!(
+                serde_json::from_value::<PlanIntegration>(invalid).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn integration_selections_reference_real_tasks_without_accepting_refs_or_destination() {
+        let valid = serde_json::json!({"action":"plan","scope":"Integrate approved source", "tasks":[{"task_id":"integrate", "role_id":"implementor", "brief":"Integrate exact source", "write_files":[], "write_directories":["src"], "depends_on":[]}], "integration_order":[{"source_assignment":"source", "task_id":"integrate"}], "assumptions":[], "acceptance_criteria":["Combined checks pass"], "model_assignments":[], "allowed_permissions":[]});
+        assert!(action(&call(valid.clone())).is_ok());
+        for field in ["missing", "duplicate", "task", "destination", "ref"] {
+            let mut invalid = valid.clone();
+            match field {
+                "missing" => {
+                    invalid.as_object_mut().unwrap().remove("integration_order");
+                }
+                "duplicate" => {
+                    let step = invalid["integration_order"][0].clone();
+                    invalid["integration_order"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(step);
+                }
+                "task" => invalid["integration_order"][0]["task_id"] = serde_json::json!("missing"),
+                "destination" => {
+                    invalid["integration_order"][0]["destination_assignment"] =
+                        serde_json::json!("other")
+                }
+                _ => invalid["integration_order"][0]["ref"] = serde_json::json!("arbitrary"),
+            }
+            assert!(action(&call(invalid)).is_err(), "{field}");
+        }
+    }
+
+    #[test]
     fn source_commit_is_strict_data_without_authority_or_path_overrides() {
         let valid = serde_json::json!({"action":"commit_source", "paths":["src/change.rs"], "message":"fix: apply reviewed change"});
         let proposal = action(&call(valid.clone())).unwrap();
@@ -277,14 +332,14 @@ mod tests {
                 decode::<PlanTask>(&serde_json::to_vec(&invalid).unwrap()).is_err(),
                 "{field}"
             );
-            let plan = serde_json::json!({"action":"plan", "scope":"Exact work", "tasks":[invalid],
+            let plan = serde_json::json!({"action":"plan", "scope":"Exact work", "integration_order":[], "tasks":[invalid],
                 "assumptions":[], "acceptance_criteria":["Tested"], "model_assignments":[], "allowed_permissions":[]});
             assert!(action(&call(plan)).is_err(), "nested {field}");
         }
         let mut invalid = (*task).clone();
         invalid.brief.clear();
         assert!(PlanTask::new(invalid).is_err());
-        let mut plan = serde_json::json!({"action":"plan", "scope":"Exact work", "tasks":[valid],
+        let mut plan = serde_json::json!({"action":"plan", "scope":"Exact work", "integration_order":[], "tasks":[valid],
             "assumptions":[], "acceptance_criteria":["Tested"], "model_assignments":[], "allowed_permissions":[]});
         assert!(action(&call(plan.clone())).is_ok());
         plan.as_object_mut().unwrap().remove("tasks");

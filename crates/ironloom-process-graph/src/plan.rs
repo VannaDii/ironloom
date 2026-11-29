@@ -1,5 +1,5 @@
 //! Canonical current plan identity; approval binds exact scope, selected profiles and permissions.
-use crate::factory::{PlanIntegration, PlanRevision, PlanTask};
+use crate::factory::{PlanIntegration, PlanIntegrationSelection, PlanRevision, PlanTask};
 use ironloom_core::{ActorId, validation::ValidationErrors};
 use sha2::{Digest, Sha256};
 
@@ -37,12 +37,37 @@ pub fn validate_tasks(tasks: &[PlanTask]) -> Result<(), ValidationErrors> {
     }
     Ok(())
 }
-/// Validates exact destination task references and unique source assignments without choosing order.
-pub fn validate_integrations(tasks: &[PlanTask], order: &[PlanIntegration]) -> Result<(), ValidationErrors> {
+/// Validates the planner's source selections before the service binds their immutable provenance.
+pub fn validate_integration_selections(
+    tasks: &[PlanTask],
+    order: &[PlanIntegrationSelection],
+) -> Result<(), ValidationErrors> {
     let mut sources = std::collections::BTreeSet::new();
     for step in order {
         if !sources.insert(&step.source_assignment) {
-            return Err(ValidationErrors::field("integration_order", "duplicate_source"));
+            return Err(ValidationErrors::field(
+                "integration_order",
+                "duplicate_source",
+            ));
+        }
+        if !tasks.iter().any(|task| task.task_id == step.task_id) {
+            return Err(ValidationErrors::field("integration_order", "unknown_task"));
+        }
+    }
+    Ok(())
+}
+/// Validates exact destination task references and unique source assignments without choosing order.
+pub fn validate_integrations(
+    tasks: &[PlanTask],
+    order: &[PlanIntegration],
+) -> Result<(), ValidationErrors> {
+    let mut sources = std::collections::BTreeSet::new();
+    for step in order {
+        if !sources.insert(&step.source_assignment) {
+            return Err(ValidationErrors::field(
+                "integration_order",
+                "duplicate_source",
+            ));
         }
         if !tasks.iter().any(|task| task.task_id == step.task_id) {
             return Err(ValidationErrors::field("integration_order", "unknown_task"));
@@ -143,6 +168,7 @@ mod tests {
     use ironloom_core::*;
     fn plan() -> PlanRevision {
         PlanRevision::new(PlanRevisionData {
+            integration_order: vec![],
             tasks: vec![],
             validation: None,
             validation_revision: None,
@@ -219,6 +245,67 @@ mod tests {
         invalid.brief = "  ".into();
         assert!(PlanTask::new(invalid).is_err());
     }
+    fn integration(source: &str, task: &str) -> PlanIntegration {
+        PlanIntegration::new(crate::factory::PlanIntegrationData {
+            source_assignment: AssignmentId::new(source).unwrap(),
+            source_start_revision: ActorId::new("source-start").unwrap(),
+            source_plan_id: PlanId::new("source-plan").unwrap(),
+            source_plan_revision: Counter::new(1),
+            source_plan_hash: ActorId::new("source-plan-hash").unwrap(),
+            task_id: WorkItemId::new(task).unwrap(),
+        })
+        .unwrap()
+    }
+    #[test]
+    fn ordered_integrations_are_strict_and_hash_every_original_source_binding() {
+        let mut data = (*plan()).clone();
+        data.tasks = vec![task("integrate", &[]), task("other", &[])];
+        data.integration_order = vec![
+            integration("source-a", "integrate"),
+            integration("source-b", "other"),
+        ];
+        let original = PlanRevision::new(data).unwrap();
+        let expected = content_hash(&original).unwrap();
+        for field in [
+            "assignment",
+            "start",
+            "plan",
+            "revision",
+            "hash",
+            "task",
+            "order",
+        ] {
+            let mut changed = (*original).clone();
+            let mut step = (*changed.integration_order[0]).clone();
+            match field {
+                "assignment" => {
+                    step.source_assignment = AssignmentId::new("different-source").unwrap()
+                }
+                "start" => step.source_start_revision = ActorId::new("different-start").unwrap(),
+                "plan" => step.source_plan_id = PlanId::new("different-plan").unwrap(),
+                "revision" => step.source_plan_revision = Counter::new(2),
+                "hash" => step.source_plan_hash = ActorId::new("different-hash").unwrap(),
+                "task" => step.task_id = WorkItemId::new("other").unwrap(),
+                _ => {}
+            }
+            changed.integration_order[0] = PlanIntegration::new(step).unwrap();
+            if field == "order" {
+                changed.integration_order.reverse();
+            }
+            assert_ne!(
+                content_hash(&PlanRevision::new(changed).unwrap()).unwrap(),
+                expected,
+                "{field}"
+            );
+        }
+        let mut duplicate = (*original).clone();
+        duplicate.integration_order[1] = duplicate.integration_order[0].clone();
+        assert!(PlanRevision::new(duplicate).is_err());
+        let mut missing = (*original).clone();
+        missing.integration_order = vec![integration("source", "missing")];
+        assert!(PlanRevision::new(missing).is_err());
+    }
+
     #[test]
     fn every_task_authority_field_is_hashed_before_human_approval() {
         let mut data = (*plan()).clone();
