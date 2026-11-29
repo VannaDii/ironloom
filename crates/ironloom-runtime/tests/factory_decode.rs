@@ -51,6 +51,9 @@ fn rust_and_dart_shared_decode_fixtures() {
             "engine_assessment" => check::<ironloom_service::factory::EngineAssessment>(case),
             "project_query" => check::<ironloom_service::factory::ProjectQuery>(case),
             "create_project" => check::<ironloom_service::factory::CreateProject>(case),
+            "credential_material_input" => {
+                check::<ironloom_service::factory::CredentialMaterialInput>(case)
+            }
             "credential_command" => check::<ironloom_service::factory::CredentialCommand>(case),
             "native_connection_command" => {
                 check::<ironloom_service::factory::NativeConnectionCommand>(case)

@@ -217,7 +217,7 @@ impl Batch {
     }
 }
 
-/// Read-only secret resolution guard for one original running inference and actual human session.
+/// Secret resolution/rotation guard for one original running inference and actual human session.
 /// Locks are released on drop; no command receipt, session or execution is manufactured.
 pub struct InferenceCredentials {
     tx: Transaction<'static, Postgres>,
@@ -322,4 +322,137 @@ impl InferenceCredentials {
         })
         .transpose()
     }
+    /// Current database time for expiry checks, independent of caller clocks.
+    pub async fn database_time_ms(&mut self) -> Result<u64, DatabaseError> {
+        current_time_ms(&mut self.tx).await
+    }
+    /// Records only the observed rotation of this locked current credential and matching metadata.
+    /// It creates no human command/receipt and does not authorize releasing material to an inference.
+    pub async fn rotate_credential(
+        &mut self,
+        id: &ironloom_core::CredentialId,
+        owner: &OperatorId,
+        previous: u64,
+        ciphertext: &[u8],
+        metadata: &Value,
+    ) -> Result<(), DatabaseError> {
+        rotate_account(
+            &mut self.tx,
+            &self.operator,
+            id,
+            owner,
+            previous,
+            ciphertext,
+            metadata,
+        )
+        .await
+    }
+    /// Commits a resolved read or observed rotation before exposing any material to its caller.
+    pub async fn commit(self) -> Result<(), DatabaseError> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// Owns only the original credential's rotation scope, independently of conversation and dispatch.
+/// This records observed token rotation; it never authorizes inference or manufactures a session.
+pub struct CredentialRotation {
+    tx: Transaction<'static, Postgres>,
+    operator: OperatorId,
+    credential: ironloom_core::CredentialId,
+    record: Record,
+}
+impl Store {
+    /// Reopens an already committed credential refresh intent at its exact current revision.
+    pub async fn credential_rotation(
+        &self,
+        operator: &OperatorId,
+        credential: &ironloom_core::CredentialId,
+        revision: u64,
+    ) -> Result<CredentialRotation, DatabaseError> {
+        let mut tx = self.pool.begin().await?;
+        scope_lock(&mut tx, &format!("credential:{}", credential.as_str())).await?;
+        let current=sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2 FOR UPDATE")
+            .bind(ironloom_core::CREDENTIAL_RECORD_KIND).bind(credential.as_str()).fetch_optional(&mut *tx).await?.map(record).transpose()?.ok_or(DatabaseError::NotFound)?;
+        if current.revision != revision {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(CredentialRotation {
+            tx,
+            operator: operator.clone(),
+            credential: credential.clone(),
+            record: current,
+        })
+    }
+}
+impl CredentialRotation {
+    /// Original current credential metadata; runtime validates its exact pending purpose and owner.
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+    /// Current database time for a refresh observation, independent of caller clocks.
+    pub async fn database_time_ms(&mut self) -> Result<u64, DatabaseError> {
+        current_time_ms(&mut self.tx).await
+    }
+    /// Atomically records observed material and matching metadata under the same credential lock.
+    pub async fn rotate(
+        &mut self,
+        owner: &OperatorId,
+        previous: u64,
+        ciphertext: &[u8],
+        metadata: &Value,
+    ) -> Result<(), DatabaseError> {
+        rotate_account(
+            &mut self.tx,
+            &self.operator,
+            &self.credential,
+            owner,
+            previous,
+            ciphertext,
+            metadata,
+        )
+        .await
+    }
+    /// Commits observed rotation before reacquiring any inference authorization guards.
+    pub async fn commit(self) -> Result<(), DatabaseError> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+async fn rotate_account(
+    tx: &mut Transaction<'_, Postgres>,
+    operator: &OperatorId,
+    id: &ironloom_core::CredentialId,
+    owner: &OperatorId,
+    previous: u64,
+    ciphertext: &[u8],
+    metadata: &Value,
+) -> Result<(), DatabaseError> {
+    let next = previous.checked_add(1).ok_or(DatabaseError::Conflict)?;
+    let next_i64 = i64::try_from(next).map_err(|_| DatabaseError::Conflict)?;
+    let previous_i64 = i64::try_from(previous).map_err(|_| DatabaseError::Conflict)?;
+    if !metadata.is_object() {
+        return Err(DatabaseError::Conflict);
+    }
+    let secret=sqlx::query("UPDATE ironloom.credentials SET revision=$4,protected_secret=$5 WHERE credential_id=$1 AND owner_id=$2 AND revision=$3 AND deleted_at IS NULL")
+            .bind(id.as_str()).bind(owner.as_str()).bind(previous_i64).bind(next_i64).bind(ciphertext).execute(&mut **tx).await?.rows_affected();
+    if secret != 1 {
+        return Err(DatabaseError::Conflict);
+    }
+    let record=sqlx::query("UPDATE ironloom.records SET revision=$3::text::numeric,body=$4,updated_at=clock_timestamp() WHERE kind=$5 AND record_id=$1 AND revision=$2::text::numeric AND project_id IS NULL AND assignment_id IS NULL")
+            .bind(id.as_str()).bind(previous.to_string()).bind(next.to_string()).bind(metadata).bind(ironloom_core::CREDENTIAL_RECORD_KIND).execute(&mut **tx).await?.rows_affected();
+    if record != 1 {
+        return Err(DatabaseError::Conflict);
+    }
+    sqlx::query("INSERT INTO ironloom.audit(operator_id,operation,body) VALUES($1,'credential.account_refresh_observed',$2)")
+            .bind(operator.as_str()).bind(serde_json::json!({"credential_id":id,"revision":next.to_string()})).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn current_time_ms(tx: &mut Transaction<'_, Postgres>) -> Result<u64, DatabaseError> {
+    let value: String =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::text")
+            .fetch_one(&mut **tx)
+            .await?;
+    value.parse().map_err(|_| DatabaseError::Corrupt)
 }

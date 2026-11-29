@@ -1,4 +1,4 @@
-//! Request-bound API-key material. Account inference requires its separate eligible transport contract.
+//! Request-bound typed inference material under current execution and credential authority.
 use super::*;
 use assignments::stored_run;
 use ironloom_config::factory::ProviderEndpoint;
@@ -7,7 +7,7 @@ use ironloom_observability::factory::BillingMode;
 use ironloom_queue::factory::ExecutionState;
 
 impl FactoryBackend {
-    /// Resolves API-key material only for an exact active admitted request and captured endpoint.
+    /// Resolves purpose-matched material only for an exact active admitted request and captured endpoint.
     /// Native control credentials and account billing never become generic inference bearer tokens.
     pub async fn provider_credentials(
         &self,
@@ -15,8 +15,10 @@ impl FactoryBackend {
         endpoint: &ProviderEndpoint,
         request: &InferenceRequest,
     ) -> Result<Secret, ServiceError> {
-        if request.selection.billing != BillingMode::ApiKey
-            || endpoint.billing != BillingMode::ApiKey
+        if !matches!(
+            request.selection.billing,
+            BillingMode::ApiKey | BillingMode::Account
+        ) || endpoint.billing != request.selection.billing
             || request.selection.engine.is_some()
             || endpoint.provider != request.selection.provider
         {
@@ -199,10 +201,14 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
-        let secret = self
-            .inference_credential_material(&mut guard, &session.operator_id, credential)
-            .await?;
-        let secret = String::from_utf8(secret).map_err(|_| ServiceError::Unavailable)?;
-        Secret::new(secret).map_err(|_| ServiceError::Unavailable)
+        self.inference_credential_material(
+            guard,
+            session,
+            credential,
+            request.selection.billing.clone(),
+            &run.project_id,
+            &run.conversation_id,
+        )
+        .await
     }
 }

@@ -141,7 +141,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         None,
         0,
         "create",
-        json!({"label":"private-source","secret":"private-fixture-secret"}),
+        json!({"label":"private-source","secret":{"type":"token","value":"private-fixture-secret"}}),
     );
     // PostgreSQL commits before an interrupted external grant write. Retrying recovers that exact ID.
     authority.fail.store(true, Ordering::SeqCst);
@@ -351,7 +351,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
                 &protected.ciphertext
             )
             .unwrap(),
-        b"private-fixture-secret"
+        br#"{"type":"token","value":"private-fixture-secret"}"#
     );
     assert!(
         cipher
@@ -397,7 +397,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
                     Some(&id),
                     2,
                     "replace",
-                    json!({"secret":"forbidden-fixture-secret"})
+                    json!({"secret":{"type":"token","value":"forbidden-fixture-secret"}})
                 )
             )
             .await,
@@ -420,14 +420,14 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         Some(&id),
         3,
         "replace",
-        json!({"secret":"replacement-left"}),
+        json!({"secret":{"type":"token","value":"replacement-left"}}),
     );
     let right = request(
         "replace-right",
         Some(&id),
         3,
         "replace",
-        json!({"secret":"replacement-right"}),
+        json!({"secret":{"type":"token","value":"replacement-right"}}),
     );
     let (left, right) = tokio::join!(
         restarted.credential(bob.session.clone(), left),
@@ -537,7 +537,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
                     Some(&id),
                     6,
                     "replace",
-                    json!({"secret":"resurrection-rejected"})
+                    json!({"secret":{"type":"token","value":"resurrection-rejected"}})
                 )
             )
             .await,
