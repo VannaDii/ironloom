@@ -1723,3 +1723,6 @@ pub mod model_files;
 
 /// Selected external or owned native PostgreSQL/OpenFGA lifecycle.
 pub mod dependencies;
+
+/// Fenced durable model-download callback bindings.
+pub mod downloads;

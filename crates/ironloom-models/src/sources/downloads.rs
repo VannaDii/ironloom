@@ -331,14 +331,16 @@ impl FileDownloads {
                         checked_bytes(0, metadata.len(), self.limits.per_file_bytes)?;
                         received =
                             checked_bytes(received, metadata.len(), self.limits.transfer_bytes)?;
-                        installed.push(verified(
-                            &self.root,
-                            &target,
-                            metadata.len(),
-                            digest,
-                            file.sha256.is_some()
-                                || checkpoint.is_some_and(|v| v.publisher_checksum),
-                        )?);
+                        if !bundle {
+                            installed.push(verified(
+                                &self.root,
+                                &target,
+                                metadata.len(),
+                                digest,
+                                file.sha256.is_some()
+                                    || checkpoint.is_some_and(|v| v.publisher_checksum),
+                            )?);
+                        }
                         continue;
                     }
                 }
@@ -540,13 +542,15 @@ impl FileDownloads {
                 .await
                 .map_err(|_| AdapterError::Unavailable)?;
             received = checked_bytes(received, written, self.limits.transfer_bytes)?;
-            installed.push(verified(
-                &self.root,
-                &target,
-                written,
-                digest,
-                publisher_checksum,
-            )?);
+            if !bundle {
+                installed.push(verified(
+                    &self.root,
+                    &target,
+                    written,
+                    digest,
+                    publisher_checksum,
+                )?);
+            }
             progress = update(&progress, received, total, false, false, None)?;
             self.observer.progress(progress.clone()).await?;
         }
@@ -641,6 +645,10 @@ impl FileDownloads {
             manifest.update([0]);
         }
         let manifest = hex::encode(manifest.finalize());
+        // Verification commits terminal inventory. Persist actual transfer counts first, including
+        // reused files and compressed bundle bytes, so a stop after verification needs no repair.
+        progress = update(&progress, received, Some(received), false, false, None)?;
+        self.observer.progress(progress.clone()).await?;
         progress = update(
             &progress,
             received,

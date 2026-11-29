@@ -35,6 +35,7 @@ impl FileCatalog for Catalog {
 struct Observer {
     progress: Mutex<DownloadProgress>,
     verified: Mutex<usize>,
+    published: Mutex<Vec<VerifiedFile>>,
     verification_failures: std::sync::atomic::AtomicUsize,
     reset_failures: std::sync::atomic::AtomicUsize,
     done: Notify,
@@ -132,6 +133,7 @@ impl DownloadObserver for Observer {
                 return Err(AdapterError::Unavailable);
             }
             assert!(!files.is_empty());
+            *self.published.lock().unwrap() = files;
             *self.verified.lock().unwrap() += 1;
             self.done.notify_one();
             Ok(())
@@ -145,6 +147,7 @@ fn observer() -> Arc<Observer> {
     Arc::new(Observer {
         progress: Mutex::new(progress("job")),
         verified: Mutex::new(0),
+        published: Mutex::new(Vec::new()),
         verification_failures: std::sync::atomic::AtomicUsize::new(0),
         reset_failures: std::sync::atomic::AtomicUsize::new(0),
         done: Notify::new(),
@@ -684,6 +687,25 @@ async fn archive_install_checks_extracted_files_and_preserves_computed_versus_pu
     let result = result.unwrap();
     assert!(result.terminated);
     assert_eq!(*sink.verified.lock().unwrap(), 1);
+    let published = sink.published.lock().unwrap();
+    assert_eq!(published.len(), 2);
+    assert!(published.iter().all(|file| {
+        !file
+            .path
+            .ends_with(ironloom_models::sources::downloads::ARCHIVE_FILE)
+            && !file.publisher_checksum
+    }));
+    let mut manifest = Sha256::new();
+    for file in published.iter() {
+        manifest.update(file.path.to_str().unwrap().as_bytes());
+        manifest.update([0]);
+        manifest.update(file.sha256.as_bytes());
+        manifest.update([0]);
+    }
+    assert_eq!(
+        result.source.checksum.as_ref().unwrap().as_str(),
+        hex::encode(manifest.finalize())
+    );
     let checkpoints = sink.checkpoints.lock().unwrap();
     assert_eq!(checkpoints.len(), 3);
     for file in checkpoints.values() {
@@ -721,6 +743,11 @@ async fn archive_links_traversal_reserved_paths_crc_and_expansion_never_publish_
         bundle(&[("weights.bin", b'1', b"")]),
         bundle(&[("weights.bin", b'2', b"")]),
         bundle(&[(".ironloom/secret", b'0', b"forbidden")]),
+        bundle(&[(
+            ironloom_models::sources::downloads::ARCHIVE_FILE,
+            b'0',
+            b"forbidden",
+        )]),
         crc,
         bundle(&[("weights.bin", b'0', &expanded)]),
     ];
@@ -770,6 +797,14 @@ async fn archive_resume_after_inventory_failure_uses_verified_bytes_without_redo
     let result = downloads.transfer(restored).await.unwrap();
     assert!(result.terminated);
     assert_eq!(*sink.verified.lock().unwrap(), 1);
+    assert_eq!(sink.published.lock().unwrap().len(), 2);
+    assert!(
+        sink.published
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|file| !file.path.ends_with(ARCHIVE_FILE))
+    );
     assert!(
         sink.checkpoints
             .lock()
