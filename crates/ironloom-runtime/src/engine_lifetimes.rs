@@ -1,4 +1,5 @@
 //! Service-owned local residency and output lifetimes, independent of HTTP viewer lifetimes.
+use crate::backend::InferenceAdmission;
 use crate::backend::{EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, FactoryBackend};
 use ironloom_core::{BoxFuture, InferenceId};
 use ironloom_models::{
@@ -136,13 +137,15 @@ impl OwnedEngine {
         self.current_binding(&binding).await?;
         let authority = Arc::new(EngineCallbacks::new(
             self.backend.clone(),
-            binding,
+            binding.clone(),
             self.admission.clone(),
         ));
         Ok(Arc::new(OwnedEngineProvider {
             owner: self.clone(),
             engine: Arc::new(self.engine.with_authority(authority)),
             requests: Arc::default(),
+            opening: Arc::default(),
+            binding,
         }))
     }
     async fn current_binding(&self, binding: &EngineRequestBinding) -> Result<(), AdapterError> {
@@ -211,6 +214,8 @@ pub struct OwnedEngineProvider {
     owner: Arc<OwnedEngine>,
     engine: Arc<LocalEngine>,
     requests: Arc<Mutex<BTreeSet<InferenceId>>>,
+    opening: Arc<Mutex<BTreeSet<InferenceId>>>,
+    binding: EngineRequestBinding,
 }
 impl Provider for OwnedEngineProvider {
     fn stream(
@@ -220,20 +225,39 @@ impl Provider for OwnedEngineProvider {
         let owner = self.owner.clone();
         let engine = self.engine.clone();
         let requests = self.requests.clone();
+        let opening = self.opening.clone();
+        let binding = self.binding.clone();
         Box::pin(async move {
-            if !requests.lock().await.insert(request.inference_id.clone()) {
+            if requests.lock().await.contains(&request.inference_id)
+                || !opening.lock().await.insert(request.inference_id.clone())
+            {
                 return Err(AdapterError::Interrupted);
             }
             let (opened, waiting) = oneshot::channel();
             tokio::spawn(async move {
+                let admission = Arc::new(InferenceAdmission {
+                    request: request.clone(),
+                    admitted: std::sync::atomic::AtomicBool::new(false),
+                    requests: requests.clone(),
+                });
+                let authority =
+                    EngineCallbacks::new(owner.backend.clone(), binding, owner.admission.clone())
+                        .with_inference_admission(admission.clone());
+                let engine = engine.with_authority(Arc::new(authority));
                 let source = engine.stream(request.clone()).await;
+                opening.lock().await.remove(&request.inference_id);
                 let mut source = match source {
                     Ok(source) => source,
                     Err(error) => {
-                        let _ = owner
-                            .backend
-                            .engine_inference_uncertain(&owner.admission, &request.inference_id)
-                            .await;
+                        if admission
+                            .admitted
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let _ = owner
+                                .backend
+                                .engine_inference_uncertain(&owner.admission, &request.inference_id)
+                                .await;
+                        }
                         let _ = opened.send(Err(error));
                         // Preserve this original cancellation identity if opening may have
                         // admitted physical execution before returning an uncertain error.
