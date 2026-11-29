@@ -300,21 +300,69 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
             .await
             .is_err()
     );
-    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database).execute(&admin).await.unwrap();
-    write(&store, &operator, &[input(&reconnect_scope)]).await;
-    match tokio::time::timeout(WAIT, reconnect.next()).await.unwrap() {
-        Ok(ChangeDelivery::ResyncRequired(_)) => {
-            assert_eq!(delivered(&mut reconnect).await.cursor.sequence, 1)
-        }
-        Err(DatabaseError::Unavailable) => {
-            let mut resumed = store
-                .subscribe_changes(reconnect.cursor().clone())
-                .await
-                .unwrap();
-            assert_eq!(delivered(&mut resumed).await.cursor.sequence, 1);
-        }
-        other => panic!("connection loss must explicitly resync or fail closed: {other:?}"),
-    }
+    // Hold an existing owning transaction while NEW connections to ONLY this disposable
+    // database are disallowed. The terminated listener cannot reconnect before the event.
+    let reconnect_record = ActorId::new("reconnect-record").unwrap();
+    let mut blind_write = batch(&store, &operator).await;
+    blind_write
+        .put(
+            "fixture",
+            &reconnect_record,
+            None,
+            None,
+            None,
+            &json!({"value":"committed while listener absent"}),
+        )
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database).fetch_all(&admin).await.unwrap();
+    assert_eq!(
+        terminated,
+        vec![true],
+        "the single actual listener was disconnected"
+    );
+    assert!(
+        matches!(
+            tokio::time::timeout(WAIT, reconnect.next()).await.unwrap(),
+            Err(DatabaseError::Unavailable)
+        ),
+        "disconnection must surface while re-LISTEN is impossible"
+    );
+    blind_write
+        .commit_with_changes(&json!({}), &[input(&reconnect_scope)])
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER DATABASE {database} ALLOW_CONNECTIONS true"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let mut resumed = store
+        .subscribe_changes(reconnect.cursor().clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        delivered(&mut resumed).await.cursor.sequence,
+        1,
+        "re-LISTEN then durable catchup needs no subsequent event"
+    );
+    let (record, watermark) = store
+        .get_with_change_cursor("fixture", &reconnect_record, &reconnect_scope)
+        .await
+        .unwrap();
+    assert_eq!(watermark.sequence, 1);
+    assert_eq!(
+        record.unwrap().body,
+        json!({"value":"committed while listener absent"})
+    );
+    drop(resumed);
     drop((
         subscribed, same_store, race, lag, sentinel, reconnect, store,
     ));
