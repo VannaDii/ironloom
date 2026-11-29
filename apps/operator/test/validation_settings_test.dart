@@ -147,6 +147,10 @@ void main() {
       await tester.ensureVisible(find.text('Keep check'));
       await tester.tap(find.text('Keep check'));
       await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Maximum automatic repair rounds'),
+        '3',
+      );
       await tester.ensureVisible(find.text('Save validation settings'));
       await tester.tap(find.text('Save validation settings'));
       await settleHttp(tester);
@@ -163,6 +167,7 @@ void main() {
           },
         ],
         'reviewer_role_id': 'custom-review',
+        'max_repair_rounds': '3',
       });
       expect(find.text('tests'), findsOneWidget);
       await tester.ensureVisible(find.text('Save validation settings'));

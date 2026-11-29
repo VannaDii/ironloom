@@ -562,6 +562,17 @@
       "description": "Unchecked construction draft for `ProjectValidation`; validate before use.",
       "type": "object",
       "properties": {
+        "max_repair_rounds": {
+          "description": "Explicit finite automatic repair budget; absent disables automatic repair.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "required_gates": {
           "description": "Exact owner/repository-required gate selections; no additional gates are invented.",
           "type": "array",

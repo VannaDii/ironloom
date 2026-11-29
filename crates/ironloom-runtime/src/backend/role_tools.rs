@@ -386,8 +386,12 @@ impl FactoryBackend {
                     .to_owned();
                 #[cfg(target_os = "linux")]
                 if self
-                    .commit_round_continues(&claim, &worker, record.revision)
+                    .assignment_repair_context(&claim, &worker)
                     .await?
+                    .is_some()
+                    || self
+                        .commit_round_continues(&claim, &worker, record.revision)
+                        .await?
                 {
                     // The retained outcome remains history; only the explicit same-worker round continues.
                 } else {
@@ -704,6 +708,14 @@ impl FactoryBackend {
                         || outcome.assignment.as_ref() != Some(&run.assignment_id)
                     {
                         return Err(ServiceError::Conflict);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if self
+                        .assignment_repair_context(&claim, &context.worker)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(RoleStep::Delegated(context.worker.clone()));
                     }
                     self.role_tool_result(
                         &claim,
@@ -1393,6 +1405,29 @@ impl FactoryBackend {
                 batch.lock_configuration().await.map_err(database)?;
                 batch.require_dispatch(claim).await.map_err(database)?;
                 self.role_authority(claim, run).await?;
+                #[cfg(target_os = "linux")]
+                if let Some(repair) = dialog
+                    .call_contexts
+                    .get(&call.tool_call_id)
+                    .and_then(|context| context.repair.as_deref())
+                {
+                    self.require_repair_context(&mut batch, claim, repair)
+                        .await?;
+                    if matches!(intent.effect, Effect::Task { .. }) && !repair.is_root() {
+                        intent.effect = Effect::Denied(
+                            "The original coordinating role selects approved repair tasks.".into(),
+                        );
+                    }
+                    if !matches!(
+                        intent.effect,
+                        Effect::Task { .. }
+                            | Effect::Question(_)
+                            | Effect::Complete(_)
+                            | Effect::Denied(_)
+                    ) {
+                        intent.effect=Effect::Denied("This repair decision uses the existing approved tasks; changing the plan requires an operator decision.".into());
+                    }
+                }
                 if let Effect::Task { task_id, context } = &mut intent.effect {
                     let original = dialog
                         .call_contexts
@@ -1804,13 +1839,21 @@ impl FactoryBackend {
                 .map_err(database)?;
             #[cfg(target_os = "linux")]
             if let Some(previous) = &previous {
-                let round = dialog
+                let context = dialog
                     .call_contexts
                     .get(&call.tool_call_id)
-                    .and_then(|context| context.commit_round.as_deref())
                     .ok_or(ServiceError::Conflict)?;
-                self.require_decision_round_identity(&mut batch, claim, round)
-                    .await?;
+                if let Some(repair) = &context.repair {
+                    self.require_repair_completion(&mut batch, claim, repair)
+                        .await?;
+                } else {
+                    let round = context
+                        .commit_round
+                        .as_deref()
+                        .ok_or(ServiceError::Conflict)?;
+                    self.require_decision_round_identity(&mut batch, claim, round)
+                        .await?;
+                }
                 if previous.project.as_ref() != Some(&run.project_id)
                     || previous.assignment.as_ref() != Some(&run.assignment_id)
                 {

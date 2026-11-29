@@ -27,6 +27,7 @@ void main() {
           },
         ],
         'reviewer_role_id': 'custom-review',
+        'max_repair_rounds': '2',
       };
       Map<String, Object?> current = {
         ...settings('p'),
@@ -183,6 +184,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Reviewer role: custom-review'), findsOneWidget);
+      expect(find.text('Maximum automatic repair rounds: 2'), findsOneWidget);
       expect(
         find.text(jsonEncode(['check', '', 'line\nbreak'])),
         findsOneWidget,

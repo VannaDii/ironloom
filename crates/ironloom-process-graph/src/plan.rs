@@ -140,6 +140,13 @@ pub fn content_hash(plan: &PlanRevision) -> Result<ActorId, ValidationErrors> {
             hash.update([1]);
             hash.update(revision.get().to_be_bytes());
             text(&mut hash, validation.reviewer_role_id.as_str());
+            match validation.max_repair_rounds {
+                Some(limit) => {
+                    hash.update([1]);
+                    hash.update(limit.get().to_be_bytes());
+                }
+                None => hash.update([0]),
+            }
             hash.update((validation.required_gates.len() as u64).to_be_bytes());
             for gate in &validation.required_gates {
                 text(&mut hash, gate.gate_id.as_str());
@@ -392,6 +399,7 @@ mod tests {
         data.validation = Some(
             ironloom_gates::factory::ProjectValidation::new(
                 ironloom_gates::factory::ProjectValidationData {
+                    max_repair_rounds: None,
                     required_gates: vec![
                         ironloom_gates::factory::GateSpec::new(
                             ironloom_gates::factory::GateSpecData {
@@ -412,13 +420,15 @@ mod tests {
         let original = PlanRevision::new(data).unwrap();
         let expected = content_hash(&original).unwrap();
         assert_ne!(expected, content_hash(&plan()).unwrap());
-        for field in ["epoch", "reviewer", "argv", "timeout", "gate"] {
+        for field in ["epoch", "reviewer", "repair", "argv", "timeout", "gate"] {
             let mut changed = (*original).clone();
             if field == "epoch" {
                 changed.validation_revision = Some(Counter::new(5));
             } else {
                 let mut policy = (**changed.validation.as_ref().unwrap()).clone();
-                if field == "reviewer" {
+                if field == "repair" {
+                    policy.max_repair_rounds = Some(Counter::new(1));
+                } else if field == "reviewer" {
                     policy.reviewer_role_id = ActorId::new("other").unwrap();
                 } else {
                     let mut gate = (*policy.required_gates[0]).clone();
