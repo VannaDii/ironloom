@@ -228,6 +228,8 @@ pub const PRODUCT_MANAGER_ROLE_ID: &str = "product-manager";
 /// Optional explicitly configured coordination role.
 pub const ORCHESTRATOR_ROLE_ID: &str = "orchestrator";
 
+/// Current private credential metadata kind shared by protected storage and service authority.
+pub const CREDENTIAL_RECORD_KIND: &str = "credential";
 /// Shared serialization scope for source configuration changes and current download authorization.
 pub const CONFIGURATION_SCOPE: &str = "configuration";
 

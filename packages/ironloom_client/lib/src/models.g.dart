@@ -1081,6 +1081,22 @@ enum ProjectStorageState implements WireModel {
   void validate() {}
 }
 
+enum CredentialMaterialKind implements WireModel {
+  token('token'),
+  chatgptOauth('chatgpt_oauth');
+
+  const CredentialMaterialKind(this.value);
+  final String value;
+  static CredentialMaterialKind fromJson(Object? json) => values.firstWhere(
+    (v) => v.value == json,
+    orElse: () => _fail(r'$', 'invalid_structure'),
+  );
+  @override
+  String toJson() => value;
+  @override
+  void validate() {}
+}
+
 enum CredentialOperation implements WireModel {
   create('create'),
   replace('replace'),
@@ -5850,12 +5866,14 @@ final class CredentialSummary implements WireModel {
     required CredentialId credentialId,
     required OperatorId owner,
     required ActorId label,
+    required CredentialMaterialKind materialKind,
     required Counter revision,
     required List<Permission> permissions,
   }) => CredentialSummary.fromJson({
     'credential_id': _json(credentialId),
     'owner': _json(owner),
     'label': _json(label),
+    'material_kind': _json(materialKind),
     'revision': _json(revision),
     'permissions': _json(permissions),
   });
@@ -5863,6 +5881,7 @@ final class CredentialSummary implements WireModel {
     this.credentialId,
     this.owner,
     this.label,
+    this.materialKind,
     this.revision,
     this.permissions,
   );
@@ -5871,6 +5890,7 @@ final class CredentialSummary implements WireModel {
       "credential_id",
       "owner",
       "label",
+      "material_kind",
       "revision",
       "permissions",
     ]);
@@ -5878,6 +5898,7 @@ final class CredentialSummary implements WireModel {
       r.read('credential_id', CredentialId.fromJson),
       r.read('owner', OperatorId.fromJson),
       r.read('label', ActorId.fromJson),
+      r.read('material_kind', CredentialMaterialKind.fromJson),
       r.read('revision', Counter.fromJson),
       r.read('permissions', (v) => _list(v, Permission.fromJson)),
     );
@@ -5887,6 +5908,7 @@ final class CredentialSummary implements WireModel {
   final CredentialId credentialId;
   final OperatorId owner;
   final ActorId label;
+  final CredentialMaterialKind materialKind;
   final Counter revision;
   final List<Permission> permissions;
   @override
@@ -5900,6 +5922,7 @@ final class CredentialSummary implements WireModel {
     'credential_id': _json(credentialId),
     'owner': _json(owner),
     'label': _json(label),
+    'material_kind': _json(materialKind),
     'revision': _json(revision),
     'permissions': _json(permissions),
   };
@@ -5912,7 +5935,7 @@ final class CredentialCommand implements WireModel {
     required Counter expectedRevision,
     required CredentialOperation operation,
     ActorId? label,
-    SecretInput? secret,
+    CredentialMaterialInput? secret,
     OperatorId? grantee,
     required List<Permission> permissions,
     required bool revoke,
@@ -5956,7 +5979,7 @@ final class CredentialCommand implements WireModel {
       r.read('expected_revision', Counter.fromJson),
       r.read('operation', CredentialOperation.fromJson),
       r.optional('label', ActorId.fromJson),
-      r.optional('secret', SecretInput.fromJson),
+      r.optional('secret', CredentialMaterialInput.fromJson),
       r.optional('grantee', OperatorId.fromJson),
       r.read('permissions', (v) => _list(v, Permission.fromJson)),
       r.read('revoke', _boolean),
@@ -5969,7 +5992,7 @@ final class CredentialCommand implements WireModel {
   final Counter expectedRevision;
   final CredentialOperation operation;
   final ActorId? label;
-  final SecretInput? secret;
+  final CredentialMaterialInput? secret;
   final OperatorId? grantee;
   final List<Permission> permissions;
   final bool revoke;

@@ -345,14 +345,10 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
     .await
     .unwrap();
 
-    let credential = CredentialId::new("fixture-credential").unwrap();
-    let cipher = SecretCipher::new(&[8; 32]);
-    let protected = cipher
-        .seal(
-            "credential:fixture",
-            b"inert fixture value, never sent to a provider",
-        )
-        .unwrap();
+    let credential = Box::pin(backend.credential(alice.session.clone(),serde_json::from_value(json!({
+        "command_id":"workflow-credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture-token",
+        "secret":{"type":"token","value":"inert fixture value, never sent to a provider"},"grantee":null,"permissions":[],"revoke":false
+    })).unwrap())).await.unwrap().unwrap().credential_id.clone();
     let project = ProjectId::new("workflow-project").unwrap();
     let repository = root.path().join(project.as_str()).join("repository");
     tokio::fs::create_dir_all(&repository).await.unwrap();
@@ -397,10 +393,6 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
     };
     batch
         .create_project(&project, "Workflow", Some(&id(node.as_str())))
-        .await
-        .unwrap();
-    batch
-        .write_credential(&credential, &alice.session.operator_id, None, &protected)
         .await
         .unwrap();
     (*batch).commit(&json!({"prepared":true})).await.unwrap();

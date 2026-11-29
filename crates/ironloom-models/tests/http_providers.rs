@@ -284,6 +284,72 @@ fn explicit_billing_and_effort_never_fall_back() {
         "[REDACTED]"
     );
 }
+#[test]
+fn selected_account_responses_payload_preserves_requested_controls_and_tool_context() {
+    // Pinned e2e7dab codex-api/common.rs ResponsesApiRequest confirms these Responses mappings.
+    // Client field omission alone does not authorize dropping Ironloom's requested output limit.
+    let mut config = endpoint(
+        "https://chatgpt.com/backend-api/codex/".into(),
+        Dialect::Responses,
+    );
+    config.billing = BillingMode::Account;
+    config.capabilities.reasoning_efforts = vec!["high".into()];
+    let mut account = (*request()).clone();
+    let mut selection = (*account.selection).clone();
+    selection.billing = BillingMode::Account;
+    selection.reasoning_effort = Some(ActorId::new("high").unwrap());
+    account.selection = ironloom_models::factory::ModelSelection::new(selection).unwrap();
+    let account = InferenceRequest::new(account).unwrap();
+    let payload = request_body(&config, &account).unwrap();
+    assert_eq!(payload["model"], account.selection.model_id.as_str());
+    assert_eq!(
+        payload["max_output_tokens"],
+        account.controls.max_output_tokens.get()
+    );
+    assert_eq!(payload["stream"], true);
+    assert_eq!(payload["store"], false);
+    assert_eq!(payload["reasoning"]["effort"], "high");
+    let input = payload["input"].as_array().unwrap();
+    for message in &account.messages {
+        if let Some(text) = &message.text {
+            assert!(input.iter().any(|entry| entry["content"] == *text));
+        }
+        for call in &message.tool_calls {
+            let arguments = call.arguments.to_string();
+            assert!(input.iter().any(|entry| entry["type"] == "function_call"
+                && entry["call_id"] == call.tool_call_id.as_str()
+                && entry["name"] == call.name.as_str()
+                && entry["arguments"].as_str() == Some(arguments.as_str())));
+        }
+        if let Some(result) = &message.tool_result {
+            assert!(
+                input
+                    .iter()
+                    .any(|entry| entry["type"] == "function_call_output"
+                        && entry["call_id"] == result.tool_call_id.as_str()
+                        && entry["output"] == result.content)
+            );
+        }
+    }
+    for tool in &account.tools {
+        assert!(
+            payload["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == tool.name.as_str()
+                    && entry["parameters"] == tool.input_schema)
+        );
+    }
+    assert!(payload.get("credential_id").is_none());
+    assert!(payload.get("billing").is_none());
+    assert!(
+        !payload
+            .to_string()
+            .contains(account.selection.credential_id.as_ref().unwrap().as_str())
+    );
+    // Construction and payload mapping never resolve credentials or make a provider request.
+}
 #[tokio::test]
 async fn declared_nonstreaming_endpoint_returns_visible_completed_output() {
     let(base,server)=fixture(json!({"choices":[{"message":{"content":"final"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}).to_string()).await;
