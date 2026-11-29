@@ -38,10 +38,40 @@ struct CommitGate {
     release: tokio::sync::Notify,
 }
 #[derive(Default)]
-struct Grants(AtomicBool, std::sync::Mutex<Option<Arc<CommitGate>>>);
+struct Grants(
+    AtomicBool,
+    std::sync::Mutex<Option<Arc<CommitGate>>>,
+    std::sync::Mutex<Option<Arc<IntegrationIntentGate>>>,
+);
+struct IntegrationIntentGate {
+    store: Store,
+    assignment: AssignmentId,
+    worker: WorkerId,
+    kind: &'static str,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 impl Authority for Grants {
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
+            let integration = self.2.lock().unwrap().clone();
+            if let Some(gate) = integration
+                && request.assignment_id.as_ref() == Some(&gate.assignment)
+                && gate
+                    .store
+                    .assignment_records("role_call", &gate.assignment, None, 100)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, row)| {
+                        row.body["worker"] == json!(gate.worker)
+                            && row.body["effect"]["kind"] == gate.kind
+                    })
+                && self.2.lock().unwrap().take().is_some()
+            {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             let gate = self.1.lock().unwrap().clone();
             if let Some(gate) = gate
                 && request.assignment_id.as_ref() == Some(&gate.assignment)
@@ -2593,6 +2623,54 @@ async fn ordered_integration_rejects_source_head_drift_without_retarget_or_desti
         assert_eq!(commit_git(destination.source.parent().unwrap(), &["ls-files","--stage","-z"]).await, index);
         assert!(!destination.source.exists());
         assert!(fixture.store.assignment_records("assignment_integration", &destination.claim.assignment_id, None, 10).await.unwrap().is_empty());
+        fixture.close().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual saved intent interrupted before Git admission"]
+async fn ordered_integration_saved_intent_rejects_drift_before_materialize_and_finalize_admission()
+{
+    tokio::spawn(async {
+        let fixture = Fixture::open().await;
+        for finalize in [false, true] {
+            let (source, source_worker, source_review) = Box::pin(prepared_commit_case(&fixture, if finalize { "saved-final-source" } else { "saved-merge-source" })).await;
+            fixture.backend.clone().commit_assignment_source(source.claim.clone(), source_worker, source_review.clone(), vec!["inspected.txt".into()], "feat: original source for saved intent".into()).await.unwrap();
+            let order = order_for_source(&fixture, &source, &source_review).await;
+            let (mut destination, worker, review) = Box::pin(prepared_commit_case_with_order(&fixture, if finalize { "saved-final-destination" } else { "saved-merge-destination" }, vec![order], true)).await;
+            Box::pin(complete_commit_task(&fixture, &destination, &worker)).await;
+            let target = fixture.backend.prepare_assignment_integration_target(&destination.claim, &worker, &review).await.unwrap();
+            fixture.backend.prepare_assignment_integration_round(&destination.claim, &worker, &target).await.unwrap();
+            if finalize {
+                let materialized: ironloom_runtime::backend::AssignmentIntegrationMaterialization = Box::pin(perform_order_action(&fixture, &destination, &worker, json!({"action":"integrate_source","message":"Materialize before the final saved intent"}))).await;
+                let combined = Box::pin(recapture_combined_review(&fixture, &mut destination)).await;
+                fixture.backend.prepare_assignment_integration_finalization_round(&destination.claim, &worker, &materialized, &combined).await.unwrap();
+            }
+            let kind = if finalize { "finalize_integration" } else { "integrate_source" };
+            let arguments = if finalize { json!({"action":kind,"paths":["inspected.txt"],"message":"Finalize only the original reviewed merge"}) } else { json!({"action":kind,"message":"Merge only the original source"}) };
+            assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), worker.clone(), workflow_provider(arguments))).await.unwrap(), ironloom_runtime::backend::RoleStep::Response(_)));
+            let original_records: Vec<_> = fixture.store.assignment_records("assignment_integration", &destination.claim.assignment_id, None, 10).await.unwrap().into_iter().map(|(key, record)| (key, record.body)).collect();
+            let gate = Arc::new(IntegrationIntentGate { store: fixture.store.clone(), assignment: destination.claim.assignment_id.clone(), worker: worker.clone(), kind, entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new() });
+            *fixture.grants.2.lock().unwrap() = Some(gate.clone());
+            let caller = tokio::spawn({ let backend = fixture.backend.clone(); let claim = destination.claim.clone(); let worker = worker.clone(); async move { Box::pin(backend.advance_role(claim, worker, BTreeMap::new())).await } });
+            tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await.expect("the original actual CallIntent must commit before the admission barrier");
+            assert!(fixture.store.assignment_records("role_call", &destination.claim.assignment_id, None, 100).await.unwrap().iter().any(|(_, record)| record.body["worker"] == json!(worker) && record.body["effect"]["kind"] == kind));
+            let root = destination.source.parent().unwrap();
+            let head = commit_git(root, &["rev-parse", "HEAD"]).await;
+            let index = commit_git(root, &["ls-files", "--stage", "-z"]).await;
+            let contents = std::fs::read(&destination.source).ok();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            commit_git(source.source.parent().unwrap(), &["-c","commit.gpgsign=false","commit","--no-gpg-sign","--allow-empty","-m","test: source changed after original saved intent"]).await;
+            gate.release.notify_one();
+            assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), worker.clone(), BTreeMap::new())).await.unwrap(), ironloom_runtime::backend::RoleStep::Progress));
+            assert_eq!(last_task_result(&fixture, &worker).await["status"], "failed", "saved {kind} must resolve its original call without admitting changed source");
+            assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+            assert_eq!(commit_git(root, &["ls-files", "--stage", "-z"]).await, index);
+            assert_eq!(std::fs::read(&destination.source).ok(), contents);
+            let records: Vec<_> = fixture.store.assignment_records("assignment_integration", &destination.claim.assignment_id, None, 10).await.unwrap().into_iter().map(|(key, record)| (key, record.body)).collect();
+            assert_eq!(records, original_records, "no new admission or finalization journal may accompany rejection");
+        }
         fixture.close().await;
     }).await.unwrap();
 }
