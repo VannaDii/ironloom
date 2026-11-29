@@ -131,7 +131,7 @@ pub struct DependencyConfiguration {
     pub openfga_url: Option<String>,
     /// Optional selected external OpenFGA service authentication, never inference authority.
     pub openfga_token: Option<String>,
-    /// Separate owned OpenFGA database when its process is managed against external PostgreSQL.
+    /// Separately owned OpenFGA database or schema when managed against external PostgreSQL.
     pub openfga_database_url: Option<String>,
     /// Explicit PostgreSQL persistence root, required only for a managed PostgreSQL service.
     pub managed_root: Option<PathBuf>,
@@ -166,10 +166,9 @@ fn selected_dependencies(
 ) -> Result<DependencyConfiguration, ValidationErrors> {
     use base64::Engine;
     use ironloom_core::{
-        DATABASE_URL_ENV as DATABASE, OPENFGA_TOKEN_ENV as OPENFGA_TOKEN,
-        OPENFGA_URL_ENV as OPENFGA,
+        DATABASE_URL_ENV as DATABASE, OPENFGA_DATABASE_URL_ENV as OPENFGA_DATABASE,
+        OPENFGA_TOKEN_ENV as OPENFGA_TOKEN, OPENFGA_URL_ENV as OPENFGA,
     };
-    const OPENFGA_DATABASE: &str = "IRONLOOM_OPENFGA_DATABASE_URL";
     const POSTGRES_BIN: &str = "IRONLOOM_POSTGRES_BIN_DIR";
     const OPENFGA_BIN: &str = "IRONLOOM_OPENFGA_BIN";
     let optional = |name: &str| -> Result<Option<String>, ValidationErrors> {

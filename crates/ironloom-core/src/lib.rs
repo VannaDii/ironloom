@@ -230,3 +230,6 @@ pub const ORCHESTRATOR_ROLE_ID: &str = "orchestrator";
 
 /// Shared serialization scope for source configuration changes and current download authorization.
 pub const CONFIGURATION_SCOPE: &str = "configuration";
+
+/// Explicit separately owned PostgreSQL storage selected for a managed authorization service.
+pub const OPENFGA_DATABASE_URL_ENV: &str = "IRONLOOM_OPENFGA_DATABASE_URL";
