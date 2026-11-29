@@ -7,6 +7,11 @@ CREATE TABLE ironloom_grants.configuration (
     format integer NOT NULL CHECK (format = 1)
 );
 INSERT INTO ironloom_grants.configuration VALUES (true, current_schema(), 1);
+-- Views expose only binding IDs and the pinned schema revision, never relationship contents.
+DO $$ BEGIN
+    EXECUTE format('CREATE VIEW ironloom_grants.stores AS SELECT id FROM %I.store WHERE deleted_at IS NULL', current_schema());
+    EXECUTE format('CREATE VIEW ironloom_grants.version AS SELECT version_id,is_applied FROM %I.goose_db_version ORDER BY id DESC LIMIT 1', current_schema());
+END $$;
 CREATE TABLE ironloom_grants.heads (
     store text PRIMARY KEY,
     sequence bigint NOT NULL DEFAULT 0 CHECK (sequence >= 0)

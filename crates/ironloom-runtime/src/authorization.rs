@@ -80,11 +80,16 @@ impl LiveAuthority {
     /// Binds an explicitly selected committed-grant reader to this installation's actual API store.
     /// Connecting verifies the hook; it never installs it or substitutes API-result notifications.
     pub async fn with_grant_reader(mut self, url: &str) -> Result<Self, AuthorizationError> {
-        self.grant_reader = Some(
-            ironloom_storage::grant_changes::GrantChangeReader::connect(url)
-                .await
-                .map_err(|_| AuthorizationError::Unavailable)?,
-        );
+        let reader = ironloom_storage::grant_changes::GrantChangeReader::connect(url)
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)?;
+        let store = ironloom_storage::grant_changes::GrantStoreId::new(self.binding.store.clone())
+            .map_err(|_| AuthorizationError::Unavailable)?;
+        if reader.require_store(&store).await.is_err() {
+            reader.close().await;
+            return Err(AuthorizationError::Unavailable);
+        }
+        self.grant_reader = Some(reader);
         Ok(self)
     }
     /// Registers internal grant metadata delivery for the saved installation store only.

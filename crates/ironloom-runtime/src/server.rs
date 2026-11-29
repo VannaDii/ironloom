@@ -110,12 +110,8 @@ pub async fn initialize_grant_events() -> Result<(), StartupError> {
     use ironloom_storage::grant_changes::{grant_reader_access, install_grant_hook};
     let owner = required(OPENFGA_DATABASE_URL_ENV)?;
     let reader = required(ironloom_core::OPENFGA_GRANT_READER_URL_ENV)?;
-    let selected = url::Url::parse(&reader).map_err(|_| StartupError)?;
-    if selected.username().is_empty() {
-        return Err(StartupError);
-    }
     install_grant_hook(&owner).await.map_err(|_| StartupError)?;
-    grant_reader_access(&owner, selected.username())
+    grant_reader_access(&owner, &reader)
         .await
         .map_err(|_| StartupError)?;
     check_grant_events().await

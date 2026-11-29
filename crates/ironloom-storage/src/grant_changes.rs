@@ -103,6 +103,20 @@ impl GrantChangeReader {
             pump: Arc::new(Mutex::new(None)),
         })
     }
+    /// Requires the exact saved API store in this selected database using IDs only, not tuples.
+    /// Endpoint selection is operator-trusted; this does not prove an unrelated network endpoint.
+    pub async fn require_store(&self, store: &GrantStoreId) -> Result<(), GrantChangeError> {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom_grants.stores WHERE id=$1)")
+                .bind(store.as_str())
+                .fetch_one(&self.pool)
+                .await?;
+        if exists {
+            Ok(())
+        } else {
+            Err(GrantChangeError)
+        }
+    }
     /// Closes both query and listener pools even when subscriptions/clones remain alive.
     pub async fn close(&self) {
         let mut shared = self.pump.lock().await;
@@ -277,18 +291,23 @@ pub async fn require_grant_hook(url: &str) -> Result<(), GrantChangeError> {
     result
 }
 async fn verify(pool: &PgPool) -> Result<(), GrantChangeError> {
-    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom_grants.configuration c JOIN pg_namespace n ON n.nspname=c.source_schema JOIN pg_class r ON r.relnamespace=n.oid AND r.relname='changelog' JOIN pg_trigger t ON t.tgrelid=r.oid AND t.tgname='ironloom_grant_changes' JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_namespace f ON f.oid=p.pronamespace WHERE c.singleton AND c.format=1 AND t.tgenabled='O' AND NOT t.tgisinternal AND f.nspname='ironloom_grants' AND p.proname='append_changes' AND p.prosecdef)")
+    // Resolve/check the actual reader surface at startup, even when there are no metadata rows.
+    sqlx::query("SELECT h.store,h.sequence,c.sequence,s.id FROM ironloom_grants.heads h CROSS JOIN ironloom_grants.changes c CROSS JOIN ironloom_grants.stores s LIMIT 0").fetch_all(pool).await?;
+
+    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom_grants.version WHERE version_id=6 AND is_applied) AND EXISTS(SELECT 1 FROM ironloom_grants.configuration c JOIN pg_namespace n ON n.nspname=c.source_schema JOIN pg_class r ON r.relnamespace=n.oid AND r.relname='changelog' JOIN pg_trigger t ON t.tgrelid=r.oid AND t.tgname='ironloom_grant_changes' JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_namespace f ON f.oid=p.pronamespace WHERE c.singleton AND c.format=1 AND t.tgenabled='O' AND NOT t.tgisinternal AND f.nspname='ironloom_grants' AND p.proname='append_changes' AND p.prosecdef)")
         .fetch_one(pool).await?;
     if valid { Ok(()) } else { Err(GrantChangeError) }
 }
 
-/// Grants an existing role metadata-only read access after fresh hook installation.
+/// Grants the explicitly selected reader connection’s existing role metadata-only access.
 /// Role provisioning and credentials remain with the selected database operator, never the API.
-pub async fn grant_reader_access(url: &str, role: &str) -> Result<(), GrantChangeError> {
+pub async fn grant_reader_access(url: &str, reader_url: &str) -> Result<(), GrantChangeError> {
+    let reader: sqlx::postgres::PgConnectOptions = reader_url.parse()?;
+    let role = reader.get_username();
     let pool = PgPoolOptions::new().max_connections(1).connect(url).await?;
     let result = async {
         verify(&pool).await?;
-        let statement: String = sqlx::query_scalar("SELECT format('GRANT CONNECT ON DATABASE %I TO %I; GRANT USAGE ON SCHEMA ironloom_grants TO %I; GRANT SELECT ON ironloom_grants.configuration,ironloom_grants.heads,ironloom_grants.changes TO %I',current_database(),$1::text,$1::text,$1::text)")
+        let statement: String = sqlx::query_scalar("SELECT format('GRANT CONNECT ON DATABASE %I TO %I; GRANT USAGE ON SCHEMA ironloom_grants TO %I; GRANT SELECT ON ironloom_grants.configuration,ironloom_grants.heads,ironloom_grants.changes,ironloom_grants.stores,ironloom_grants.version TO %I',current_database(),$1::text,$1::text,$1::text)")
             .bind(role).fetch_one(&pool).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).execute(&pool).await?;
         Ok(())

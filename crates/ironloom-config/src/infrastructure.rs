@@ -312,6 +312,41 @@ fn selected_dependencies(
 mod dependency_tests {
     use super::*;
     use base64::Engine;
+    #[test]
+    fn grant_reader_is_explicit_redacted_and_unused_by_database_only_initializer() {
+        use ironloom_core::{DATABASE_URL_ENV, OPENFGA_GRANT_READER_URL_ENV, OPENFGA_URL_ENV};
+        let mut values = BTreeMap::from([
+            (
+                DATABASE_URL_ENV.into(),
+                "postgres://app@localhost/application".into(),
+            ),
+            (OPENFGA_URL_ENV.into(), "http://localhost:8080".into()),
+            (
+                OPENFGA_GRANT_READER_URL_ENV.into(),
+                "postgres://reader:private@localhost/grants".into(),
+            ),
+        ]);
+        assert_eq!(
+            dependency_configuration(&values)
+                .unwrap()
+                .openfga_grant_reader_url
+                .as_deref(),
+            Some("postgres://reader:private@localhost/grants")
+        );
+        assert!(
+            database_initialization_configuration(&values)
+                .unwrap()
+                .openfga_grant_reader_url
+                .is_none()
+        );
+        values.insert(
+            OPENFGA_GRANT_READER_URL_ENV.into(),
+            "https://reader:private@localhost/grants".into(),
+        );
+        let error = dependency_configuration(&values).err().unwrap();
+        assert!(!error.to_string().contains("private"));
+        assert!(database_initialization_configuration(&values).is_ok());
+    }
     fn managed() -> BTreeMap<String, String> {
         BTreeMap::from([
             (
