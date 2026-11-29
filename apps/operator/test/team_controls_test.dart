@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ironloom_client/ironloom_client.dart';
 import 'package:ironloom_operator/pages/settings_page.dart';
+import 'package:ironloom_operator/widgets.dart';
 
 void main() {
   testWidgets(
@@ -65,7 +66,16 @@ void main() {
       await tester.tap(find.text('Edit loaded project configuration'));
       await tester.pumpAndSettle();
       expect(find.text('Installation access'), findsNothing);
-      await tester.ensureVisible(find.text('Add role'));
+      await tester.scrollUntilVisible(
+        find.text('Add role'),
+        300,
+        scrollable: find
+            .descendant(
+              of: find.byType(PageBody),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Add role'));
       await tester.pumpAndSettle();
@@ -116,7 +126,6 @@ void main() {
         ),
       );
       await tester.ensureVisible(find.text('Add role'));
-      await tester.pumpAndSettle();
       await tester.tap(find.text('Add role'));
       await tester.pumpAndSettle();
       await tester.enterText(
