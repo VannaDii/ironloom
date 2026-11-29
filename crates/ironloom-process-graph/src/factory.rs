@@ -57,6 +57,10 @@ pub enum ActiveInstructionUpdate {
 ironloom_core::contract! {
 /// Validated factory record.
 PlanRevision, PlanRevisionData {
+    /// Exact project requirements shown for human approval; None is unknown.
+    validation: Option<ironloom_gates::factory::ProjectValidation>,
+    /// Existing project configuration CAS revision of that material validation selection.
+    validation_revision: Option<Counter>,
     /// Stable plan identity.
     plan_id: PlanId,
     /// Specific immutable revision.
@@ -79,6 +83,10 @@ PlanRevision, PlanRevisionData {
     let _ = value;
     positive("revision", value.revision)?;
     required("scope", &value.scope)?;
+    if value.validation.is_some() != value.validation_revision.is_some() {
+        return Err(ValidationErrors::field("validation_revision","validation_pair_required"));
+    }
+    if let Some(revision)=value.validation_revision { positive("validation_revision",revision)?; }
     if value.acceptance_criteria.is_empty() {
         return Err(ValidationErrors::field("acceptance_criteria", "required"));
     }
