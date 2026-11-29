@@ -18,6 +18,7 @@ const CONTROL_INTERVAL: Duration = Duration::from_secs(1);
 const LEASE_INTERVAL: Duration = Duration::from_secs(10);
 const COMMAND_LEASE: Duration = Duration::from_secs(30);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+const NAMESPACE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,14 +248,32 @@ impl FactoryBackend {
                 return Err(ServiceError::Unavailable);
             }
         };
+        let mut batch = self.file_batch(run, call).await?;
+        batch
+            .process_started(claim, &key, identity.pid, identity.start)
+            .await
+            .map_err(database)?;
+        (*batch).commit(&body).await.map_err(database)?;
+        let namespace =
+            match tokio::time::timeout(NAMESPACE_TIMEOUT, pending.stage(&identity)).await {
+                Ok(Ok(namespace)) => namespace,
+                _ => {
+                    // Namespace setup may already exist. Outer reap alone cannot prove it stopped.
+                    let _ = process::stop(pending.child(), &identity).await;
+                    self.finish_command(claim, run, call, &key, ProcessState::Uncertain, None)
+                        .await?;
+                    let _ = self.store.uncertain_claim(claim).await;
+                    return Err(ServiceError::Unavailable);
+                }
+            };
+        let mut batch = self.file_batch(run, call).await?;
+        batch
+            .process_namespace(claim, &key, namespace.pid, namespace.start)
+            .await
+            .map_err(database)?;
+        // Both original helper and namespace identities are durable while the payload is blocked.
+        (*batch).commit(&body).await.map_err(database)?;
         let released = {
-            let mut batch = self.file_batch(run, call).await?;
-            batch
-                .process_started(claim, &key, identity.pid, identity.start)
-                .await
-                .map_err(database)?;
-            // PID/boot/start are durable before the helper can receive its launch request.
-            (*batch).commit(&body).await.map_err(database)?;
             let mut batch = self.file_batch(run, call).await?;
             let authority = self
                 .command_authority(&mut batch, claim, run, dialog, call)
@@ -271,7 +290,11 @@ impl FactoryBackend {
         };
         if let Err(error) = released {
             let stopped = process::stop(pending.child(), &identity).await;
-            let state = if stopped.is_ok() {
+            let quiescent = stopped.is_ok()
+                && process::wait_gone(&namespace, NAMESPACE_TIMEOUT)
+                    .await
+                    .is_ok();
+            let state = if quiescent {
                 ProcessState::Stopped
             } else {
                 ProcessState::Uncertain
@@ -302,6 +325,7 @@ impl FactoryBackend {
             },
             pending.into_child(),
             identity,
+            namespace,
             proposal,
         )
         .await
@@ -387,6 +411,7 @@ impl FactoryBackend {
         execution: CommandExecution,
         child: tokio::process::Child,
         identity: process::Identity,
+        namespace: process::Identity,
         proposal: CommandProposal,
     ) -> Result<CommandOutcome, ServiceError> {
         let (sink, chunks) = output::channel();
@@ -397,6 +422,7 @@ impl FactoryBackend {
         let monitor = tokio::spawn(output::monitor(
             child,
             identity,
+            namespace,
             Duration::from_millis(proposal.timeout_ms.get()),
             cancelled,
             sink,

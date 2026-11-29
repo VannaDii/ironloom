@@ -9,7 +9,7 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{BufRead, Read, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::process::CommandExt,
@@ -17,9 +17,10 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_STATUS_BYTES: usize = 4096;
 const WORKSPACE: &str = "/workspace";
 const ARTIFACTS: &str = "/artifacts";
 const SYSTEM_ROOTS: [&str; 4] = ["/usr", "/bin", "/lib", "/lib64"];
@@ -135,12 +136,18 @@ impl Runner {
             .kill_on_drop(true);
         command.process_group(0);
         let child = command.spawn().map_err(|_| SandboxError)?;
-        Ok(PendingLaunch { child, bytes })
+        Ok(PendingLaunch {
+            child,
+            bytes,
+            staged: false,
+        })
     }
     /// Starts containment immediately for a caller already owning its launch boundary.
     /// Durable command gateways use prepare/release so PID identity precedes command execution.
     pub async fn spawn(&self, launch: Launch) -> Result<tokio::process::Child, SandboxError> {
         let mut pending = self.prepare(launch).await?;
+        let original = crate::process::identity(pending.child().id().ok_or(SandboxError)?)?;
+        pending.stage(&original).await?;
         pending.release().await?;
         Ok(pending.child)
     }
@@ -150,21 +157,57 @@ impl Runner {
 pub struct PendingLaunch {
     child: tokio::process::Child,
     bytes: Vec<u8>,
+    staged: bool,
 }
 impl PendingLaunch {
     /// Original newly spawned child handle, used for PID identity and confirmed-stop monitoring.
     pub fn child(&mut self) -> &mut tokio::process::Child {
         &mut self.child
     }
-    /// Releases the exact validated request after durable identity and current dispatch admission.
-    pub async fn release(&mut self) -> Result<(), SandboxError> {
-        let mut input = self.child.stdin.take().ok_or(SandboxError)?;
+    /// Starts only namespace setup, retaining the payload block until its exact identity is durable.
+    /// The trusted helper reports bounded metadata before the blocked payload can write stdout.
+    pub async fn stage(
+        &mut self,
+        original: &crate::process::Identity,
+    ) -> Result<crate::process::Identity, SandboxError> {
+        if self.bytes.is_empty() || self.staged {
+            return Err(SandboxError);
+        }
+        let input = self.child.stdin.as_mut().ok_or(SandboxError)?;
         input
             .write_all(&self.bytes)
             .await
             .map_err(|_| SandboxError)?;
-        input.shutdown().await.map_err(|_| SandboxError)?;
+        input.write_all(b"\n").await.map_err(|_| SandboxError)?;
         self.bytes.clear();
+        let output = self.child.stdout.as_mut().ok_or(SandboxError)?;
+        let mut status = Vec::new();
+        for _ in 0..MAX_STATUS_BYTES {
+            let byte = output.read_u8().await.map_err(|_| SandboxError)?;
+            status.push(byte);
+            if byte == b'\n'
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&status)
+            {
+                let pid = value
+                    .get("child-pid")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .ok_or(SandboxError)?;
+                let namespace = crate::process::child_identity(pid, original)?;
+                self.staged = true;
+                return Ok(namespace);
+            }
+        }
+        Err(SandboxError)
+    }
+    /// Releases the blocked payload only after its namespace identity and live authority are durable.
+    pub async fn release(&mut self) -> Result<(), SandboxError> {
+        if !self.staged {
+            return Err(SandboxError);
+        }
+        let mut input = self.child.stdin.take().ok_or(SandboxError)?;
+        input.write_all(b"r").await.map_err(|_| SandboxError)?;
+        input.shutdown().await.map_err(|_| SandboxError)?;
         Ok(())
     }
     /// Transfers the original handle to its owned continuous output/cancellation monitor.
@@ -254,10 +297,11 @@ pub fn child_main() -> Result<(), SandboxError> {
     nix::sys::prctl::set_no_new_privs().map_err(|_| SandboxError)?;
     let mut bytes = Vec::new();
     std::io::stdin()
+        .lock()
         .take((MAX_REQUEST_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
+        .read_until(b'\n', &mut bytes)
         .map_err(|_| SandboxError)?;
-    if bytes.len() > MAX_REQUEST_BYTES {
+    if bytes.pop() != Some(b'\n') || bytes.len() > MAX_REQUEST_BYTES {
         return Err(SandboxError);
     }
     let request: Request = serde_json::from_slice(&bytes).map_err(|_| SandboxError)?;
@@ -277,7 +321,17 @@ pub fn child_main() -> Result<(), SandboxError> {
         return Err(SandboxError);
     }
     private_inodes(&artifact)?;
+    // Created only in this dedicated single-threaded helper: no unrelated service
+    // spawn can inherit this descriptor. Bwrap reports before its payload block opens.
+    let status = nix::unistd::dup(std::io::stdout()).map_err(|_| SandboxError)?;
+    fcntl(&status, FcntlArg::F_SETFD(FdFlag::empty())).map_err(|_| SandboxError)?;
     let mut command = Command::new(request.bwrap);
+    command.args([
+        "--info-fd",
+        &status.as_raw_fd().to_string(),
+        "--block-fd",
+        "0",
+    ]);
     command.env_clear().args([
         "--unshare-user",
         "--unshare-pid",
@@ -344,9 +398,9 @@ pub fn child_main() -> Result<(), SandboxError> {
     File::from(write)
         .write_all(&filter()?)
         .map_err(|_| SandboxError)?;
+    fcntl(&read, FcntlArg::F_SETFD(FdFlag::empty())).map_err(|_| SandboxError)?;
     command
-        .stdin(Stdio::from(read))
-        .args(["--seccomp", "0", "--"])
+        .args(["--seccomp", &read.as_raw_fd().to_string(), "--"])
         .args(&request.launch.command);
     let _error = command.exec();
     Err(SandboxError)

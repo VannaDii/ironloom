@@ -8,6 +8,7 @@ use std::time::Duration;
 
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(20);
 /// Kernel identity captured from an original newly spawned child before releasing its command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Identity {
@@ -58,6 +59,63 @@ pub fn identity(pid: u32) -> Result<Identity, super::sandbox::SandboxError> {
         boot,
         start: start_ticks(&stat)?,
     })
+}
+/// Captures a reported namespace-init identity only while it is an actual child of the owned helper.
+/// The blocked payload cannot supply this metadata or replace the original kernel observation.
+pub fn child_identity(
+    pid: u32,
+    parent: &Identity,
+) -> Result<Identity, super::sandbox::SandboxError> {
+    if pid == parent.pid || identity(parent.pid)? != *parent {
+        return Err(super::sandbox::SandboxError);
+    }
+    let observed = identity(pid)?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| super::sandbox::SandboxError)?;
+    let fields = stat
+        .rsplit_once(')')
+        .ok_or(super::sandbox::SandboxError)?
+        .1
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let actual_parent = fields
+        .get(1)
+        .ok_or(super::sandbox::SandboxError)?
+        .parse::<u32>()
+        .map_err(|_| super::sandbox::SandboxError)?;
+    if actual_parent != parent.pid
+        || start_ticks(&stat)? != observed.start
+        || observed.boot != parent.boot
+    {
+        return Err(super::sandbox::SandboxError);
+    }
+    Ok(observed)
+}
+/// Waits for disappearance of one previously captured original kernel process.
+/// A live, malformed, inaccessible or replaced PID remains uncertain; this never signals it.
+pub async fn wait_gone(
+    expected: &Identity,
+    deadline: Duration,
+) -> Result<(), super::sandbox::SandboxError> {
+    if expected.pid == 0 || expected.pid > i32::MAX as u32 || expected.start.get() == 0 {
+        return Err(super::sandbox::SandboxError);
+    }
+    tokio::time::timeout(deadline, async {
+        loop {
+            match std::fs::read_to_string(format!("/proc/{}/stat", expected.pid)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Ok(stat) => {
+                    if boot_identity()? != expected.boot || start_ticks(&stat)? != expected.start {
+                        return Err(super::sandbox::SandboxError);
+                    }
+                }
+                Err(_) => return Err(super::sandbox::SandboxError),
+            }
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
+        }
+    })
+    .await
+    .map_err(|_| super::sandbox::SandboxError)?
 }
 /// Stops only the original child process group after matching boot, start and group identity.
 /// A matching process exit is reaped; uncertainty is returned without signalling another PID.

@@ -53,6 +53,8 @@ struct Body {
     worker: WorkerId,
     instance: ActorId,
     start: Option<Counter>,
+    namespace_pid: Option<u32>,
+    namespace_start: Option<Counter>,
     launch: Value,
 }
 /// Persisted original process identity. Reading this record never authorizes a new launch.
@@ -75,6 +77,10 @@ pub struct ProcessRecord {
     pub pid: Option<u32>,
     /// Kernel process start ticks, distinguishing PID reuse within one boot.
     pub start: Option<Counter>,
+    /// Original blocked containment namespace init, captured before payload release.
+    pub namespace_pid: Option<u32>,
+    /// Exact namespace-init start ticks on the same recorded boot.
+    pub namespace_start: Option<Counter>,
     /// Latest confirmed process observation.
     pub state: ProcessState,
     /// Exact owning-runtime validated launch request containing no secrets.
@@ -87,7 +93,13 @@ fn row(row: sqlx::postgres::PgRow) -> Result<ProcessRecord, DatabaseError> {
         .map(u32::try_from)
         .transpose()
         .map_err(|_| DatabaseError::Corrupt)?;
-    if pid.is_some() != body.start.is_some() || pid == Some(0) {
+    if pid.is_some() != body.start.is_some()
+        || pid == Some(0)
+        || body.namespace_pid.is_some() != body.namespace_start.is_some()
+        || body.namespace_pid == Some(0)
+        || body.namespace_start.is_some_and(|start| start.get() == 0)
+        || body.namespace_pid.is_some() && pid.is_none()
+    {
         return Err(DatabaseError::Corrupt);
     }
     Ok(ProcessRecord {
@@ -104,6 +116,8 @@ fn row(row: sqlx::postgres::PgRow) -> Result<ProcessRecord, DatabaseError> {
             .map_err(|_| DatabaseError::Corrupt)?,
         pid,
         start: body.start,
+        namespace_pid: body.namespace_pid,
+        namespace_start: body.namespace_start,
         state: ProcessState::decode(&row.get::<String, _>("state"))?,
         launch: body.launch,
     })
@@ -137,6 +151,8 @@ impl Batch {
             worker: worker.clone(),
             instance: claim.instance.clone(),
             start: None,
+            namespace_pid: None,
+            namespace_start: None,
             launch: launch.clone(),
         })
         .map_err(|_| DatabaseError::Corrupt)?;
@@ -200,6 +216,8 @@ impl Batch {
             worker: previous.worker,
             instance: previous.instance,
             start: Some(start),
+            namespace_pid: None,
+            namespace_start: None,
             launch: previous.launch,
         })
         .map_err(|_| DatabaseError::Corrupt)?;
@@ -211,6 +229,42 @@ impl Batch {
         .bind(body)
         .execute(&mut *self.tx)
         .await?;
+        Ok(())
+    }
+    /// Records original namespace-init identity while the payload remains blocked.
+    /// Observation retains the original process fence; it never authorizes payload release.
+    pub async fn process_namespace(
+        &mut self,
+        claim: &DispatchLease,
+        id: &ActorId,
+        pid: u32,
+        start: Counter,
+    ) -> Result<(), DatabaseError> {
+        let previous = self.process_owned(claim, id).await?;
+        if pid == 0
+            || start.get() == 0
+            || previous.pid == Some(pid)
+            || previous.state != ProcessState::Running
+            || previous.pid.is_none()
+            || previous.namespace_pid.is_some_and(|old| old != pid)
+            || previous.namespace_start.is_some_and(|old| old != start)
+        {
+            return Err(DatabaseError::Conflict);
+        }
+        let body = serde_json::to_value(Body {
+            worker: previous.worker,
+            instance: previous.instance,
+            start: previous.start,
+            namespace_pid: Some(pid),
+            namespace_start: Some(start),
+            launch: previous.launch,
+        })
+        .map_err(|_| DatabaseError::Corrupt)?;
+        sqlx::query("UPDATE ironloom.processes SET body=$2 WHERE process_id=$1")
+            .bind(id.as_str())
+            .bind(body)
+            .execute(&mut *self.tx)
+            .await?;
         Ok(())
     }
     /// Records only original-owner facts, including after expiry; never authorizes another process.

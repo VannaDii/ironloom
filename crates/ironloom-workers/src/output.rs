@@ -80,6 +80,7 @@ async fn drain<R: AsyncRead + Unpin>(
 pub async fn monitor(
     mut child: tokio::process::Child,
     identity: Identity,
+    namespace: Identity,
     lifetime: Duration,
     mut cancel: watch::Receiver<bool>,
     sink: mpsc::Sender<Chunk>,
@@ -102,6 +103,9 @@ pub async fn monitor(
             }
         };
         let (stdout,stderr)=tokio::time::timeout(DRAIN_TIMEOUT,async {tokio::try_join!(&mut out,&mut err)}).await.map_err(|_|SandboxError)?.map_err(|_|SandboxError)?;
+        // Pipe EOF precedes PID-namespace cleanup in the kernel exit path. Observe
+        // the original namespace init itself disappearing before declaring quiescence.
+        crate::process::wait_gone(&namespace, DRAIN_TIMEOUT).await?;
         Ok(Outcome {status,timed_out,cancelled,stdout:stdout?,stderr:stderr?})
     }.await;
     if result.is_err() {
@@ -136,7 +140,7 @@ mod tests {
                 Some(viewer)
             };
             let (_control, cancel) = watch::channel(false);
-            let output = monitor(child, id, Duration::from_secs(10), cancel, sink)
+            let output = monitor(child, id.clone(), id, Duration::from_secs(10), cancel, sink)
                 .await
                 .unwrap();
             assert!(output.status.success());
@@ -155,9 +159,16 @@ mod tests {
             let id = crate::process::identity(child.id().unwrap()).unwrap();
             let (sink, _viewer) = channel();
             let (_control, cancel) = watch::channel(cancelled);
-            let output = monitor(child, id, Duration::from_millis(20), cancel, sink)
-                .await
-                .unwrap();
+            let output = monitor(
+                child,
+                id.clone(),
+                id,
+                Duration::from_millis(20),
+                cancel,
+                sink,
+            )
+            .await
+            .unwrap();
             assert!(!output.status.success());
             assert_eq!(output.cancelled, cancelled);
             assert_eq!(output.timed_out, !cancelled);
