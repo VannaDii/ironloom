@@ -47,6 +47,12 @@ enum Effect {
         decision: ironloom_gates::factory::ReviewDecision,
         summary: String,
     },
+    #[cfg(target_os = "linux")]
+    CommitSource {
+        round: Box<AssignmentDecisionRound>,
+        paths: Vec<String>,
+        message: String,
+    },
     Task {
         task_id: WorkItemId,
         context: Option<Box<tasks::ApprovedTaskContext>>,
@@ -80,6 +86,12 @@ impl validation::Validate for CallIntent {
                         matches!(&*action, WorkflowAction::Review {decision: original, summary: explanation} if original == decision && explanation == summary)
                     })
             }
+            #[cfg(target_os = "linux")]
+            Effect::CommitSource {round, paths, message} => {
+                validation::Validate::validate(round.as_ref())?;
+                round.worker() == &self.worker && round.review().target().content().content.assignment_id == self.assignment
+                    && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| matches!(&*action,WorkflowAction::CommitSource {paths: original,message: text} if original == paths && text == message))
+            }
             Effect::Task {task_id, context} => {
                 if let Some(context) = context { validation::Validate::validate(context.as_ref())?; }
                 context.as_ref().is_none_or(|context| &context.task.task_id == task_id)
@@ -102,6 +114,66 @@ impl Wire for CallIntent {
     }
 }
 impl FactoryBackend {
+    /// Proves a real successful original Complete and no unfinished request or tool call.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn require_completed_role_call(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        summary: &str,
+    ) -> Result<ToolCallId, ServiceError> {
+        if dialog.request.is_some() || dialog.assignment_id != run.assignment_id {
+            return Err(ServiceError::Conflict);
+        }
+        let mut pending = BTreeMap::new();
+        let mut completion = None;
+        for message in &dialog.messages {
+            for call in &message.tool_calls {
+                pending.insert(call.tool_call_id.clone(), call);
+            }
+            if let Some(result) = &message.tool_result {
+                let call = pending
+                    .remove(&result.tool_call_id)
+                    .ok_or(ServiceError::Conflict)?;
+                if result.status == ToolResultStatus::Succeeded && ironloom_supervisor::tools::action(call).is_ok_and(|action|
+                    matches!(&*action, WorkflowAction::Complete {summary: original} if original == summary)) {
+                    completion = Some(call);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            return Err(ServiceError::Conflict);
+        }
+        let call = completion.ok_or(ServiceError::Conflict)?;
+        if !dialog.call_contexts.contains_key(&call.tool_call_id) {
+            return Err(ServiceError::Conflict);
+        }
+        let saved = batch
+            .get(
+                ROLE_CALL,
+                &actor(&format!(
+                    "{}:{}",
+                    dialog.worker_id.as_str(),
+                    call.tool_call_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(saved.body)?;
+        if saved.project.as_ref() != Some(&run.project_id)
+            || saved.assignment.as_ref() != Some(&run.assignment_id)
+            || intent.worker != dialog.worker_id
+            || intent.assignment != run.assignment_id
+            || intent.invocation != *call
+            || !matches!(intent.effect,Effect::Complete(original) if original == summary)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(call.tool_call_id.clone())
+    }
+
     /// Checks publication against the immutable service-bound intent and its actual producer.
     pub(super) async fn require_original_plan_intent(
         &self,
@@ -287,6 +359,16 @@ impl FactoryBackend {
                     .and_then(Value::as_str)
                     .ok_or(ServiceError::Unavailable)?
                     .to_owned();
+                #[cfg(target_os = "linux")]
+                if self
+                    .commit_round_continues(&claim, &worker, record.revision)
+                    .await?
+                {
+                    // The retained outcome remains history; only the explicit same-worker round continues.
+                } else {
+                    return Ok(RoleStep::Completed(summary));
+                }
+                #[cfg(not(target_os = "linux"))]
                 return Ok(RoleStep::Completed(summary));
             }
             let mut pending = vec![];
@@ -323,6 +405,19 @@ impl FactoryBackend {
                     .start_role_file(claim, run, dialog, call)
                     .await
                     .map_err(|_| ServiceError::Unavailable)??;
+                return Ok(RoleStep::Progress);
+            }
+            #[cfg(target_os = "linux")]
+            if call.name.as_str() == ironloom_supervisor::commands::COMMAND_TOOL
+                && dialog
+                    .call_contexts
+                    .get(&call.tool_call_id)
+                    .is_some_and(|context| context.commit_round.is_some())
+            {
+                self.role_tool_result_value(&claim,&run,&mut dialog,&call,ToolResult::new(ToolResultData {
+                    tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,
+                    content:"Arbitrary commands are not part of this reviewed source-commit decision.".into(),
+                }).map_err(ServiceError::Validation)?,None).await?;
                 return Ok(RoleStep::Progress);
             }
             #[cfg(target_os = "linux")]
@@ -616,6 +711,42 @@ impl FactoryBackend {
                     )
                     .await?;
                 }
+                #[cfg(target_os = "linux")]
+                Effect::CommitSource {
+                    round,
+                    paths,
+                    message,
+                } => {
+                    if dialog
+                        .call_contexts
+                        .get(&call.tool_call_id)
+                        .and_then(|context| context.commit_round.as_deref())
+                        != Some(round.as_ref())
+                    {
+                        return Err(ServiceError::Conflict);
+                    }
+                    let result = self
+                        .clone()
+                        .commit_assignment_source(
+                            claim.clone(),
+                            dialog.worker_id.clone(),
+                            round.review().clone(),
+                            paths.clone(),
+                            message.clone(),
+                        )
+                        .await?;
+                    self.require_assignment_source_commit(&claim, &dialog.worker_id, &result)
+                        .await?;
+                    self.role_tool_result(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?,
+                        None,
+                    )
+                    .await?;
+                }
                 Effect::Complete(summary) => {
                     self.role_tool_result(
                         &claim,
@@ -814,7 +945,47 @@ impl FactoryBackend {
                     return Err(ServiceError::Unavailable);
                 }
             }
+            WorkflowAction::CommitSource { paths, message } => {
+                #[cfg(target_os = "linux")]
+                {
+                    match dialog.call_contexts.get(&call.tool_call_id).and_then(|context|context.commit_round.clone()) {
+                    Some(round) => Effect::CommitSource { round, paths, message },
+                    None => Effect::Denied("A controlled source commit requires an explicit original reviewed decision round.".into()),
+                }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (paths, message);
+                    return Err(ServiceError::Unavailable);
+                }
+            }
             WorkflowAction::Complete { summary } => Effect::Complete(summary),
+        };
+        #[cfg(target_os = "linux")]
+        let effect = if dialog
+            .call_contexts
+            .get(&call.tool_call_id)
+            .is_some_and(|context| context.commit_round.is_some())
+            && !matches!(
+                &effect,
+                Effect::Question(_)
+                    | Effect::Complete(_)
+                    | Effect::CommitSource { .. }
+                    | Effect::Denied(_)
+            ) {
+            Effect::Denied("This reviewed commit round permits source inspection, an operator question, controlled commit or completion; source changes and delegation require their own approved decision.".into())
+        } else {
+            effect
+        };
+        #[cfg(target_os = "linux")]
+        let effect = if let Effect::CommitSource { round, .. } = &effect {
+            match self.require_assignment_commit_round(claim, round).await {
+                Ok(()) => effect,
+                Err(ServiceError::ApprovalRequired | ServiceError::Conflict) => Effect::Denied("The original commit decision target is obsolete; prepare a new explicitly reviewed decision.".into()),
+                Err(error) => return Err(error),
+            }
+        } else {
+            effect
         };
         let mut intent = CallIntent {
             worker: dialog.worker_id.clone(),
@@ -854,6 +1025,17 @@ impl FactoryBackend {
                         Err(ServiceError::ApprovalRequired) => intent.effect = Effect::Denied("This task decision belongs to an obsolete or unapproved plan; make a new decision against the current approved plan.".into()),
                         Err(error) => return Err(error),
                     }
+                }
+                #[cfg(target_os = "linux")]
+                if let Effect::CommitSource { round, .. } = &intent.effect {
+                    self.require_commit_round_record(&mut batch, claim, round)
+                        .await?;
+                    self.require_validation_record(
+                        &mut batch,
+                        claim,
+                        &round.review().target().content(),
+                    )
+                    .await?;
                 }
                 if let Effect::Plan(plan) = &mut intent.effect {
                     *plan = self.bind_plan_validation(&mut batch, plan).await?;
@@ -1205,7 +1387,31 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         if let Some(summary) = summary {
-            batch.put("role_outcome",&actor(dialog.worker_id.as_str())?,Some(&run.project_id),Some(&actor(run.assignment_id.as_str())?),None,&serde_json::json!({"worker_id":dialog.worker_id,"role_id":dialog.role_id,"summary":summary})).await.map_err(database)?;
+            let outcome_key = actor(dialog.worker_id.as_str())?;
+            let previous = batch
+                .get("role_outcome", &outcome_key)
+                .await
+                .map_err(database)?;
+            #[cfg(target_os = "linux")]
+            if let Some(previous) = &previous {
+                let round = dialog
+                    .call_contexts
+                    .get(&call.tool_call_id)
+                    .and_then(|context| context.commit_round.as_deref())
+                    .ok_or(ServiceError::Conflict)?;
+                self.require_commit_round_record(&mut batch, claim, round)
+                    .await?;
+                if previous.project.as_ref() != Some(&run.project_id)
+                    || previous.assignment.as_ref() != Some(&run.assignment_id)
+                {
+                    return Err(ServiceError::Conflict);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            if previous.is_some() {
+                return Err(ServiceError::Conflict);
+            }
+            batch.put("role_outcome",&outcome_key,Some(&run.project_id),Some(&actor(run.assignment_id.as_str())?),previous.map(|row|row.revision),&serde_json::json!({"worker_id":dialog.worker_id,"role_id":dialog.role_id,"summary":summary})).await.map_err(database)?;
         }
         self.commit_conversation_change(
             batch,

@@ -39,6 +39,10 @@ impl AssignmentReview {
     pub fn brief(&self) -> &str {
         &self.brief
     }
+    /// Original complete gate binding for a serialized sibling continuation.
+    pub(super) fn gates(&self) -> &AssignmentGateResults {
+        &self.gates
+    }
     /// Exact inspected source and freeze revision; later use must recheck current eligibility.
     pub fn content(&self) -> SourceValidationContent {
         self.gates.content()
@@ -563,6 +567,40 @@ impl FactoryBackend {
         )
         .await?;
         self.require_review_current(batch, claim, run).await
+    }
+
+    /// Rechecks the immutable saved opinion under an already serialized current target.
+    /// The caller must separately establish current gates/content/configuration before this check.
+    pub(super) async fn require_assignment_review_record(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        root: &WorkerId,
+        expected: &AssignmentReviewResult,
+    ) -> Result<(), ServiceError> {
+        if expected.target.root != *root || !expected.target.gates.original_claim(claim, root) {
+            return Err(ServiceError::Conflict);
+        }
+        let saved = batch
+            .get(REVIEW_KIND, &expected.target.key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if saved.project.as_ref() != Some(&claim.project_id)
+            || saved.assignment.as_ref() != Some(&claim.assignment_id)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let record: ReviewRecord = read(saved.body)?;
+        if record.target != expected.target
+            || !record.prepared
+            || record.result.as_ref().is_none_or(|recorded| {
+                recorded.eligibility != ReviewEligibility::Current || recorded.result != *expected
+            })
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
     }
 
     async fn review_observation_batch(
