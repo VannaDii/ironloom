@@ -371,13 +371,7 @@ impl FactoryBackend {
                 #[cfg(not(target_os = "linux"))]
                 return Ok(RoleStep::Completed(summary));
             }
-            let mut pending = vec![];
-            for message in &dialog.messages {
-                pending.extend(message.tool_calls.clone());
-                if let Some(result) = &message.tool_result {
-                    pending.retain(|call| call.tool_call_id != result.tool_call_id);
-                }
-            }
+            let pending = roles::pending_role_calls(&dialog);
             let remaining = pending.len();
             let Some(call) = pending.into_iter().next() else {
                 return self

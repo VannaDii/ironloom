@@ -1,6 +1,9 @@
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/command_cases.rs"]
 mod command_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/finalization_cases.rs"]
+mod finalization_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -2810,7 +2813,7 @@ async fn workflow_fixture() {
             let current = backend.configuration(session.clone(), None).await.unwrap();
             let mut models = serde_json::to_value(&current.models).unwrap();
             models[0]["model_id"] = json!("later-explicit-model");
-            Box::pin(backend.configure(session, serde_json::from_value(json!({"command_id":"change-team-model","project_id":null,"expected_revision":"4","changes":{"models":models}})).unwrap())).await.unwrap();
+            Box::pin(backend.configure(session, serde_json::from_value(json!({"command_id":"change-team-model","project_id":null,"expected_revision":current.revision,"changes":{"models":models}})).unwrap())).await.unwrap();
         }
     }).await.unwrap();
     let replay = backend
@@ -4082,6 +4085,10 @@ async fn approved_task_fixture(
         .unwrap();
     Box::pin(shared_instruction_fixture(
         backend, store, session, project, node,
+    ))
+    .await;
+    Box::pin(finalization_cases::run(
+        backend, store, session, project, node, gate,
     ))
     .await;
 }

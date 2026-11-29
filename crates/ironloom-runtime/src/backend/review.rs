@@ -329,6 +329,41 @@ impl FactoryBackend {
         Ok(target)
     }
 
+    /// Observes only the actual saved opinion on the original prepared target.
+    /// Historical Obsolete remains historical; consumers must separately require current eligibility.
+    pub(super) async fn assignment_review_result(
+        &self,
+        claim: &DispatchLease,
+        prepared: &AssignmentReview,
+    ) -> Result<Option<RecordedAssignmentReview>, ServiceError> {
+        if self
+            .assignment_review_target(claim, prepared.worker())
+            .await?
+            != *prepared
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let run = assignments::stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        let mut batch = self.review_observation_batch(claim, &run, prepared).await?;
+        let saved = batch
+            .get(REVIEW_KIND, &prepared.key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let record = review_record(saved, &run)?;
+        if !record.prepared || record.target != *prepared {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(record.result)
+    }
+
     /// Rechecks the actual reviewer context before any new review request or eligible decision.
     pub(super) async fn require_assignment_review_target(
         &self,

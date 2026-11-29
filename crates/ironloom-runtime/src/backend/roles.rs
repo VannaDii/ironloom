@@ -99,6 +99,18 @@ fn bind_call_contexts(
     Ok(())
 }
 
+/// Actual unresolved calls in transcript order; completed correlated results never replay effects.
+pub(super) fn pending_role_calls(dialog: &RoleDialog) -> Vec<ToolInvocation> {
+    let mut pending = vec![];
+    for message in &dialog.messages {
+        pending.extend(message.tool_calls.clone());
+        if let Some(result) = &message.tool_result {
+            pending.retain(|call| call.tool_call_id != result.tool_call_id);
+        }
+    }
+    pending
+}
+
 impl FactoryBackend {
     /// Executes one configured role response with a durable focused dialog independent of its caller.
     /// Pending tool results, uncertain requests and changed selection never trigger another response.
