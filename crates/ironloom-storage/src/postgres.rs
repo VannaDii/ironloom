@@ -734,9 +734,10 @@ impl Store {
         .await?;
         Ok(AuthorizationInitialization { tx, body })
     }
-    /// Stops pool clients without stopping a database potentially serving other nodes.
+    /// Stops pool clients and the shared listener without stopping a database serving other nodes.
     pub async fn close(&self) {
         self.pool.close().await;
+        changes::close(&self.change_pump).await;
     }
 }
 /// Result of a globally serialized command identity check.

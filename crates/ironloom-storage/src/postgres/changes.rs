@@ -24,7 +24,8 @@ use tokio::{
 const CHANNEL: &str = "ironloom_state_changes";
 const LISTENER_NAME: &str = "ironloom-state-events";
 const FANOUT_CAPACITY: usize = 64;
-const PAGE_SIZE: u32 = 100;
+/// Maximum durable page size; subscription replay uses the same bound.
+pub const CHANGE_PAGE_LIMIT: u32 = 100;
 
 /// Exact internal aggregate identity; never a client subscription or authorization grant.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -159,12 +160,37 @@ enum Wake {
     Resync,
     Unavailable,
 }
+/// One listener shared by all clones of an existing store.
 pub(super) type SharedPump = Arc<Mutex<Option<Arc<Pump>>>>;
+/// The listener task, its terminal state, and its dedicated connection pool.
 pub(super) struct Pump {
     sender: broadcast::Sender<Wake>,
     task: JoinHandle<()>,
     alive: Arc<AtomicBool>,
+    listener_pool: sqlx::PgPool,
 }
+impl Pump {
+    fn receiver(&self) -> Result<broadcast::Receiver<Wake>, DatabaseError> {
+        let receiver = self.sender.subscribe();
+        // Register first: terminal failure is either observed here or delivered to this receiver.
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(DatabaseError::Unavailable);
+        }
+        Ok(receiver)
+    }
+}
+
+/// Releases the existing listener even when live subscriptions retain its handle.
+pub(super) async fn close(shared: &SharedPump) {
+    let mut shared = shared.lock().await;
+    if let Some(pump) = shared.take() {
+        pump.alive.store(false, Ordering::Release);
+        let _ = pump.sender.send(Wake::Unavailable);
+        // PgListener observes this pool close and returns its owned connection before completion.
+        pump.listener_pool.close().await;
+    }
+}
+
 impl Drop for Pump {
     fn drop(&mut self) {
         self.task.abort();
@@ -191,12 +217,15 @@ impl ChangeSubscription {
     /// Lag/reconnect is explicit; the following call catches up from the last delivered cursor.
     pub async fn next(&mut self) -> Result<ChangeDelivery, DatabaseError> {
         loop {
+            if self.store.pool.is_closed() || !self._pump.alive.load(Ordering::Acquire) {
+                return Err(DatabaseError::Unavailable);
+            }
             if let Some(change) = self.pending.pop_front() {
                 self.cursor = change.cursor.clone();
                 return Ok(ChangeDelivery::Change(change));
             }
             if self.replay {
-                self.pending = self.store.changes(&self.cursor, PAGE_SIZE).await?.into();
+                self.pending = self.store.changes(&self.cursor, CHANGE_PAGE_LIMIT).await?.into();
                 if !self.pending.is_empty() {
                     continue;
                 }
@@ -224,7 +253,7 @@ impl Store {
         cursor: &ChangeCursor,
         limit: u32,
     ) -> Result<Vec<StateChange>, DatabaseError> {
-        if limit == 0 || limit > PAGE_SIZE {
+        if limit == 0 || limit > CHANGE_PAGE_LIMIT {
             return Err(DatabaseError::Conflict);
         }
         let key = cursor.scope.key()?;
@@ -297,6 +326,9 @@ impl Store {
         cursor: ChangeCursor,
     ) -> Result<ChangeSubscription, DatabaseError> {
         let mut shared = self.change_pump.lock().await;
+        if self.pool.is_closed() {
+            return Err(DatabaseError::Unavailable);
+        }
         if shared
             .as_ref()
             .is_none_or(|pump| !pump.alive.load(Ordering::Acquire))
@@ -319,6 +351,7 @@ impl Store {
             let output = sender.clone();
             let alive = Arc::new(AtomicBool::new(true));
             let running = alive.clone();
+            let cleanup = dedicated.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let wake = match listener.try_recv().await {
@@ -332,15 +365,18 @@ impl Store {
                     };
                     let _ = output.send(wake);
                 }
+                drop(listener);
+                cleanup.close().await;
             });
             *shared = Some(Arc::new(Pump {
                 sender,
                 task,
                 alive,
+                listener_pool: dedicated,
             }));
         }
         let pump = shared.as_ref().ok_or(DatabaseError::Unavailable)?.clone();
-        let receiver = pump.sender.subscribe();
+        let receiver = pump.receiver()?;
         Ok(ChangeSubscription {
             store: self.clone(),
             _pump: pump,
@@ -356,6 +392,7 @@ fn hint(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
+/// Appends sorted scope changes in the caller's owning transaction immediately before commit.
 pub(super) async fn append(
     tx: &mut Transaction<'_, Postgres>,
     changes: &[ChangeInput],
@@ -447,6 +484,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_failure_is_observed_before_or_after_receiver_registration() {
+        let (sender, _) = broadcast::channel(FANOUT_CAPACITY);
+        let pump = Pump {
+            sender,
+            task: tokio::spawn(std::future::pending()),
+            alive: Arc::new(AtomicBool::new(true)),
+            listener_pool: PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/unused-fixture")
+                .unwrap(),
+        };
+        let mut registered = pump.receiver().unwrap();
+        pump.alive.store(false, Ordering::Release);
+        assert!(pump.sender.send(Wake::Unavailable).is_ok());
+        assert!(
+            matches!(registered.recv().await.unwrap(), Wake::Unavailable),
+            "failure after registration is pushed"
+        );
+        assert!(
+            matches!(pump.receiver(), Err(DatabaseError::Unavailable)),
+            "failure before registration is explicitly rejected, not parked on a retained sender"
+        );
+        pump.listener_pool.close().await;
+    }
+
+    #[tokio::test]
     #[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
     async fn uncommitted_scope_allocation_cannot_be_overtaken_by_competing_commit() {
         let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
@@ -507,7 +569,7 @@ mod tests {
                         scope: first.clone(),
                         sequence: 0
                     },
-                    PAGE_SIZE
+                    CHANGE_PAGE_LIMIT
                 )
                 .await
                 .unwrap()
@@ -520,7 +582,7 @@ mod tests {
             .unwrap();
         for scope in [first, second] {
             let changes = store
-                .changes(&ChangeCursor { scope, sequence: 0 }, PAGE_SIZE)
+                .changes(&ChangeCursor { scope, sequence: 0 }, CHANGE_PAGE_LIMIT)
                 .await
                 .unwrap();
             assert_eq!(

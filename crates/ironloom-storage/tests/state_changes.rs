@@ -362,6 +362,28 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         record.unwrap().body,
         json!({"value":"committed while listener absent"})
     );
+    // Explicit Store close must release ALL clients even while clones/subscriptions stay live.
+    let clone = store.clone();
+    tokio::time::timeout(WAIT, store.close()).await.unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1")
+            .bind(&database)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "the dedicated listener must not outlive Store.close"
+    );
+    assert!(matches!(
+        resumed.next().await,
+        Err(DatabaseError::Unavailable)
+    ));
+    assert!(matches!(
+        clone.subscribe_changes(cursor(&scope)).await,
+        Err(DatabaseError::Unavailable)
+    ));
+    drop(clone);
     drop(resumed);
     drop((
         subscribed, same_store, race, lag, sentinel, reconnect, store,
