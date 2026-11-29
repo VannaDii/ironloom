@@ -8,7 +8,10 @@ use ironloom_runtime::{
 use ironloom_service::factory::*;
 use ironloom_storage::{
     factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData},
-    postgres::{Operation, Store},
+    postgres::{
+        Operation, Store,
+        changes::{Change, ChangeCursor, ChangeScope},
+    },
     secrets::SecretCipher,
 };
 use serde_json::{Value, json};
@@ -18,6 +21,28 @@ use std::{
 };
 fn id(value: &str) -> ActorId {
     ActorId::new(value).unwrap()
+}
+async fn assert_changes(store: &Store, scope: ChangeScope, expected: usize) {
+    let rows = store
+        .changes(
+            &ChangeCursor {
+                scope: scope.clone(),
+                sequence: 0,
+            },
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        expected,
+        "only committed owning changes in {scope:?}"
+    );
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.cursor.scope, scope);
+        assert_eq!(row.cursor.sequence, (index + 1) as u64);
+        assert_eq!(row.change, Change::StateChanged {});
+    }
 }
 fn config(command: &str, revision: u64, changes: Value) -> ConfigurationCommand {
     serde_json::from_value(json!({"command_id":command,"project_id":null,"expected_revision":revision.to_string(),"changes":changes})).unwrap()
@@ -43,6 +68,93 @@ fn edit(
     })
     .unwrap()
 }
+async fn expired_append_rolls_back(
+    backend: &FactoryBackend,
+    store: &Store,
+    session: &AuthenticatedSession,
+    scope: &ChangeScope,
+    assignment: &AssignmentId,
+    url: &str,
+) {
+    use sqlx::Connection;
+    for instruction in [false, true] {
+        let name = if instruction {
+            "instruction-head-expiry"
+        } else {
+            "configuration-head-expiry"
+        };
+        let session_id = id(name);
+        let expiry = store
+            .save_session(
+                &session_id,
+                &session.operator_id,
+                name.as_bytes(),
+                name.as_bytes(),
+                "local",
+                2,
+            )
+            .await
+            .unwrap();
+        let short = AuthenticatedSession::new(AuthenticatedSessionData {
+            operator_id: session.operator_id.clone(),
+            session_id: session_id.clone(),
+            method: LoginMethod::Local,
+            expires_at_ms: Counter::new(expiry),
+        })
+        .unwrap();
+        let mut connection = sqlx::PgConnection::connect(url).await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        let mut held = connection.begin().await.unwrap();
+        sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+            .bind(serde_json::to_string(scope).unwrap())
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        let action = async {
+            if instruction {
+                backend
+                    .instruction(
+                        short,
+                        edit(name, 3, "Expired update", vec![assignment.clone()]),
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                backend
+                    .configure(short, config(name, 3, json!({"roles":[]})))
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let release_after_expiry = async {
+            // One wait for the real DB deadline. The row lock holds the actual event append;
+            // no recurring readiness/status queries and no production test hook are involved.
+            sqlx::query("SELECT pg_sleep(GREATEST(EXTRACT(EPOCH FROM expires_at-clock_timestamp())+0.05,0)::double precision) FROM ironloom.sessions WHERE session_id=$1")
+                .bind(session_id.as_str()).execute(&mut *held).await.unwrap();
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')")
+                .bind(blocker).fetch_one(&mut *held).await.unwrap();
+            assert!(
+                blocked,
+                "the actual owning append must be waiting on this scope head"
+            );
+            held.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(Box::pin(action), release_after_expiry);
+        assert!(
+            matches!(
+                result,
+                Err(ServiceError::Authentication(
+                    AuthenticationError::Unauthenticated
+                ))
+            ),
+            "expired original {name} must not commit after scope-lock wait: {result:?}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires fresh IRONLOOM_SETTINGS_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
 async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revision_authority() {
@@ -104,6 +216,9 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
     .await
     .unwrap();
     let session = grant.session.clone();
+    let installation_scope =
+        ChangeScope::Installation(InstallationId::new(installation.as_str()).unwrap());
+
     let initial = backend.configuration(session.clone(), None).await.unwrap();
     assert_eq!(initial.revision.get(), 1);
     assert!(initial.setup.is_none());
@@ -119,6 +234,7 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
         .unwrap();
     assert_eq!(result.revision.get(), 2);
     assert!(result.setup.is_some());
+    assert_changes(&store, installation_scope.clone(), 1).await;
     assert_eq!(
         backend.configure(session.clone(), setup).await.unwrap(),
         result
@@ -132,6 +248,7 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
             .await,
         Err(ServiceError::Conflict)
     ));
+    assert_changes(&store, installation_scope.clone(), 1).await;
     // Same revision from independent callers cannot both win, even on the first settings scope.
     let first = config("settings-a", 2, json!({"device_preferences":[]}));
     let second = config("settings-b", 2, json!({"roles":[]}));
@@ -142,6 +259,7 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     let current = backend.configuration(session.clone(), None).await.unwrap();
     assert_eq!(current.revision.get(), 3);
+    assert_changes(&store, installation_scope.clone(), 2).await;
     store
         .enroll_node(
             NodeEnrollment::new(NodeEnrollmentData {
@@ -186,6 +304,19 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
     .await
     .unwrap();
     seed.put("instruction_copy",&worker,Some(&project),Some(&id(assignment.as_str())),None,&json!({"instruction_id":"planner","assignment_id":assignment,"revision":"1","acknowledged_revision":"1","content":"Original copied instructions"})).await.unwrap();
+    let unrelated_assignment = AssignmentId::new("settings-unselected-assignment").unwrap();
+    seed.put(
+        "assignment",
+        &id(unrelated_assignment.as_str()),
+        Some(&project),
+        None,
+        None,
+        &json!({"project_id":project,"state":"running"}),
+    )
+    .await
+    .unwrap();
+    seed.put("instruction_copy", &id("unselected-worker"), Some(&project), Some(&id(unrelated_assignment.as_str())), None,
+        &json!({"instruction_id":"planner","assignment_id":unrelated_assignment,"revision":"1","acknowledged_revision":"1","content":"Unselected original"})).await.unwrap();
     (*seed).commit(&json!({"prepared":true})).await.unwrap();
     authority
         .write(
@@ -207,6 +338,48 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
         )
         .await
         .unwrap();
+    let project_scope = ChangeScope::Project(project.clone());
+    let local: ConfigurationCommand = serde_json::from_value(json!({
+        "command_id":"project-settings", "project_id":project,
+        "expected_revision":"1", "changes":{"device_preferences":[]}
+    }))
+    .unwrap();
+    backend
+        .configure(session.clone(), local.clone())
+        .await
+        .unwrap();
+    backend.configure(session.clone(), local).await.unwrap();
+    assert_changes(&store, project_scope.clone(), 1).await;
+    let equal_values: ConfigurationCommand = serde_json::from_value(json!({
+        "command_id":"project-settings-equal-values", "project_id":project,
+        "expected_revision":"2", "changes":{"device_preferences":[]}
+    }))
+    .unwrap();
+    assert_eq!(
+        backend
+            .configure(session.clone(), equal_values)
+            .await
+            .unwrap()
+            .revision
+            .get(),
+        3
+    );
+    assert_changes(&store, project_scope.clone(), 2).await;
+    assert_changes(&store, installation_scope.clone(), 2).await;
+    let local_instruction: InstructionCommand = serde_json::from_value(json!({
+        "command_id":"project-template", "project_id":project, "instruction_id":"project-notes",
+        "expected_revision":"0", "content":"Project-only instructions", "active_update":"preserve_copies", "assignments":[]
+    })).unwrap();
+    backend
+        .instruction(session.clone(), local_instruction.clone())
+        .await
+        .unwrap();
+    backend
+        .instruction(session.clone(), local_instruction)
+        .await
+        .unwrap();
+    assert_changes(&store, project_scope.clone(), 3).await;
+    assert_changes(&store, installation_scope.clone(), 2).await;
     let page = backend
         .instructions(
             session.clone(),
@@ -241,13 +414,15 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
             .body,
     )
     .unwrap();
+    assert_changes(&store, installation_scope.clone(), 3).await;
+    assert_changes(&store, ChangeScope::Assignment(assignment.clone()), 0).await;
     assert_eq!(copy.content, "Original copied instructions");
     assert_eq!(copy.acknowledged_revision.get(), 1);
     let selected = edit(
         "update-active-instructions",
         2,
         "Explicit active assignment update",
-        vec![assignment],
+        vec![assignment.clone()],
     );
     let changed = backend
         .instruction(session.clone(), selected.clone())
@@ -270,6 +445,70 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
             .body,
     )
     .unwrap();
+    assert_changes(&store, installation_scope.clone(), 4).await;
+    assert_changes(&store, ChangeScope::Assignment(assignment.clone()), 1).await;
+    assert_changes(
+        &store,
+        ChangeScope::Assignment(unrelated_assignment.clone()),
+        0,
+    )
+    .await;
+    assert_changes(&store, project_scope.clone(), 3).await;
+    assert!(matches!(
+        backend
+            .instruction(session.clone(), edit("stale-template", 1, "Stale", vec![]))
+            .await,
+        Err(ServiceError::Conflict)
+    ));
+    assert!(matches!(
+        backend
+            .instruction(
+                session.clone(),
+                edit(
+                    "missing-copy",
+                    3,
+                    "Must roll back",
+                    vec![
+                        assignment.clone(),
+                        AssignmentId::new("missing-assignment").unwrap()
+                    ]
+                )
+            )
+            .await,
+        Err(ServiceError::Validation(_))
+    ));
+    assert_changes(&store, installation_scope.clone(), 4).await;
+    assert_changes(&store, ChangeScope::Assignment(assignment.clone()), 1).await;
+    Box::pin(expired_append_rolls_back(
+        &backend,
+        &store,
+        &session,
+        &installation_scope,
+        &assignment,
+        &url,
+    ))
+    .await;
+    assert_changes(&store, installation_scope.clone(), 4).await;
+    assert_changes(&store, ChangeScope::Assignment(assignment.clone()), 1).await;
+    assert_eq!(
+        backend
+            .configuration(session.clone(), None)
+            .await
+            .unwrap()
+            .revision
+            .get(),
+        3
+    );
+    let retained_copy = store
+        .get("instruction_copy", &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retained_copy.body["content"],
+        "Explicit active assignment update"
+    );
+    assert_eq!(retained_copy.body["revision"], "2");
     assert_eq!(copy.content, "Explicit active assignment update");
     assert_eq!(copy.revision.get(), 2);
     assert_eq!(
@@ -548,6 +787,29 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
         Err(ServiceError::Authentication(AuthenticationError::Forbidden))
     ));
     assert!(subscription.events.recv().await.is_none());
+    let denied_configuration: ConfigurationCommand = serde_json::from_value(json!({
+        "command_id":"denied-project-settings", "project_id":project,
+        "expected_revision":"3", "changes":{"device_preferences":[]}
+    }))
+    .unwrap();
+    assert!(matches!(
+        backend
+            .configure(session.clone(), denied_configuration)
+            .await,
+        Err(ServiceError::Authentication(AuthenticationError::Forbidden))
+    ));
+    let denied_instruction: InstructionCommand = serde_json::from_value(json!({
+        "command_id":"denied-project-template", "project_id":project, "instruction_id":"project-notes",
+        "expected_revision":"1", "content":"Denied", "active_update":"preserve_copies", "assignments":[]
+    })).unwrap();
+    assert!(matches!(
+        backend
+            .instruction(session.clone(), denied_instruction)
+            .await,
+        Err(ServiceError::Authentication(AuthenticationError::Forbidden))
+    ));
+    assert_changes(&store, project_scope.clone(), 3).await;
+    assert_changes(&store, installation_scope.clone(), 4).await;
     authority.write(vec![owner], vec![]).await.unwrap();
     assert_eq!(
         backend
