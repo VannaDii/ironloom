@@ -225,7 +225,11 @@ impl ChangeSubscription {
                 return Ok(ChangeDelivery::Change(change));
             }
             if self.replay {
-                self.pending = self.store.changes(&self.cursor, CHANGE_PAGE_LIMIT).await?.into();
+                self.pending = self
+                    .store
+                    .changes(&self.cursor, CHANGE_PAGE_LIMIT)
+                    .await?
+                    .into();
                 if !self.pending.is_empty() {
                     continue;
                 }
