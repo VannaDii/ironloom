@@ -245,28 +245,36 @@ impl Workspace {
         if !updated.status.success() {
             return Err(CommitError::Uncertain);
         }
-        if self
-            .commit_reference()
+        self.observe_frozen_commit(staged)
             .await
-            .map_err(|_| CommitError::Uncertain)?
-            != staged.original.reference
-            || self
-                .git_hash(&["rev-parse", "--verify", "HEAD"])
-                .await
-                .map_err(|_| CommitError::Uncertain)?
-                != commit
-            || self
-                .commit_index()
-                .await
-                .map_err(|_| CommitError::Uncertain)?
-                != staged.index
+            .map_err(|_| CommitError::Uncertain)
+    }
+
+    /// Observes an original staged operation without creating objects, restaging or updating refs.
+    /// Only the exact recorded parent/tree/message/author/committer and unchanged source/index/ref
+    /// establish its completed result. Anything else retains uncertainty; absence never permits retry.
+    pub async fn observe_frozen_commit(
+        &self,
+        staged: &StagedCommit,
+    ) -> Result<SourceCommit, CommitError> {
+        validate_original(&staged.original)?;
+        if self.root() != staged.original.root
+            || self.commit_reference().await? != staged.original.reference
+            || self.commit_index().await? != staged.index
             || self
                 .source_digest()
                 .await
-                .map_err(|_| CommitError::Uncertain)?
+                .map_err(|_| CommitError::Unavailable)?
                 != staged.original.source_digest
         {
-            return Err(CommitError::Uncertain);
+            return Err(CommitError::Changed);
+        }
+        let commit = self.git_hash(&["rev-parse", "--verify", "HEAD"]).await?;
+        let actual = self
+            .commit_git(&["cat-file", "commit", commit.as_str()])
+            .await?;
+        if !actual.status.success() || actual.stdout != expected_commit_body(staged).as_bytes() {
+            return Err(CommitError::Changed);
         }
         Ok(SourceCommit {
             commit,
@@ -280,6 +288,7 @@ impl Workspace {
         original: &CommitPreparation,
         index: &ActorId,
     ) -> Result<(), CommitError> {
+        validate_original(original)?;
         if self.root() != original.root
             || self.commit_reference().await? != original.reference
             || self.git_hash(&["rev-parse", "--verify", "HEAD"]).await? != original.parent
@@ -383,6 +392,52 @@ fn hash_output(output: Output) -> Result<ActorId, CommitError> {
         return Err(CommitError::Unavailable);
     }
     ActorId::new(hash).map_err(|_| CommitError::Unavailable)
+}
+
+fn validate_original(original: &CommitPreparation) -> Result<(), CommitError> {
+    let mut unique = std::collections::BTreeSet::new();
+    if !original.root.is_absolute()
+        || original.paths.is_empty()
+        || original
+            .paths
+            .iter()
+            .any(|path| !crate::files::ordinary_path(path) || !unique.insert(path))
+        || required("message", &original.message).is_err()
+        || original.message.contains('\0')
+        || [&original.author, &original.committer]
+            .iter()
+            .any(|identity| {
+                [
+                    identity.name.as_str(),
+                    identity.email.as_str(),
+                    identity.date.as_str(),
+                ]
+                .iter()
+                .any(|value| value.is_empty() || value.contains(['\0', '\r', '\n']))
+            })
+    {
+        return Err(CommitError::Unavailable);
+    }
+    Ok(())
+}
+fn expected_commit_body(staged: &StagedCommit) -> String {
+    let original = &staged.original;
+    let mut body = format!(
+        "tree {}\nparent {}\nauthor {} <{}> {}\ncommitter {} <{}> {}\n\n{}",
+        staged.tree.as_str(),
+        original.parent.as_str(),
+        original.author.name,
+        original.author.email,
+        original.author.date,
+        original.committer.name,
+        original.committer.email,
+        original.committer.date,
+        original.message
+    );
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body
 }
 
 #[cfg(test)]
@@ -538,6 +593,72 @@ mod tests {
                 .await
                 .unwrap_err(),
             CommitError::IgnoredPath
+        );
+    }
+    #[tokio::test]
+    async fn recovery_observes_only_exact_original_commit_without_retry_or_source_changes() {
+        let (_temporary, workspace) = workspace().await;
+        tokio::fs::write(workspace.root().join("approved.txt"), "exact change")
+            .await
+            .unwrap();
+        let digest = workspace.source_digest().await.unwrap();
+        let original = workspace
+            .inspect_commit(
+                &digest,
+                &["approved.txt".into()],
+                "feat: observed original\n\nExact second paragraph",
+            )
+            .await
+            .unwrap();
+        let staged = workspace.stage_frozen_commit(&original).await.unwrap();
+        let before = workspace.commit_index().await.unwrap();
+        assert_eq!(
+            workspace.observe_frozen_commit(&staged).await.unwrap_err(),
+            CommitError::Changed,
+            "a staged index is not a completed commit"
+        );
+        assert_eq!(workspace.commit_index().await.unwrap(), before);
+        let committed = workspace.commit_frozen(&staged).await.unwrap();
+        let saved = staged.clone();
+        assert_eq!(
+            workspace.observe_frozen_commit(&saved).await.unwrap(),
+            committed
+        );
+        assert_eq!(
+            workspace.observe_frozen_commit(&saved).await.unwrap(),
+            committed,
+            "observation is repeatable and does not create another commit"
+        );
+        assert_eq!(workspace.source_digest().await.unwrap(), digest);
+        let mut foreign = saved.clone();
+        foreign.original.message = "Another operation".into();
+        assert_eq!(
+            workspace.observe_frozen_commit(&foreign).await.unwrap_err(),
+            CommitError::Changed
+        );
+        foreign = saved.clone();
+        foreign.original.author.email = "other@example.invalid".into();
+        assert_eq!(
+            workspace.observe_frozen_commit(&foreign).await.unwrap_err(),
+            CommitError::Changed
+        );
+        foreign = saved.clone();
+        foreign.original.paths = vec![".ironloom/private".into()];
+        assert_eq!(
+            workspace.observe_frozen_commit(&foreign).await.unwrap_err(),
+            CommitError::Unavailable
+        );
+        assert_eq!(
+            workspace
+                .stage_frozen_commit(&foreign.original)
+                .await
+                .unwrap_err(),
+            CommitError::Unavailable
+        );
+        assert_eq!(workspace.commit_index().await.unwrap(), before);
+        assert_eq!(
+            workspace.git_hash(&["rev-parse", "HEAD"]).await.unwrap(),
+            *committed.commit()
         );
     }
     #[tokio::test]
