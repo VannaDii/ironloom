@@ -164,7 +164,7 @@ impl Fixture {
             .store
             .claim_next(
                 &self.node,
-                &id(&format!("instance-{name}")),
+                &id("shared-service-instance"),
                 Duration::from_secs(120),
             )
             .await
@@ -530,6 +530,47 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             .await
             .unwrap(),
         admission.resident_id
+    );
+    // A second real assignment on this same service instance selects the exact
+    // same resident key, but cannot consume the original in-progress load.
+    let context = if winner.claim.assignment_id == first.claim.assignment_id {
+        "4096"
+    } else {
+        "2048"
+    };
+    let other_assignment = fixture
+        .case("same-selection-other-assignment", context)
+        .await;
+    assert_ne!(
+        other_assignment.claim.assignment_id,
+        winner.claim.assignment_id
+    );
+    assert_ne!(other_assignment.worker_id, winner.worker_id);
+    assert_eq!(other_assignment.claim.instance, winner.claim.instance);
+    assert_eq!(other_assignment.claim.node_id, winner.claim.node_id);
+    assert_eq!(other_assignment.load, winner.load);
+    let loading = fixture.state().await;
+    assert!(
+        fixture
+            .backend
+            .engine_load(
+                &other_assignment,
+                &other_assignment.load,
+                &admission.reservations
+            )
+            .await
+            .is_err(),
+        "another assignment must not consume the original Loading reservations"
+    );
+    assert_eq!(fixture.state().await, loading);
+    assert_eq!(
+        fixture
+            .backend
+            .engine_load(winner, &winner.load, &admission.reservations)
+            .await
+            .unwrap(),
+        admission.resident_id,
+        "the original Loading owner remains authorized"
     );
     let mut fitting = (*requirements()).clone();
     fitting.cache_bytes = Some(Counter::new(5));
