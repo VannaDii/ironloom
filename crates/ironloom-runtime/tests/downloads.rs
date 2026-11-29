@@ -1,7 +1,15 @@
+use base64::Engine;
 use ironloom_core::*;
 use ironloom_models::{
     factory::*,
     sources::downloads::{DownloadObserver, VerifiedFile, installation_key},
+};
+use ironloom_models::{
+    providers::AdapterError,
+    sources::downloads::{
+        ARCHIVE_FILE, DownloadExecutor, DownloadFile, DownloadFormat, DownloadLimits, FileCatalog,
+        FileDownloads,
+    },
 };
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome},
@@ -22,6 +30,7 @@ use ironloom_storage::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -202,7 +211,7 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
             session.clone(),
             serde_json::from_value(
                 json!({"command_id":"source-config","project_id":null,"expected_revision":"1",
-        "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}}),
+        "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}},{"host":"kaggle","access":{"type":"anonymous"}}]}}),
             )
             .unwrap(),
         )
@@ -532,6 +541,13 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
     );
     assert!(current.reset(attempt.download_id.clone()).await.is_err());
     assert!(original.verified(final_source, vec![file]).await.is_err());
+    archive_and_reused_file_publish_measured_counts_before_verification_cutoff(
+        &store,
+        &backend,
+        &session,
+        root.path(),
+    )
+    .await;
     grants.0.store(false, Ordering::SeqCst);
     assert!(current.load(attempt.download_id.clone()).await.is_err());
     grants.0.store(true, Ordering::SeqCst);
@@ -577,4 +593,254 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
             .await
             .is_err()
     );
+}
+
+// Deterministic USTAR+gzip containing only inert weights.bin and config.json, with zero timestamps.
+const BUNDLE_FIXTURE_BASE64: &str = "H4sIAAAAAAAC/+3TMQ7CMAxAUR8lJ6hMpYbzlCptzZBKSQpIiLtTWBg6U4T632LLi6d/DTaMJVcni/ItuvCq76nrqVo3n/11P6gevTiVDcy5tGl5L/tkMaTi2tSNdgmut1uZUxDsRTfF3obqnKcf9q/1qn/f0P8W7g8aAAAAAAAAAAAAAAAA+GdP1s6h4AAoAAA=";
+struct FixtureCatalog {
+    source: ModelSource,
+    file: DownloadFile,
+}
+impl FileCatalog for FixtureCatalog {
+    fn files<'a>(
+        &'a self,
+        source: &'a ModelSource,
+    ) -> BoxFuture<'a, Result<Vec<DownloadFile>, AdapterError>> {
+        Box::pin(async move {
+            if source != &self.source {
+                return Err(AdapterError::Unsupported);
+            }
+            Ok(vec![self.file.clone()])
+        })
+    }
+    fn authorize(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> BoxFuture<'_, Result<reqwest::RequestBuilder, AdapterError>> {
+        Box::pin(async move { Ok(request) })
+    }
+}
+struct StopAfterVerification {
+    inner: Arc<DownloadRuntime>,
+    root: PathBuf,
+    archive_checkpoints: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl DownloadObserver for StopAfterVerification {
+    fn load(&self, id: ActorId) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
+        self.inner.load(id)
+    }
+    fn progress(&self, value: DownloadProgress) -> BoxFuture<'_, Result<(), AdapterError>> {
+        self.inner.progress(value)
+    }
+    fn reset(&self, id: ActorId) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
+        self.inner.reset(id)
+    }
+    fn file_checkpoint<'a>(
+        &'a self,
+        source: &'a ModelSource,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<VerifiedFile>, AdapterError>> {
+        self.inner.file_checkpoint(source, path)
+    }
+    fn checkpoint_file(
+        &self,
+        source: ModelSource,
+        file: VerifiedFile,
+    ) -> BoxFuture<'_, Result<(), AdapterError>> {
+        Box::pin(async move {
+            self.inner
+                .checkpoint_file(source.clone(), file.clone())
+                .await?;
+            if file.path.ends_with(ARCHIVE_FILE) {
+                // Observe committed archive provenance before FileDownloads can rename its cache.
+                assert!(!self.root.join(&file.path).exists());
+                let saved = self
+                    .inner
+                    .file_checkpoint(&source, &file.path)
+                    .await?
+                    .unwrap();
+                assert_eq!(saved.sha256, file.sha256);
+                assert!(saved.publisher_checksum);
+                self.archive_checkpoints.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+    }
+    fn verified(
+        &self,
+        source: ModelSource,
+        files: Vec<VerifiedFile>,
+    ) -> BoxFuture<'_, Result<(), AdapterError>> {
+        Box::pin(async move {
+            self.inner.verified(source, files).await?;
+            Err(AdapterError::Interrupted)
+        })
+    }
+}
+async fn archive_and_reused_file_publish_measured_counts_before_verification_cutoff(
+    store: &Store,
+    backend: &Arc<FactoryBackend>,
+    session: &AuthenticatedSession,
+    root: &Path,
+) {
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = requests.clone();
+    let bundle = base64::engine::general_purpose::STANDARD
+        .decode(BUNDLE_FIXTURE_BASE64)
+        .unwrap();
+    let response = bundle.clone();
+    let router = axum::Router::new().route(
+        "/bundle",
+        axum::routing::get(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            let response = response.clone();
+            async move { response }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    for archive in [false, true] {
+        let source = if archive {
+            ModelSource::new(ModelSourceData {
+                publisher: id("owner"),
+                host: id("kaggle"),
+                repository_url: "https://www.kaggle.com/models/owner/model/framework/variation"
+                    .into(),
+                revision: id("3"),
+                checksum: None,
+                access: SourceAccess::Accessible,
+                license: None,
+            })
+            .unwrap()
+        } else {
+            source()
+        };
+        let name = if archive { "bundle" } else { "reused" };
+        let binding = backend
+            .source_access(session, None, &source.host)
+            .await
+            .unwrap()
+            .binding;
+        let attempt = DownloadAttempt::new(DownloadAttemptData {
+            download_id: id(name),
+            inventory_id: id(&format!("{name}-inventory")),
+            repository_id: id(&format!("{}:fixture", source.host.as_str())),
+            source: source.clone(),
+            node_id: NodeId::new("download-node").unwrap(),
+            model_root: root.into(),
+            writer_generation: id(name),
+            source_binding: binding,
+            project: None,
+        })
+        .unwrap();
+        let model: ModelCard =
+            serde_json::from_value(inventory(&attempt)["model"].clone()).unwrap();
+        let initial = backend
+            .admit_download(session, attempt.clone(), model)
+            .await
+            .unwrap();
+        let inner = Arc::new(observer(store, backend, session, &attempt));
+        let archive_checkpoints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Arc::new(StopAfterVerification {
+            inner: inner.clone(),
+            root: root.into(),
+            archive_checkpoints: archive_checkpoints.clone(),
+        });
+        let bytes = if archive {
+            bundle.clone()
+        } else {
+            b"already verified fixture bytes".to_vec()
+        };
+        let path = if archive { ARCHIVE_FILE } else { "weights.bin" };
+        if !archive {
+            let target = root.join(installation_key(&source)).join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, &bytes).unwrap();
+        }
+        let catalog = Arc::new(FixtureCatalog {
+            source: source.clone(),
+            file: DownloadFile {
+                format: if archive {
+                    DownloadFormat::TarGzip
+                } else {
+                    DownloadFormat::File
+                },
+                path: path.into(),
+                url: url.parse().unwrap(),
+                bytes: Some(bytes.len() as u64),
+                sha256: Some(hex::encode(Sha256::digest(&bytes))),
+            },
+        });
+        let downloads = FileDownloads::new(
+            root.into(),
+            catalog,
+            sink,
+            DownloadLimits {
+                per_file_bytes: 4096,
+                transfer_bytes: 8192,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            downloads.transfer(initial.progress.clone()).await,
+            Err(AdapterError::Interrupted)
+        );
+        // Trailing progress cannot run: terminal counters must already be durable at verified().
+        let terminal = inner.load(attempt.download_id.clone()).await.unwrap();
+        assert!(terminal.terminated && !terminal.cancel_requested);
+        assert_eq!(terminal.received_bytes.get(), bytes.len() as u64);
+        assert_eq!(terminal.total_bytes.unwrap().get(), bytes.len() as u64);
+        let item: ModelInventoryItem = serde_json::from_value(
+            store
+                .get("inventory", &attempt.inventory_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+        assert_eq!(item.verification, ModelVerification::Verified);
+        assert!(item.transfer_complete && item.storage_available);
+        let manifest = store
+            .get("inventory_files", &attempt.inventory_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .body;
+        let metadata: Vec<ModelFileMetadata> =
+            serde_json::from_value(manifest["files"].clone()).unwrap();
+        assert!(metadata.iter().all(|file| file.path != ARCHIVE_FILE));
+        if archive {
+            assert_eq!(metadata.len(), 2);
+            assert!(
+                metadata
+                    .iter()
+                    .all(|file| file.checksum_provenance == FileChecksumProvenance::Computed)
+            );
+            assert_ne!(
+                metadata
+                    .iter()
+                    .map(|file| file.bytes.unwrap().get())
+                    .sum::<u64>(),
+                terminal.received_bytes.get()
+            );
+            assert_eq!(archive_checkpoints.load(Ordering::SeqCst), 1);
+            assert!(
+                root.join(installation_key(&source))
+                    .join(ARCHIVE_FILE)
+                    .exists()
+            );
+        } else {
+            assert_eq!(metadata.len(), 1);
+            assert_eq!(
+                metadata[0].checksum_provenance,
+                FileChecksumProvenance::PublisherVerified
+            );
+            assert_eq!(archive_checkpoints.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), usize::from(archive));
+    }
+    server.abort();
+    let _ = server.await;
 }
