@@ -20,6 +20,9 @@ pub enum AssignmentProgress {
     WaitingForResources,
     /// The root role reported its result. Final gates and delivery still require their own authority.
     RoleWorkFinished(String),
+    /// Bounded current-claim validation handoff; renewal stops here and delivery remains separate.
+    #[cfg(target_os = "linux")]
+    Finalization(Box<AssignmentFinalization>),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +40,7 @@ impl FactoryBackend {
         claim: DispatchLease,
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
     ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
-        self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }), false)
+        self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }), false, false)
     }
 
     /// Runs the configured role scheduler using explicit remote adapters and the original session.
@@ -53,7 +56,35 @@ impl FactoryBackend {
             claim,
             Box::pin(async move { backend.assignment_remote_providers(&captured).await }),
             true,
+            false,
         )
+    }
+
+    /// Runs actual configured work through a bounded same-owner frozen validation/review handoff.
+    /// Background launch remains separate; this does not complete or deliver the assignment.
+    #[cfg(target_os = "linux")]
+    pub fn start_configured_assignment_finalization(
+        self: Arc<Self>,
+        claim: DispatchLease,
+    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+        let backend = self.clone();
+        let captured = claim.clone();
+        self.start_assignment_with(
+            claim,
+            Box::pin(async move { backend.assignment_remote_providers(&captured).await }),
+            true,
+            true,
+        )
+    }
+    /// Runs the same bounded continuation with explicitly injected adapters for deterministic hosts.
+    /// Actual requests, ownership, configured gates and reviewer authority are still required.
+    #[cfg(target_os = "linux")]
+    pub fn start_assignment_finalization(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        providers: BTreeMap<ActorId, Arc<dyn Provider>>,
+    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+        self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }), false, true)
     }
 
     fn start_assignment_with(
@@ -61,6 +92,7 @@ impl FactoryBackend {
         claim: DispatchLease,
         providers: ProviderPreparation,
         configured: bool,
+        finalize: bool,
     ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
         tokio::spawn(async move {
             let mut lease = claim.clone();
@@ -144,8 +176,26 @@ impl FactoryBackend {
                         stack.push(worker);
                     }
                     RoleStep::Completed(summary) => {
-                        stack.pop();
+                        let finished = stack.pop().ok_or(ServiceError::Unavailable)?;
                         if stack.is_empty() {
+                            if finalize {
+                                #[cfg(target_os = "linux")]
+                                return self
+                                    .finalize_assignment_handoff(
+                                        &claim,
+                                        &finished,
+                                        &summary,
+                                        roles::RoleProviders {
+                                            adapters: providers.clone(),
+                                            configured,
+                                        },
+                                        &mut lease,
+                                        &mut heartbeat,
+                                    )
+                                    .await;
+                                #[cfg(not(target_os = "linux"))]
+                                return Err(ServiceError::Unavailable);
+                            }
                             return Ok(AssignmentProgress::RoleWorkFinished(summary));
                         }
                     }
@@ -154,7 +204,8 @@ impl FactoryBackend {
         })
     }
 
-    async fn maintain_assignment(
+    /// Renews only this existing original owner; callers retain this cadence across stage handoffs.
+    pub(super) async fn maintain_assignment(
         &self,
         lease: &mut DispatchLease,
         heartbeat: &mut tokio::time::Interval,
