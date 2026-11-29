@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 /// Builds requirements from the exact selected installation-relative inventory records.
 /// The caller must establish current verified inventory/manifest authority and exact file selection.
 /// Only locally computed or publisher-verified sizes are measurements; catalog sizes are not.
-/// Metadata may disprove compatibility, but cannot qualify a backend or establish a complete fit.
+/// Complete supported static facts establish compatibility only; they never qualify a backend
+/// or establish memory fit. Missing static facts remain unknown.
 /// No filesystem, engine, device, network or inference operation is performed.
 pub fn from_metadata(
     request: &EngineLoadRequest,
@@ -40,6 +41,7 @@ pub fn from_metadata(
         }
     }
     let mut unsupported = Vec::new();
+    let mut complete_static_facts = true;
     if request.selection.engine.as_ref() != Some(&capabilities.engine) {
         unsupported.push("selected engine identity differs from driver");
     }
@@ -65,17 +67,25 @@ pub fn from_metadata(
             "selected quantization is unsupported",
         ),
     ] {
-        if let Some(fact) = fact
-            && !supported.is_empty()
-            && !supported.contains(fact)
-        {
-            unsupported.push(reason);
+        match fact {
+            Some(fact) if !supported.is_empty() => {
+                if !supported.contains(fact) {
+                    unsupported.push(reason);
+                }
+            }
+            _ => complete_static_facts = false,
         }
     }
-    if let (Some(selected), Some(actual)) = (&request.selection.quantization, &model.quantization)
-        && selected != actual
-    {
-        unsupported.push("selected quantization differs from inventory metadata");
+    match (&request.selection.quantization, &model.quantization) {
+        (Some(selected), Some(actual)) => {
+            if selected != actual {
+                unsupported.push("selected quantization differs from inventory metadata");
+            }
+        }
+        _ => complete_static_facts = false,
+    }
+    if model.context_tokens.is_none() || capabilities.max_context_tokens.is_none() {
+        complete_static_facts = false;
     }
     if [model.context_tokens, capabilities.max_context_tokens]
         .into_iter()
@@ -106,8 +116,12 @@ pub fn from_metadata(
             "requested multi-device placement is unsupported",
         ),
     ] {
-        if requested && *support == CapabilitySupport::Unsupported {
-            unsupported.push(reason);
+        if requested {
+            match support {
+                CapabilitySupport::Unsupported => unsupported.push(reason),
+                CapabilitySupport::Unknown => complete_static_facts = false,
+                CapabilitySupport::Supported => {}
+            }
         }
     }
     if request
@@ -118,17 +132,21 @@ pub fn from_metadata(
     {
         unsupported.push("requested accelerator is unsupported");
     }
-    let compatibility = if unsupported.is_empty() {
-        Compatibility::Unknown
-    } else {
+    let compatibility = if !unsupported.is_empty() {
         Compatibility::Unsupported
+    } else if complete_static_facts {
+        Compatibility::Supported
+    } else {
+        Compatibility::Unknown
     };
     let reason = format!(
         "{}; selected context_tokens={}, concurrency={}; only measured selected weight bytes are known; draft, context/cache, runtime/concurrency and accelerator memory remain unknown; no fit or backend qualification",
-        if unsupported.is_empty() {
-            "Metadata does not establish complete compatibility".into()
-        } else {
-            unsupported.join("; ")
+        match compatibility {
+            Compatibility::Supported =>
+                "Static engine/model metadata compatibility is supported".into(),
+            Compatibility::Unknown =>
+                "Metadata does not establish complete static compatibility".into(),
+            Compatibility::Unsupported => unsupported.join("; "),
         },
         request.options.context_tokens.get(),
         request.options.concurrency.get(),
@@ -202,12 +220,22 @@ mod tests {
         ];
         let requirements = from_metadata(&request, &capabilities, &model, &files).unwrap();
         assert_eq!(requirements.target_weight_bytes, Some(Counter::new(100)));
-        assert_eq!(requirements.compatibility, Compatibility::Unknown);
+        assert_eq!(requirements.compatibility, Compatibility::Supported);
         assert_eq!(requirements.draft_weight_bytes, None);
         assert_eq!(requirements.cache_bytes, None);
         assert_eq!(requirements.runtime_overhead_bytes, None);
         assert_eq!(requirements.accelerator_bytes, None);
         assert_eq!(requirements.total_bytes(), None);
+        assert!(
+            requirements
+                .reason
+                .contains("Static engine/model metadata compatibility is supported")
+        );
+        assert!(
+            requirements
+                .reason
+                .contains("no fit or backend qualification")
+        );
         assert_eq!(request, before);
         assert!(
             requirements
@@ -228,6 +256,7 @@ mod tests {
             ] {
                 let result = from_metadata(&request, &capabilities, &model, &files).unwrap();
                 assert_eq!(result.target_weight_bytes, None);
+                assert_eq!(result.compatibility, Compatibility::Supported);
                 assert_eq!(result.total_bytes(), None);
             }
         }
@@ -312,5 +341,73 @@ mod tests {
         ] {
             assert!(from_metadata(&request, &capabilities, &model, &files).is_err());
         }
+    }
+    #[test]
+    fn missing_static_facts_remain_unknown_even_with_measured_weights() {
+        let (request, capabilities, model) = fixture();
+        let files = [measured("weight", 30)];
+        for field in ["format", "architecture", "quantization", "context_tokens"] {
+            let mut value = serde_json::to_value(&model).unwrap();
+            value[field] = serde_json::Value::Null;
+            let changed = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+            let result = from_metadata(&request, &capabilities, &changed, &files).unwrap();
+            assert_eq!(
+                result.compatibility,
+                Compatibility::Unknown,
+                "model.{field}"
+            );
+            assert_eq!(result.target_weight_bytes, Some(Counter::new(30)));
+            assert_eq!(result.total_bytes(), None);
+        }
+        for field in [
+            "formats",
+            "architectures",
+            "quantizations",
+            "max_context_tokens",
+        ] {
+            let mut value = serde_json::to_value(&capabilities).unwrap();
+            value[field] = if field == "max_context_tokens" {
+                serde_json::Value::Null
+            } else {
+                json!([])
+            };
+            let changed = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+            let result = from_metadata(&request, &changed, &model, &files).unwrap();
+            assert_eq!(
+                result.compatibility,
+                Compatibility::Unknown,
+                "capabilities.{field}"
+            );
+        }
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["selection"]["quantization"] = serde_json::Value::Null;
+        let changed = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            from_metadata(&changed, &capabilities, &model, &files)
+                .unwrap()
+                .compatibility,
+            Compatibility::Unknown
+        );
+    }
+    #[test]
+    fn requested_unknown_capability_is_not_promoted_by_known_format_metadata() {
+        let (request, capabilities, model) = fixture();
+        let mut request_data = (*request).clone();
+        let mut options = (*request.options).clone();
+        options.concurrency = Counter::new(2);
+        request_data.options = EngineLoadOptions::new(options).unwrap();
+        let request = EngineLoadRequest::new(request_data).unwrap();
+        let mut data = (*capabilities).clone();
+        data.batching = CapabilitySupport::Unknown;
+        let result = from_metadata(
+            &request,
+            &EngineCapabilities::new(data).unwrap(),
+            &model,
+            &[measured("weight", 30)],
+        )
+        .unwrap();
+        assert_eq!(result.compatibility, Compatibility::Unknown);
+        assert_eq!(result.runtime_overhead_bytes, None);
+        assert_eq!(result.total_bytes(), None);
     }
 }
