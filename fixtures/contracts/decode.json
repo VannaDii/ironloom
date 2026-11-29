@@ -5864,6 +5864,144 @@
           "code": "invalid_structure"
         }
       ]
+    },
+    {
+      "contract": "worker_event",
+      "name": "command-stdout-original-call",
+      "input": {
+        "worker_id": "worker-1",
+        "assignment_id": "assignment-1",
+        "turn_id": "turn-1",
+        "item_id": "item-1",
+        "usage": null,
+        "inference_id": null,
+        "tool_call_id": "original-command-call",
+        "kind": "stdout",
+        "text": "bounded output",
+        "state": null
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "worker_event",
+      "name": "command-stdout-missing-call",
+      "input": {
+        "worker_id": "worker-1",
+        "assignment_id": "assignment-1",
+        "turn_id": "turn-1",
+        "item_id": "item-1",
+        "usage": null,
+        "inference_id": null,
+        "tool_call_id": null,
+        "kind": "stdout",
+        "text": "bounded output",
+        "state": null
+      },
+      "expected_errors": [
+        {
+          "field": "tool_call_id",
+          "code": "tool_identity_mismatch"
+        }
+      ]
+    },
+    {
+      "contract": "worker_event",
+      "name": "command-stderr-original-call",
+      "input": {
+        "worker_id": "worker-1",
+        "assignment_id": "assignment-1",
+        "turn_id": "turn-1",
+        "item_id": "item-1",
+        "usage": null,
+        "inference_id": null,
+        "tool_call_id": "original-command-call",
+        "kind": "stderr",
+        "text": "bounded output",
+        "state": null
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "worker_event",
+      "name": "command-stderr-missing-call",
+      "input": {
+        "worker_id": "worker-1",
+        "assignment_id": "assignment-1",
+        "turn_id": "turn-1",
+        "item_id": "item-1",
+        "usage": null,
+        "inference_id": null,
+        "tool_call_id": null,
+        "kind": "stderr",
+        "text": "bounded output",
+        "state": null
+      },
+      "expected_errors": [
+        {
+          "field": "tool_call_id",
+          "code": "tool_identity_mismatch"
+        }
+      ]
+    },
+    {
+      "contract": "command_proposal",
+      "name": "explicit-bounded-command",
+      "input": {
+        "argv": [
+          "/bin/sh",
+          "-c",
+          "printf fixture"
+        ],
+        "timeout_ms": "1000"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "command_proposal",
+      "name": "empty-command-argv",
+      "input": {
+        "argv": [],
+        "timeout_ms": "1000"
+      },
+      "expected_errors": [
+        {
+          "field": "argv",
+          "code": "bounded_command_required"
+        }
+      ]
+    },
+    {
+      "contract": "command_proposal",
+      "name": "unbounded-command-lifetime",
+      "input": {
+        "argv": [
+          "/bin/true"
+        ],
+        "timeout_ms": "0"
+      },
+      "expected_errors": [
+        {
+          "field": "timeout_ms",
+          "code": "bounded_duration_required"
+        }
+      ]
+    },
+    {
+      "contract": "command_proposal",
+      "name": "command-cannot-inject-host-authority",
+      "input": {
+        "argv": [
+          "/bin/true"
+        ],
+        "timeout_ms": "1000",
+        "worktree": "/host/private"
+      },
+      "expected_errors": [
+        {
+          "field": "worktree",
+          "code": "invalid_structure"
+        }
+      ]
     }
   ]
 }

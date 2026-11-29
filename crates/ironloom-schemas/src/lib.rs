@@ -243,6 +243,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_process_graph::factory::PlanRevision>(
             "crates/ironloom-process-graph/schemas/plan-revision.schema.json",
         )?,
+        schema::<ironloom_supervisor::commands::CommandProposal>(
+            "crates/ironloom-supervisor/schemas/command-proposal.schema.json",
+        )?,
         schema::<ironloom_supervisor::workspace_tools::FileProposal>(
             "crates/ironloom-supervisor/schemas/file-proposal.schema.json",
         )?,

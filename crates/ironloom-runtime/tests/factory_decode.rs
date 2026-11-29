@@ -101,6 +101,7 @@ fn rust_and_dart_shared_decode_fixtures() {
             "relay_cursor" => check::<ironloom_service::factory::RelayCursor>(case),
             "model_selection" => check::<ironloom_models::factory::ModelSelection>(case),
             "residency" => check::<ironloom_models::factory::Residency>(case),
+            "command_proposal" => check::<ironloom_supervisor::commands::CommandProposal>(case),
             "worker_event" => check::<ironloom_workers::factory::WorkerEvent>(case),
             "worker_paths" => check::<ironloom_worktrees::factory::WorkerPaths>(case),
             "factory_artifact" => check::<ironloom_artifacts::factory::FactoryArtifact>(case),

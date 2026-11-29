@@ -49,7 +49,7 @@ WorkerEvent, WorkerEventData {
     assignment_id: AssignmentId,
     /// Present for inference output.
     inference_id: Option<InferenceId>,
-    /// Present for complete or partial tool calls.
+    /// Original call identity for complete/partial tool calls and command stdout/stderr.
     tool_call_id: Option<ToolCallId>,
     /// Normalized event kind.
     kind: StreamKind,
@@ -64,7 +64,7 @@ WorkerEvent, WorkerEventData {
     }
     let tool = matches!(
         value.kind,
-        StreamKind::ToolArgumentsDelta | StreamKind::ToolReady
+        StreamKind::ToolArgumentsDelta | StreamKind::ToolReady | StreamKind::Stdout | StreamKind::Stderr
     );
     if tool != value.tool_call_id.is_some() {
         return Err(ValidationErrors::field(
@@ -167,5 +167,36 @@ impl PendingQuestionData {
             required("text", text)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod command_events_tests {
+    use super::*;
+    #[test]
+    fn command_output_requires_original_tool_identity_on_every_construction_path() {
+        for kind in [StreamKind::Stdout, StreamKind::Stderr] {
+            let mut data = WorkerEventData {
+                worker_id: WorkerId::new("worker").unwrap(),
+                turn_id: TurnId::new("turn").unwrap(),
+                item_id: ItemId::new("item").unwrap(),
+                assignment_id: AssignmentId::new("assignment").unwrap(),
+                inference_id: None,
+                tool_call_id: Some(ToolCallId::new("original-call").unwrap()),
+                kind,
+                text: "bounded output".into(),
+                usage: None,
+                state: None,
+            };
+            assert!(WorkerEvent::new(data.clone()).is_ok());
+            let wire = serde_json::to_vec(&data).unwrap();
+            assert!(serde_json::from_slice::<WorkerEvent>(&wire).is_ok());
+            assert!(ironloom_core::validation::decode::<WorkerEvent>(&wire).is_ok());
+            data.tool_call_id = None;
+            assert!(WorkerEvent::new(data.clone()).is_err());
+            let wire = serde_json::to_vec(&data).unwrap();
+            assert!(serde_json::from_slice::<WorkerEvent>(&wire).is_err());
+            assert!(ironloom_core::validation::decode::<WorkerEvent>(&wire).is_err());
+        }
     }
 }

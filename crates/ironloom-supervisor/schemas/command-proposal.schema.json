@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/CommandProposalData",
+  "$defs": {
+    "CommandProposalData": {
+      "description": "Model supplies only argv and a bounded lifetime, never identity, environment or host paths.",
+      "type": "object",
+      "properties": {
+        "argv": {
+          "description": "Executable and arguments; a shell must be selected explicitly as an ordinary executable.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "description": "Maximum command lifetime, independent from viewer connections.",
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "argv",
+        "timeout_ms"
+      ]
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    }
+  }
+}
