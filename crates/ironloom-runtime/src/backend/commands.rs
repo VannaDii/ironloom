@@ -21,15 +21,15 @@ impl FactoryBackend {
         session: AuthenticatedSession,
         command: Command,
     ) -> Result<CommandReceipt, ServiceError> {
+        // Keep each existing handler in its own heap-owned future; an unrelated branch
+        // must not enlarge the active command's poll frame.
         match &command.action {
-            CommandAction::Lesson(_) => self.lesson_command(session, command).await,
+            CommandAction::Lesson(_) => Box::pin(self.lesson_command(session, command)).await,
             CommandAction::Steer(request) => {
-                self.steer_command(session, command.clone(), request.clone())
-                    .await
+                Box::pin(self.steer_command(session, command.clone(), request.clone())).await
             }
             CommandAction::Control(request) => {
-                self.control_command(session, command.clone(), request.clone())
-                    .await
+                Box::pin(self.control_command(session, command.clone(), request.clone())).await
             }
             CommandAction::Input(request) => {
                 // Input retains the original role/session/configuration snapshot while projecting
@@ -37,16 +37,13 @@ impl FactoryBackend {
                 Box::pin(self.input_command(session, command.clone(), request.clone())).await
             }
             CommandAction::Budget(request) => {
-                self.budget_command(session, command.clone(), request.clone())
-                    .await
+                Box::pin(self.budget_command(session, command.clone(), request.clone())).await
             }
             CommandAction::Answer(request) => {
-                self.answer_command(session, command.clone(), request.clone())
-                    .await
+                Box::pin(self.answer_command(session, command.clone(), request.clone())).await
             }
             CommandAction::Approve(request) => {
-                self.approve_command(session, command.clone(), request.clone())
-                    .await
+                Box::pin(self.approve_command(session, command.clone(), request.clone())).await
             }
         }
     }
