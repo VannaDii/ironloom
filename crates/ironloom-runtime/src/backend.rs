@@ -45,6 +45,7 @@ pub use native_support::native_turn_metadata;
 mod model_files;
 mod projects;
 mod provider_credentials;
+mod remote_providers;
 mod source_access;
 pub use source_access::SourceAccessBinding;
 #[cfg(target_os = "linux")]
