@@ -1656,3 +1656,92 @@ async fn expired_unstarted_owner_cannot_be_recovered_by_a_late_lifetime_handle()
     drop(driver);
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+async fn rejected_foreign_facade_open_cannot_mutate_or_cancel_the_original_active_request() {
+    use ironloom_models::providers::Provider;
+    use ironloom_workers::factory::StreamKind;
+    let (fixture, database) = fresh_fixture(120_000).await;
+    let original = fixture.case("original-facade", "4096").await;
+    let foreign = fixture.case("other-facade", "4096").await;
+    assert_ne!(original.claim.assignment_id, foreign.claim.assignment_id);
+    assert_ne!(original.worker_id, foreign.worker_id);
+    assert_eq!(original.load, foreign.load);
+    let admission = fixture
+        .backend
+        .reserve_engine(&original, &requirements())
+        .await
+        .unwrap();
+    let (owner, driver) = owned_fixture_engine(&fixture, &original, &admission);
+    driver.release.add_permits(1);
+    owner.load().await.unwrap();
+    let original_provider = owner.provider(original.clone()).await.unwrap();
+    let foreign_provider = owner.provider(foreign).await.unwrap();
+    let backend = fixture.backend.clone();
+    let binding = original.clone();
+    let response = tokio::spawn(async move {
+        backend
+            .start_role_response(
+                binding.claim,
+                binding.worker_id,
+                binding.role_id,
+                "Synthetic local role preparation".into(),
+                BTreeMap::from([(id("scripted"), original_provider as Arc<dyn Provider>)]),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while driver.kernel.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = driver.kernel.requests.lock().unwrap()[0].clone();
+    assert_eq!(request.assignment_id, original.claim.assignment_id);
+    let before = fixture.state().await;
+    assert_eq!(
+        resident_row(&before.1, &admission.resident_id)["active"],
+        json!([request.inference_id])
+    );
+    let rejected = foreign_provider.stream(request.clone()).await.is_err();
+    let after_open = fixture.state().await;
+    let rejected_cancel = foreign_provider
+        .cancel(request.inference_id.clone())
+        .await
+        .is_err();
+    let after_cancel = fixture.state().await;
+    let cancellations = driver.kernel.cancelled.lock().unwrap().clone();
+    driver.kernel.finish(Some(StreamKind::Completed)).await;
+    let completed = tokio::time::timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = owner.unload(original).await;
+    ironloom_models::engines::runtime::Kernel::stop(driver.kernel.as_ref())
+        .await
+        .unwrap();
+    drop(foreign_provider);
+    drop(owner);
+    drop(driver);
+    database.cleanup(fixture).await;
+    assert!(
+        rejected,
+        "another actual facade cannot open the original request"
+    );
+    assert!(
+        after_open == before
+            && rejected_cancel
+            && after_cancel == before
+            && cancellations.is_empty(),
+        "rejected opening changed victim catalog: {}; acquired cancel: {}; reached original kernel: {}",
+        after_open != before,
+        !rejected_cancel,
+        !cancellations.is_empty()
+    );
+    assert!(
+        completed.is_ok(),
+        "the actual original admitted response remains functional"
+    );
+}
