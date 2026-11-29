@@ -11,7 +11,11 @@ use ironloom_runtime::{
 use ironloom_service::factory::*;
 use ironloom_storage::{
     factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData},
-    postgres::{Operation, Store},
+    postgres::{
+        Operation, Store,
+        mutations::MutationState,
+        paths::{PathAccess, PathArea, PathOperation},
+    },
     secrets::SecretCipher,
 };
 use serde_json::{Value, json};
@@ -55,6 +59,37 @@ impl Authority for Grants {
     }
 }
 struct ScriptedResponse;
+struct ScriptedRead;
+impl ironloom_models::providers::Provider for ScriptedRead {
+    fn stream(
+        &self,
+        request: ironloom_models::factory::InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            let call = json!({"tool_call_id":"frozen-read", "name":"files", "arguments":{"action":"read", "path":"inspected.txt"}});
+            for (kind, text, tool_call_id) in [
+                ("tool_ready", call.to_string(), Some("frozen-read")),
+                ("completed", String::new(), None),
+            ] {
+                sender.send(decode(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"tool_call_id":tool_call_id,"usage":null,"kind":kind,"text":text,"state":null}))).await.unwrap();
+            }
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl ironloom_models::providers::Provider for ScriptedResponse {
     fn stream(
         &self,
@@ -261,11 +296,135 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         .unwrap();
     let workspace = backend.assignment_workspace(&claim, &worker).await.unwrap();
     assert!(workspace.root().is_dir());
+    std::fs::write(
+        workspace.root().join("inspected.txt"),
+        "Frozen source remains readable.",
+    )
+    .unwrap();
+    let Operation::Write(mut pending) = store
+        .begin(
+            &session.operator_id,
+            &CommandId::new("pending-source-write").unwrap(),
+            &json!({}),
+            &id("pending-source-write"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh write admission")
+    };
+    let pending_id = id("pending-source-write");
+    assert!(
+        pending
+            .prepare_mutation(
+                &claim,
+                &pending_id,
+                &id("workspace.file"),
+                &json!({"path":"inspected.txt"})
+            )
+            .await
+            .unwrap()
+    );
+    pending
+        .acquire_paths(
+            &claim,
+            &worker,
+            &PathOperation::Mutation(pending_id.clone()),
+            &[PathAccess::new(PathArea::Workspace, "inspected.txt".into(), false).unwrap()],
+        )
+        .await
+        .unwrap();
+    pending.commit(&json!({})).await.unwrap();
     let frozen = backend
         .freeze_assignment_source(&claim, &worker)
         .await
         .unwrap();
-    assert!(frozen.frozen && frozen.drained);
+    assert!(frozen.frozen && !frozen.drained);
+    backend
+        .clone()
+        .start_role_response(
+            claim.clone(),
+            worker.clone(),
+            id("product-manager"),
+            "Scripted worker registration".into(),
+            BTreeMap::from([(
+                id("fixture"),
+                Arc::new(ScriptedRead) as Arc<dyn ironloom_models::providers::Provider>,
+            )]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        backend
+            .clone()
+            .advance_role(claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .is_err(),
+        "an original unresolved writer still excludes the frozen read"
+    );
+    assert!(
+        store
+            .get("file_outcome", &id("file-worker-frozen-read"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let Operation::Write(mut stopped) = store
+        .begin(
+            &session.operator_id,
+            &CommandId::new("source-not-applied").unwrap(),
+            &json!({}),
+            &id("source-not-applied"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh original observation")
+    };
+    stopped
+        .observe_mutation(&claim, &pending_id, MutationState::NotApplied)
+        .await
+        .unwrap();
+    stopped
+        .release_paths(&claim, &PathOperation::Mutation(pending_id))
+        .await
+        .unwrap();
+    stopped.commit(&json!({})).await.unwrap();
+    let drained = backend
+        .freeze_assignment_source(&claim, &worker)
+        .await
+        .unwrap();
+    assert!(drained.drained && drained.revision == frozen.revision);
+    backend
+        .clone()
+        .advance_role(claim.clone(), worker.clone(), BTreeMap::new())
+        .await
+        .unwrap();
+    let read_key = id("file-worker-frozen-read");
+    let outcome = store.get("file_outcome", &read_key).await.unwrap().unwrap();
+    assert_eq!(outcome.body["status"], "succeeded");
+    assert_eq!(outcome.body["content"], "Frozen source remains readable.");
+    let read_mutations: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE mutation_id=$1")
+            .bind(read_key.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        read_mutations, 0,
+        "reads must not manufacture mutation journals"
+    );
+    let owners: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ironloom.file_owners WHERE assignment_id=$1")
+            .bind(claim.assignment_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        owners, 0,
+        "read completion leaves no source-write ownership"
+    );
     let original = store
         .get("source_freeze", &id(claim.assignment_id.as_str()))
         .await

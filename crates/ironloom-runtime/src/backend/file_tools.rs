@@ -146,32 +146,41 @@ impl FactoryBackend {
         self.file_authority(&mut batch, claim, &run, dialog, call, &proposal)
             .await?;
         let body = serde_json::json!({"worker_id":dialog.worker_id,"call":call,"plan":batch.get("role_scope",&actor(dialog.worker_id.as_str())?).await.map_err(database)?.map(|record|record.body)});
-        if !batch
-            .prepare_mutation(claim, &key, &actor(FILE_OPERATION)?, &body)
-            .await
-            .map_err(database)?
-        {
-            // Neither Pending nor Uncertain permits reexecution, even after the old fence expires.
-            return Err(ServiceError::Conflict);
-        }
         let accesses = proposal
             .paths()
             .into_iter()
             .map(|path| PathAccess::new(PathArea::Workspace, path.into(), false))
             .collect::<Result<Vec<_>, _>>()
             .map_err(database)?;
-        batch
-            .acquire_paths(
-                claim,
-                &dialog.worker_id,
-                &PathOperation::Mutation(key.clone()),
-                &accesses,
-            )
-            .await
-            .map_err(database)?;
-        (*batch).commit(&body).await.map_err(database)?;
+        if proposal.writes() {
+            if !batch
+                .prepare_mutation(claim, &key, &actor(FILE_OPERATION)?, &body)
+                .await
+                .map_err(database)?
+            {
+                // Neither Pending nor Uncertain permits reexecution after the old fence expires.
+                return Err(ServiceError::Conflict);
+            }
+            batch
+                .acquire_paths(
+                    claim,
+                    &dialog.worker_id,
+                    &PathOperation::Mutation(key.clone()),
+                    &accesses,
+                )
+                .await
+                .map_err(database)?;
+            (*batch).commit(&body).await.map_err(database)?;
+            batch = self.file_batch(original, call).await?;
+        } else {
+            // Reads create no mutation intent or write ownership. The dispatch lock remains held
+            // across overlap checks and bounded native I/O, serializing new source writers/freeze.
+            batch
+                .require_read_paths(claim, &accesses)
+                .await
+                .map_err(database)?;
+        }
         // Keep the assignment lock and current claim/grants through descriptor-relative native I/O.
-        let mut batch = self.file_batch(original, call).await?;
         let admitted = self
             .file_authority(&mut batch, claim, &run, dialog, call, &proposal)
             .await;
@@ -211,18 +220,20 @@ impl FactoryBackend {
                 }
             }
         };
-        batch
-            .observe_mutation(claim, &key, observation)
-            .await
-            .map_err(database)?;
-        if matches!(
-            observation,
-            MutationState::Applied | MutationState::NotApplied
-        ) {
+        if proposal.writes() {
             batch
-                .release_paths(claim, &PathOperation::Mutation(key.clone()))
+                .observe_mutation(claim, &key, observation)
                 .await
                 .map_err(database)?;
+            if matches!(
+                observation,
+                MutationState::Applied | MutationState::NotApplied
+            ) {
+                batch
+                    .release_paths(claim, &PathOperation::Mutation(key.clone()))
+                    .await
+                    .map_err(database)?;
+            }
         }
         batch
             .put(

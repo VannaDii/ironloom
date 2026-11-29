@@ -201,6 +201,29 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         Err(DatabaseError::Conflict)
     ));
     drop(blocked);
+    let mut reads = batch(&store, &operator, "read-path-checks").await;
+    for path in ["source.rs", "other.rs"] {
+        assert!(
+            matches!(
+                reads
+                    .require_read_paths(
+                        &claim,
+                        &[PathAccess::new(PathArea::Workspace, path.into(), false).unwrap()]
+                    )
+                    .await,
+                Err(DatabaseError::Conflict)
+            ),
+            "unresolved original writer excludes read of {path}"
+        );
+    }
+    reads
+        .require_read_paths(
+            &claim,
+            &[PathAccess::new(PathArea::Workspace, "unowned.rs".into(), false).unwrap()],
+        )
+        .await
+        .unwrap();
+    reads.commit(&json!({})).await.unwrap();
     let mut observe = batch(&store, &operator, "observe-original").await;
     observe
         .observe_mutation(&claim, &mutation, MutationState::Uncertain)
