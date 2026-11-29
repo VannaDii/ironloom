@@ -902,6 +902,8 @@ HistoryPage, HistoryPageData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationChange, ConfigurationChangeData {
+    /// Project-only required gate/reviewer selection, never inferred from role prose.
+    validation: Option<ironloom_gates::factory::ProjectValidation>,
     /// Explicit installation setup handling/delivery confirmation.
     setup: Option<ironloom_config::factory::FactorySetup>,
     /// Replace enabled/custom team settings in the chosen scope.
@@ -916,7 +918,8 @@ ConfigurationChange, ConfigurationChangeData {
     source_accounts: Option<Vec<ironloom_config::factory::SourceAccountBinding>>,
 } |value| {
     let _ = value;
-    if value.setup.is_none()
+    if value.validation.is_none()
+        && value.setup.is_none()
         && value.roles.is_none()
         && value.models.is_none()
         && value.device_preferences.is_none()
@@ -945,6 +948,9 @@ ConfigurationCommand, ConfigurationCommandData {
 } |value| {
     let _ = value;
     positive("expected_revision", value.expected_revision)?;
+    if value.project_id.is_none() && value.changes.validation.is_some() {
+        return Err(ValidationErrors::field("changes.validation","project_scope_required"));
+    }
     if value.project_id.is_some() && value.changes.setup.is_some() {
         return Err(ValidationErrors::field(
             "changes.setup",
@@ -957,6 +963,10 @@ ConfigurationCommand, ConfigurationCommandData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationSnapshot, ConfigurationSnapshotData {
+    /// Existing project configuration CAS revision at the last material validation change.
+    validation_revision: Option<Counter>,
+    /// Explicit project-only validation requirements. None keeps finalization unconfigured.
+    validation: Option<ironloom_gates::factory::ProjectValidation>,
     /// Installation or project settings scope.
     project_id: Option<ProjectId>,
     /// Durable configuration revision for subsequent mutations.
@@ -1009,6 +1019,19 @@ ConfigurationSnapshot, ConfigurationSnapshotData {
                 .is_none_or(|profile| !model_ids.contains(profile))
     }) {
         return Err(ValidationErrors::field("roles", "unknown_model_profile"));
+    }
+    if value.validation.is_some() != value.validation_revision.is_some() {
+        return Err(ValidationErrors::field("validation_revision", "validation_pair_required"));
+    }
+    if let Some(revision)=value.validation_revision {
+        positive("validation_revision",revision)?;
+        if revision > value.revision { return Err(ValidationErrors::field("validation_revision","future_revision")); }
+    }
+    if let Some(validation)=&value.validation {
+        if value.project_id.is_none() {return Err(ValidationErrors::field("validation","project_scope_required"));}
+        if !value.roles.iter().any(|role|role.enabled && role.role_id==validation.reviewer_role_id) {
+            return Err(ValidationErrors::field("validation.reviewer_role_id","enabled_configured_role_required"));
+        }
     }
     configuration_bindings(Some(&value.endpoints),Some(&value.source_accounts))
 }

@@ -96,7 +96,7 @@
           "description": "Approval only for the exact visible plan, if approved.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated4"
+              "$ref": "#/$defs/Validated6"
             },
             {
               "type": "null"
@@ -107,7 +107,7 @@
           "description": "Current budget independent of plan approval.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated6"
+              "$ref": "#/$defs/Validated8"
             },
             {
               "type": "null"
@@ -140,7 +140,7 @@
           "description": "Unresolved questions as of the same watermark.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated5"
+            "$ref": "#/$defs/Validated7"
           }
         },
         "plan": {
@@ -226,6 +226,33 @@
           "type": "string",
           "const": "failed"
         }
+      ]
+    },
+    "GateSpecData": {
+      "description": "Unchecked construction draft for `GateSpec`; validate before use.",
+      "type": "object",
+      "properties": {
+        "argv": {
+          "description": "Exact executable and arguments. No inferred shell or substituted command is selected.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gate_id": {
+          "description": "Stable project-local identity, not an executable or a role-selected shortcut.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "timeout_ms": {
+          "description": "Explicit bounded lifetime in milliseconds.",
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "gate_id",
+        "argv",
+        "timeout_ms"
       ]
     },
     "ItemId": {
@@ -409,6 +436,28 @@
         "scope": {
           "description": "Human-readable approved work scope.",
           "type": "string"
+        },
+        "validation": {
+          "description": "Exact project requirements shown for human approval; None is unknown.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Validated4"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "validation_revision": {
+          "description": "Existing project configuration CAS revision of that material validation selection.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -430,6 +479,28 @@
       "description": "Validated Ironloom ProjectId value.",
       "type": "string",
       "minLength": 1
+    },
+    "ProjectValidationData": {
+      "description": "Unchecked construction draft for `ProjectValidation`; validate before use.",
+      "type": "object",
+      "properties": {
+        "required_gates": {
+          "description": "Exact owner/repository-required gate selections; no additional gates are invented.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated5"
+          }
+        },
+        "reviewer_role_id": {
+          "description": "Exact existing enabled reviewer role; effective configuration checks role membership.",
+          "$ref": "#/$defs/ActorId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "required_gates",
+        "reviewer_role_id"
+      ]
     },
     "QuestionId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -518,13 +589,21 @@
     },
     "Validated4": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PlanApprovalData"
+      "$ref": "#/$defs/ProjectValidationData"
     },
     "Validated5": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PendingQuestionData"
+      "$ref": "#/$defs/GateSpecData"
     },
     "Validated6": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanApprovalData"
+    },
+    "Validated7": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PendingQuestionData"
+    },
+    "Validated8": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
       "$ref": "#/$defs/BudgetData"
     }

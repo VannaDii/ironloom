@@ -279,6 +279,7 @@ impl FactoryBackend {
         dialog: &RoleDialog,
         call: &ToolInvocation,
     ) -> Result<AssignmentRun, ServiceError> {
+        batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         let current_run = stored_run(
             batch
@@ -473,6 +474,7 @@ impl FactoryBackend {
             .approval
             .as_ref()
             .ok_or(ServiceError::ApprovalRequired)?;
+        self.require_current_plan_validation(batch, plan).await?;
         ironloom_supervisor::workflow::approve(
             plan,
             approval,

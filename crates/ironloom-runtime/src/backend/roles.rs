@@ -23,6 +23,27 @@ pub(super) struct RoleDialog {
     pub(super) request: Option<InferenceRequest>,
     pub(super) last_item: Option<ItemId>,
 }
+impl validation::Validate for RoleDialog {
+    fn validate(&self) -> Result<(), validation::ValidationErrors> {
+        validation::positive("revision", self.revision)?;
+        if self.messages.is_empty()
+            || self.request.as_ref().is_some_and(|request| {
+                request.worker_id != self.worker_id || request.assignment_id != self.assignment_id
+            })
+        {
+            return Err(validation::ValidationErrors::field(
+                "dialog",
+                "original_worker_binding_required",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Wire for RoleDialog {
+    fn decode(bytes: &[u8]) -> Result<Self, validation::ValidationErrors> {
+        Ok((*decode::<validation::Validated<Self>>(bytes)?).clone())
+    }
+}
 
 impl FactoryBackend {
     /// Executes one configured role response with a durable focused dialog independent of its caller.

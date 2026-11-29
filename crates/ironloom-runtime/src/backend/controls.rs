@@ -126,6 +126,7 @@ impl FactoryBackend {
             }
             Operation::Write(batch) => batch,
         };
+        batch.lock_configuration().await.map_err(database)?;
         let snapshot = conversations::stored_snapshot(
             batch
                 .get("conversation", &actor(run.conversation_id.as_str())?)
@@ -179,6 +180,44 @@ impl FactoryBackend {
                 || run.state == ExecutionState::CancellationRequested
             {
                 return Err(ServiceError::Conflict);
+            }
+            if run.state == ExecutionState::WaitingForHuman
+                && snapshot.pending_questions.is_empty()
+                && let Some(plan) = snapshot.plan.as_ref()
+            {
+                self.request_plan_replan(&mut batch, &run, plan, &steer.text)
+                    .await?;
+                if !batch
+                    .set_dispatch_control(&assignment, &command.project_id, false, false)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                let previous = run.revision;
+                run.revision = Counter::new(
+                    previous
+                        .get()
+                        .checked_add(1)
+                        .ok_or(ServiceError::Conflict)?,
+                );
+                run.state = ExecutionState::Queued;
+                run.pause_requested = false;
+                batch
+                    .put(
+                        "assignment",
+                        &actor(run.assignment_id.as_str())?,
+                        Some(&run.project_id),
+                        Some(&actor(run.assignment_id.as_str())?),
+                        Some(previous.get()),
+                        &value(&run)?,
+                    )
+                    .await
+                    .map_err(database)?;
+                self.persist_turn_state(&mut batch, &run).await?;
+                next.execution_state = Some(run.state.clone());
+                next.pause_requested = Some(false);
+                next.approval = None;
             }
             let item = ItemId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| ServiceError::Unavailable)?;

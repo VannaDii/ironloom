@@ -6450,6 +6450,412 @@
         }
       },
       "expected_errors": []
+    },
+    {
+      "contract": "gate_spec",
+      "name": "gate-exact-argv",
+      "input": {
+        "gate_id": "tests",
+        "argv": [
+          "check",
+          ""
+        ],
+        "timeout_ms": "1000"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "gate_spec",
+      "name": "gate-empty-argv",
+      "input": {
+        "gate_id": "tests",
+        "argv": [],
+        "timeout_ms": "1000"
+      },
+      "expected_errors": [
+        {
+          "field": "argv",
+          "code": "bounded_command_required"
+        }
+      ]
+    },
+    {
+      "contract": "gate_spec",
+      "name": "gate-zero-lifetime",
+      "input": {
+        "gate_id": "tests",
+        "argv": [
+          "check",
+          ""
+        ],
+        "timeout_ms": "0"
+      },
+      "expected_errors": [
+        {
+          "field": "timeout_ms",
+          "code": "bounded_duration_required"
+        }
+      ]
+    },
+    {
+      "contract": "gate_spec",
+      "name": "gate-no-source-write-field",
+      "input": {
+        "gate_id": "tests",
+        "argv": [
+          "check",
+          ""
+        ],
+        "timeout_ms": "1000",
+        "write_files": [
+          "src/lib.rs"
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "write_files",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "project_validation",
+      "name": "explicit-gates-reviewer",
+      "input": {
+        "required_gates": [
+          {
+            "gate_id": "tests",
+            "argv": [
+              "check",
+              ""
+            ],
+            "timeout_ms": "1000"
+          }
+        ],
+        "reviewer_role_id": "custom-review"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "project_validation",
+      "name": "explicit-empty-checks-not-unknown",
+      "input": {
+        "required_gates": [],
+        "reviewer_role_id": "custom-review"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "project_validation",
+      "name": "duplicate-required-gate",
+      "input": {
+        "required_gates": [
+          {
+            "gate_id": "tests",
+            "argv": [
+              "check",
+              ""
+            ],
+            "timeout_ms": "1000"
+          },
+          {
+            "gate_id": "tests",
+            "argv": [
+              "check",
+              ""
+            ],
+            "timeout_ms": "1000"
+          }
+        ],
+        "reviewer_role_id": "custom-review"
+      },
+      "expected_errors": [
+        {
+          "field": "required_gates",
+          "code": "duplicate_gate"
+        }
+      ]
+    },
+    {
+      "contract": "project_validation",
+      "name": "missing-reviewer-not-defaulted",
+      "input": {
+        "required_gates": [
+          {
+            "gate_id": "tests",
+            "argv": [
+              "check",
+              ""
+            ],
+            "timeout_ms": "1000"
+          }
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "project_validation",
+      "name": "nested-gate-no-authority",
+      "input": {
+        "required_gates": [
+          {
+            "gate_id": "tests",
+            "argv": [
+              "check",
+              ""
+            ],
+            "timeout_ms": "1000",
+            "worker_id": "invented"
+          }
+        ],
+        "reviewer_role_id": "custom-review"
+      },
+      "expected_errors": [
+        {
+          "field": "required_gates.0.worker_id",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "configuration_command",
+      "name": "validation-project-scope-only",
+      "input": {
+        "command_id": "configure",
+        "project_id": null,
+        "expected_revision": "1",
+        "changes": {
+          "validation": {
+            "required_gates": [
+              {
+                "gate_id": "tests",
+                "argv": [
+                  "check",
+                  ""
+                ],
+                "timeout_ms": "1000"
+              }
+            ],
+            "reviewer_role_id": "custom-review"
+          }
+        }
+      },
+      "expected_errors": [
+        {
+          "field": "changes.validation",
+          "code": "project_scope_required"
+        }
+      ]
+    },
+    {
+      "contract": "configuration_command",
+      "name": "project-validation-change",
+      "input": {
+        "command_id": "configure",
+        "project_id": "project",
+        "expected_revision": "1",
+        "changes": {
+          "validation": {
+            "required_gates": [
+              {
+                "gate_id": "tests",
+                "argv": [
+                  "check",
+                  ""
+                ],
+                "timeout_ms": "1000"
+              }
+            ],
+            "reviewer_role_id": "custom-review"
+          }
+        }
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-bound-explicit-validation",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-validation-missing-epoch",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": null
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "validation_pair_required"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-epoch-without-policy",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": null,
+        "validation_revision": "3"
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "validation_pair_required"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-zero-policy-epoch",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "0"
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "must_be_positive"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-validation-unknown",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": null,
+        "validation_revision": null
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "configuration_snapshot",
+      "name": "snapshot-epoch-without-policy",
+      "input": {
+        "project_id": "project",
+        "revision": "4",
+        "setup": null,
+        "roles": [],
+        "models": [],
+        "device_preferences": [],
+        "discovered_devices": [],
+        "execution_ready": false,
+        "unmet_prerequisites": [
+          "lesson_handling"
+        ],
+        "endpoints": [],
+        "source_accounts": [],
+        "validation_revision": "3"
+      },
+      "expected_errors": [
+        {
+          "field": "validation_revision",
+          "code": "validation_pair_required"
+        }
+      ]
     }
   ]
 }

@@ -257,6 +257,10 @@ void _validateModel(WireModel model) {
         _fail('acknowledged_revision', 'future_revision');
       }
     case PlanRevision v:
+      if ((v.validation != null) != (v.validationRevision != null))
+        _fail('validation_revision', 'validation_pair_required');
+      if (v.validationRevision case final revision?)
+        _positive('validation_revision', revision);
       _positive('revision', v.revision);
       _required('scope', v.scope);
       if (v.acceptanceCriteria.isEmpty) {
@@ -270,16 +274,13 @@ void _validateModel(WireModel model) {
         _fail('assignment_id', 'scope_requires_assignment');
       }
     case CommandProposal v:
-      if (v.argv.isEmpty ||
-          _blank(v.argv.first) ||
-          v.argv.any((arg) => arg.contains('\u0000')) ||
-          v.argv.fold<int>(0, (total, arg) => total + utf8.encode(arg).length) >
-              65536) {
-        _fail('argv', 'bounded_command_required');
-      }
-      if (v.timeoutMs.value == BigInt.zero ||
-          v.timeoutMs.value > BigInt.from(300000)) {
-        _fail('timeout_ms', 'bounded_duration_required');
+      _command(v.argv, v.timeoutMs);
+    case GateSpec v:
+      _command(v.argv, v.timeoutMs);
+    case ProjectValidation v:
+      if (v.requiredGates.map((gate) => gate.gateId.value).toSet().length !=
+          v.requiredGates.length) {
+        _fail('required_gates', 'duplicate_gate');
       }
     case WorkerEvent v:
       if ((v.kind == StreamKind.usage) != (v.usage != null)) {
@@ -661,7 +662,8 @@ void _validateModel(WireModel model) {
         _fail('reasoning_efforts', 'duplicate_effort');
       }
     case ConfigurationChange v:
-      if (v.setup == null &&
+      if (v.validation == null &&
+          v.setup == null &&
           v.roles == null &&
           v.models == null &&
           v.devicePreferences == null &&
@@ -671,6 +673,8 @@ void _validateModel(WireModel model) {
       }
       _configurationBindings(v.endpoints, v.sourceAccounts);
     case ConfigurationCommand v:
+      if (v.projectId == null && v.changes.validation != null)
+        _fail('changes.validation', 'project_scope_required');
       if (v.projectId != null && v.changes.setup != null) {
         _fail('changes.setup', 'installation_scope_required');
       }
@@ -694,6 +698,26 @@ void _validateModel(WireModel model) {
                 !models.contains(r.modelProfileId!.value)),
       )) {
         _fail('roles', 'unknown_model_profile');
+      }
+      if ((v.validation != null) != (v.validationRevision != null))
+        _fail('validation_revision', 'validation_pair_required');
+      if (v.validationRevision case final revision?) {
+        _positive('validation_revision', revision);
+        if (revision > v.revision)
+          _fail('validation_revision', 'future_revision');
+      }
+      if (v.validation case final validation?) {
+        if (v.projectId == null) _fail('validation', 'project_scope_required');
+        if (!v.roles.any(
+          (role) =>
+              role.enabled &&
+              role.roleId.value == validation.reviewerRoleId.value,
+        )) {
+          _fail(
+            'validation.reviewer_role_id',
+            'enabled_configured_role_required',
+          );
+        }
       }
       _configurationBindings(v.endpoints, v.sourceAccounts);
     case LessonMutation v:
@@ -886,4 +910,16 @@ void _modelFilePath(String field, String path) {
           .any((part) => ['', '.', '..', '.git', '.ironloom'].contains(part))) {
     _fail(field, 'relative_normal_path_required');
   }
+}
+
+void _command(List<String> argv, Counter timeoutMs) {
+  if (argv.isEmpty ||
+      _blank(argv.first) ||
+      argv.any((arg) => arg.contains('\u0000')) ||
+      argv.fold<int>(0, (total, arg) => total + utf8.encode(arg).length) >
+          65536) {
+    _fail('argv', 'bounded_command_required');
+  }
+  if (timeoutMs.value == BigInt.zero || timeoutMs.value > BigInt.from(300000))
+    _fail('timeout_ms', 'bounded_duration_required');
 }

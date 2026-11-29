@@ -240,3 +240,6 @@ pub const MAX_WORKSPACE_FILE_BYTES: usize = 1024 * 1024;
 
 /// Private trusted-helper entrypoint used only after command containment is established.
 pub const SANDBOX_RELEASE_EXEC: &str = "sandbox-exec";
+
+/// Shared argument and lifetime validation for controlled commands and required gates.
+pub mod commands;
