@@ -339,6 +339,13 @@ async fn fresh_fixture_with_slots(
     owner_lease_ms: u64,
     pool_slots: u64,
 ) -> (Fixture, FixtureDatabase) {
+    fresh_fixture_with_policy(owner_lease_ms, pool_slots, 120_000).await
+}
+async fn fresh_fixture_with_policy(
+    owner_lease_ms: u64,
+    pool_slots: u64,
+    observation_age_ms: u64,
+) -> (Fixture, FixtureDatabase) {
     let options = sqlx::postgres::PgConnectOptions::from_str(
         &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
     )
@@ -441,7 +448,7 @@ async fn fresh_fixture_with_slots(
             .as_millis(),
     )
     .unwrap();
-    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(pool_slots),observation_max_age_ms:Counter::new(120_000)}],Counter::new(owner_lease_ms)).unwrap();
+    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(pool_slots),observation_max_age_ms:Counter::new(observation_age_ms)}],Counter::new(owner_lease_ms)).unwrap();
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
@@ -1866,6 +1873,159 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
         drop(driver);
         database.cleanup(fixture).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; external pressure uses the existing scripted observer"]
+async fn resource_wake_refreshes_expired_external_pressure_without_an_unrelated_catalog_write() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    const WAIT: Duration = Duration::from_secs(5);
+    const OBSERVATION_AGE_MS: u64 = 500;
+    let (mut fixture, database) = fresh_fixture_with_policy(60_000, 2, OBSERVATION_AGE_MS).await;
+    let binding = fixture.case("external-pressure", "4096").await;
+    let driver = scripted_driver(&binding);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.used_mib.store(1, Ordering::SeqCst);
+    reader.release.add_permits(3);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        binding.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+            driver: driver.clone(),
+            complete: true,
+        })])
+        .unwrap()
+        .with_observer(observer),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    driver.release.add_permits(1);
+    let waiting = fixture
+        .backend
+        .clone()
+        .start_configured_assignment(binding.claim.clone());
+    assert!(matches!(
+        tokio::time::timeout(WAIT, waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AssignmentProgress::WaitingForResources
+    ));
+    let first = fixture.backend.wake_resource_waits(None).await.unwrap();
+    assert!(first.requeued.is_empty() && first.blocked.is_empty());
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+    let unchanged = fixture.state().await;
+    let wait = fixture
+        .store
+        .get(
+            "assignment_resource_wait",
+            &id(binding.claim.assignment_id.as_str()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait.body["checked_revision"], unchanged.0.to_string());
+    reader.used_mib.store(0, Ordering::SeqCst);
+    let observed: u64 = unchanged.1["ledger"]["pools"][0]["observed_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deadline = observed + OBSERVATION_AGE_MS;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint",
+            )
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+            if now as u64 > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.state().await,
+        unchanged,
+        "only DB time and the external fixture change; no unrelated catalog write"
+    );
+    let before: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+    if progress.requeued.is_empty() {
+        let calls = reader.calls.load(Ordering::SeqCst);
+        drop(owners);
+        drop(driver);
+        database.cleanup(fixture).await;
+        assert!(
+            !progress.requeued.is_empty(),
+            "expired unchanged external pressure did not refresh/wake; observer calls={calls}"
+        );
+        return;
+    }
+    assert_eq!(progress.requeued, vec![binding.claim.assignment_id.clone()]);
+    assert!(progress.blocked.is_empty());
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 2);
+    let after: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    let refreshed = fixture.state().await;
+    let receipt: u64 = refreshed.1["ledger"]["pools"][0]["observed_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((before as u64..=after as u64).contains(&receipt));
+    assert_eq!(refreshed.1["ledger"]["pools"][0]["used_bytes"], "0");
+    assert_eq!(driver.entered.available_permits(), 0);
+    assert!(
+        driver.kernel.requests.lock().unwrap().is_empty(),
+        "wake never loads or infers"
+    );
+    let claim = fixture
+        .store
+        .claim_next(
+            &fixture.node,
+            &id("shared-service-instance"),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.assignment_id, binding.claim.assignment_id);
+    assert!(claim.fence > binding.claim.fence);
+    finish_configured_local(
+        fixture.backend.clone().start_configured_assignment(claim),
+        &driver,
+    )
+    .await;
+    assert_eq!(
+        json!(driver.kernel.requests.lock().unwrap()[0].worker_id),
+        wait.body["worker"]
+    );
+    assert_eq!(driver.kernel.requests.lock().unwrap().len(), 1);
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -3367,6 +3527,7 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
 const FUTURE_NODE_SKEW_MS: u64 = 5_000;
 const SCRIPTED_REFRESH_TOTAL_BYTES: u64 = 1024 * 1024;
 struct ScriptedRefreshRead {
+    used_mib: std::sync::atomic::AtomicU64,
     entered: tokio::sync::Semaphore,
     release: tokio::sync::Semaphore,
     calls: std::sync::atomic::AtomicUsize,
@@ -3374,6 +3535,7 @@ struct ScriptedRefreshRead {
 impl Default for ScriptedRefreshRead {
     fn default() -> Self {
         Self {
+            used_mib: std::sync::atomic::AtomicU64::new(0),
             entered: tokio::sync::Semaphore::new(0),
             release: tokio::sync::Semaphore::new(0),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -3390,7 +3552,11 @@ impl ironloom_models::devices::native::ProbeRunner for ScriptedRefreshRead {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
-            Ok(b"fixture-uuid, 1, 0\n".to_vec())
+            Ok(format!(
+                "fixture-uuid, 1, {}\n",
+                self.used_mib.load(Ordering::SeqCst)
+            )
+            .into_bytes())
         })
     }
 }

@@ -1160,16 +1160,24 @@ impl FactoryBackend {
         &self,
         load: &EngineLoadRequest,
         requirements: &EngineRequirements,
-    ) -> Result<(Counter, Result<(), AdmissionFailure>), ServiceError> {
+    ) -> Result<(Counter, Result<(), AdmissionFailure>, bool), ServiceError> {
         let demand = capacity_demand(load, requirements)?;
         let mut transaction = self.store.resource_observation().await.map_err(database)?;
         let (revision, catalog) = resource_state(&mut transaction).await?;
         let now = Counter::new(transaction.database_time_ms().await.map_err(database)?);
+        let expired = catalog.ledger.pools.iter().any(|pool| {
+            pool.device_id == demand.device_id
+                && now
+                    .get()
+                    .checked_sub(pool.observed_at_ms.get())
+                    .is_none_or(|age| age > pool.max_age_ms.get())
+        });
         let result = catalog.ledger.check_capacity(&[demand], now);
         transaction.commit().await.map_err(database)?;
         Ok((
             Counter::new(revision.ok_or(ServiceError::Unavailable)?),
             result,
+            expired,
         ))
     }
 }

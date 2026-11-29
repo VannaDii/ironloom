@@ -512,10 +512,10 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Unavailable);
         }
-        let (mut revision, mut capacity) = self
+        let (mut revision, mut capacity, expired) = self
             .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements)
             .await?;
-        if wait.checked_revision == Some(revision) {
+        if wait.checked_revision == Some(revision) && !expired {
             return Ok(false);
         }
         let ready = if revision != wait.capacity.refused_revision {
@@ -537,15 +537,16 @@ impl FactoryBackend {
             false
         };
         if !ready
-            && capacity == Err(AdmissionFailure::Unknown)
-            && revision != wait.capacity.refused_revision
+            && (expired
+                || (capacity == Err(AdmissionFailure::Unknown)
+                    && revision != wait.capacity.refused_revision))
         {
             let owners = self
                 .local_engines
                 .upgrade()
                 .ok_or(ServiceError::Unavailable)?;
             owners.refresh_wait_pressure(self).await?;
-            (revision, capacity) = self
+            (revision, capacity, _) = self
                 .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements)
                 .await?;
         }
