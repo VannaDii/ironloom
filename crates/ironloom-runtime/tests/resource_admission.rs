@@ -86,7 +86,15 @@ struct Fixture {
     root: tempfile::TempDir,
     profile: Value,
 }
+async fn catalog_state(store: &Store) -> (u64, Value) {
+    let mut tx = store.resource_observation().await.unwrap();
+    let row = tx.state().await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    (row.revision, row.body)
+}
 struct LocalRequest {
+    store: Store,
+    requests: Arc<std::sync::Mutex<Vec<InferenceId>>>,
     backend: Arc<FactoryBackend>,
     binding: EngineRequestBinding,
     resident: Residency,
@@ -115,10 +123,25 @@ impl ironloom_models::providers::Provider for LocalRequest {
                     .is_err(),
                 "a persisted active request cannot dispatch twice"
             );
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request.inference_id.clone());
             self.backend
                 .engine_inference_completed(&admission, &request.inference_id)
                 .await
                 .unwrap();
+            // No completion response event has reached the durable role runner yet.
+            // Its inference row is still Running, but this exact kernel request is finished.
+            let completed = catalog_state(&self.store).await;
+            assert!(
+                self.backend
+                    .engine_inference(&self.binding, &request, &self.resident)
+                    .await
+                    .is_err(),
+                "a physically completed inference cannot be admitted again before response delivery"
+            );
+            assert_eq!(catalog_state(&self.store).await, completed);
             let (sender, receiver) = tokio::sync::mpsc::channel(2);
             for (kind, text) in [
                 (
@@ -288,10 +311,7 @@ impl Fixture {
         batch.commit(&json!({})).await.unwrap();
     }
     async fn state(&self) -> (u64, Value) {
-        let mut tx = self.store.resource_observation().await.unwrap();
-        let row = tx.state().await.unwrap().unwrap();
-        tx.commit().await.unwrap();
-        (row.revision, row.body)
+        catalog_state(&self.store).await
     }
 }
 
@@ -760,25 +780,37 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         .engine_loaded(&third_admission, &local_resident)
         .await
         .unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(vec![]));
     let provider: Arc<dyn ironloom_models::providers::Provider> = Arc::new(LocalRequest {
+        store: fixture.store.clone(),
+        requests: requests.clone(),
         backend: fixture.backend.clone(),
         binding: third.clone(),
         resident: local_resident,
     });
-    let response = fixture
-        .backend
-        .clone()
-        .start_role_response(
-            third.claim.clone(),
-            third.worker_id.clone(),
-            third.role_id.clone(),
-            "Synthetic local role preparation".into(),
-            BTreeMap::from([(id("scripted"), provider)]),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(response.text.as_deref(), Some("Scripted local response"));
+    // Two public role responses must prepare distinct real inference identities;
+    // fencing a completed ID must not become a blanket ban on subsequent work.
+    for _ in 0..2 {
+        let response = fixture
+            .backend
+            .clone()
+            .start_role_response(
+                third.claim.clone(),
+                third.worker_id.clone(),
+                third.role_id.clone(),
+                "Synthetic local role preparation".into(),
+                BTreeMap::from([(id("scripted"), provider.clone())]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.text.as_deref(), Some("Scripted local response"));
+    }
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0], requests[1]);
+    }
     let used = fixture.state().await;
     let used_resident = used.1["ledger"]["residents"]
         .as_array()
