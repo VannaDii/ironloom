@@ -41,6 +41,7 @@ fn saved_attempt_and_checkpoint_invariants_are_enforced_on_every_decode() {
     );
     for (pointer, value) in [
         ("/attempt/model_root", json!("relative")),
+        ("/attempt/source/access", json!("denied")),
         ("/progress/download_id", json!("foreign")),
         ("/progress/repository_id", json!("foreign")),
         ("/progress/source/revision", json!("moving")),
@@ -125,9 +126,186 @@ fn verified_state_requires_exact_manifest_provenance_and_completed_non_cancelled
         *invalid.pointer_mut(pointer).unwrap() = value;
         rejects(invalid);
     }
-    final_state["checkpoints"][path]["bytes"] = json!("4");
-    // Manifest identifies file digests, while actual byte measurements remain independently typed.
-    assert!(serde_json::from_value::<DownloadState>(final_state.clone()).is_ok());
     final_state["checkpoints"] = json!({});
     rejects(final_state);
+}
+
+fn staged(
+    state: &DownloadState,
+    name: &str,
+    bytes: u64,
+) -> ironloom_models::sources::downloads::VerifiedFile {
+    ironloom_models::sources::downloads::VerifiedFile {
+        path: format!("{}/{name}", installation_key(&state.attempt.source)).into(),
+        bytes,
+        sha256: "a".repeat(SHA256_HEX_LENGTH),
+        publisher_checksum: false,
+    }
+}
+fn changed_progress(
+    state: &DownloadState,
+    bytes: u64,
+    cancel: bool,
+    terminated: bool,
+) -> DownloadProgress {
+    DownloadProgress::new(ironloom_models::factory::DownloadProgressData {
+        received_bytes: Counter::new(bytes),
+        total_bytes: None,
+        cancel_requested: cancel,
+        terminated,
+        ..(*state.progress).clone()
+    })
+    .unwrap()
+}
+#[test]
+fn captured_writer_cannot_borrow_another_generation_root_node_or_scope() {
+    let state = pending();
+    transitions::fence(&state, &state.attempt).unwrap();
+    let original = serde_json::to_value(&state.attempt).unwrap();
+    for (field, value) in [
+        ("writer_generation", json!("new-generation")),
+        ("node_id", json!("another-node")),
+        ("model_root", json!("/another/models")),
+        ("source_binding", json!("another-account-revision")),
+        ("project", json!("another-project")),
+        ("inventory_id", json!("another-inventory")),
+    ] {
+        let mut different = original.clone();
+        different[field] = value;
+        assert!(transitions::fence(&state, &serde_json::from_value(different).unwrap()).is_err());
+    }
+}
+#[test]
+fn stale_cancel_updates_preserve_newer_bytes_and_writer_updates_preserve_cancellation() {
+    let state = pending();
+    let latest = transitions::progress(&state, changed_progress(&state, 80, false, false)).unwrap();
+    let cancel = transitions::progress(&latest, changed_progress(&state, 12, true, false)).unwrap();
+    assert_eq!(cancel.progress.received_bytes.get(), 80);
+    assert!(cancel.progress.cancel_requested);
+    assert!(!cancel.progress.terminated);
+    let stopped =
+        transitions::progress(&cancel, changed_progress(&state, 90, false, true)).unwrap();
+    assert_eq!(stopped.progress.received_bytes.get(), 90);
+    assert!(stopped.progress.cancel_requested && stopped.progress.terminated);
+    let replay =
+        transitions::progress(&stopped, changed_progress(&state, 10, false, false)).unwrap();
+    assert_eq!(replay, stopped);
+    let checkpoint = transitions::file(&cancel.attempt, staged(&cancel, "weights", 1)).unwrap();
+    assert!(transitions::checkpoint(&cancel, &cancel.attempt.source, checkpoint).is_err());
+    assert!(
+        transitions::verify(
+            &cancel,
+            cancel.attempt.source.clone(),
+            vec![staged(&cancel, "weights", 1)]
+        )
+        .is_err()
+    );
+}
+#[test]
+fn reset_is_only_unverified_live_recovery_and_retains_requested_cancellation() {
+    let state = pending();
+    let file = transitions::file(&state.attempt, staged(&state, "weights", 3)).unwrap();
+    let state = transitions::checkpoint(&state, &state.attempt.source, file).unwrap();
+    let state = transitions::progress(&state, changed_progress(&state, 50, true, false)).unwrap();
+    let reset = transitions::reset(&state).unwrap();
+    assert!(reset.progress.cancel_requested);
+    assert!(!reset.progress.terminated);
+    assert_eq!(reset.progress.received_bytes.get(), 0);
+    assert!(reset.progress.total_bytes.is_none() && reset.checkpoints.is_empty());
+    assert_eq!(reset.attempt, state.attempt);
+    let stopped = transitions::progress(&reset, changed_progress(&reset, 0, true, true)).unwrap();
+    assert!(transitions::reset(&stopped).is_err());
+}
+#[test]
+fn staged_digest_replays_exactly_and_retains_verified_publisher_provenance() {
+    let state = pending();
+    let file =
+        transitions::file(&state.attempt, staged(&state, "weights with\nnewline", 3)).unwrap();
+    let saved = transitions::checkpoint(&state, &state.attempt.source, file.clone()).unwrap();
+    assert_eq!(
+        transitions::checkpoint(&saved, &saved.attempt.source, file.clone()).unwrap(),
+        saved
+    );
+    let changed = DownloadCheckpoint::new(DownloadCheckpointData {
+        publisher_checksum: true,
+        ..(*file).clone()
+    })
+    .unwrap();
+    let publisher = transitions::checkpoint(&saved, &saved.attempt.source, changed).unwrap();
+    assert!(publisher.checkpoints[&file.path].publisher_checksum);
+    let replay =
+        transitions::checkpoint(&publisher, &publisher.attempt.source, file.clone()).unwrap();
+    assert!(replay.checkpoints[&file.path].publisher_checksum);
+    let wrong = DownloadCheckpoint::new(DownloadCheckpointData {
+        bytes: Counter::new(4),
+        ..(*file).clone()
+    })
+    .unwrap();
+    assert!(transitions::checkpoint(&saved, &saved.attempt.source, wrong).is_err());
+    for path in [
+        "/arbitrary/weights".to_string(),
+        format!("{}/../weights", installation_key(&state.attempt.source)),
+        format!(
+            "{}/.ironloom/private",
+            installation_key(&state.attempt.source)
+        ),
+    ] {
+        let mut invalid = staged(&state, "weights", 3);
+        invalid.path = path.into();
+        assert!(transitions::file(&state.attempt, invalid).is_err());
+    }
+}
+#[test]
+fn verified_publication_matches_checkpoint_and_final_source_and_replays_idempotently() {
+    let state = pending();
+    let file = staged(&state, "weights", 3);
+    let checkpoint = transitions::file(&state.attempt, file.clone()).unwrap();
+    let state = transitions::checkpoint(&state, &state.attempt.source, checkpoint.clone()).unwrap();
+    let manifest = manifest_hash(&BTreeMap::from([(checkpoint.path.clone(), checkpoint)]));
+    let source = ModelSource::new(ironloom_models::factory::ModelSourceData {
+        checksum: Some(id(&manifest)),
+        ..(*state.attempt.source).clone()
+    })
+    .unwrap();
+    let mut corrupt = file.clone();
+    corrupt.bytes = 4;
+    assert!(transitions::verify(&state, source.clone(), vec![corrupt]).is_err());
+    assert!(transitions::verify(&state, state.attempt.source.clone(), vec![file.clone()]).is_err());
+    assert!(transitions::verify(&state, source.clone(), vec![file.clone(), file.clone()]).is_err());
+    let complete = transitions::verify(&state, source.clone(), vec![file.clone()]).unwrap();
+    assert_eq!(complete.verified_manifest, Some(id(&manifest)));
+    assert!(complete.progress.terminated);
+    assert!(transitions::reset(&complete).is_err());
+    assert_eq!(
+        transitions::verify(&complete, source, vec![file]).unwrap(),
+        complete
+    );
+    let final_progress = changed_progress(&complete, 3, false, true);
+    let delivered = transitions::progress(&complete, final_progress).unwrap();
+    assert_eq!(delivered.progress.received_bytes.get(), 3);
+    assert!(transitions::progress(&delivered, changed_progress(&state, 0, true, false)).is_err());
+}
+
+#[test]
+fn delayed_totals_do_not_erase_newer_progress_or_invent_a_known_size() {
+    let state = pending();
+    let first = DownloadProgress::new(ironloom_models::factory::DownloadProgressData {
+        received_bytes: Counter::new(5),
+        total_bytes: Some(Counter::new(10)),
+        ..(*state.progress).clone()
+    })
+    .unwrap();
+    let state = transitions::progress(&state, first).unwrap();
+    let latest = transitions::progress(&state, changed_progress(&state, 12, false, false)).unwrap();
+    assert_eq!(latest.progress.received_bytes.get(), 12);
+    assert!(latest.progress.total_bytes.is_none());
+    let stale = DownloadProgress::new(ironloom_models::factory::DownloadProgressData {
+        received_bytes: Counter::new(2),
+        total_bytes: Some(Counter::new(10)),
+        ..(*state.progress).clone()
+    })
+    .unwrap();
+    let merged = transitions::progress(&latest, stale).unwrap();
+    assert_eq!(merged.progress.received_bytes.get(), 12);
+    assert!(merged.progress.total_bytes.is_none());
 }

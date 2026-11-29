@@ -41,6 +41,9 @@ DownloadAttempt, DownloadAttemptData {
     {
         return Err(ValidationErrors::field("model_root","absolute_normal_path_required"));
     }
+    if value.source.access!=ironloom_models::factory::SourceAccess::Accessible {
+        return Err(ValidationErrors::field("source.access","accessible_source_required"));
+    }
     Ok(())
 }
 }
@@ -145,6 +148,10 @@ fn manifest_hash(files: &BTreeMap<String, DownloadCheckpoint>) -> String {
     }
     hex::encode(hash.finalize())
 }
+
+mod binding;
+pub use binding::DownloadRuntime;
+mod transitions;
 
 #[cfg(test)]
 mod tests;

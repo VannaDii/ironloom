@@ -1,0 +1,580 @@
+use ironloom_core::*;
+use ironloom_models::{
+    factory::*,
+    sources::downloads::{DownloadObserver, VerifiedFile, installation_key},
+};
+use ironloom_policy::{
+    factory::{AuthorityCheck, AuthorizationOutcome},
+    live::{Authority, AuthorizationError, Relationship},
+};
+use ironloom_runtime::{
+    authentication::AuthenticationBackend,
+    backend::{BackendInfrastructure, FactoryBackend},
+    downloads::{
+        DOWNLOAD_KIND, DownloadAttempt, DownloadAttemptData, DownloadRuntime, DownloadState,
+        DownloadStateData,
+    },
+};
+use ironloom_service::factory::*;
+use ironloom_storage::{
+    postgres::{Operation, Store},
+    secrets::SecretCipher,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+struct Grants(AtomicBool);
+impl Authority for Grants {
+    fn check(&self, _: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
+        Box::pin(async {
+            if self.0.load(Ordering::SeqCst) {
+                AuthorizationOutcome::Allowed
+            } else {
+                AuthorizationOutcome::Denied
+            }
+        })
+    }
+    fn write(
+        &self,
+        _: Vec<Relationship>,
+        _: Vec<Relationship>,
+    ) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn bootstrap(&self, _: OperatorId) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+fn id(value: &str) -> ActorId {
+    ActorId::new(value).unwrap()
+}
+fn source() -> ModelSource {
+    serde_json::from_value(json!({"publisher":"publisher","host":"huggingface","repository_url":"https://huggingface.co/publisher/model",
+        "revision":"exact","checksum":null,"access":"accessible","license":null})).unwrap()
+}
+fn progress(
+    attempt: &DownloadAttempt,
+    bytes: u64,
+    cancel: bool,
+    terminated: bool,
+) -> DownloadProgress {
+    DownloadProgress::new(DownloadProgressData {
+        source: attempt.source.clone(),
+        repository_id: attempt.repository_id.clone(),
+        download_id: attempt.download_id.clone(),
+        received_bytes: Counter::new(bytes),
+        total_bytes: None,
+        resume_token_ref: None,
+        cancel_requested: cancel,
+        terminated,
+    })
+    .unwrap()
+}
+async fn put(
+    store: &Store,
+    session: &AuthenticatedSession,
+    kind: &str,
+    key: &ActorId,
+    value: &Value,
+) {
+    let command = CommandId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let Operation::Write(mut tx) = store
+        .begin(
+            &session.operator_id,
+            &command,
+            &json!({}),
+            &id(command.as_str()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh fixture command")
+    };
+    let revision = store
+        .get(kind, key)
+        .await
+        .unwrap()
+        .map(|record| record.revision);
+    tx.put(kind, key, None, None, revision, value)
+        .await
+        .unwrap();
+    tx.commit(&json!({})).await.unwrap();
+}
+async fn state(store: &Store, attempt: &DownloadAttempt) -> DownloadState {
+    serde_json::from_value(
+        store
+            .get(DOWNLOAD_KIND, &attempt.download_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap()
+}
+fn inventory(attempt: &DownloadAttempt) -> Value {
+    json!({"inventory_id":attempt.inventory_id,"model":{"repository_id":attempt.repository_id,"model_id":"model","source":attempt.source,
+        "architecture":null,"format":"gguf","quantization":null,"weight_bytes":null,"context_tokens":null},
+        "download_id":attempt.download_id,"transfer_complete":false,"verification":"pending","verified_manifest_hash":null,
+        "verified_at_ms":null,"storage_available":false})
+}
+fn observer(
+    store: &Store,
+    backend: &Arc<FactoryBackend>,
+    session: &AuthenticatedSession,
+    attempt: &DownloadAttempt,
+) -> DownloadRuntime {
+    DownloadRuntime::new(
+        store.clone(),
+        backend.clone(),
+        session.clone(),
+        attempt.clone(),
+        attempt.model_root.clone(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL IRONLOOM_DOWNLOAD_TEST_DATABASE_URL; local synthetic files and scripted grants only"]
+async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_inventory_publication()
+ {
+    let store = Store::connect(&std::env::var("IRONLOOM_DOWNLOAD_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    store
+        .initialize(&id("download-fixture"), b"fixture-token")
+        .await
+        .unwrap();
+    let grants = Arc::new(Grants(AtomicBool::new(true)));
+    let auth = Arc::new(
+        AuthenticationBackend::new(
+            store.clone(),
+            grants.clone(),
+            SecretCipher::new(&[7; 32]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let login = auth
+        .register(
+            serde_json::from_value(
+                json!({"username":"download-owner","password":"fixture-password-only"}),
+            )
+            .unwrap(),
+            None,
+            Some("fixture-token"),
+        )
+        .await
+        .unwrap();
+    auth.bootstrap(
+        login.session.clone(),
+        serde_json::from_value(json!({"token":"fixture-token"})).unwrap(),
+    )
+    .await
+    .unwrap();
+    let session = login.session;
+    let backend = Arc::new(
+        FactoryBackend::new(
+            store.clone(),
+            auth.clone(),
+            grants.clone(),
+            BackendInfrastructure {
+                node_id: NodeId::new("download-node").unwrap(),
+                providers: BTreeSet::new(),
+                engines: vec![],
+                devices: vec![],
+                sandbox_available: false,
+                projects_root: "/fixture/projects".into(),
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    backend
+        .configure(
+            session.clone(),
+            serde_json::from_value(
+                json!({"command_id":"source-config","project_id":null,"expected_revision":"1",
+        "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let binding = backend
+        .source_access(&session, None, &source().host)
+        .await
+        .unwrap()
+        .binding;
+    let root = tempfile::tempdir().unwrap();
+    let attempt = DownloadAttempt::new(DownloadAttemptData {
+        download_id: id("download"),
+        repository_id: id("huggingface:publisher/model"),
+        source: source(),
+        node_id: NodeId::new("download-node").unwrap(),
+        model_root: root.path().to_path_buf(),
+        writer_generation: id("generation-1"),
+        source_binding: binding,
+        project: None,
+        inventory_id: id("inventory"),
+    })
+    .unwrap();
+    let admitted = DownloadAttempt::new(DownloadAttemptData {
+        download_id: id("fresh-admission"),
+        inventory_id: id("fresh-inventory"),
+        ..(*attempt).clone()
+    })
+    .unwrap();
+    let model: ModelCard = serde_json::from_value(inventory(&admitted)["model"].clone()).unwrap();
+    let admitted_state = backend
+        .admit_download(&session, admitted.clone(), model.clone())
+        .await
+        .unwrap();
+    assert_eq!(admitted_state.attempt, admitted);
+    assert!(
+        backend
+            .admit_download(&session, admitted.clone(), model)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        observer(&store, &backend, &session, &admitted)
+            .load(admitted.download_id.clone())
+            .await
+            .unwrap()
+            .received_bytes
+            .get(),
+        0
+    );
+    let admitted_inventory: ModelInventoryItem = serde_json::from_value(
+        store
+            .get("inventory", &admitted.inventory_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(admitted_inventory.verification, ModelVerification::Pending);
+    assert!(!admitted_inventory.transfer_complete);
+    let pending =
+        DownloadStateData::pending(attempt.clone(), progress(&attempt, 0, false, false)).unwrap();
+    put(
+        &store,
+        &session,
+        DOWNLOAD_KIND,
+        &attempt.download_id,
+        &serde_json::to_value(&pending).unwrap(),
+    )
+    .await;
+    assert!(
+        DownloadRuntime::new(
+            store.clone(),
+            backend.clone(),
+            session.clone(),
+            attempt.clone(),
+            "/another/models".into()
+        )
+        .is_err()
+    );
+    let foreign = DownloadAttempt::new(DownloadAttemptData {
+        node_id: NodeId::new("foreign-node").unwrap(),
+        ..(*attempt).clone()
+    })
+    .unwrap();
+    let foreign_state =
+        DownloadStateData::pending(foreign.clone(), progress(&foreign, 0, false, false)).unwrap();
+    put(
+        &store,
+        &session,
+        DOWNLOAD_KIND,
+        &attempt.download_id,
+        &serde_json::to_value(foreign_state).unwrap(),
+    )
+    .await;
+    assert!(
+        observer(&store, &backend, &session, &foreign)
+            .load(foreign.download_id.clone())
+            .await
+            .is_err()
+    );
+    put(
+        &store,
+        &session,
+        DOWNLOAD_KIND,
+        &attempt.download_id,
+        &serde_json::to_value(&pending).unwrap(),
+    )
+    .await;
+    let original = observer(&store, &backend, &session, &attempt);
+    assert!(original.load(id("unknown")).await.is_err());
+    let unknown = DownloadAttempt::new(DownloadAttemptData {
+        download_id: id("unknown"),
+        ..(*attempt).clone()
+    })
+    .unwrap();
+    assert!(
+        observer(&store, &backend, &session, &unknown)
+            .load(unknown.download_id.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .get(DOWNLOAD_KIND, &unknown.download_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    original
+        .progress(progress(&attempt, 80, false, false))
+        .await
+        .unwrap();
+    let partial = VerifiedFile {
+        path: format!("{}/partial", installation_key(&attempt.source)).into(),
+        bytes: 7,
+        sha256: hex::encode(Sha256::digest(b"partial")),
+        publisher_checksum: false,
+    };
+    original
+        .checkpoint_file(attempt.source.clone(), partial)
+        .await
+        .unwrap();
+    assert_eq!(state(&store, &attempt).await.checkpoints.len(), 1);
+    let (cancel, writer) = tokio::join!(
+        original.progress(progress(&attempt, 12, true, false)),
+        original.progress(progress(&attempt, 90, false, false))
+    );
+    cancel.unwrap();
+    writer.unwrap();
+    let restarted = observer(&store, &backend, &session, &attempt);
+    let cancelled = restarted.load(attempt.download_id.clone()).await.unwrap();
+    assert!(cancelled.cancel_requested);
+    assert_eq!(cancelled.received_bytes.get(), 90);
+    let reset = restarted.reset(attempt.download_id.clone()).await.unwrap();
+    assert!(reset.cancel_requested);
+    assert_eq!(reset.received_bytes.get(), 0);
+    assert!(state(&store, &attempt).await.checkpoints.is_empty());
+
+    // Service admission explicitly creates a different attempt; old callbacks may not borrow it.
+    let next_attempt = DownloadAttempt::new(DownloadAttemptData {
+        writer_generation: id("generation-2"),
+        ..(*attempt).clone()
+    })
+    .unwrap();
+    let next = DownloadStateData::pending(
+        next_attempt.clone(),
+        progress(&next_attempt, 0, false, false),
+    )
+    .unwrap();
+    put(
+        &store,
+        &session,
+        DOWNLOAD_KIND,
+        &attempt.download_id,
+        &serde_json::to_value(next).unwrap(),
+    )
+    .await;
+    let file_path = format!(
+        "{}/weights with\nnewline.gguf",
+        installation_key(&attempt.source)
+    );
+    let bytes = b"synthetic local download fixture";
+    let file = VerifiedFile {
+        path: file_path.clone().into(),
+        bytes: bytes.len() as u64,
+        sha256: hex::encode(Sha256::digest(bytes)),
+        publisher_checksum: false,
+    };
+    assert!(original.load(attempt.download_id.clone()).await.is_err());
+    assert!(
+        original
+            .progress(progress(&attempt, 999, false, false))
+            .await
+            .is_err()
+    );
+    assert!(original.reset(attempt.download_id.clone()).await.is_err());
+    assert!(
+        original
+            .checkpoint_file(attempt.source.clone(), file.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        original
+            .file_checkpoint(&attempt.source, &file.path)
+            .await
+            .is_err()
+    );
+    let current = observer(&store, &backend, &session, &next_attempt);
+    let target = root.path().join(&file.path);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let staged = target.with_extension("part");
+    std::fs::write(&staged, bytes).unwrap();
+    current
+        .checkpoint_file(attempt.source.clone(), file.clone())
+        .await
+        .unwrap();
+    // The durable digest is readable after callback reconstruction, before the staged rename.
+    assert!(!target.exists());
+    let current = observer(&store, &backend, &session, &next_attempt);
+    let checkpoint = current
+        .file_checkpoint(&attempt.source, &file.path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.sha256, file.sha256);
+    assert!(!checkpoint.publisher_checksum);
+    std::fs::rename(staged, &target).unwrap();
+    let mut hash = Sha256::new();
+    hash.update(file_path.as_bytes());
+    hash.update([0]);
+    hash.update(file.sha256.as_bytes());
+    hash.update([0]);
+    let manifest = id(&hex::encode(hash.finalize()));
+    let final_source = ModelSource::new(ModelSourceData {
+        checksum: Some(manifest.clone()),
+        ..(*attempt.source).clone()
+    })
+    .unwrap();
+    // Missing admitted inventory rolls the entire publication back, retaining the checkpoint.
+    assert!(
+        current
+            .verified(final_source.clone(), vec![file.clone()])
+            .await
+            .is_err()
+    );
+    assert!(
+        state(&store, &next_attempt)
+            .await
+            .verified_manifest
+            .is_none()
+    );
+    assert!(
+        store
+            .get("inventory_files", &attempt.inventory_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    put(
+        &store,
+        &session,
+        "inventory",
+        &attempt.inventory_id,
+        &inventory(&next_attempt),
+    )
+    .await;
+    current
+        .verified(final_source.clone(), vec![file.clone()])
+        .await
+        .unwrap();
+    let inventory_before = store
+        .get("inventory", &attempt.inventory_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let item: ModelInventoryItem = serde_json::from_value(inventory_before.body.clone()).unwrap();
+    assert_eq!(item.verification, ModelVerification::Verified);
+    assert!(item.transfer_complete && item.storage_available);
+    assert_eq!(item.verified_manifest_hash, Some(manifest.clone()));
+    let files = store
+        .get("inventory_files", &attempt.inventory_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        files.body["files"][0]["path"],
+        json!("weights with\nnewline.gguf")
+    );
+    assert_eq!(
+        files.body["files"][0]["checksum_provenance"],
+        json!("computed")
+    );
+    assert_eq!(
+        state(&store, &next_attempt).await.verified_manifest,
+        Some(manifest)
+    );
+    current
+        .verified(final_source.clone(), vec![file.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get("inventory", &attempt.inventory_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        inventory_before.revision
+    );
+    let final_progress = DownloadProgress::new(DownloadProgressData {
+        source: final_source.clone(),
+        ..(*progress(&next_attempt, file.bytes, false, true)).clone()
+    })
+    .unwrap();
+    current.progress(final_progress).await.unwrap();
+    assert_eq!(
+        current
+            .load(attempt.download_id.clone())
+            .await
+            .unwrap()
+            .received_bytes
+            .get(),
+        file.bytes
+    );
+    assert!(current.reset(attempt.download_id.clone()).await.is_err());
+    assert!(original.verified(final_source, vec![file]).await.is_err());
+    grants.0.store(false, Ordering::SeqCst);
+    assert!(current.load(attempt.download_id.clone()).await.is_err());
+    grants.0.store(true, Ordering::SeqCst);
+    backend.configure(session.clone(),serde_json::from_value(json!({"command_id":"source-config-new-revision","project_id":null,"expected_revision":"2",
+        "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}})).unwrap()).await.unwrap();
+    assert!(current.load(attempt.download_id.clone()).await.is_err());
+    let binding = backend
+        .source_access(&session, None, &attempt.source.host)
+        .await
+        .unwrap()
+        .binding;
+    let rebound = DownloadAttempt::new(DownloadAttemptData {
+        source_binding: binding,
+        ..(*next_attempt).clone()
+    })
+    .unwrap();
+    let saved = state(&store, &next_attempt).await;
+    let rebound_state = DownloadState::new(DownloadStateData {
+        attempt: rebound.clone(),
+        ..(*saved).clone()
+    })
+    .unwrap();
+    put(
+        &store,
+        &session,
+        DOWNLOAD_KIND,
+        &rebound.download_id,
+        &serde_json::to_value(rebound_state).unwrap(),
+    )
+    .await;
+    let rebound_observer = observer(&store, &backend, &session, &rebound);
+    rebound_observer
+        .load(rebound.download_id.clone())
+        .await
+        .unwrap();
+    store
+        .revoke_session(&session.session_id, &session.operator_id)
+        .await
+        .unwrap();
+    assert!(
+        rebound_observer
+            .load(rebound.download_id.clone())
+            .await
+            .is_err()
+    );
+}
