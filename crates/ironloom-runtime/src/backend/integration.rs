@@ -51,7 +51,7 @@ struct CommitRecord {
 }
 impl CommitRecord {
     fn inputs(&self) -> Result<Value, ServiceError> {
-        value(&(&self.task, &self.request, &self.original))
+        Ok(serde_json::json!({"task":self.task,"request":self.request,"original":self.original}))
     }
 }
 
@@ -115,10 +115,17 @@ impl FactoryBackend {
             if record.task != task {
                 return Err(ServiceError::Conflict);
             }
-            return record.result.ok_or(ServiceError::Conflict);
+            let result = record.result.ok_or(ServiceError::Conflict)?;
+            drop(batch);
+            self.require_assignment_source_commit(&claim, &request.worker, &result)
+                .await?;
+            return Ok(result);
         }
         let content = request.review.target().content();
         self.require_validation_record(&mut batch, &claim, &content)
+            .await?;
+        let run = commit_run(&mut batch, &claim).await?;
+        self.require_commit_paths(&run, &request.worker, &request.paths)
             .await?;
         let original = workspace
             .inspect_commit(
@@ -247,6 +254,8 @@ impl FactoryBackend {
         }
         require_paths(&task, &expected.request.paths)?;
         let run = commit_run(&mut batch, claim).await?;
+        self.require_commit_paths(&run, &expected.request.worker, &expected.request.paths)
+            .await?;
         self.require_source_commit_review(
             &mut batch,
             claim,
@@ -258,6 +267,35 @@ impl FactoryBackend {
         .await?;
         batch.require_dispatch(claim).await.map_err(database)?;
         Ok((batch, revision))
+    }
+
+    async fn require_commit_paths(
+        &self,
+        run: &AssignmentRun,
+        worker: &WorkerId,
+        paths: &[String],
+    ) -> Result<(), ServiceError> {
+        for path in paths {
+            let resource = self.workspace_file_resource(run, path).await?;
+            let check = AuthorityCheck::new(AuthorityCheckData {
+                operator_id: run.operator_id.clone(),
+                worker_id: Some(worker.clone()),
+                assignment_id: Some(run.assignment_id.clone()),
+                resource,
+                permission: Permission::Operate,
+                authorization_model: model_revision(),
+            })
+            .map_err(ServiceError::Validation)?;
+            match self.authority.check(check).await {
+                AuthorizationOutcome::Allowed => {}
+                AuthorizationOutcome::Denied => return Err(forbidden()),
+                AuthorizationOutcome::ApprovalRequired => {
+                    return Err(ServiceError::ApprovalRequired);
+                }
+                AuthorizationOutcome::Unavailable => return Err(ServiceError::Unavailable),
+            }
+        }
+        Ok(())
     }
 
     async fn commit_batch(
@@ -339,6 +377,7 @@ impl FactoryBackend {
             &expected.request.review,
         )
         .await?;
+        let workspace = self.assignment_workspace(claim, worker).await?;
         let mut batch = self.commit_batch(claim, worker).await?;
         let saved = batch
             .get(COMMIT_KIND, &expected.operation)
@@ -354,7 +393,25 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
+        if workspace
+            .observe_frozen_commit(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(commit_error)?
+            != expected.native
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let run = commit_run(&mut batch, claim).await?;
+        self.require_commit_paths(&run, worker, &record.request.paths)
+            .await?;
         batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active(&run.origin_session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
         (*batch)
             .commit(&serde_json::json!({"source_commit":expected.operation}))
             .await
