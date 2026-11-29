@@ -31,6 +31,10 @@ fn request() -> InferenceRequest {
     value["tools"] = json!([]);
     decode(&serde_json::to_vec(&value).unwrap()).unwrap()
 }
+fn selected_file(root: &std::path::Path, path: &str) -> ModelFileMetadata {
+    let bytes = std::fs::read(root.join(path)).unwrap();
+    decode(&serde_json::to_vec(&json!({"path":path,"bytes":bytes.len().to_string(),"sha256":hex::encode(Sha256::digest(&bytes)),"checksum_provenance":"computed"})).unwrap()).unwrap()
+}
 fn fixture() -> (tempfile::TempDir, LlamaDriver, EngineLoadRequest, Artifact) {
     let root = tempfile::tempdir().unwrap();
     let script = include_bytes!("fixtures/llama_helper.py");
@@ -58,6 +62,7 @@ fn fixture() -> (tempfile::TempDir, LlamaDriver, EngineLoadRequest, Artifact) {
         native_device: None,
         root: root.path().into(),
         weights: vec!["fixture.gguf".into()],
+        selected_files: vec![selected_file(root.path(), "fixture.gguf")],
         tokenizer: None,
         template: None,
         requirements,
@@ -623,7 +628,7 @@ async fn selected_effort_requires_known_matching_facts_before_helper_side_effect
     selection.reasoning_effort = Some(ironloom_core::ActorId::new("high").unwrap());
     changed.selection = ModelSelection::new(selection).unwrap();
     let load = EngineLoadRequest::new(changed).unwrap();
-    for efforts in [None, Some(vec![]), Some(vec!["low".into()])] {
+    for efforts in [Some(vec![]), Some(vec!["low".into()])] {
         let mut rejected = artifact.clone();
         rejected.reasoning_efforts = efforts;
         // A nonexistent root would fail later with Unavailable; Unsupported proves
@@ -640,4 +645,250 @@ async fn selected_effort_requires_known_matching_facts_before_helper_side_effect
             Err(AdapterError::Unsupported)
         ));
     }
+}
+
+fn props(default: &str, tool_use: Option<&str>) -> Value {
+    let mut props = json!({"chat_template":default,"chat_template_caps":{"supports_tools":true,"supports_tool_calls":true,"supports_reasoning_effort":true,"reasoning_effort_levels":["high"],"reasoning_effort_rejected":["low"]}});
+    if let Some(source) = tool_use {
+        props["chat_template_tool_use"] = json!(source);
+    }
+    props
+}
+fn template_fixture(
+    default: &str,
+    tool_use: Option<&str>,
+    explicit: Option<&str>,
+) -> (tempfile::TempDir, LlamaDriver, EngineLoadRequest, Artifact) {
+    let (root, _driver, load, mut artifact) = fixture();
+    let mut bytes = gguf(1);
+    bytes[16..24].copy_from_slice(&(2u64 + u64::from(tool_use.is_some())).to_le_bytes());
+    for (key, source) in [
+        ("tokenizer.chat_template", Some(default)),
+        ("tokenizer.chat_template.tool_use", tool_use),
+    ] {
+        if let Some(source) = source {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend((source.len() as u64).to_le_bytes());
+            bytes.extend(source.as_bytes());
+        }
+    }
+    std::fs::write(root.path().join("fixture.gguf"), bytes).unwrap();
+    artifact.selected_files = vec![selected_file(root.path(), "fixture.gguf")];
+    artifact.tools = CapabilitySupport::Unknown;
+    artifact.reasoning_efforts = None;
+    if let Some(source) = explicit {
+        std::fs::write(root.path().join("selected.jinja"), source).unwrap();
+        artifact.template = Some("selected.jinja".into());
+        artifact
+            .selected_files
+            .push(selected_file(root.path(), "selected.jinja"));
+    }
+    let script = include_bytes!("fixtures/llama_helper.py");
+    let driver = LlamaDriver::new(
+        root.path().join("scripted-helper"),
+        Sha256::digest(script).into(),
+        capabilities(),
+        std::sync::Arc::new(Authority {
+            artifact: artifact.clone(),
+            allowed: std::sync::atomic::AtomicBool::new(true),
+        }),
+    )
+    .unwrap();
+    (root, driver, load, artifact)
+}
+fn inference(effort: Option<&str>, tools: bool) -> InferenceRequest {
+    let mut input = serde_json::to_value(request()).unwrap();
+    input["selection"]["reasoning_effort"] = json!(effort);
+    if tools {
+        input["tools"] = json!([{"name":"scripted_tool","description":"Synthetic schema only","input_schema":{"type":"object","properties":{}}}]);
+    }
+    decode(&serde_json::to_vec(&input).unwrap()).unwrap()
+}
+async fn scripted_completion(
+    kernel: &std::sync::Arc<dyn ironloom_models::engines::runtime::Kernel>,
+    request: InferenceRequest,
+) {
+    let mut events = kernel.stream(request).await.unwrap();
+    let mut completed = false;
+    while let Some(event) = events.recv().await {
+        completed |= event.kind == StreamKind::Completed;
+    }
+    assert!(completed);
+}
+
+#[tokio::test]
+async fn owned_props_bind_verified_default_and_explicit_template_before_effort_generation() {
+    for explicit in [None, Some(" explicit override\r\n{{ messages }} café ")] {
+        let default = " default GGUF template\n{{ messages }} ";
+        let (root, driver, mut load, artifact) = template_fixture(
+            default,
+            explicit.map(|_| "unselected embedded tool source"),
+            explicit,
+        );
+        // An explicit override suppresses the model's named tool_use source upstream.
+        let response = if let Some(source) = explicit {
+            props(source, None)
+        } else {
+            props(default, None)
+        };
+        std::fs::write(
+            root.path().join("helper-props.json"),
+            serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("expected-effort"), "high").unwrap();
+        let request = inference(Some("high"), false);
+        let mut changed = (*load).clone();
+        changed.selection = request.selection.clone();
+        load = EngineLoadRequest::new(changed).unwrap();
+        let kernel = driver
+            .load(
+                &load,
+                artifact,
+                ironloom_core::ResidentModelId::new("resident").unwrap(),
+            )
+            .await
+            .unwrap();
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("owned-process.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["resident"], "resident");
+        assert_eq!(
+            record["pid"].as_u64().unwrap().to_string(),
+            std::fs::read_to_string(root.path().join("helper.pid")).unwrap()
+        );
+        let endpoint = url::Url::parse(record["endpoint"].as_str().unwrap())
+            .unwrap()
+            .join("../props")
+            .unwrap();
+        assert_eq!(
+            reqwest::get(endpoint).await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        scripted_completion(&kernel, request).await;
+        assert!(root.path().join("generation-requested").exists());
+        kernel.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn distinct_tool_variant_never_authorizes_default_effort_but_exact_tool_source_does() {
+    let default = "default without aggregate tool facts";
+    let tools = "exact named tool source";
+    let (root, driver, load, artifact) = template_fixture(default, Some(tools), None);
+    std::fs::write(
+        root.path().join("helper-props.json"),
+        serde_json::to_vec(&props(default, Some(tools))).unwrap(),
+    )
+    .unwrap();
+    let kernel = driver
+        .load(
+            &load,
+            artifact,
+            ironloom_core::ResidentModelId::new("resident").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        kernel.stream(inference(Some("high"), false)).await,
+        Err(AdapterError::Unsupported)
+    ));
+    assert!(!root.path().join("generation-requested").exists());
+    std::fs::write(root.path().join("expected-tools"), []).unwrap();
+    std::fs::write(root.path().join("expected-effort"), "high").unwrap();
+    scripted_completion(&kernel, inference(Some("high"), true)).await;
+    assert!(root.path().join("generation-requested").exists());
+    kernel.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_malformed_failed_or_mismatched_props_cannot_authorize_generation_controls() {
+    let source = "verified exact default source";
+    let mut malformed = props(source, None);
+    malformed["chat_template_caps"]["supports_tools"] = json!("not a boolean");
+    let mut failed = props(source, None);
+    failed["chat_template_caps"]["reasoning_effort_levels"] = json!([]);
+    failed["chat_template_caps"]["reasoning_effort_rejected"] = json!([]);
+    let mut known_none = props(source, None);
+    known_none["chat_template_caps"]["supports_reasoning_effort"] = json!(false);
+    known_none["chat_template_caps"]["reasoning_effort_levels"] = json!([]);
+    known_none["chat_template_caps"]["reasoning_effort_rejected"] = json!([]);
+    let mut wrong_effort = props(source, None);
+    wrong_effort["chat_template_caps"]["reasoning_effort_levels"] = json!(["low"]);
+    wrong_effort["chat_template_caps"]["reasoning_effort_rejected"] = json!([]);
+    let mut oversized = props(source, None);
+    // Larger than the owned producer's 4 MiB metadata response bound.
+    oversized["fixture_padding"] = json!("x".repeat(4 * 1024 * 1024));
+    for response in [
+        json!({}),
+        oversized,
+        malformed,
+        failed,
+        known_none,
+        props("foreign effective template", None),
+        wrong_effort,
+    ] {
+        let (root, driver, load, artifact) = template_fixture(source, None, None);
+        std::fs::write(
+            root.path().join("helper-props.json"),
+            serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        let kernel = driver
+            .load(
+                &load,
+                artifact,
+                ironloom_core::ResidentModelId::new("resident").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            kernel.stream(inference(Some("high"), false)).await,
+            Err(AdapterError::Unsupported)
+        ));
+        if response.get("fixture_padding").is_some()
+            || response["chat_template_caps"]["supports_tools"].as_bool() != Some(true)
+            || response["chat_template"] != source
+        {
+            assert!(matches!(
+                kernel.stream(inference(None, true)).await,
+                Err(AdapterError::Unsupported)
+            ));
+        }
+        assert!(!root.path().join("generation-requested").exists());
+        if response["chat_template_caps"]["supports_reasoning_effort"] == true
+            && response["chat_template_caps"]["reasoning_effort_levels"] == json!([])
+        {
+            // Failed effort analysis does not erase independently valid tool facts.
+            std::fs::write(root.path().join("expected-tools"), []).unwrap();
+            scripted_completion(&kernel, inference(None, true)).await;
+            assert!(root.path().join("generation-requested").exists());
+        }
+        kernel.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn captured_full_engine_mismatch_never_starts_or_attaches_a_helper() {
+    let (root, driver, load, artifact) = template_fixture("verified source", None, None);
+    let mut changed = (*load).clone();
+    let mut selection = (*changed.selection).clone();
+    let mut engine = (*selection.engine.clone().unwrap()).clone();
+    engine.configuration_hash = ironloom_core::ActorId::new("foreign-configuration").unwrap();
+    selection.engine = Some(EngineIdentity::new(engine).unwrap());
+    changed.selection = ModelSelection::new(selection).unwrap();
+    assert!(matches!(
+        driver
+            .load(
+                &EngineLoadRequest::new(changed).unwrap(),
+                artifact,
+                ironloom_core::ResidentModelId::new("resident").unwrap()
+            )
+            .await,
+        Err(AdapterError::Unsupported)
+    ));
+    assert!(!root.path().join("helper.pid").exists());
+    assert!(!root.path().join("generation-requested").exists());
 }

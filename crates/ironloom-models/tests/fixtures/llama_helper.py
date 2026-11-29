@@ -31,12 +31,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def authorized(self):
         return self.headers.get('Authorization') == 'Bearer ' + key
     def do_GET(self):
-        self.send_response(200 if self.authorized() else 403)
+        authorized = self.authorized()
+        self.send_response(200 if authorized else 403)
+        self.send_header('Content-Type', 'application/json')
         self.end_headers()
-        self.wfile.write(b'{"data":[]}')
+        if authorized and self.path == '/props':
+            props = pathlib.Path('helper-props.json')
+            self.wfile.write(props.read_bytes() if props.exists() else b'{}')
+        else:
+            self.wfile.write(b'{"data":[]}')
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert self.authorized() and body['cache_prompt'] is False
+        pathlib.Path('generation-requested').touch()
+        if pathlib.Path('expected-tools').exists():
+            assert body.get('tools')
+        expected_effort = pathlib.Path('expected-effort')
+        if expected_effort.exists():
+            assert body.get('reasoning_effort') == expected_effort.read_text()
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()

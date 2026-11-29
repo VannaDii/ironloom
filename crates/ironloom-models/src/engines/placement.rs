@@ -86,6 +86,7 @@ mod tests {
         let artifact = Artifact {
             root: std::path::PathBuf::from("/unused"),
             weights: vec!["fixture.gguf".into()],
+            selected_files: vec![],
             tokenizer: None,
             template: None,
             native_device: Some(super::super::runtime::NativePlacement {

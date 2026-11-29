@@ -68,6 +68,7 @@ impl EngineAuthority for Authority {
                 root: "/scripted-no-io".into(),
                 native_device: None,
                 weights: vec!["weight".into()],
+                selected_files: vec![],
                 tokenizer: None,
                 template: None,
                 requirements: EngineRequirements::new(EngineRequirementsData {
