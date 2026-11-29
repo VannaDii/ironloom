@@ -1,6 +1,7 @@
 //! Current canonical resource catalog and claimed-role local execution authority.
 use super::*;
 mod authority;
+mod lifecycle;
 mod state;
 pub use authority::EngineLoadAdmission;
 use ironloom_core::validation::ValidationErrors;

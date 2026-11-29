@@ -610,6 +610,90 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             .is_err()
     );
     assert_eq!(fixture.state().await, admitted);
+    // Physical completion is durable even after the original human session is revoked.
+    // Recording those facts never grants that caller permission to use the loaded model.
+    let observed: Residency = decode(json!({
+        "resident_id":admission.resident_id,
+        "selection":winner.load.selection,
+        "draft":winner.load.options.draft,
+        "observed_cache_bytes":null,
+        "active_requests":"0",
+        "last_used_at_ms":"1",
+        "reserved_bytes":"60"
+    }));
+    let mut foreign_owner = admission.clone();
+    foreign_owner.owner.fence = Counter::new(admission.owner.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .engine_loaded(&foreign_owner, &observed)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, admitted);
+    fixture
+        .backend
+        .engine_loaded(&admission, &observed)
+        .await
+        .unwrap();
+    let loaded = fixture.state().await;
+    let resident = loaded.1["ledger"]["residents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resident| resident["resident_id"] == json!(admission.resident_id))
+        .unwrap();
+    assert_eq!(resident["state"], "ready");
+    assert_eq!(
+        loaded.1["ledger"]["reservations"],
+        admitted.1["ledger"]["reservations"]
+    );
+    fixture
+        .backend
+        .engine_loaded(&admission, &observed)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.state().await,
+        loaded,
+        "confirmed load replay is idempotent"
+    );
+    let renewed = fixture
+        .backend
+        .renew_engine_residency(&admission)
+        .await
+        .unwrap();
+    assert_eq!(renewed.resident_id, admission.resident_id);
+    assert_eq!(renewed.owner.fence, admission.owner.fence);
+    assert!(renewed.owner.expires_at_ms > admission.owner.expires_at_ms);
+    assert!(
+        fixture
+            .backend
+            .engine_load(winner, &winner.load, &renewed.reservations)
+            .await
+            .is_err()
+    );
+    fixture.backend.engine_uncertain(&renewed).await.unwrap();
+    let uncertain = fixture.state().await;
+    assert_eq!(
+        uncertain.1["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        fixture
+            .backend
+            .renew_engine_residency(&renewed)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.state().await,
+        uncertain,
+        "uncertainty cannot reclaim or renew ownership"
+    );
     drop(fixture);
     drop(auth);
     pool.close().await;

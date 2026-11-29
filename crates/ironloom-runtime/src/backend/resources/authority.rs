@@ -665,7 +665,8 @@ impl FactoryBackend {
     }
 }
 
-fn allocation(
+/// Returns the exact currently retained claims for one original residency owner.
+pub(super) fn allocation(
     ledger: &ResourceLedger,
     resident: &ironloom_policy::resources::ledger::ResidentRecord,
 ) -> Result<EngineLoadAdmission, ServiceError> {
