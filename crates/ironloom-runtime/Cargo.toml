@@ -36,11 +36,9 @@ ironloom-queue = { path = "../ironloom-queue", version = "0.1.0" }
 ironloom-process-graph = { path = "../ironloom-process-graph", version = "0.1.0" }
 ironloom-policy = { path = "../ironloom-policy", version = "0.1.0" }
 ironloom-models = { path = "../ironloom-models", version = "0.1.0" }
-ed25519-dalek.workspace = true
 hex.workspace = true
 ironloom-config = { path = "../ironloom-config", version = "0.1.0" }
 ironloom-core = { path = "../ironloom-core", version = "0.1.0" }
-ironloom-gates = { path = "../ironloom-gates", version = "0.1.0" }
 ironloom-github = { path = "../ironloom-github", version = "0.1.0" }
 ironloom-storage = { path = "../ironloom-storage", version = "0.1.0" }
 ironloom-sonarcloud = { path = "../ironloom-sonarcloud", version = "0.1.0" }
@@ -53,6 +51,7 @@ url.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 sqlx.workspace = true
 ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }
 tempfile.workspace = true

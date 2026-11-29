@@ -3240,7 +3240,6 @@ dependencies = [
  "ironloom-artifacts",
  "ironloom-config",
  "ironloom-core",
- "ironloom-gates",
  "ironloom-github",
  "ironloom-models",
  "ironloom-native",
@@ -3357,23 +3356,17 @@ dependencies = [
 name = "ironloom-supervisor"
 version = "0.1.0"
 dependencies = [
- "ironloom-artifacts",
  "ironloom-config",
  "ironloom-core",
- "ironloom-gates",
  "ironloom-models",
  "ironloom-observability",
- "ironloom-policy",
  "ironloom-process-graph",
  "ironloom-queue",
- "ironloom-storage",
  "ironloom-workers",
  "ironloom-worktrees",
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "tempfile",
- "thiserror 2.0.18",
 ]
 
 [[package]]

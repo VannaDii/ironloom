@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ArtifactEnvelope",
-  "description": "Temporary foundation runtime artifact, retired when the factory runtime replaces this path.\nThis is not a compatibility reader or a supported prior-release format.",
+  "description": "Checksummed domain artifact indexed by its work item and correlation identity.",
   "type": "object",
   "properties": {
     "checksum": {
@@ -17,9 +17,6 @@
       "$ref": "#/$defs/ArtifactKind"
     },
     "payload": true,
-    "thread_id": {
-      "$ref": "#/$defs/ThreadId"
-    },
     "version": {
       "type": "integer",
       "format": "uint16",
@@ -30,12 +27,12 @@
       "$ref": "#/$defs/WorkItemId"
     }
   },
+  "additionalProperties": false,
   "required": [
     "id",
     "version",
     "kind",
     "work_item_id",
-    "thread_id",
     "correlation_id",
     "checksum",
     "payload"
@@ -62,11 +59,6 @@
           "const": "supervisor_decision"
         },
         {
-          "description": "Operator-facing Discord interaction result.",
-          "type": "string",
-          "const": "discord_interaction"
-        },
-        {
           "description": "Auditable policy decision.",
           "type": "string",
           "const": "policy_decision"
@@ -77,13 +69,6 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "string",
       "description": "Validated Ironloom CorrelationId value.",
-      "type": "string",
-      "minLength": 1
-    },
-    "ThreadId": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "title": "string",
-      "description": "Validated Ironloom ThreadId value.",
       "type": "string",
       "minLength": 1
     },

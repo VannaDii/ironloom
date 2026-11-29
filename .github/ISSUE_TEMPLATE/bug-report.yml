@@ -19,7 +19,7 @@ body:
       description: Which Ironloom surface is failing?
       options:
         - Rust runtime
-        - Discord operator adapter
+        - Web/native operator adapters
         - GitHub source-of-truth adapter
         - SonarCloud quality gate
         - Storage or artifacts
@@ -40,7 +40,7 @@ body:
     id: operator_impact
     attributes:
       label: Operator and audit impact
-      description: Explain any GitHub, Discord, SonarCloud, or audit-trail impact.
+      description: Explain any GitHub, web/native, SonarCloud, or audit-trail impact.
       placeholder: Which operator flow, audit artifact, or control-plane action is affected?
   - type: textarea
     id: reproduction

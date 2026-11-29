@@ -5,7 +5,7 @@ titleTemplate: false
 hero:
   name: Ironloom
   text: ऑडिट योग्य इंजीनियरिंग ऑपरेशन।
-  tagline: Discord से संचालित काम, GitHub source-of-truth स्थिति, SonarCloud गेट, अपरिवर्तनीय artifacts और k3s deployment के लिए Rust supervisor runtime.
+  tagline: वेब और नेटिव नियंत्रण से अधिकृत इंजीनियरिंग।
   image:
     src: /ironloom-mark.svg
     alt: Ironloom चिह्न
@@ -21,10 +21,10 @@ hero:
 <div class="ironloom-home">
   <section class="ironloom-section">
     <div>
-      <h2>एक thread-bound control plane से संचालन करें।</h2>
+      <h2>प्रमाणित बातचीत के माध्यम से संचालन करें।</h2>
     </div>
     <div>
-      <p>Ironloom operator intent, source-of-truth repository state, quality gates, worker dispatch और immutable artifacts को एक ही auditable runtime boundary में रखता है।</p>
+      <p>Ironloom वेब ऑपरेटर और नेटिव रिमोट-होस्ट अडैप्टर के माध्यम से अधिकृत इंजीनियरिंग कार्यों की Rust सेवा है। GitHub प्रामाणिक स्रोत है और SonarCloud गुणवत्ता जाँच देता है। परिवहन अडैप्टर व्यावसायिक नियम नहीं चलाते।</p>
       <div class="ironloom-list">
         <a href="/hi/guides/operator-workflows">ऑपरेटर वर्कफ्लो</a>
         <a href="/hi/developers/architecture">रनटाइम आर्किटेक्चर</a>
@@ -34,10 +34,10 @@ hero:
 
   <section class="ironloom-section">
     <div>
-      <h2>स्पष्ट setup gates के साथ deploy करें।</h2>
+      <h2>स्पष्ट आरंभीकरण करें। वर्तमान स्थिति सुरक्षित रखें।</h2>
     </div>
     <div>
-      <p>Environment variables Docker और Kubernetes में secrets bind करते हैं। Missing runtime values readiness रोकती हैं और उसी HTTP port पर first-run setup page दिखाती हैं।</p>
+      <p>PostgreSQL और OpenFGA चुनें और सेवा शुरू करने से पहले स्पष्ट रूप से नया स्कीमा आरंभ करें। मौजूदा स्थापना स्वतः रीसेट या अपग्रेड नहीं होती। इंस्टॉलर टोकन से पहला ऑपरेटर पंजीकृत करें, फिर प्रमाणित API से प्रोजेक्ट, क्रेडेंशियल और टीम कॉन्फ़िगर करें।</p>
       <div class="ironloom-list">
         <a href="/hi/guides/setup">आरंभिक सेटअप</a>
         <a href="/hi/guides/deployment">k3s deployment</a>

@@ -1,40 +1,9 @@
 # परिचय
 
-Ironloom Veritas Labs का Rust supervisor runtime है, जो auditable engineering operations के लिए बनाया गया है।
+Ironloom वेब ऑपरेटर और नेटिव रिमोट-होस्ट अडैप्टर के माध्यम से अधिकृत इंजीनियरिंग कार्यों की Rust सेवा है। GitHub प्रामाणिक स्रोत है और SonarCloud गुणवत्ता जाँच देता है। परिवहन अडैप्टर व्यावसायिक नियम नहीं चलाते।
 
-यह direct Rust runtime के माध्यम से Discord operator actions, GitHub source-of-truth state, SonarCloud quality gates, worker execution, immutable artifacts और k3s deployment को coordinate करता है।
+Discord नियंत्रण, थ्रेड बाइंडिंग, स्थानीय सेटअप फ़ॉर्म और स्थिर ऐप जनरेशन हटा दिए गए हैं। `/setup` रूट या एन्क्रिप्टेड सेटअप फ़ाइल का फ़ॉलबैक नहीं है। आवश्यक अवसंरचना कॉन्फ़िगरेशन के बिना सेवा शुरू नहीं होती।
 
-## सिस्टम फ्लो
+[HTTP API](api/runtime-http.md) · [Architecture](developers/architecture.md)
 
-```mermaid
-flowchart LR
-  operator[Discord ऑपरेटर] --> discord[ironloom-discord]
-  discord --> runtime[ironloom-runtime]
-  runtime --> supervisor[ironloom-supervisor]
-  supervisor --> policy[ironloom-policy]
-  supervisor --> graph[ironloom-process-graph]
-  graph --> workers[ironloom-workers]
-  workers --> github[GitHub source of truth]
-  workers --> sonar[SonarCloud gates]
-  workers --> storage[ironloom-storage]
-  storage --> artifacts[(.ironloom artifacts)]
-  supervisor --> discord
-  runtime --> k3s[k3s deployment]
-```
-
-## प्लेटफ़ॉर्म का आकार
-
-- Discord प्राथमिक operator interface है।
-- GitHub repository, pull-request, check और merge state के लिए source of truth बना रहता है।
-- SonarCloud quality और compliance gate बना रहता है।
-- Kubernetes delivery Ironloom Helm chart के माध्यम से k3s को target करती है।
-- Runtime state `.ironloom` के अंतर्गत auditable artifacts और indexes के साथ store होती है।
-
-## दस्तावेज मानचित्र
-
-- [मार्गदर्शिकाएं](/hi/guides/getting-started) setup, deployment और operator workflows कवर करती हैं।
-- [डेवलपर दस्तावेज](/hi/developers/architecture) crate boundaries और validation gates समझाते हैं।
-- [API दस्तावेज](/hi/api/) configuration, HTTP routes, storage, schemas और crates का reference देते हैं।
-- [LLM output](/llms.txt) site content को model-readable form में expose करता है।
-
-Operator controls Discord, GitHub और runtime control plane में रहते हैं। यह static site runtime credentials नहीं रखती और lifecycle actions execute नहीं करती।
+पूर्ण कमांड निष्पादन, संसाधन प्रवेश, अंतिम जाँच और डिलीवरी अभी अधूरे हैं। स्क्रिप्टेड परीक्षण नेटिव प्लेटफ़ॉर्म या वास्तविक इन्फ़रेंस की योग्यता सिद्ध नहीं करते।

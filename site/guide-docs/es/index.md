@@ -5,7 +5,7 @@ titleTemplate: false
 hero:
   name: Ironloom
   text: Operaciones de ingeniería auditables.
-  tagline: Un runtime supervisor en Rust para trabajo operado desde Discord, estado fuente de verdad en GitHub, controles de SonarCloud, artefactos inmutables y despliegues en k3s.
+  tagline: Ingeniería autorizada mediante web y control nativo.
   image:
     src: /ironloom-mark.svg
     alt: Marca de Ironloom
@@ -21,10 +21,10 @@ hero:
 <div class="ironloom-home">
   <section class="ironloom-section">
     <div>
-      <h2>Opera desde un plano de control vinculado a un hilo.</h2>
+      <h2>Opere mediante conversaciones autenticadas.</h2>
     </div>
     <div>
-      <p>Ironloom mantiene la intención del operador, el estado del repositorio fuente de verdad, los controles de calidad, el despacho de workers y los artefactos inmutables dentro de un único límite de runtime auditable.</p>
+      <p>Ironloom es un servicio Rust para flujos de ingeniería autorizados mediante el operador web y adaptadores nativos de host remoto. GitHub sigue siendo la fuente de verdad; SonarCloud aporta controles de calidad. Los transportes no contienen reglas de negocio.</p>
       <div class="ironloom-list">
         <a href="/es/guides/operator-workflows">Flujos de operación</a>
         <a href="/es/developers/architecture">Arquitectura del runtime</a>
@@ -34,10 +34,10 @@ hero:
 
   <section class="ironloom-section">
     <div>
-      <h2>Despliega con controles de configuración explícitos.</h2>
+      <h2>Inicialice explícitamente. Conserve el estado actual.</h2>
     </div>
     <div>
-      <p>Las variables de entorno enlazan secretos en Docker y Kubernetes. Los valores de runtime faltantes bloquean la preparación y exponen una página de configuración inicial en el mismo puerto HTTP.</p>
+      <p>Configure PostgreSQL y OpenFGA y ejecute la inicialización explícita de un esquema nuevo antes de servir. Las instalaciones existentes nunca se borran ni actualizan automáticamente. Registre al primer operador con el token de instalación y configure proyectos, credenciales y equipo mediante las API autenticadas.</p>
       <div class="ironloom-list">
         <a href="/es/guides/setup">Configuración inicial</a>
         <a href="/es/guides/deployment">Despliegue en k3s</a>

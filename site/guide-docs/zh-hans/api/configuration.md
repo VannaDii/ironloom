@@ -1,38 +1,8 @@
 # 配置 API
 
-运行时配置的解析顺序是环境值优先，其次才是加密的设置值。
+服务启动使用下文的显式基础设施配置。`RuntimeConfig` 仅用于显式 GitHub/SonarCloud 探测：`IRONLOOM_GITHUB_TOKEN`、`IRONLOOM_SONARCLOUD_TOKEN`、`IRONLOOM_SONARCLOUD_ORGANIZATION`、`IRONLOOM_SONARCLOUD_PROJECT_KEY`。四项均不可为空；它们不是全局提供方或服务启动要求。
 
-## 设置环境
-
-| 变量 | 必需 | 描述 |
-| --- | --- | --- |
-| `IRONLOOM_CONFIG_KEY` | 是 | Base64 编码的 32 字节密钥材料。在显示设置输入之前必需。 |
-| `IRONLOOM_INSTALLER_TOKEN` | 是 | 操作员生成的令牌，用于提交设置变更。 |
-| `IRONLOOM_STATE_ROOT` | 是 | `.ironloom` 数据和加密设置存储的状态根目录。 |
-
-## 运行时环境
-
-| 变量 | 就绪所需 | 描述 |
-| --- | --- | --- |
-| `IRONLOOM_PUBLIC_URL` | 是 | 公共运行时 URL。 |
-| `IRONLOOM_DISCORD_APPLICATION_ID` | 是 | 用于服务器授权的 Discord 应用 ID。 |
-| `IRONLOOM_DISCORD_TOKEN` | 是 | Discord 令牌或密钥引用。 |
-| `IRONLOOM_DISCORD_PUBLIC_KEY` | 是 | Discord 公钥或密钥引用。 |
-| `IRONLOOM_GITHUB_TOKEN` | 是 | GitHub 令牌或密钥引用。 |
-| `IRONLOOM_SONARCLOUD_TOKEN` | 是 | SonarCloud 令牌或密钥引用。 |
-| `IRONLOOM_SONARCLOUD_ORGANIZATION` | 是 | SonarCloud 组织。 |
-| `IRONLOOM_SONARCLOUD_PROJECT_KEY` | 是 | SonarCloud 项目键。 |
-| `IRONLOOM_OPENAI_API_KEY` | 需要一种 OpenAI 方法 | OpenAI API 密钥。 |
-| `IRONLOOM_OPENAI_OAUTH_SESSION` | 需要一种 OpenAI 方法 | OpenAI OAuth 会话引用。 |
-
-## 解析顺序
-
-1. 环境变量。
-2. `${IRONLOOM_STATE_ROOT}/setup/config.enc.json` 中的加密设置文件。
-3. 缺少运行时字段错误。
-
-必需值为空时会失败关闭。
-
+Discord 控制、线程绑定、本地设置表单和静态应用生成已移除。没有 `/setup` 路由，也不会回退到加密设置文件。缺少必需的基础设施配置时拒绝启动。
 
 镜像构建固定版本的 Flutter 网页客户端，并从 `/usr/share/ironloom/operator` 提供文件。`runtime.operatorAssetsRoot` 设置 `IRONLOOM_OPERATOR_ASSETS_ROOT`；省略该环境变量即可仅提供 API。配置的绝对目录和索引必须已存在且可读；启动不会创建它们。导航遵循 `runtime.publicUrl` 及部署前缀，支持根路径末尾有无斜杠两种形式。GET/HEAD 支持 MIME 类型和字节范围且不缓存；缺失文件和未知 API 路径返回 404。SPA 导航返回索引。规范路径包含检查拒绝目录穿越和符号链接逃逸。服务无需 root、额外能力或可写根文件系统；这不代表命令命名空间、GPU、Mac 或真实原生 relay 注册已通过验证。
 

@@ -1,31 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "RuntimeConfig",
-  "description": "Runtime configuration required before accepting work.",
+  "description": "Configuration for explicit GitHub and SonarCloud external-service probes.",
   "type": "object",
   "properties": {
-    "discord_application_id": {
-      "description": "Discord application ID.",
-      "type": "string"
-    },
-    "discord_public_key_ref": {
-      "description": "Discord public key secret reference.",
-      "type": "string"
-    },
-    "discord_token_ref": {
-      "description": "Discord token secret reference.",
-      "type": "string"
-    },
     "github_token_ref": {
       "description": "GitHub credential secret reference.",
-      "type": "string"
-    },
-    "openai_auth": {
-      "description": "OpenAI authentication settings.",
-      "$ref": "#/$defs/OpenAiAuthConfig"
-    },
-    "runtime_url": {
-      "description": "Public runtime base URL.",
       "type": "string"
     },
     "sonarcloud_organization": {
@@ -37,67 +17,15 @@
       "type": "string"
     },
     "sonarcloud_token_ref": {
-      "description": "SonarCloud token secret reference.",
-      "type": "string"
-    },
-    "state_root": {
-      "description": "State root that contains `.ironloom`.",
+      "description": "SonarCloud credential secret reference.",
       "type": "string"
     }
   },
+  "additionalProperties": false,
   "required": [
-    "runtime_url",
-    "state_root",
-    "discord_application_id",
-    "discord_token_ref",
-    "discord_public_key_ref",
     "github_token_ref",
     "sonarcloud_token_ref",
     "sonarcloud_organization",
-    "sonarcloud_project_key",
-    "openai_auth"
-  ],
-  "$defs": {
-    "OpenAiAuthConfig": {
-      "description": "OpenAI authentication method selected for coding-agent work.",
-      "oneOf": [
-        {
-          "description": "Authenticate with an OpenAI API key.",
-          "type": "object",
-          "properties": {
-            "api_key_ref": {
-              "description": "API key secret reference or secret value.",
-              "type": "string"
-            },
-            "method": {
-              "type": "string",
-              "const": "api_key"
-            }
-          },
-          "required": [
-            "method",
-            "api_key_ref"
-          ]
-        },
-        {
-          "description": "Authenticate with a ChatGPT-managed OAuth session.",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "chat_gpt_o_auth"
-            },
-            "session_ref": {
-              "description": "OAuth session reference or serialized session state.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "method",
-            "session_ref"
-          ]
-        }
-      ]
-    }
-  }
+    "sonarcloud_project_key"
+  ]
 }

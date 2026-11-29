@@ -19,9 +19,8 @@ cargo run -p ironloom-schemas
 ## مخططات تهيئة وقت التشغيل
 
 - `crates/ironloom-config/schemas/runtime-config.schema.json`
-- `crates/ironloom-config/schemas/stored-setup-config.schema.json`
 
-تصف هذه الملفات تهيئة وقت التشغيل المحلولة وشكل حمولة الإعداد المشفرة.
+يصف مخطط runtime-config إعداد فحص GitHub/SonarCloud الصريح فقط. أزيلت مخططات الإعداد وDiscord والمشرف المرتبط بالمحادثات. لا تحتوي الآثار الحالية على حقل محادثة؛ ترفض الصيغ المتقاعدة دون تحويل.
 
 ## عقود المصنع المرشحة
 
