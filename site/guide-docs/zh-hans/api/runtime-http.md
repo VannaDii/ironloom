@@ -49,7 +49,7 @@ Linux 命令隔离使用独立辅助进程、bubblewrap 命名空间、通过文
 
 更改凭据的有效目标需要 `ReplaceCredential` 权限，包括受安装级配置更改影响的项目继承配置。正常执行检查 `UseCredential`；仅有使用权限不能将共享密钥转发到其他提供商 URL 或源主机。
 
-本地配置保存 `local_binding`：不可变的 `inventory_id`、明确的相对 `weights` 路径、可选 `tokenizer`/`template` 和 `options: EngineLoadOptions`。缺少绑定时不具备执行条件；不会默认选择第一个文件或替换模型、引擎及设备。`ModelFilesQuery` 选择库存 ID 或完整的主机、仓库和版本，返回有界元数据页。`GET /api/v1/models/files` 的传输及源绑定仍在实现中；公开结果仅含路径、可选大小、SHA-256 和校验来源，不含下载 URL。Kaggle 归档的权重从解压后的库存中选择。
+本地配置保存 `local_binding`：不可变的 `inventory_id`、明确的相对 `weights` 路径、可选 `tokenizer`/`template` 和 `options: EngineLoadOptions`。缺少绑定时不具备执行条件；不会默认选择第一个文件或替换模型、引擎及设备。`ModelFilesQuery` 选择库存 ID 或完整的主机、仓库和版本，返回有界元数据页。经过身份验证的 `GET /api/v1/models/files` 已提供确切来源修订或已验证库存的元数据；仅查询元数据不代表安装已通过验证，公开结果仅含路径、可选大小、SHA-256 和校验来源，不含下载 URL。Kaggle 归档的权重从解压后的库存中选择。
 
 轮次顺序和生命周期结果按实际服务事件水位持久保存。存储支持双向遍历、包含反向锚点及按存储顺序精确查询有界项目 ID；拒绝其他作用域、缺失或未来的锚点。输入及重放返回前会建立任务与项目的父级关系，失败时保留持久恢复意图。API 密钥端点支持声明的非流式响应；符合条件的账户端点仍须流式输出。原生回调组合尚待完成。
 
