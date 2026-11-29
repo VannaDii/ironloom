@@ -69,6 +69,7 @@ struct SchedulerGate {
     pool: sqlx::PgPool,
     worker: std::sync::Mutex<Option<WorkerId>>,
     plan: std::sync::Mutex<Option<(WorkerId, ToolCallId)>>,
+    task_registration: std::sync::Mutex<Option<AssignmentId>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -83,6 +84,7 @@ impl SchedulerGate {
                 .unwrap(),
                 worker: std::sync::Mutex::new(None),
                 plan: std::sync::Mutex::new(None),
+                task_registration: std::sync::Mutex::new(None),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
             })
@@ -115,6 +117,22 @@ impl Authority for FileGrantFixture {
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
         Box::pin(async move {
             use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            let task_assignment = self
+                .scheduler_gate
+                .task_registration
+                .lock()
+                .unwrap()
+                .clone();
+            if request.worker_id.is_none() && request.resource.kind == ResourceKind::Assignment
+                && let Some(assignment) = task_assignment
+                && request.resource.id.as_str() == assignment.as_str()
+                && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ironloom.records task JOIN ironloom.records scope ON scope.kind='role_scope' AND scope.record_id=task.record_id LEFT JOIN ironloom.records worker ON worker.kind='role_worker' AND worker.record_id=task.record_id WHERE task.kind='plan_task_worker' AND task.assignment_id=$1 AND worker.record_id IS NULL)")
+                    .bind(assignment.as_str()).fetch_one(&self.scheduler_gate.pool).await.unwrap()
+                && self.scheduler_gate.task_registration.lock().unwrap().take().is_some()
+            {
+                self.scheduler_gate.entered.notify_one();
+                self.scheduler_gate.release.notified().await;
+            }
             let plan = self.scheduler_gate.plan.lock().unwrap().clone();
             if request.worker_id.is_none()
                 && request.resource.kind == ResourceKind::Assignment
@@ -2773,9 +2791,10 @@ async fn workflow_fixture() {
         let session = alice.session.clone();
         let project = project.clone();
         let node = node.clone();
+        let gate = file_authority.scheduler_gate.clone();
         async move {
             Box::pin(approved_task_fixture(
-                &backend, &store, &session, &project, &node,
+                &backend, &store, &session, &project, &node, &gate,
             ))
             .await;
         }
@@ -3719,6 +3738,7 @@ async fn approved_task_fixture(
     session: &AuthenticatedSession,
     project: &ProjectId,
     node: &NodeId,
+    gate: &Arc<SchedulerGate>,
 ) {
     use ironloom_runtime::backend::RoleStep;
     let conversation = backend
@@ -3754,6 +3774,26 @@ async fn approved_task_fixture(
                 "write_files":[], "write_directories":[], "depends_on":["first"]}],
             "acceptance_criteria":["Prerequisites complete before dependent dispatch"], "content_hash":"untrusted",
             "model_assignments":["fixture-profile"], "allowed_permissions":["workspace.write"]})).unwrap();
+        if revision == 2 {
+            Arc::new(backend.clone())
+                .start_role_response(
+                    claim.clone(),
+                    root.clone(),
+                    id("product-manager"),
+                    "Coordinate only the approved tasks".into(),
+                    BTreeMap::from([(
+                        id("fixture"),
+                        Arc::new(PolicyCall {
+                            call: "task-before-new-plan",
+                            name: "workflow",
+                            arguments: json!({"action":"delegate_task","task_id":"first"}),
+                        }) as Arc<dyn ironloom_models::providers::Provider>,
+                    )]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
         backend.publish_plan(&claim, plan).await.unwrap();
         let snapshot = backend
             .snapshot(
@@ -3775,6 +3815,52 @@ async fn approved_task_fixture(
             .await
             .unwrap()
             .unwrap();
+        if revision == 2 {
+            let before = store
+                .assignment_records("plan_task_worker", &claim.assignment_id, None, 10)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    Arc::new(backend.clone())
+                        .advance_role(claim.clone(), root.clone(), BTreeMap::new())
+                        .await
+                        .unwrap(),
+                    RoleStep::Progress
+                ),
+                "an old response cannot select a new plan's task"
+            );
+            let after = store
+                .assignment_records("plan_task_worker", &claim.assignment_id, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                before
+                    .iter()
+                    .map(|(id, row)| (id, &row.body, row.revision))
+                    .collect::<Vec<_>>(),
+                after
+                    .iter()
+                    .map(|(id, row)| (id, &row.body, row.revision))
+                    .collect::<Vec<_>>(),
+                "old response creates no worker under the replacement plan"
+            );
+            let dialog = store
+                .get("role_dialog", &id(root.as_str()))
+                .await
+                .unwrap()
+                .unwrap();
+            let result = dialog.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|message| {
+                    let result = &message["tool_result"];
+                    (result["tool_call_id"] == "task-before-new-plan").then_some(result)
+                })
+                .expect("actual old call receives its correlated result");
+            assert_eq!(result["status"], "failed");
+        }
         // Every decision is a real admitted provider response and correlated tool invocation.
         let step = actual_task_call(
             backend,
@@ -3796,22 +3882,69 @@ async fn approved_task_fixture(
             matches!(step, RoleStep::Progress),
             "an incomplete dependency returns a result, never an invented worker"
         );
-        let step = actual_task_call(
-            backend,
-            &claim,
-            &root,
-            "Coordinate only the approved tasks",
-            PolicyCall {
-                call: if revision == 1 {
-                    "task-first-one"
-                } else {
-                    "task-first-two"
-                },
-                name: "workflow",
-                arguments: json!({"action":"delegate_task", "task_id":"first"}),
+        let call = PolicyCall {
+            call: if revision == 1 {
+                "task-first-one"
+            } else {
+                "task-first-two"
             },
-        )
-        .await;
+            name: "workflow",
+            arguments: json!({"action":"delegate_task","task_id":"first"}),
+        };
+        let step = if revision == 1 {
+            Arc::new(backend.clone())
+                .start_role_response(
+                    claim.clone(),
+                    root.clone(),
+                    id("product-manager"),
+                    "Coordinate only the approved tasks".into(),
+                    BTreeMap::from([(
+                        id("fixture"),
+                        Arc::new(call) as Arc<dyn ironloom_models::providers::Provider>,
+                    )]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            *gate.task_registration.lock().unwrap() = Some(claim.assignment_id.clone());
+            let pending = tokio::spawn({
+                let backend = Arc::new(backend.clone());
+                let claim = claim.clone();
+                let root = root.clone();
+                async move { backend.advance_role(claim, root, BTreeMap::new()).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("actual task scope registration did not reach its committed boundary");
+            let workers = store
+                .assignment_records("plan_task_worker", &claim.assignment_id, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(workers.len(), 1);
+            let child = workers[0].0.clone();
+            assert!(store.get("role_scope", &child).await.unwrap().is_some());
+            assert!(store.get("role_worker", &child).await.unwrap().is_none());
+            pending.abort();
+            assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
+            let resumed = Arc::new(backend.clone())
+                .advance_role(claim.clone(), root.clone(), BTreeMap::new())
+                .await
+                .unwrap();
+            assert!(
+                matches!(&resumed,RoleStep::Delegated(worker) if worker.as_str()==child.as_str()),
+                "partial registration must resume the exact original worker"
+            );
+            resumed
+        } else {
+            actual_task_call(
+                backend,
+                &claim,
+                &root,
+                "Coordinate only the approved tasks",
+                call,
+            )
+            .await
+        };
         let RoleStep::Delegated(first) = step else {
             panic!("first approved task must create an actual worker")
         };
