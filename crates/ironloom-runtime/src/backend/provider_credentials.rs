@@ -5,6 +5,7 @@ use ironloom_config::factory::ProviderEndpoint;
 use ironloom_models::{factory::InferenceRequest, providers::http::Secret};
 use ironloom_observability::factory::BillingMode;
 use ironloom_queue::factory::ExecutionState;
+use ironloom_storage::postgres::dispatch::DispatchLease;
 
 impl FactoryBackend {
     /// Resolves purpose-matched material only for an exact active admitted request and captured endpoint.
@@ -14,6 +15,17 @@ impl FactoryBackend {
         session: &AuthenticatedSession,
         endpoint: &ProviderEndpoint,
         request: &InferenceRequest,
+    ) -> Result<Secret, ServiceError> {
+        self.resolve_provider_credentials(session, endpoint, request, None)
+            .await
+    }
+
+    pub(super) async fn resolve_provider_credentials(
+        &self,
+        session: &AuthenticatedSession,
+        endpoint: &ProviderEndpoint,
+        request: &InferenceRequest,
+        claim: Option<&DispatchLease>,
     ) -> Result<Secret, ServiceError> {
         if !matches!(
             request.selection.billing,
@@ -57,6 +69,15 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
+        if let Some(claim) = claim
+            && (persisted.assignment != claim.assignment_id
+                || persisted.node != claim.node_id
+                || persisted.instance != claim.instance
+                || persisted.fence != claim.fence
+                || original.project_id != claim.project_id)
+        {
+            return Err(forbidden());
+        }
         let run = stored_run(
             guard
                 .get("assignment", &actor(request.assignment_id.as_str())?)
@@ -65,6 +86,12 @@ impl FactoryBackend {
                 .ok_or_else(forbidden)?,
             &request.assignment_id,
         )?;
+        if claim.is_some()
+            && (run.origin_session.session_id != session.session_id
+                || run.origin_session.operator_id != session.operator_id)
+        {
+            return Err(forbidden());
+        }
         if run.conversation_id != original.conversation_id
             || run.project_id != original.project_id
             || run.operator_id != session.operator_id

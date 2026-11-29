@@ -175,8 +175,32 @@ struct Case {
         Result<ironloom_supervisor::response::CompletedResponse, ServiceError>,
     >,
 }
+struct RemoteOpening {
+    provider: Arc<dyn Provider>,
+    requests: mpsc::Sender<InferenceRequest>,
+    release: Arc<Notify>,
+}
+impl Provider for RemoteOpening {
+    fn stream(
+        &self,
+        request: InferenceRequest,
+    ) -> BoxFuture<'_, Result<InferenceStream, AdapterError>> {
+        Box::pin(async move {
+            self.requests
+                .send(request.clone())
+                .await
+                .map_err(|_| AdapterError::Interrupted)?;
+            self.release.notified().await;
+            self.provider.stream(request).await
+        })
+    }
+    fn cancel(&self, request: InferenceId) -> BoxFuture<'_, Result<(), AdapterError>> {
+        self.provider.cancel(request)
+    }
+}
 struct Fixture {
     store: Store,
+    auth: Arc<AuthenticationBackend>,
     backend: Arc<FactoryBackend>,
     session: AuthenticatedSession,
     grants: Arc<Grants>,
@@ -197,11 +221,24 @@ impl Fixture {
         credential: CredentialId,
         billing: BillingMode,
     ) -> Case {
+        self.case_with_remote(name, credential, billing, None).await
+    }
+    async fn case_with_remote(
+        &mut self,
+        name: &str,
+        credential: CredentialId,
+        billing: BillingMode,
+        remote: Option<(String, Arc<Notify>)>,
+    ) -> Case {
         let base = if billing == BillingMode::Account {
             "https://chatgpt.com/backend-api/codex/"
         } else {
             "https://provider.invalid/v1/"
         };
+        let base = remote
+            .as_ref()
+            .map(|(base, _)| base.as_str())
+            .unwrap_or(base);
         let project = ProjectId::new(name).unwrap();
         let repository = self.root.path().join(name).join("repository");
         std::fs::create_dir_all(&repository).unwrap();
@@ -298,8 +335,30 @@ impl Fixture {
             Some(&claim.assignment_id),
             snapshot.active_assignment_id.as_ref()
         );
-        let providers: BTreeMap<ActorId, Arc<dyn Provider>> =
-            BTreeMap::from([(id("fixture"), self.provider.clone() as Arc<dyn Provider>)]);
+        let providers: BTreeMap<ActorId, Arc<dyn Provider>> = if let Some((_, release)) = remote {
+            let mut captured = claim.clone();
+            if name == "remote-foreign-fence" {
+                captured.fence = Counter::new(claim.fence.get() + 1);
+            }
+            self.backend
+                .assignment_remote_providers(&captured)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, provider)| {
+                    (
+                        id,
+                        Arc::new(RemoteOpening {
+                            provider,
+                            requests: self.provider.requests.clone(),
+                            release: release.clone(),
+                        }) as Arc<dyn Provider>,
+                    )
+                })
+                .collect()
+        } else {
+            BTreeMap::from([(id("fixture"), self.provider.clone() as Arc<dyn Provider>)])
+        };
         let opening = name
             .starts_with("opening-")
             .then(|| Arc::new(OpeningGate::default()));
@@ -348,8 +407,180 @@ impl Fixture {
     }
 }
 
+async fn remote_composition_cases(fixture: &mut Fixture) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for name in [
+        "remote-live",
+        "remote-denied",
+        "remote-changed",
+        "remote-deleted-credential",
+        "remote-expired",
+        "remote-foreign-fence",
+        "remote-revoked-session",
+        "remote-expired-session",
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let release = Arc::new(Notify::new());
+        let original_session = fixture.session.clone();
+        if matches!(name, "remote-revoked-session" | "remote-expired-session") {
+            fixture.session = fixture
+                .auth
+                .login(
+                    serde_json::from_value(json!({
+                        "username":"provider-owner","password":"fixture-password-only"
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap()
+                .session;
+        }
+        let credential = if name == "remote-deleted-credential" {
+            fixture.backend.credential(fixture.session.clone(), serde_json::from_value(json!({
+                "command_id":"remote-create-deleted-credential","credential_id":null,"expected_revision":"0","operation":"create",
+                "label":"remote-deleted-key","secret":{"type":"token","value":"inert remote key"},"grantee":null,"permissions":[],"revoke":false
+            })).unwrap()).await.unwrap().unwrap().credential_id.clone()
+        } else {
+            fixture.credential.clone()
+        };
+        let case = fixture
+            .case_with_remote(
+                name,
+                credential.clone(),
+                BillingMode::ApiKey,
+                Some((base, release.clone())),
+            )
+            .await;
+        match name {
+            "remote-denied" => fixture.grants.deny_use.store(true, Ordering::SeqCst),
+            "remote-deleted-credential" => {
+                fixture.backend.credential(fixture.session.clone(), serde_json::from_value(json!({
+                    "command_id":"remote-delete-credential","credential_id":credential,"expected_revision":"1","operation":"delete",
+                    "label":null,"secret":null,"grantee":null,"permissions":[],"revoke":false
+                })).unwrap()).await.unwrap();
+            }
+            "remote-revoked-session" => {
+                fixture
+                    .store
+                    .revoke_session(&fixture.session.session_id, &fixture.session.operator_id)
+                    .await
+                    .unwrap();
+            }
+            "remote-expired-session" => {
+                let pool = sqlx::PgPool::connect(
+                    &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
+                )
+                .await
+                .unwrap();
+                sqlx::query("UPDATE ironloom.sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1")
+                    .bind(fixture.session.session_id.as_str()).execute(&pool).await.unwrap();
+                pool.close().await;
+            }
+            "remote-changed" => {
+                let mut endpoint = serde_json::to_value(&case.endpoint).unwrap();
+                endpoint["base"] = json!("https://changed.invalid/v1/");
+                fixture
+                    .backend
+                    .configure(
+                        fixture.session.clone(),
+                        serde_json::from_value(json!({
+                            "command_id":"remote-change-endpoint", "project_id":case.project,
+                            "expected_revision":case.revision,"changes":{"endpoints":[endpoint]}
+                        }))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            "remote-expired" => {
+                // The admitted request retains the original fence; only its real DB deadline expires.
+                let lease = fixture
+                    .store
+                    .renew_claim(&case.claim, Duration::from_millis(1))
+                    .await
+                    .unwrap();
+                let pool = sqlx::PgPool::connect(
+                    &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
+                )
+                .await
+                .unwrap();
+                loop {
+                    let now: String = sqlx::query_scalar(
+                        "SELECT floor(extract(epoch from clock_timestamp())*1000)::text",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    if now.parse::<u64>().unwrap() > lease.expires_at_ms.get() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                pool.close().await;
+            }
+            _ => {}
+        }
+        release.notify_one();
+        if name == "remote-live" {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&buffer[..count]);
+                if let Some(position) = bytes.windows(4).position(|value| value == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..position]).to_ascii_lowercase();
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= position + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8(bytes).unwrap();
+            assert!(request.starts_with("POST /v1/responses "));
+            assert!(request.contains("Bearer inert fixture secret; never sent to a provider"));
+            let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"fixture remote output\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), case.task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_ok()
+            );
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), case.task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err(),
+                "{name}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err(),
+                "{name} connected before current authorization"
+            );
+        }
+        fixture.grants.deny_use.store(false, Ordering::SeqCst);
+        fixture.session = original_session;
+    }
+}
+
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL; held scripted responses only, no provider I/O"]
+#[ignore = "requires fresh PostgreSQL IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL; scripted responses and loopback HTTP only"]
 async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_profile_and_dispatch()
  {
     let store =
@@ -410,7 +641,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
-            auth,
+            auth.clone(),
             grants.clone(),
             BackendInfrastructure {
                 node_id: node.clone(),
@@ -437,6 +668,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
     });
     let mut fixture = Fixture {
         store: store.clone(),
+        auth,
         backend: backend.clone(),
         session: session.clone(),
         grants: grants.clone(),
@@ -446,6 +678,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
         provider,
         requests,
     };
+    remote_composition_cases(&mut fixture).await;
     let timeout = fixture.case("opening-timeout").await;
     let gate = timeout.opening.as_ref().unwrap().clone();
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
