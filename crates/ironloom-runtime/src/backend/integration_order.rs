@@ -790,6 +790,50 @@ impl FactoryBackend {
             .map_err(database)?;
         Ok(())
     }
+    /// Rechecks only the exact saved materialization under the caller's existing authority locks.
+    /// This performs no filesystem observation or lock acquisition and grants no new source scope.
+    pub(super) async fn require_integration_materialization_record(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        expected: &AssignmentIntegrationMaterialization,
+    ) -> Result<(), ServiceError> {
+        if self
+            .require_current_assignment_task(batch, claim, worker)
+            .await?
+            != expected.target.task
+            || integration_key(claim, &expected.target.task.plan, expected.target.position)?
+                != expected.operation
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let saved = batch
+            .get(INTEGRATION_KIND, &expected.operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let record = integration_record(saved, claim)?;
+        if record.materialized.as_ref() != Some(expected) || record.result.is_some() {
+            return Err(ServiceError::Conflict);
+        }
+        let mutation = self
+            .store
+            .mutation(&expected.operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if mutation.assignment_id != claim.assignment_id
+            || mutation.fence != claim.fence
+            || mutation.operation.as_str() != MATERIALIZE_OPERATION
+            || mutation.state != ironloom_storage::postgres::mutations::MutationState::Applied
+            || mutation.body != record.materialization_inputs()?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        Ok(())
+    }
     async fn integration_observation_batch(
         &self,
         claim: &DispatchLease,
