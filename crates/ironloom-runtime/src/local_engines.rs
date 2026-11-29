@@ -1,6 +1,9 @@
 //! Physical engine composition over existing central reservations and original owned lifetimes.
 use crate::{
-    backend::{EngineCallbacks, EngineHelperPolicy, EngineReservation, FactoryBackend},
+    backend::{
+        EngineCallbacks, EngineHelperPolicy, EngineReservation, FactoryBackend,
+        ResourceWaitCapacity,
+    },
     engine_lifetimes::{OwnedEngine, OwnedEngineProvider},
 };
 use ironloom_core::{ActorId, DeviceId, ResidentModelId, WorkerId};
@@ -38,7 +41,7 @@ impl ResourceWaitReason {
 /// Physical preparation result before any inference identity is admitted.
 pub(crate) enum LocalPreparation {
     Ready(Arc<OwnedEngineProvider>),
-    Waiting(ResourceWaitReason),
+    Waiting(ResourceWaitReason, Box<ResourceWaitCapacity>),
 }
 /// Trusted installed driver constructor. Neither construction nor requirements may load weights,
 /// initialize a backend or infer defaults. Fixture implementations use explicit scripted demand.
@@ -163,6 +166,50 @@ impl LocalEngineOwners {
         Ok(false)
     }
 
+    /// Requires both central original ownership and the same retained physical handle for reuse.
+    pub(crate) async fn has_ready_owner(
+        &self,
+        backend: &FactoryBackend,
+        load: &ironloom_models::factory::EngineLoadRequest,
+        binding: &ironloom_config::factory::LocalModelBinding,
+    ) -> Result<bool, ServiceError> {
+        let Some(resident) = backend.resource_wait_ready_resident(load, binding).await? else {
+            return Ok(false);
+        };
+        Ok(self.residents.lock().await.contains_key(&resident))
+    }
+
+    /// Refreshes invalidated wait pressure through this service's existing selected observer.
+    pub(crate) async fn refresh_wait_pressure(
+        &self,
+        backend: &FactoryBackend,
+    ) -> Result<(), ServiceError> {
+        backend
+            .refresh_service_resource_catalog(
+                self.observer.as_deref().ok_or(ServiceError::Unavailable)?,
+            )
+            .await
+    }
+
+    /// Reports only a retained original eligible handle; this is a scheduling hint, not admission.
+    pub(crate) async fn has_idle_owner(
+        &self,
+        backend: &FactoryBackend,
+        constrained: &[DeviceId],
+    ) -> Result<bool, ServiceError> {
+        for candidate in backend.engine_eviction_order(constrained).await? {
+            if self
+                .residents
+                .lock()
+                .await
+                .contains_key(&candidate.resident_id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Uses the actual claimed role/worker before inference preparation. Central reservation
     /// precedes driver construction/load; all external waits occur outside resource transactions.
     pub async fn prepare_role(
@@ -178,7 +225,7 @@ impl LocalEngineOwners {
             .await?
         {
             LocalPreparation::Ready(provider) => Ok(provider),
-            LocalPreparation::Waiting(_) => Err(ServiceError::Conflict),
+            LocalPreparation::Waiting(_, _) => Err(ServiceError::Conflict),
         }
     }
 
@@ -215,7 +262,7 @@ impl LocalEngineOwners {
                     .await?;
                 if matches!(
                     attempt,
-                    EngineReservation::Capacity(AdmissionFailure::Memory)
+                    EngineReservation::Capacity(AdmissionFailure::Memory, _)
                 ) {
                     let constrained: Vec<_> = binding
                         .load
@@ -251,7 +298,7 @@ impl LocalEngineOwners {
                             .await?;
                         if !matches!(
                             attempt,
-                            EngineReservation::Capacity(AdmissionFailure::Memory)
+                            EngineReservation::Capacity(AdmissionFailure::Memory, _)
                         ) {
                             break;
                         }
@@ -259,15 +306,21 @@ impl LocalEngineOwners {
                 }
                 match attempt {
                     EngineReservation::Admitted(admission) => admission,
-                    EngineReservation::Capacity(AdmissionFailure::Memory) => {
-                        return Ok(LocalPreparation::Waiting(ResourceWaitReason::Memory));
+                    EngineReservation::Capacity(AdmissionFailure::Memory, revision) => {
+                        return Ok(LocalPreparation::Waiting(
+                            ResourceWaitReason::Memory,
+                            Box::new(ResourceWaitCapacity::new(&binding, requirements, revision)),
+                        ));
                     }
-                    EngineReservation::Capacity(AdmissionFailure::Concurrency) => {
-                        return Ok(LocalPreparation::Waiting(ResourceWaitReason::Concurrency));
+                    EngineReservation::Capacity(AdmissionFailure::Concurrency, revision) => {
+                        return Ok(LocalPreparation::Waiting(
+                            ResourceWaitReason::Concurrency,
+                            Box::new(ResourceWaitCapacity::new(&binding, requirements, revision)),
+                        ));
                     }
-                    EngineReservation::Capacity(AdmissionFailure::Unknown)
+                    EngineReservation::Capacity(AdmissionFailure::Unknown, _)
                     | EngineReservation::Missing => return Err(ServiceError::Unavailable),
-                    EngineReservation::Capacity(AdmissionFailure::Invalid) => {
+                    EngineReservation::Capacity(AdmissionFailure::Invalid, _) => {
                         return Err(ServiceError::Conflict);
                     }
                 }

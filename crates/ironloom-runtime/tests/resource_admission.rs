@@ -339,6 +339,13 @@ async fn fresh_fixture_with_slots(
     owner_lease_ms: u64,
     pool_slots: u64,
 ) -> (Fixture, FixtureDatabase) {
+    fresh_fixture_with_policy(owner_lease_ms, pool_slots, 120_000).await
+}
+async fn fresh_fixture_with_policy(
+    owner_lease_ms: u64,
+    pool_slots: u64,
+    observation_age_ms: u64,
+) -> (Fixture, FixtureDatabase) {
     let options = sqlx::postgres::PgConnectOptions::from_str(
         &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
     )
@@ -441,7 +448,7 @@ async fn fresh_fixture_with_slots(
             .as_millis(),
     )
     .unwrap();
-    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(pool_slots),observation_max_age_ms:Counter::new(120_000)}],Counter::new(owner_lease_ms)).unwrap();
+    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(pool_slots),observation_max_age_ms:Counter::new(observation_age_ms)}],Counter::new(owner_lease_ms)).unwrap();
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
@@ -1592,7 +1599,7 @@ async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_b
 async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadmitted_assignment() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
-    for original_session in ["active", "revoked", "expired"] {
+    for original_session in ["active", "automatic", "ready-reuse", "revoked", "expired"] {
         let (mut fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
         let controller = database.auth.register(
         decode(json!({"username":"resource-controller","password":"fixture-controller-password"})),
@@ -1707,7 +1714,7 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             unchanged,
             "controller authority is independently required"
         );
-        if original_session != "active" {
+        if matches!(original_session, "revoked" | "expired") {
             if original_session == "revoked" {
                 database.auth.logout(fixture.session.clone()).await.unwrap();
             } else {
@@ -1716,6 +1723,14 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             }
             let unchanged = fixture.state().await;
             assert!(fixture.backend.command(controller.clone(), decode(json!({"command_id":"inactive-origin-resume","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.is_err(), "a live controller cannot replace an inactive original session");
+            assert_eq!(fixture.state().await, unchanged);
+            let automatic = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(automatic.requeued.is_empty());
+            assert_eq!(
+                automatic.blocked,
+                vec![next.claim.assignment_id.clone()],
+                "service wake also retains the original inactive session boundary"
+            );
             assert_eq!(fixture.state().await, unchanged);
             let retained = fixture
                 .store
@@ -1733,13 +1748,77 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             database.cleanup(fixture).await;
             continue;
         }
+        if matches!(original_session, "automatic" | "ready-reuse") {
+            let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(progress.requeued.is_empty() && progress.blocked.is_empty());
+            let checked = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(checked.body["checked_revision"].is_string());
+            let unchanged = fixture.state().await;
+            let again = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(again.requeued.is_empty() && again.blocked.is_empty());
+            let retained = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.revision, checked.revision);
+            assert_eq!(retained.body, checked.body);
+            assert_eq!(
+                fixture.state().await,
+                unchanged,
+                "unchanged capacity cannot churn dispatch or resources"
+            );
+        }
         assert!(
             owners
                 .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
                 .await
                 .unwrap()
         );
-        fixture.backend.command(controller.clone(), decode(json!({"command_id":"resume-resource-wait","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
+        if original_session == "ready-reuse" {
+            let replacement = fixture.case("slots-ready", "2048").await;
+            let prepared = owners
+                .prepare_role(
+                    fixture.backend.clone(),
+                    replacement.claim,
+                    replacement.worker_id,
+                    replacement.role_id,
+                    "Synthetic local role preparation",
+                )
+                .await
+                .unwrap();
+            drop(prepared);
+        }
+        if matches!(original_session, "automatic" | "ready-reuse") {
+            let interaction: String = sqlx::query_scalar("SELECT last_human_interaction_at::text FROM ironloom.conversations WHERE conversation_id=$1").bind(conversation.as_str()).fetch_one(&database.pool).await.unwrap();
+            fixture.grants.deny_worker.store(true, Ordering::SeqCst);
+            let denied = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert_eq!(denied.blocked, vec![next.claim.assignment_id.clone()]);
+            assert!(denied.requeued.is_empty());
+            fixture.grants.deny_worker.store(false, Ordering::SeqCst);
+            let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert_eq!(progress.requeued, vec![next.claim.assignment_id.clone()]);
+            assert!(progress.blocked.is_empty());
+            let after: String = sqlx::query_scalar("SELECT last_human_interaction_at::text FROM ironloom.conversations WHERE conversation_id=$1").bind(conversation.as_str()).fetch_one(&database.pool).await.unwrap();
+            assert_eq!(
+                interaction, after,
+                "a service wake must not fabricate human activity"
+            );
+        } else {
+            fixture.backend.command(controller.clone(), decode(json!({"command_id":"resume-resource-wait","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
+        }
         let resumed = fixture
             .store
             .claim_next(
@@ -1758,6 +1837,15 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             .await
             .unwrap()
             .unwrap();
+        if matches!(original_session, "automatic" | "ready-reuse") {
+            assert_eq!(resumed_run.body["control_operator"], Value::Null);
+            assert!(
+                resumed_run.body["control_command"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("resource-wake-")
+            );
+        }
         assert_eq!(resumed_run.body["operator_id"], run.body["operator_id"]);
         assert_eq!(
             resumed_run.body["origin_session"], run.body["origin_session"],
@@ -1773,6 +1861,418 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             driver.kernel.requests.lock().unwrap().len(),
             1,
             "waiting never dispatched or replayed an inference"
+        );
+        assert!(
+            owners
+                .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+        );
+        drop(original);
+        drop(owners);
+        drop(driver);
+        database.cleanup(fixture).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; external pressure uses the existing scripted observer"]
+async fn resource_wake_refreshes_expired_external_pressure_without_an_unrelated_catalog_write() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    const WAIT: Duration = Duration::from_secs(5);
+    const OBSERVATION_AGE_MS: u64 = 500;
+    let (mut fixture, database) = fresh_fixture_with_policy(60_000, 2, OBSERVATION_AGE_MS).await;
+    let binding = fixture.case("external-pressure", "4096").await;
+    let driver = scripted_driver(&binding);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.used_mib.store(1, Ordering::SeqCst);
+    reader.release.add_permits(3);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        binding.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+            driver: driver.clone(),
+            complete: true,
+        })])
+        .unwrap()
+        .with_observer(observer),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    driver.release.add_permits(1);
+    let waiting = fixture
+        .backend
+        .clone()
+        .start_configured_assignment(binding.claim.clone());
+    assert!(matches!(
+        tokio::time::timeout(WAIT, waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AssignmentProgress::WaitingForResources
+    ));
+    let first = fixture.backend.wake_resource_waits(None).await.unwrap();
+    assert!(first.requeued.is_empty() && first.blocked.is_empty());
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+    let unchanged = fixture.state().await;
+    let wait = fixture
+        .store
+        .get(
+            "assignment_resource_wait",
+            &id(binding.claim.assignment_id.as_str()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait.body["checked_revision"], unchanged.0.to_string());
+    reader.used_mib.store(0, Ordering::SeqCst);
+    let observed: u64 = unchanged.1["ledger"]["pools"][0]["observed_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deadline = observed + OBSERVATION_AGE_MS;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint",
+            )
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+            if now as u64 > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.state().await,
+        unchanged,
+        "only DB time and the external fixture change; no unrelated catalog write"
+    );
+    let before: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+    if progress.requeued.is_empty() {
+        let calls = reader.calls.load(Ordering::SeqCst);
+        drop(owners);
+        drop(driver);
+        database.cleanup(fixture).await;
+        assert!(
+            !progress.requeued.is_empty(),
+            "expired unchanged external pressure did not refresh/wake; observer calls={calls}"
+        );
+        return;
+    }
+    assert_eq!(progress.requeued, vec![binding.claim.assignment_id.clone()]);
+    assert!(progress.blocked.is_empty());
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 2);
+    let after: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    let refreshed = fixture.state().await;
+    let receipt: u64 = refreshed.1["ledger"]["pools"][0]["observed_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((before as u64..=after as u64).contains(&receipt));
+    assert_eq!(refreshed.1["ledger"]["pools"][0]["used_bytes"], "0");
+    assert_eq!(driver.entered.available_permits(), 0);
+    assert!(
+        driver.kernel.requests.lock().unwrap().is_empty(),
+        "wake never loads or infers"
+    );
+    let claim = fixture
+        .store
+        .claim_next(
+            &fixture.node,
+            &id("shared-service-instance"),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.assignment_id, binding.claim.assignment_id);
+    assert!(claim.fence > binding.claim.fence);
+    finish_configured_local(
+        fixture.backend.clone().start_configured_assignment(claim),
+        &driver,
+    )
+    .await;
+    assert_eq!(
+        json!(driver.kernel.requests.lock().unwrap()[0].worker_id),
+        wait.body["worker"]
+    );
+    assert_eq!(driver.kernel.requests.lock().unwrap().len(), 1);
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; resource-change wake uses original scripted kernels"]
+async fn resource_wake_observes_original_completion_even_when_it_precedes_wait_publication() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    const WAIT: Duration = Duration::from_secs(5);
+    const PUBLICATION_LOCK: i64 = 7_294_615;
+    for raced_publication in [false, true] {
+        let (mut fixture, database) = fresh_fixture(60_000).await;
+        let first = fixture.case("wake-active", "4096").await;
+        let driver = scripted_driver(&first);
+        let reader = Arc::new(ScriptedRefreshRead::default());
+        reader.release.add_permits(6);
+        let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+            first.load.selection.devices[0].host_id.clone(),
+            ironloom_models::devices::native::Probe::Nvidia,
+            reader.clone(),
+        ));
+        let owners = Arc::new(
+            LocalEngineOwners::new(vec![Arc::new(LargeInstallation(driver.clone()))])
+                .unwrap()
+                .with_observer(observer),
+        );
+        fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+        driver.release.add_permits(2);
+        let original = owners
+            .prepare_role(
+                fixture.backend.clone(),
+                first.claim.clone(),
+                first.worker_id.clone(),
+                first.role_id.clone(),
+                "Synthetic local role preparation",
+            )
+            .await
+            .unwrap();
+        let response = fixture.backend.clone().start_role_response(
+            first.claim.clone(),
+            first.worker_id.clone(),
+            first.role_id.clone(),
+            "Synthetic local role preparation".into(),
+            BTreeMap::from([(
+                id("scripted"),
+                original.clone() as Arc<dyn ironloom_models::providers::Provider>,
+            )]),
+        );
+        tokio::time::timeout(WAIT, async {
+            while driver.kernel.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let first_request = driver.kernel.requests.lock().unwrap()[0].clone();
+        let next = fixture.case("wake-waiting", "2048").await;
+        let mut barrier = if raced_publication {
+            // This disposable trigger blocks the actual wait INSERT after its real capacity refusal.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.resource_wait_barrier() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind='assignment_resource_wait' AND NEW.body->>'released'='false' THEN PERFORM pg_advisory_xact_lock({PUBLICATION_LOCK}); END IF; RETURN NEW; END $$; CREATE TRIGGER resource_wait_barrier BEFORE INSERT ON ironloom.records FOR EACH ROW EXECUTE FUNCTION public.resource_wait_barrier();"))).execute(&database.pool).await.unwrap();
+            let mut lock = database.pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(PUBLICATION_LOCK)
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            Some(lock)
+        } else {
+            None
+        };
+        let mut waiting_task = fixture
+            .backend
+            .clone()
+            .start_configured_assignment(next.claim.clone());
+        if raced_publication {
+            tokio::time::timeout(WAIT, async {loop {
+                let blocked:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND objid::bigint=$1 AND NOT granted)").bind(PUBLICATION_LOCK).fetch_one(&database.pool).await.unwrap();
+                if blocked {break;} tokio::time::sleep(Duration::from_millis(10)).await;
+            }}).await.unwrap();
+            assert!(
+                fixture
+                    .store
+                    .get(
+                        "assignment_resource_wait",
+                        &id(next.claim.assignment_id.as_str())
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(matches!(
+                tokio::time::timeout(WAIT, &mut waiting_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                AssignmentProgress::WaitingForResources
+            ));
+            let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(
+                progress.requeued.is_empty() && progress.blocked.is_empty(),
+                "an active original request remains protected"
+            );
+            let record = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let state = fixture.state().await;
+            let again = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(again.requeued.is_empty() && again.blocked.is_empty());
+            let unchanged = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unchanged.body, record.body);
+            assert_eq!(unchanged.revision, record.revision);
+            assert_eq!(fixture.state().await, state);
+        }
+        let sender = driver.kernel.outputs.lock().unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .clone();
+        sender.send(decode(json!({"worker_id":first_request.worker_id,"turn_id":first_request.turn_id,"item_id":first_request.item_id,"assignment_id":first_request.assignment_id,"inference_id":first_request.inference_id,"tool_call_id":null,"kind":"text_delta","text":"Original scripted response","usage":null,"state":null}))).await.unwrap();
+        driver
+            .kernel
+            .finish(Some(ironloom_workers::factory::StreamKind::Completed))
+            .await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if fixture.state().await.1["ledger"]["residents"][0]["active"] == json!([]) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if let Some(lock) = barrier.take() {
+            lock.commit().await.unwrap();
+        }
+        if raced_publication {
+            assert!(matches!(
+                tokio::time::timeout(WAIT, &mut waiting_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                AssignmentProgress::WaitingForResources
+            ));
+        }
+        tokio::time::timeout(WAIT, response)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let wait = fixture
+            .store
+            .get(
+                "assignment_resource_wait",
+                &id(next.claim.assignment_id.as_str()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let refused: u64 = wait.body["capacity"]["refused_revision"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            fixture.state().await.0 > refused,
+            "actual original completion advances the central catalog beyond the actual refusal"
+        );
+        assert_eq!(
+            driver.kernel.requests.lock().unwrap().len(),
+            1,
+            "waiting creates no second inference"
+        );
+        let run = fixture
+            .store
+            .get("assignment", &id(next.claim.assignment_id.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        let conversation: ConversationId =
+            serde_json::from_value(run.body["conversation_id"].clone()).unwrap();
+        let before = fixture
+            .backend
+            .snapshot(fixture.session.clone(), conversation.clone())
+            .await
+            .unwrap();
+        let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+        assert_eq!(progress.requeued, vec![next.claim.assignment_id.clone()]);
+        assert!(progress.blocked.is_empty());
+        let after = fixture
+            .backend
+            .snapshot(fixture.session.clone(), conversation)
+            .await
+            .unwrap();
+        assert_eq!(
+            after.session.last_human_interaction_ms,
+            before.session.last_human_interaction_ms
+        );
+        assert_eq!(
+            driver.entered.available_permits(),
+            1,
+            "wake itself does not load, evict or infer"
+        );
+        let claim = fixture
+            .store
+            .claim_next(
+                &fixture.node,
+                &id("shared-service-instance"),
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.assignment_id, next.claim.assignment_id);
+        assert!(claim.fence > next.claim.fence);
+        let task = fixture.backend.clone().start_configured_assignment(claim);
+        tokio::time::timeout(WAIT, async {
+            while driver.kernel.requests.lock().unwrap().len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            json!(driver.kernel.requests.lock().unwrap()[1].worker_id),
+            wait.body["worker"]
+        );
+        finish_configured_local(task, &driver).await;
+        assert_eq!(
+            driver.kernel.requests.lock().unwrap().len(),
+            2,
+            "only the original and one newly admitted request executed"
         );
         assert!(
             owners
@@ -2184,9 +2684,16 @@ async fn owned_load_renews_after_caller_loss_and_preserves_ready_before_delivery
 
 impl ScriptKernel {
     async fn finish(&self, terminal: Option<ironloom_workers::factory::StreamKind>) {
-        let sender = self.outputs.lock().unwrap()[0].take().unwrap();
+        let index = self
+            .outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .rposition(Option::is_some)
+            .unwrap();
+        let sender = self.outputs.lock().unwrap()[index].take().unwrap();
         if let Some(kind) = terminal {
-            let request = self.requests.lock().unwrap()[0].clone();
+            let request = self.requests.lock().unwrap()[index].clone();
             let state = (kind == ironloom_workers::factory::StreamKind::TerminationConfirmed)
                 .then_some(ironloom_queue::factory::ExecutionState::Terminated);
             *self.active.lock().unwrap() = None;
@@ -3020,6 +3527,7 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
 const FUTURE_NODE_SKEW_MS: u64 = 5_000;
 const SCRIPTED_REFRESH_TOTAL_BYTES: u64 = 1024 * 1024;
 struct ScriptedRefreshRead {
+    used_mib: std::sync::atomic::AtomicU64,
     entered: tokio::sync::Semaphore,
     release: tokio::sync::Semaphore,
     calls: std::sync::atomic::AtomicUsize,
@@ -3027,6 +3535,7 @@ struct ScriptedRefreshRead {
 impl Default for ScriptedRefreshRead {
     fn default() -> Self {
         Self {
+            used_mib: std::sync::atomic::AtomicU64::new(0),
             entered: tokio::sync::Semaphore::new(0),
             release: tokio::sync::Semaphore::new(0),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -3043,7 +3552,11 @@ impl ironloom_models::devices::native::ProbeRunner for ScriptedRefreshRead {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
-            Ok(b"fixture-uuid, 1, 0\n".to_vec())
+            Ok(format!(
+                "fixture-uuid, 1, {}\n",
+                self.used_mib.load(Ordering::SeqCst)
+            )
+            .into_bytes())
         })
     }
 }

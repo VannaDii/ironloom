@@ -24,7 +24,7 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
-        self.assignment_command(session, command, turn.assignment_id, Some(request))
+        self.assignment_command(session, command, turn.assignment_id, Some(request), true)
             .await
     }
     /// Assignment controls require actual assignment authority plus source-view access for the
@@ -35,7 +35,18 @@ impl FactoryBackend {
         command: Command,
         request: ControlCommand,
     ) -> Result<CommandReceipt, ServiceError> {
-        self.assignment_command(session, command, request.assignment_id.clone(), None)
+        self.assignment_command(session, command, request.assignment_id.clone(), None, true)
+            .await
+    }
+    /// Reuses the existing Resume transaction with explicit service provenance and no human action.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn wake_resource_command(
+        &self,
+        session: AuthenticatedSession,
+        command: Command,
+        assignment: AssignmentId,
+    ) -> Result<CommandReceipt, ServiceError> {
+        self.assignment_command(session, command, assignment, None, false)
             .await
     }
     async fn assignment_command(
@@ -44,6 +55,7 @@ impl FactoryBackend {
         command: Command,
         assignment: AssignmentId,
         steer: Option<SteeringInput>,
+        human_interaction: bool,
     ) -> Result<CommandReceipt, ServiceError> {
         self.authenticated(&session).await?;
         let run = stored_run(
@@ -92,7 +104,11 @@ impl FactoryBackend {
             .begin(
                 &session.operator_id,
                 &command.command_id,
-                &value(&command)?,
+                &if human_interaction {
+                    value(&command)?
+                } else {
+                    serde_json::json!({"command":command,"origin":"resource_wake"})
+                },
                 &actor(&format!("conversation:{}", run.conversation_id.as_str()))?,
             )
             .await
@@ -171,6 +187,13 @@ impl FactoryBackend {
                 run.state,
                 ExecutionState::Completed | ExecutionState::Terminated | ExecutionState::Failed
             )
+        {
+            return Err(ServiceError::Conflict);
+        }
+        if !human_interaction
+            && (run.state != ExecutionState::WaitingForResources
+                || steer.is_some()
+                || !matches!(&command.action, CommandAction::Control(control) if control.action == ControlAction::Resume))
         {
             return Err(ServiceError::Conflict);
         }
@@ -298,7 +321,7 @@ impl FactoryBackend {
                 }
             }
             run.control_command = Some(command.command_id.clone());
-            run.control_operator = Some(session.operator_id.clone());
+            run.control_operator = human_interaction.then(|| session.operator_id.clone());
             let previous = run.revision;
             run.revision = Counter::new(
                 previous
@@ -322,8 +345,19 @@ impl FactoryBackend {
             next.pause_requested = Some(run.pause_requested);
             None
         };
-        batch.audit(Some(&command.project_id),if history.is_some(){"assignment.steered"}else{"assignment.control_requested"},&serde_json::json!({"assignment":assignment,"turn":run.turn_id,"state":run.state,"pause_requested":run.pause_requested})).await.map_err(database)?;
-        self.commit_conversation_command(batch, &command, &snapshot, next, history)
-            .await
+        batch.audit(Some(&command.project_id),if history.is_some(){"assignment.steered"}else if human_interaction {"assignment.control_requested"}else{"assignment.resource_woken"},&serde_json::json!({"assignment":assignment,"turn":run.turn_id,"state":run.state,"pause_requested":run.pause_requested})).await.map_err(database)?;
+        self.commit_conversation_change(
+            batch,
+            commands::ConversationChange {
+                command_id: command.command_id.clone(),
+                project_id: command.project_id.clone(),
+                human_interaction,
+                worker_event: None,
+            },
+            &snapshot,
+            next,
+            history,
+        )
+        .await
     }
 }
