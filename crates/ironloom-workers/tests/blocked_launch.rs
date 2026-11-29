@@ -63,7 +63,7 @@ if pid==0:
     os.dup2(release_read,0)
     os.close(release_read)
     env=os.environ.copy()
-    env[{env_key}]={args}
+    env[{env_key}]=json.dumps([str(os.getppid())]+json.loads({args}))
     os.execve({executable},[{executable},'--exact','production_release_guard_subprocess','--ignored','--nocapture'],env)
 os.close(gate_read)
 os.close(release_read)

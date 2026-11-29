@@ -97,13 +97,9 @@ fn private_contained_release_guard_rejects_eof_invalid_and_repeated_input() {
         // The real private guard runs here without namespace setup solely to test its
         // input/exec boundary. This does not qualify containment or expose a service route.
         let mut child = Command::new(env!("CARGO_BIN_EXE_ironloom"))
-            .args([
-                ironloom_core::SANDBOX_RELEASE_EXEC,
-                "/bin/sh",
-                "-c",
-                "printf admitted > \"$1\"",
-                "guard",
-            ])
+            .arg(ironloom_core::SANDBOX_RELEASE_EXEC)
+            .arg(std::process::id().to_string())
+            .args(["/bin/sh", "-c", "printf admitted > \"$1\"", "guard"])
             .arg(&marker)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -118,4 +114,70 @@ fn private_contained_release_guard_rejects_eof_invalid_and_repeated_input() {
             assert_eq!(std::fs::read(marker).unwrap(), b"admitted");
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_release_guard_rejects_wrong_or_already_lost_original_parent() {
+    use std::{io::Write, process::Stdio};
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("not-admitted");
+    let mut wrong = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+        .arg(ironloom_core::SANDBOX_RELEASE_EXEC)
+        .arg(i32::MAX.to_string())
+        .args(["/bin/sh", "-c", "printf admitted > \"$1\"", "guard"])
+        .arg(&marker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _ = wrong.stdin.take().unwrap().write_all(b"r");
+    assert!(!wrong.wait().unwrap().success());
+    assert!(!marker.exists());
+
+    // Only this isolated fixture supervisor becomes a subreaper. The actual original parent
+    // exits before the real guard starts; the supervisor reaps the adopted guard afterward.
+    let script = r#"
+import ctypes,os,sys
+PR_SET_CHILD_SUBREAPER=36
+assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0)==0
+read,write=os.pipe()
+parent=os.fork()
+if parent==0:
+    expected=os.getpid()
+    child=os.fork()
+    if child==0:
+        os.close(write)
+        assert os.read(read,1)==b'r'
+        os.close(read)
+        os.execv(sys.argv[1],[sys.argv[1],sys.argv[2],str(expected),'/bin/sh','-c','printf admitted > "$1"','guard',sys.argv[3]])
+    os._exit(0)
+os.close(read)
+assert os.waitpid(parent,0)[1]==0
+os.write(write,b'r')
+os.close(write)
+_,status=os.waitpid(-1,0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status)!=0
+assert not os.path.exists(sys.argv[3])
+"#;
+    let mut lost = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args(["-c", script])
+        .arg(env!("CARGO_BIN_EXE_ironloom"))
+        .arg(ironloom_core::SANDBOX_RELEASE_EXEC)
+        .arg(&marker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    lost.stdin.take().unwrap().write_all(b"r").unwrap();
+    let output = lost.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists());
 }

@@ -25,6 +25,7 @@ const WORKSPACE: &str = "/workspace";
 const ARTIFACTS: &str = "/artifacts";
 const TRUSTED_HELPER: &str = "/ironloom-release-helper";
 const RELEASE_BYTE: u8 = b'r';
+const NAMESPACE_INIT_PID: &str = "1";
 const SYSTEM_ROOTS: [&str; 4] = ["/usr", "/bin", "/lib", "/lib64"];
 /// Redacted containment failure, without command text, output or host paths.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -409,23 +410,34 @@ pub fn child_main() -> Result<(), SandboxError> {
             "--",
             TRUSTED_HELPER,
             ironloom_core::SANDBOX_RELEASE_EXEC,
+            NAMESPACE_INIT_PID,
         ])
         .args(&request.launch.command);
     let _error = command.exec();
     Err(SandboxError)
 }
-/// Executes the original argv only after an explicit one-byte release and pipe closure.
-/// This private entrypoint runs from the exact read-only helper inside established containment,
-/// before any service runtime starts. EOF or invalid input never admits the payload.
+/// Executes original argv after its explicit expected-parent PID and one-byte release envelope.
+/// This private entrypoint runs before the service runtime. Contained commands expect namespace
+/// init; owned engine helpers expect their original service process. Parent loss, EOF or invalid
+/// input never admits a payload. The actual executable remains bound by the owning launcher.
 pub fn release_main(argv: Vec<String>) -> Result<(), SandboxError> {
-    if argv.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+    let (parent, argv) = argv.split_first().ok_or(SandboxError)?;
+    let parent: i32 = parent.parse().map_err(|_| SandboxError)?;
+    if parent <= 0 || argv.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
         return Err(SandboxError);
     }
     nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL).map_err(|_| SandboxError)?;
+    // Closing the setup race matters if the original parent died before prctl was installed.
+    if nix::unistd::getppid().as_raw() != parent {
+        return Err(SandboxError);
+    }
     let mut release = [0_u8; 1];
     let mut input = std::io::stdin().lock();
     input.read_exact(&mut release).map_err(|_| SandboxError)?;
     if release[0] != RELEASE_BYTE || input.read(&mut release).map_err(|_| SandboxError)? != 0 {
+        return Err(SandboxError);
+    }
+    if nix::unistd::getppid().as_raw() != parent {
         return Err(SandboxError);
     }
     let _error = Command::new(&argv[0]).args(&argv[1..]).exec();
