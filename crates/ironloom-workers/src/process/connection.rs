@@ -127,10 +127,12 @@ mod tests {
         let connection = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (peer, _) = listener.accept().await.unwrap();
         let local = connection.local_addr().unwrap();
         let remote = connection.peer_addr().unwrap();
         let original = identity(std::process::id()).unwrap();
+        // A listening original process is insufficient: its accepted descriptor must exist.
+        assert!(verify_connection(&original, local, remote).await.is_err());
+        let (peer, _) = listener.accept().await.unwrap();
         verify_connection(&original, local, remote).await.unwrap();
         let mut wrong = original.clone();
         wrong.start = ironloom_core::Counter::new(original.start.get() + 1);

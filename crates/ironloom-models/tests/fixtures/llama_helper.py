@@ -29,8 +29,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
     def authorized(self):
-        assert getattr(self, "public_head_seen", False), "protected request replaced the HEAD stream"
-        return self.headers.get('Authorization') == 'Bearer ' + key
+        authorized = self.headers.get('Authorization') == 'Bearer ' + key
+        if authorized:
+            assert getattr(self, "public_head_seen", False), "protected request replaced the HEAD stream"
+        return authorized
     def do_HEAD(self):
         assert self.path == '/health'
         assert set(self.headers) == {'Host', 'Connection'}

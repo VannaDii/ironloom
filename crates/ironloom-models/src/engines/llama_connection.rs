@@ -43,6 +43,8 @@ fn validate_response(bytes: &[u8]) -> Result<(), std::io::Error> {
     {
         return Err(invalid_response());
     }
+    http::HeaderValue::from_str(status.next().ok_or_else(invalid_response)?)
+        .map_err(|_| invalid_response())?;
     let mut headers = http::HeaderMap::new();
     for line in lines {
         let (name, value) = line.split_once(':').ok_or_else(invalid_response)?;
@@ -218,6 +220,8 @@ mod tests {
         for response in [
             b"not http\r\n\r\n".as_slice(),
             b"HTTP/1.1 101 Upgrade\r\n\r\n",
+            b"HTTP/1.1 200\r\n\r\n",
+            b"HTTP/1.1 200 bad\0reason\r\n\r\n",
             b"HTTP/1.0 200 OK\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
