@@ -34,4 +34,4 @@
 必需值为空时会失败关闭。
 
 
-基础设施解析器接受可选的 `IRONLOOM_OPERATOR_ASSETS_ROOT`，用于打包的 Flutter 网页文件。明确设置的值必须为非空绝对路径；解析不会创建目录。未设置时，服务组合可仅提供 API。静态文件路由由运行时打包集成注册。
+镜像构建固定版本的 Flutter 网页客户端，并从 `/usr/share/ironloom/operator` 提供文件。`runtime.operatorAssetsRoot` 设置 `IRONLOOM_OPERATOR_ASSETS_ROOT`；省略该环境变量即可仅提供 API。配置的绝对目录和索引必须已存在且可读；启动不会创建它们。导航遵循 `runtime.publicUrl` 及部署前缀，支持根路径末尾有无斜杠两种形式。GET/HEAD 支持 MIME 类型和字节范围且不缓存；缺失文件和未知 API 路径返回 404。SPA 导航返回索引。规范路径包含检查拒绝目录穿越和符号链接逃逸。服务无需 root、额外能力或可写根文件系统；这不代表命令命名空间、GPU、Mac 或真实原生 relay 注册已通过验证。

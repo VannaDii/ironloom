@@ -1,8 +1,8 @@
 # Despliegue
 
-El servicio actual abre la instalación PostgreSQL existente y el endpoint OpenFGA configurados. No crea una base de reemplazo cuando falla. Los servicios incluidos y la gestión nativa siguen en implementación; este cableado no completa el plan de despliegue.
+El chart incluye servicios fijados de PostgreSQL 18 y OpenFGA. PostgreSQL usa roles y bases separados para Ironloom y OpenFGA; base de datos, estado, proyectos y modelos tienen volúmenes persistentes distintos. Para una base externa, configure `postgresql.enabled=false` y `database.existingSecret` / `database.urlKey`. Para OpenFGA externo, use `openfga.enabled=false`, `openfga.url` explícito y un secreto de token opcional. Un fallo de conexión no selecciona otra instalación. El inicio nativo de dependencias sigue pendiente.
 
-Antes de iniciar el Deployment, prepare la base PostgreSQL nueva seleccionada y OpenFGA; ejecute `ironloom initialize` una vez con `IRONLOOM_DATABASE_URL` e `IRONLOOM_INSTALLER_TOKEN`. Solo crea un esquema Ironloom nuevo y rechaza uno existente. Los reinicios usan `ironloom serve` y la misma instalación. La recuperación de permisos iniciales conserva al mismo administrador; no reemplaza la cuenta ni restaura permisos revocados después de completarse.
+En una instalación Helm nueva, `initialization.enabled=true` crea trabajos de inicialización de una sola ejecución. Ironloom rechaza un esquema existente; el inicializador OpenFGA exige una base de aplicación vacía antes de ejecutar su inicializador oficial. Las actualizaciones y los reinicios no ejecutan estos trabajos. Para una instalación ya inicializada, configure `initialization.enabled=false` y abra sus mismos datos persistentes. Nunca borre datos ni volúmenes para conseguir inicializar. El arranque inicial conserva al único administrador autenticado.
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,7 @@ flowchart LR
   Bootstrap --> Ready[Recover same-user initial grants]
 ```
 
-El chart lee `IRONLOOM_DATABASE_URL` desde `database.existingSecret` / `database.urlKey` (por defecto `ironloom-database` / `database-url`). Configure `openfga.url` con el endpoint real autorizado; `openfga.existingSecret` / `openfga.tokenKey` proporcionan opcionalmente su token. El endpoint predeterminado es un nombre por configurar, no un despliegue OpenFGA incluido todavía. Mantenga conexiones privadas y proteja el transporte remoto.
+La imagen compila el cliente Flutter web fijado y lo sirve desde `/usr/share/ironloom/operator`. `runtime.operatorAssetsRoot` establece `IRONLOOM_OPERATOR_ASSETS_ROOT`; omita esta variable para ofrecer solo la API. El directorio absoluto y el índice deben existir y ser legibles; el inicio no los crea. La navegación respeta `runtime.publicUrl`, su prefijo y ambas formas de la raíz con o sin barra final. GET/HEAD admiten MIME y rangos de bytes sin caché; archivos ausentes y rutas API desconocidas devuelven 404. La navegación SPA devuelve el índice. La contención canónica rechaza escapes por rutas o enlaces simbólicos. El servicio funciona sin root, capacidades añadidas ni escritura en la raíz; esto no valida espacios de nombres de comandos, GPU, Mac ni inscripción real del relay nativo.
 
 Proporcione `IRONLOOM_CONFIG_KEY` mediante el secreto de configuración: base64 de 32 bytes. El token inicial se consume al establecer el administrador autenticado; no es una contraseña reutilizable. El registro de cuentas usa la ruta de autenticación. Configure `runtime.publicUrl` con su ruta base y límites positivos explícitos `download.maxFileBytes` / `download.maxTransferBytes`.
 
