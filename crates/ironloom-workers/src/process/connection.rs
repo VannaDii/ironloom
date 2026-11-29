@@ -127,6 +127,36 @@ pub async fn verify_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn accepted_peer_requires_original_process_and_start_without_sending_bytes() {
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let local = connection.local_addr().unwrap();
+        let remote = connection.peer_addr().unwrap();
+        let original = identity(std::process::id()).unwrap();
+        verify_connection(&original, local, remote).await.unwrap();
+        let mut wrong = original.clone();
+        wrong.start = ironloom_core::Counter::new(original.start.get() + 1);
+        assert!(verify_connection(&wrong, local, remote).await.is_err());
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let foreign = identity(child.id().unwrap()).unwrap();
+        assert!(verify_connection(&foreign, local, remote).await.is_err());
+        let mut buffer = [0u8; 1];
+        assert!(
+            matches!(peer.try_read(&mut buffer), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+    }
     #[test]
     fn exact_inverse_established_tuple_only() {
         let local = "127.0.0.1:40000".parse().unwrap();

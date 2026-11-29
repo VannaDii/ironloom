@@ -25,6 +25,7 @@ use tokio::{
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_CAPACITY: usize = 128;
+const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TEMPLATE_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 /// Official ggml-org/llama.cpp source revision required by this driver.
@@ -244,7 +245,7 @@ impl Driver for LlamaDriver {
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(2))
+                .connect_timeout(METADATA_REQUEST_TIMEOUT)
                 .connector_layer(super::llama_connection::Guard {
                     authority: self.authority.clone(),
                     process: owned.process_id.clone(),
@@ -285,6 +286,7 @@ impl Driver for LlamaDriver {
                             if client
                                 .get(base.join("models").map_err(|_| AdapterError::Unavailable)?)
                                 .bearer_auth(&key)
+                                .timeout(METADATA_REQUEST_TIMEOUT)
                                 .send()
                                 .await
                                 .is_ok_and(|response| response.status().is_success())
@@ -302,8 +304,7 @@ impl Driver for LlamaDriver {
                                     return Err(AdapterError::Unavailable);
                                 }
                                 return request_providers(
-                                    &client,
-                                    &base,
+                                    (&client, &base),
                                     &key,
                                     &provider_id,
                                     &capabilities,
@@ -412,6 +413,7 @@ async fn helper_properties(
     let mut response = client
         .get(base.join("../props").ok()?)
         .bearer_auth(key)
+        .timeout(METADATA_REQUEST_TIMEOUT)
         .send()
         .await
         .ok()?;
@@ -428,8 +430,7 @@ async fn helper_properties(
     serde_json::from_slice(&bytes).ok()
 }
 fn request_providers(
-    client: &reqwest::Client,
-    base: &url::Url,
+    transport: (&reqwest::Client, &url::Url),
     key: &str,
     provider: &ironloom_core::ActorId,
     capabilities: &EngineCapabilities,
@@ -438,6 +439,7 @@ fn request_providers(
     props: Option<&serde_json::Value>,
 ) -> Result<RequestProviders, AdapterError> {
     use super::llama_props::{TemplateVariant, normalize};
+    let (client, base) = transport;
     let facts = |source: Option<&str>, variant| {
         source.and_then(|source| normalize(props?, &capabilities.engine, source, variant))
     };

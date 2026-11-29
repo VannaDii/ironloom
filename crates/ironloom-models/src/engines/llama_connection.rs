@@ -13,9 +13,12 @@ use tower_service::Service;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// Connection policy captured from one original service-owned helper generation.
 #[derive(Clone)]
 pub(super) struct Guard {
+    /// Original authority resolves persisted process identity; no replacement PID is accepted.
     pub authority: Arc<dyn EngineAuthority>,
+    /// Protected service process record belonging to this kernel alone.
     pub process: ActorId,
 }
 impl<S> Layer<S> for Guard {
@@ -27,6 +30,7 @@ impl<S> Layer<S> for Guard {
         }
     }
 }
+/// Existing connector wrapped before Hyper can dispatch any HTTP request bytes.
 #[derive(Clone)]
 pub(super) struct Guarded<S> {
     inner: S,
