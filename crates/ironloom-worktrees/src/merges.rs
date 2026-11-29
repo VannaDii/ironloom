@@ -195,29 +195,8 @@ impl Workspace {
             return Err(MergeError::Unavailable);
         }
         let changed = self
-            .commit_git(&[
-                "diff-tree",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "-z",
-                "--ignore-submodules=none",
-                "--no-ext-diff",
-                "--no-textconv",
-                original.original.original_tree.as_str(),
-                tree.as_str(),
-                "--",
-            ])
+            .merge_changed_paths(&original.original.original_tree, &tree)
             .await?;
-        if !changed.status.success() {
-            return Err(MergeError::Unavailable);
-        }
-        let changed = paths(
-            changed
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|path| !path.is_empty()),
-        )?;
         for path in &changed {
             FileAction::Remove { path: path.clone() }
                 .scope(&original.scope)
@@ -240,6 +219,13 @@ impl Workspace {
         self.require_merge_original(&computed.original).await?;
         if !object_id(computed.tree.as_str()) {
             return Err(MergeError::Unavailable);
+        }
+        if self
+            .merge_changed_paths(&computed.original.original.original_tree, &computed.tree)
+            .await?
+            != computed.paths
+        {
+            return Err(MergeError::Scope);
         }
         for path in &computed.paths {
             FileAction::Remove { path: path.clone() }
@@ -387,6 +373,9 @@ impl Workspace {
         &self,
         finalization: &MergeFinalization,
     ) -> Result<StagedMerge, MergeError> {
+        if !object_id(finalization.source.as_str()) {
+            return Err(MergeError::Unavailable);
+        }
         self.check_commit_original(
             &finalization.original,
             &finalization.original.original_index,
@@ -548,6 +537,39 @@ impl Workspace {
             return Err(CommitError::Changed.into());
         }
         Ok(())
+    }
+    async fn merge_changed_paths(
+        &self,
+        before: &ActorId,
+        after: &ActorId,
+    ) -> Result<Vec<String>, MergeError> {
+        if !object_id(before.as_str()) || !object_id(after.as_str()) {
+            return Err(MergeError::Unavailable);
+        }
+        let changed = self
+            .commit_git(&[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "--no-textconv",
+                before.as_str(),
+                after.as_str(),
+                "--",
+            ])
+            .await?;
+        if !changed.status.success() {
+            return Err(MergeError::Unavailable);
+        }
+        paths(
+            changed
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty()),
+        )
     }
     async fn require_merge_original(&self, original: &MergePreparation) -> Result<(), MergeError> {
         if !object_id(original.source.as_str()) {
@@ -808,6 +830,30 @@ mod tests {
             b"later uncommitted work"
         );
     }
+    #[tokio::test]
+    async fn decoded_computed_tree_cannot_erase_affected_path_scope() {
+        let (_temporary, workspace, source, scope) = fixture(false).await;
+        let parent = oid(workspace.root()).await;
+        let digest = workspace.source_digest().await.unwrap();
+        let original = workspace
+            .inspect_merge(&source, &parent, &digest, &scope, "Merge exact scope")
+            .await
+            .unwrap();
+        let computed = workspace.compute_merge(&original).await.unwrap();
+        assert!(!computed.paths.is_empty());
+        let index = workspace.commit_index().await.unwrap();
+        let mut malformed = computed.clone();
+        malformed.paths.clear();
+        assert_eq!(
+            workspace.materialize_merge(&malformed).await.unwrap_err(),
+            MergeError::Scope
+        );
+        assert_eq!(oid(workspace.root()).await, parent);
+        assert_eq!(workspace.source_digest().await.unwrap(), digest);
+        assert_eq!(workspace.commit_index().await.unwrap(), index);
+        assert!(!workspace.root().join("source.txt").exists());
+    }
+
     #[tokio::test]
     async fn native_conflict_requires_explicit_scoped_repair_before_reviewed_finalization() {
         let (_temporary, workspace, source, scope) = fixture(true).await;
