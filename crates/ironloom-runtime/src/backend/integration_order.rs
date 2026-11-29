@@ -414,6 +414,11 @@ fn merge_error(error: ironloom_worktrees::merges::MergeError) -> ServiceError {
 }
 
 const MATERIALIZE_OPERATION: &str = "source.integrate";
+/// Workflow rejection requires a serialized observation that no original effect was admitted.
+pub(super) enum IntegrationEffect<T> {
+    Applied(T),
+    Rejected,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FinalizationRequest {
@@ -434,6 +439,139 @@ impl IntegrationRecord {
     }
 }
 impl FactoryBackend {
+    /// Starts only the original approved integration target. Admission atomically invalidates its
+    /// drained freeze, journals exact inputs and acquires actual task paths before source effects.
+    /// Caller loss never abandons the owned continuation; pending retries never merge a second time.
+    pub(super) async fn materialize_assignment_integration_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        target: AssignmentIntegrationTarget,
+        message: String,
+    ) -> Result<IntegrationEffect<AssignmentIntegrationMaterialization>, ServiceError> {
+        match self
+            .clone()
+            .materialize_assignment_integration(
+                claim.clone(),
+                worker.clone(),
+                target.clone(),
+                message,
+            )
+            .await
+        {
+            Ok(result) => Ok(IntegrationEffect::Applied(result)),
+            Err(error) => {
+                if matches!(
+                    error,
+                    ServiceError::Conflict | ServiceError::ApprovalRequired
+                ) && self
+                    .integration_effect_unadmitted(&claim, &worker, &target, None)
+                    .await?
+                {
+                    Ok(IntegrationEffect::Rejected)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    pub(super) async fn finalize_assignment_integration_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        materialized: AssignmentIntegrationMaterialization,
+        review: AssignmentReviewResult,
+        paths: Vec<String>,
+        message: String,
+    ) -> Result<IntegrationEffect<AssignmentIntegrationResult>, ServiceError> {
+        let request = FinalizationRequest {
+            review: review.clone(),
+            paths: paths.clone(),
+            message: message.clone(),
+        };
+        match self
+            .clone()
+            .finalize_assignment_integration(
+                claim.clone(),
+                worker.clone(),
+                materialized.clone(),
+                review,
+                paths,
+                message,
+            )
+            .await
+        {
+            Ok(result) => Ok(IntegrationEffect::Applied(result)),
+            Err(error) => {
+                if matches!(
+                    error,
+                    ServiceError::Conflict | ServiceError::ApprovalRequired
+                ) && self
+                    .integration_effect_unadmitted(
+                        &claim,
+                        &worker,
+                        &materialized.target,
+                        Some((&materialized, &request)),
+                    )
+                    .await?
+                {
+                    Ok(IntegrationEffect::Rejected)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    // Admission and this observation use the same project/config/dispatch locks. An error alone
+    // never proves that native work did not start; retained records always prohibit conversion.
+    async fn integration_effect_unadmitted(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        target: &AssignmentIntegrationTarget,
+        finalization: Option<(&AssignmentIntegrationMaterialization, &FinalizationRequest)>,
+    ) -> Result<bool, ServiceError> {
+        let mut batch = self.commit_batch(claim, worker).await?;
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let key = integration_key(claim, &target.task.plan, target.position)?;
+        let saved = batch.get(INTEGRATION_KIND, &key).await.map_err(database)?;
+        let operation = if let Some((materialized, request)) = finalization {
+            let Some(saved) = saved else {
+                return Ok(false);
+            };
+            let record = integration_record(saved, claim)?;
+            if record.target != *target
+                || record.materialized.as_ref() != Some(materialized)
+                || record.finalization_request.is_some()
+                || record.finalization.is_some()
+                || record.staged.is_some()
+                || record.result.is_some()
+            {
+                return Ok(false);
+            }
+            finalization_key(&key, request)?
+        } else {
+            if saved.is_some() {
+                return Ok(false);
+            }
+            key
+        };
+        Ok(self
+            .store
+            .mutation(&operation)
+            .await
+            .map_err(database)?
+            .is_none())
+    }
+
     /// Starts only the original approved integration target. Admission atomically invalidates its
     /// drained freeze, journals exact inputs and acquires actual task paths before source effects.
     /// Caller loss never abandons the owned continuation; pending retries never merge a second time.
