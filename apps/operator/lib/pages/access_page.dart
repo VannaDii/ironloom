@@ -174,38 +174,36 @@ class _AccessPageState extends State<AccessPage> {
                       )
                       ? null
                       : () async {
-                          final value =
-                              await showDialog<CredentialMaterialInput>(
-                                context: context,
-                                builder: (context) => AlertDialog(
-                                  title: const Text(
-                                    'Replace credential material',
+                          await showDialog<void>(
+                            context: context,
+                            builder: (context) => AlertDialog(
+                              title: const Text('Replace credential material'),
+                              content: SizedBox(
+                                width: 440,
+                                child: SingleChildScrollView(
+                                  child: CredentialMaterialEditor(
+                                    actionLabel: 'Use replacement',
+                                    onSave: (value) async {
+                                      await mutate(
+                                        credential,
+                                        CredentialOperation.replace,
+                                        value: value,
+                                      );
+                                      if (context.mounted) {
+                                        Navigator.pop(context);
+                                      }
+                                    },
                                   ),
-                                  content: SizedBox(
-                                    width: 440,
-                                    child: SingleChildScrollView(
-                                      child: CredentialMaterialEditor(
-                                        actionLabel: 'Use replacement',
-                                        onSave: (value) async =>
-                                            Navigator.pop(context, value),
-                                      ),
-                                    ),
-                                  ),
-                                  actions: [
-                                    TextButton(
-                                      onPressed: () => Navigator.pop(context),
-                                      child: const Text('Keep existing'),
-                                    ),
-                                  ],
                                 ),
-                              );
-                          if (value != null) {
-                            await mutate(
-                              credential,
-                              CredentialOperation.replace,
-                              value: value,
-                            );
-                          }
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(context),
+                                  child: const Text('Keep existing'),
+                                ),
+                              ],
+                            ),
+                          );
                         },
                 ),
                 AsyncAction(
