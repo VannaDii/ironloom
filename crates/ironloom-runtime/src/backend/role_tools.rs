@@ -805,16 +805,22 @@ impl FactoryBackend {
                     {
                         return Err(ServiceError::Conflict);
                     }
-                    let result = self
-                        .clone()
-                        .commit_assignment_source(
-                            claim.clone(),
-                            dialog.worker_id.clone(),
-                            round.review().clone(),
-                            paths.clone(),
-                            message.clone(),
-                        )
-                        .await?;
+                    let result = match Box::pin(self.clone().commit_assignment_source_effect(
+                        claim.clone(),
+                        dialog.worker_id.clone(),
+                        round.review().clone(),
+                        (paths.clone(), message.clone()),
+                        call.tool_call_id.clone(),
+                    ))
+                    .await?
+                    {
+                        integration_order::IntegrationEffect::Applied(result) => result,
+                        integration_order::IntegrationEffect::Rejected => {
+                            self.reject_original_integration(&claim, &run, &mut dialog, &call)
+                                .await?;
+                            return Ok(RoleStep::Progress);
+                        }
+                    };
                     self.require_assignment_source_commit(&claim, &dialog.worker_id, &result)
                         .await?;
                     self.role_tool_result(
@@ -979,7 +985,9 @@ impl FactoryBackend {
             || row.assignment != saved.assignment
             || !matches!(
                 intent.effect,
-                Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. }
+                Effect::CommitSource { .. }
+                    | Effect::IntegrateSource { .. }
+                    | Effect::FinalizeIntegration { .. }
             )
             || !roles::pending_role_calls(&dialog).contains(&intent.invocation)
         {
@@ -1021,6 +1029,20 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         let unadmitted = match intent.effect {
+            Effect::CommitSource {
+                round,
+                paths,
+                message,
+            } => {
+                self.source_commit_unadmitted_in_batch(
+                    batch,
+                    claim,
+                    &dialog.worker_id,
+                    round.review(),
+                    (&paths, &message),
+                )
+                .await?
+            }
             Effect::IntegrateSource { round, .. } => {
                 self.integration_effect_unadmitted_in_batch(
                     batch,
@@ -1065,7 +1087,7 @@ impl FactoryBackend {
     ) -> Result<(), ServiceError> {
         self.role_tool_result_checked(claim,run,dialog,call,(ToolResult::new(ToolResultData {
             tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,
-            content:"The original integration target became obsolete before admission; prepare a new explicitly reviewed decision.".into(),
+            content:"The original reviewed Git target became obsolete before admission; prepare a new explicitly reviewed decision.".into(),
         }).map_err(ServiceError::Validation)?,None),true).await
     }
     /// Requires the exact actual original Review call and its immutable service-bound target.
