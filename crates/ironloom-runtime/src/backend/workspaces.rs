@@ -28,7 +28,7 @@ impl FactoryBackend {
                 &claim.assignment_id,
             )?;
             self.workspace_authority(claim, worker, &run).await?;
-            let scope = actor(&format!("project-git:{}", run.project_id.as_str()))?;
+            let scope = workspace_scope(&run.project_id)?;
             let mutation = actor(&format!("workspace-{}", run.assignment_id.as_str()))?;
             let request = serde_json::json!({"assignment":run.assignment_id,"worker":worker,"fence":claim.fence});
             let mut batch = self.workspace_batch(&run, &scope, &request).await?;
@@ -195,7 +195,7 @@ impl FactoryBackend {
                 &claim.assignment_id,
             )?;
             self.workspace_worker_authority(claim, worker, &run).await?;
-            let scope = actor(&format!("project-git:{}", run.project_id.as_str()))?;
+            let scope = workspace_scope(&run.project_id)?;
             let request = serde_json::json!({"assignment":run.assignment_id,"worker":worker,"fence":claim.fence,"observation_only":true});
             let mut batch = self.workspace_batch(&run, &scope, &request).await?;
             batch
@@ -250,7 +250,8 @@ impl FactoryBackend {
             Ok(())
         })
     }
-    async fn workspace_authority(
+    /// Rechecks current original assignment, worker and human authority before workspace changes.
+    pub(super) async fn workspace_authority(
         &self,
         claim: &DispatchLease,
         worker: &WorkerId,
@@ -290,7 +291,8 @@ impl FactoryBackend {
         )
         .await
     }
-    async fn workspace_batch(
+    /// Starts an owned project-Git operation under the existing installation scope lock.
+    pub(super) async fn workspace_batch(
         &self,
         run: &AssignmentRun,
         scope: &ActorId,
@@ -308,4 +310,9 @@ impl FactoryBackend {
             Operation::Replay(_) => Err(ServiceError::Unavailable),
         }
     }
+}
+
+/// One existing project Git serialization scope shared by workspaces and final source validation.
+pub(super) fn workspace_scope(project: &ProjectId) -> Result<ActorId, ServiceError> {
+    actor(&format!("project-git:{}", project.as_str()))
 }
