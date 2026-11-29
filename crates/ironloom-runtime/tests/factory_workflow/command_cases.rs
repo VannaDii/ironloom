@@ -52,6 +52,7 @@ impl Provider for CommandProvider {
                     "replay" | "revoked" => {
                         "printf protected-output; printf once >> command-owned/executions"
                     }
+                    "uncertain" => "printf once >> command-owned/executions; sleep 3 & exit 0",
                     "timeout" | "cancel" => "printf waiting; sleep 30",
                     _ => "printf must-not-run >> command-owned/executions",
                 };
@@ -132,6 +133,7 @@ impl CommandFixture {
                 "cancel",
                 "replay",
                 "revoked",
+                "uncertain",
             ] {
                 self.case(mode, &helper).await;
             }
@@ -227,7 +229,8 @@ impl CommandFixture {
                     loop {
                         if let Some((worker,call)) = pending_call(&requests) {
                             let process = id(&format!("command-{}-{}",worker.as_str(),call.as_str()));
-                            if self.store.process(&process).await.unwrap().is_some_and(|record|record.state==ironloom_storage::postgres::processes::ProcessState::Running) {break;}
+                            if self.store.process(&process).await.unwrap().is_some_and(|record|record.state==ironloom_storage::postgres::processes::ProcessState::Running)
+                                && self.store.events(&conversation, 0, 100).await.unwrap().iter().any(|event| event["event"]["kind"] == "stdout" && event["event"]["tool_call_id"] == call.as_str()) {break;}
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -256,6 +259,69 @@ impl CommandFixture {
                         .unwrap(),
                     AssignmentProgress::Controlled
                 ));
+            } else if mode == "uncertain" {
+                assert!(
+                    running.await.unwrap().is_err(),
+                    "descendant-held output must not become a successful command outcome"
+                );
+                let (worker, call) = pending_call(&requests).unwrap();
+                let key = id(&format!("command-{}-{}", worker.as_str(), call.as_str()));
+                let original = self.store.process(&key).await.unwrap().unwrap();
+                assert_eq!(
+                    original.state,
+                    ironloom_storage::postgres::processes::ProcessState::Uncertain
+                );
+                assert_eq!(original.fence, claim.fence);
+                assert_eq!(original.instance, claim.instance);
+                assert_eq!(original.node, claim.node_id);
+                assert!(original.pid.is_some() && original.start.is_some());
+                assert!(
+                    self.store
+                        .get("command_outcome", &key)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let pool = sqlx::PgPool::connect(
+                    &std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap(),
+                )
+                .await
+                .unwrap();
+                sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1")
+                    .bind(claim.assignment_id.as_str()).execute(&pool).await.unwrap();
+                pool.close().await;
+                assert!(
+                    backend
+                        .clone()
+                        .start_assignment(claim.clone(), providers)
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+                assert!(
+                    self.store
+                        .claim_next(
+                            &self.node,
+                            &id("command-uncertain-replacement"),
+                            Duration::from_secs(30)
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let current = self.store.process(&key).await.unwrap().unwrap();
+                assert_eq!(current.state, original.state);
+                assert_eq!(current.pid, original.pid);
+                assert_eq!(current.boot, original.boot);
+                assert_eq!(current.start, original.start);
+                assert_eq!(current.fence, original.fence);
+                assert_eq!(
+                    tokio::fs::read(workspace.root().join("command-owned/executions"))
+                        .await
+                        .unwrap(),
+                    b"once"
+                );
+                return;
             } else if matches!(mode, "replay" | "revoked") {
                 let interrupted = running.await.unwrap();
                 assert!(
