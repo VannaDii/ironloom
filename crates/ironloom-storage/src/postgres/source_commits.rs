@@ -1,7 +1,8 @@
 //! Fixed Git metadata operations may continue their own journal without reopening frozen source.
 use super::{dispatch::DispatchLease, validation::SourceFreeze, *};
 
-const SOURCE_COMMIT_OPERATION: &str = "source.commit";
+/// Exact fixed single-parent source commit journal operation.
+pub const SOURCE_COMMIT_OPERATION: &str = "source.commit";
 const INTEGRATION_COMMIT_OPERATION: &str = "source.integration.commit";
 
 /// The two fixed metadata operations; callers cannot supply an arbitrary excluded journal kind.
