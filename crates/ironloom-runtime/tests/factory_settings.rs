@@ -44,21 +44,25 @@ fn edit(
     .unwrap()
 }
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_SETTINGS_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+#[ignore = "requires fresh IRONLOOM_SETTINGS_TEST_DATABASE_URL, isolated IRONLOOM_TEST_OPENFGA_URL and hook-backed IRONLOOM_SETTINGS_GRANT_READER_URL"]
 async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revision_authority() {
     let url = std::env::var("IRONLOOM_SETTINGS_TEST_DATABASE_URL").unwrap();
     let fga = std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap();
+    let grant_reader = std::env::var("IRONLOOM_SETTINGS_GRANT_READER_URL").unwrap();
     let store = Store::connect(&url).await.unwrap();
     let installation = id(&format!("settings-{}", uuid::Uuid::new_v4()));
     store
         .initialize(&installation, b"settings-token")
         .await
         .unwrap();
-    let authority = Arc::new(
-        LiveAuthority::open(store.clone(), OpenFga::new(fga, None).unwrap())
-            .await
-            .unwrap(),
+    let authority = LiveAuthority::open(store.clone(), OpenFga::new(fga, None).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        authority.subscribe_invalidation().await.is_err(),
+        "missing committed invalidation support fails closed"
     );
+    let authority = Arc::new(authority.with_grant_reader(&grant_reader).await.unwrap());
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -649,6 +653,50 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
         assert_eq!(next.len(), 1);
         assert_ne!(first[0].conversation_id, next[0].conversation_id);
     }
+    // Quiet streams close on real session revocation or their original DB deadline, without
+    // requiring any conversation event or subsequent client status request.
+    for (name, lifetime, revoke) in [("push-revoked", 60, true), ("push-expired", 1, false)] {
+        store
+            .save_session(
+                &id(name),
+                &session.operator_id,
+                name.as_bytes(),
+                b"push-csrf",
+                "local",
+                lifetime,
+            )
+            .await
+            .unwrap();
+        let current = auth.authenticate(name, None).await.unwrap();
+        let mut quiet = backend
+            .subscribe(
+                current.clone(),
+                ReplayCursor::new(ReplayCursorData {
+                    conversation_id: conversation.clone(),
+                    sequence: Counter::new(4),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        if revoke {
+            store
+                .revoke_session(&current.session_id, &current.operator_id)
+                .await
+                .unwrap();
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), quiet.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated
+            ))
+        ));
+        assert!(quiet.events.recv().await.is_none());
+    }
     let mut live = backend
         .subscribe(
             session.clone(),
@@ -852,7 +900,59 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
             .status(),
         401
     );
+    // Exercise the actual quiet HTTP SSE transport: committed grant revocation pushes its
+    // terminal error and EOF without a new conversation event or a status GET from the client.
+    let cursor = ReplayCursor::new(ReplayCursorData {
+        conversation_id: conversation.clone(),
+        sequence: Counter::new(75),
+    })
+    .unwrap();
+    let response = http
+        .get(format!(
+            "{endpoint}/events?conversation_id={}",
+            conversation.as_str()
+        ))
+        .header("cookie", &cookie)
+        .header("last-event-id", encode_cursor(&cursor).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    authority
+        .write(
+            vec![],
+            vec![
+                Relationship::new(
+                    format!("operator:{}", session.operator_id.as_str()),
+                    "owner",
+                    "project:settings-project",
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let body = tokio::time::timeout(std::time::Duration::from_secs(3), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(body.contains("event: ironloom.error"));
+    assert!(
+        body.contains(
+            &serde_json::to_string(&ServiceError::Authentication(
+                AuthenticationError::Forbidden
+            ))
+            .unwrap()
+        )
+    );
     server.abort();
     let _ = server.await;
+    authority.close_grant_reader().await;
     store.close().await;
 }

@@ -197,6 +197,28 @@ impl GrantChangeReader {
             replay: true,
         })
     }
+    /// Registers before capturing the committed head for a current-state invalidation consumer.
+    /// The caller must authorize/snapshot AFTER this returns. Historical payload replay is not
+    /// implied; changes racing the head read remain queued for the existing durable catch-up.
+    pub async fn subscribe_current(
+        &self,
+        store: GrantStoreId,
+    ) -> Result<GrantSubscription, GrantChangeError> {
+        let mut subscription = self
+            .subscribe(GrantCursor {
+                store: store.clone(),
+                sequence: 0,
+            })
+            .await?;
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT sequence FROM ironloom_grants.heads WHERE store=$1),0)",
+        )
+        .bind(store.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        subscription.cursor.sequence = u64::try_from(sequence).map_err(|_| GrantChangeError)?;
+        Ok(subscription)
+    }
     /// Reads a bounded metadata page and validates the store cursor at the same statement snapshot.
     pub async fn replay(&self, cursor: &GrantCursor) -> Result<Vec<GrantCursor>, GrantChangeError> {
         let after = i64::try_from(cursor.sequence).map_err(|_| GrantChangeError)?;

@@ -145,7 +145,41 @@ impl LiveAuthority {
             .await
     }
 }
+struct GrantInvalidation(ironloom_storage::grant_changes::GrantSubscription);
+impl ironloom_policy::live::AuthorityInvalidation for GrantInvalidation {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async move {
+            self.0
+                .next()
+                .await
+                .map(|_| ())
+                .map_err(|_| AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for LiveAuthority {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<Box<dyn ironloom_policy::live::AuthorityInvalidation>, AuthorizationError>,
+    > {
+        Box::pin(async move {
+            let subscription = self
+                .grant_reader
+                .as_ref()
+                .ok_or(AuthorizationError::Unavailable)?
+                .subscribe_current(
+                    ironloom_storage::grant_changes::GrantStoreId::new(self.binding.store.clone())
+                        .map_err(|_| AuthorizationError::Unavailable)?,
+                )
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+            Ok(Box::new(GrantInvalidation(subscription))
+                as Box<dyn ironloom_policy::live::AuthorityInvalidation>)
+        })
+    }
+
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
             if request.authorization_model.as_str() != self.binding.contract {
