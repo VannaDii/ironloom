@@ -481,6 +481,18 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
     let first = fixture.case("first", "4096").await;
     let second = fixture.case("second", "2048").await;
     let artifact = fixture.backend.engine_artifact(&first).await.unwrap();
+    assert_eq!(artifact.selected_files.len(), 1);
+    let selected = &artifact.selected_files[0];
+    assert_eq!(selected.path, "weights");
+    assert_eq!(selected.bytes, Some(Counter::new(40)));
+    assert_eq!(
+        selected.checksum_provenance,
+        FileChecksumProvenance::Computed
+    );
+    assert_eq!(
+        selected.sha256.as_ref().unwrap().as_str(),
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest([0u8; 40]))
+    );
     assert_eq!(artifact.root, installation_root.canonicalize().unwrap());
     assert_eq!(artifact.weights, vec![std::path::PathBuf::from("weights")]);
     assert_eq!(
