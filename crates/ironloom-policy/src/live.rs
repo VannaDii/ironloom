@@ -71,8 +71,21 @@ impl Relationship {
         Ok(value)
     }
 }
+/// Internal pushed invalidation of a bound authority; this carries no grants or public payload.
+/// Consumers recheck current authorization before exposing content or admitting effects.
+pub trait AuthorityInvalidation: Send {
+    /// Awaits committed authority changes or explicit resync; unavailable delivery fails closed.
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>>;
+}
 /// Trusted authorization port. Implementations resolve the installation's coordinated model binding.
 pub trait Authority: Send + Sync {
+    /// Registers committed grant invalidation before a projection snapshots/replays.
+    /// Missing support is unavailable, never a periodic permission-check fallback.
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn AuthorityInvalidation>, AuthorizationError>> {
+        Box::pin(async { Err(AuthorizationError::Unavailable) })
+    }
     /// Checks current human grants and worker delegation with higher consistency at dispatch.
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome>;
     /// Applies already-authorized/audited relationship intents; callers cannot supply arbitrary grants.

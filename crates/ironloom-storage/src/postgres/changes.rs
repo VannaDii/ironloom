@@ -1,7 +1,8 @@
 //! Internal committed state changes. Notifications wake readers; durable scoped rows are authoritative.
 use super::{DatabaseError, Store, dispatch::DispatchLease};
 use ironloom_core::{
-    ActorId, AssignmentId, Counter, DeviceId, InstallationId, NodeId, OperatorId, ProjectId,
+    ActorId, AssignmentId, ConversationId, Counter, DeviceId, InstallationId, NodeId, OperatorId,
+    ProjectId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +23,7 @@ use tokio::{
 };
 
 const CHANNEL: &str = "ironloom_state_changes";
+const CONVERSATION_CHANNEL: &str = "ironloom_conversation_events";
 const LISTENER_NAME: &str = "ironloom-state-events";
 const FANOUT_CAPACITY: usize = 64;
 /// Maximum durable page size; subscription replay uses the same bound.
@@ -159,6 +161,7 @@ pub enum ChangeDelivery {
 #[derive(Clone)]
 enum Wake {
     Scope(String),
+    Conversation(String),
     Resync,
     Unavailable,
 }
@@ -239,7 +242,7 @@ impl ChangeSubscription {
             }
             match self.receiver.recv().await {
                 Ok(Wake::Scope(key)) if key == self.key => self.replay = true,
-                Ok(Wake::Scope(_)) => {}
+                Ok(Wake::Scope(_) | Wake::Conversation(_)) => {}
                 Ok(Wake::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     self.replay = true;
                     return Ok(ChangeDelivery::ResyncRequired(self.cursor.clone()));
@@ -331,6 +334,38 @@ impl Store {
         &self,
         cursor: ChangeCursor,
     ) -> Result<ChangeSubscription, DatabaseError> {
+        let pump = self.listener().await?;
+        let receiver = pump.receiver()?;
+        Ok(ChangeSubscription {
+            store: self.clone(),
+            _pump: pump,
+            receiver,
+            key: hint(&cursor.scope.key()?),
+            cursor,
+            pending: VecDeque::new(),
+            replay: true,
+        })
+    }
+    /// Registers before capturing the scoped head for current-state invalidation, not historical
+    /// payload replay. The caller takes its authorized state snapshot only AFTER this returns.
+    pub async fn subscribe_current_changes(
+        &self,
+        scope: ChangeScope,
+    ) -> Result<ChangeSubscription, DatabaseError> {
+        let key = scope.key()?;
+        let mut subscription = self
+            .subscribe_changes(ChangeCursor { scope, sequence: 0 })
+            .await?;
+        let sequence: String = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT sequence FROM ironloom.change_heads WHERE scope=$1),0)::text",
+        )
+        .bind(key)
+        .fetch_one(&self.pool)
+        .await?;
+        subscription.cursor.sequence = sequence.parse().map_err(|_| DatabaseError::Corrupt)?;
+        Ok(subscription)
+    }
+    async fn listener(&self) -> Result<Arc<Pump>, DatabaseError> {
         let mut shared = self.change_pump.lock().await;
         if self.pool.is_closed() {
             return Err(DatabaseError::Unavailable);
@@ -352,7 +387,7 @@ impl Store {
                 .connect_with(options)
                 .await?;
             let mut listener = PgListener::connect_with(&dedicated).await?;
-            listener.listen(CHANNEL).await?;
+            listener.listen_all([CHANNEL, CONVERSATION_CHANNEL]).await?;
             let (sender, _) = broadcast::channel(FANOUT_CAPACITY);
             let output = sender.clone();
             let alive = Arc::new(AtomicBool::new(true));
@@ -361,6 +396,11 @@ impl Store {
             let task = tokio::spawn(async move {
                 loop {
                     let wake = match listener.try_recv().await {
+                        Ok(Some(notification))
+                            if notification.channel() == CONVERSATION_CHANNEL =>
+                        {
+                            Wake::Conversation(notification.payload().to_owned())
+                        }
                         Ok(Some(notification)) => Wake::Scope(notification.payload().to_owned()),
                         Ok(None) => Wake::Resync,
                         Err(_) => {
@@ -381,18 +421,71 @@ impl Store {
                 listener_pool: dedicated,
             }));
         }
-        let pump = shared.as_ref().ok_or(DatabaseError::Unavailable)?.clone();
+        Ok(shared.as_ref().ok_or(DatabaseError::Unavailable)?.clone())
+    }
+    /// Registers on the shared listener before a service snapshots/replays the existing event log.
+    /// This is an internal wake signal, not a public payload or a second conversation log.
+    pub async fn subscribe_conversation(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<ConversationSubscription, DatabaseError> {
+        let pump = self.listener().await?;
         let receiver = pump.receiver()?;
-        Ok(ChangeSubscription {
+        Ok(ConversationSubscription {
             store: self.clone(),
-            _pump: pump,
+            pump,
             receiver,
-            key: hint(&cursor.scope.key()?),
-            cursor,
-            pending: VecDeque::new(),
-            replay: true,
+            key: hint(conversation.as_str()),
         })
     }
+}
+/// Internal notification for replay of the existing conversation log and its existing cursor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConversationSignal {
+    /// A committed event may be replayed from the caller's existing cursor.
+    Changed,
+    /// Reconnect/local lag requires bounded durable catch-up or explicit transport resync.
+    ResyncRequired,
+}
+/// Bounded local wake receiver; all subscriptions share the Store's one listener.
+pub struct ConversationSubscription {
+    store: Store,
+    pump: Arc<Pump>,
+    receiver: broadcast::Receiver<Wake>,
+    key: String,
+}
+impl ConversationSubscription {
+    /// Awaits a committed-event hint or explicit reconnect/lag without querying status repeatedly.
+    pub async fn next(&mut self) -> Result<ConversationSignal, DatabaseError> {
+        loop {
+            if self.store.pool.is_closed() || !self.pump.alive.load(Ordering::Acquire) {
+                return Err(DatabaseError::Unavailable);
+            }
+            match self.receiver.recv().await {
+                Ok(Wake::Conversation(key)) if key == self.key => {
+                    return Ok(ConversationSignal::Changed);
+                }
+                Ok(Wake::Conversation(_) | Wake::Scope(_)) => {}
+                Ok(Wake::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    return Ok(ConversationSignal::ResyncRequired);
+                }
+                Ok(Wake::Unavailable) | Err(broadcast::error::RecvError::Closed) => {
+                    return Err(DatabaseError::Unavailable);
+                }
+            }
+        }
+    }
+}
+pub(super) async fn notify_conversation(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: &ConversationId,
+) -> Result<(), DatabaseError> {
+    sqlx::query("SELECT pg_notify($1,$2)")
+        .bind(CONVERSATION_CHANNEL)
+        .bind(hint(conversation.as_str()))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 fn hint(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
@@ -607,6 +700,217 @@ mod tests {
         .execute(&admin)
         .await
         .unwrap();
+        admin.close().await;
+    }
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+    async fn conversation_commit_push_and_session_revocation_share_one_listener() {
+        use super::super::Operation;
+        use ironloom_core::CommandId;
+        let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
+        let options = sqlx::postgres::PgConnectOptions::from_str(&url)
+            .unwrap()
+            .disable_statement_logging();
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let database = format!(
+            "ironloom_conversation_push_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.database(&database))
+            .await
+            .unwrap();
+        let store = Store::from_pool(pool.clone());
+        store
+            .initialize(&ActorId::new("installation").unwrap(), b"bootstrap")
+            .await
+            .unwrap();
+        let operator = OperatorId::new("operator").unwrap();
+        store
+            .register_initial(&operator, "operator", "fixture-hash", b"bootstrap")
+            .await
+            .unwrap();
+        let project = ProjectId::new("project").unwrap();
+        let conversation = ConversationId::new("conversation").unwrap();
+        let scope = ActorId::new("fixture").unwrap();
+        let Operation::Write(mut batch) = store
+            .begin(
+                &operator,
+                &CommandId::new("setup").unwrap(),
+                &json!({}),
+                &scope,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh command")
+        };
+        batch
+            .create_project(&project, "fixture", None)
+            .await
+            .unwrap();
+        batch
+            .create_conversation(&conversation, &project)
+            .await
+            .unwrap();
+        batch.commit(&json!({})).await.unwrap();
+        let mut events = store.subscribe_conversation(&conversation).await.unwrap();
+        let mut sessions = store
+            .subscribe_changes(ChangeCursor {
+                scope: ChangeScope::Operator(operator.clone()),
+                sequence: 0,
+            })
+            .await
+            .unwrap();
+        let connections: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1").bind(LISTENER_NAME).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            connections, 1,
+            "conversation and state changes share one dedicated listener"
+        );
+        assert!(
+            store
+                .events(&conversation, 0, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let Operation::Write(mut rollback) = store
+            .begin(
+                &operator,
+                &CommandId::new("rollback").unwrap(),
+                &json!({}),
+                &scope,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh command")
+        };
+        let sequence = rollback.next_sequence(&conversation).await.unwrap();
+        rollback
+            .append_event(&conversation, sequence, &json!({"event":"rolled back"}))
+            .await
+            .unwrap();
+        drop(rollback);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), events.next())
+                .await
+                .is_err(),
+            "rollback publishes neither payload nor wake"
+        );
+        let Operation::Write(mut committed) = store
+            .begin(
+                &operator,
+                &CommandId::new("commit").unwrap(),
+                &json!({}),
+                &scope,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh command")
+        };
+        let sequence = committed.next_sequence(&conversation).await.unwrap();
+        assert_eq!(sequence, 1);
+        committed
+            .append_event(&conversation, sequence, &json!({"event":"committed"}))
+            .await
+            .unwrap();
+        committed.commit(&json!({})).await.unwrap();
+        // Commit precedes the receive future: registration before snapshot closes this race.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .unwrap()
+                .unwrap(),
+            ConversationSignal::Changed
+        );
+        assert_eq!(
+            store.events(&conversation, 0, 100).await.unwrap(),
+            vec![json!({"event":"committed"})]
+        );
+        let session = ActorId::new("session").unwrap();
+        store
+            .save_session(&session, &operator, b"opaque-session", b"csrf", "local", 30)
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), sessions.next())
+                .await
+                .unwrap()
+                .unwrap(),
+            ChangeDelivery::Change(_)
+        ));
+        assert!(
+            store
+                .session_valid_for(&session, &operator)
+                .await
+                .unwrap()
+                .unwrap()
+                <= Duration::from_secs(30)
+        );
+        let mut current = store
+            .subscribe_current_changes(ChangeScope::Operator(operator.clone()))
+            .await
+            .unwrap();
+        assert_eq!(current.cursor().sequence, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), current.next())
+                .await
+                .is_err(),
+            "current-state subscription skips old invalidations, not the next change"
+        );
+        store.revoke_session(&session, &operator).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), sessions.next())
+                .await
+                .unwrap()
+                .unwrap(),
+            ChangeDelivery::Change(_)
+        ));
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(5), current.next()).await.unwrap().unwrap(), ChangeDelivery::Change(change) if change.cursor.sequence == 2)
+        );
+        assert!(
+            store
+                .session_valid_for(&session, &operator)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.revoke_session(&session, &operator).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sessions.next())
+                .await
+                .is_err(),
+            "duplicate revoke does not invent a new change"
+        );
+        let disconnected: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1")
+            .bind(LISTENER_NAME).fetch_all(&pool).await.unwrap();
+        assert_eq!(disconnected, vec![true]);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .unwrap()
+                .unwrap(),
+            ConversationSignal::ResyncRequired,
+            "reconnect is explicit even without a subsequent event"
+        );
+        store.close().await;
+        drop((events, sessions, current));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
+            .execute(&admin)
+            .await
+            .unwrap();
         admin.close().await;
     }
 }

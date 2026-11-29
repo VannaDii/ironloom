@@ -292,8 +292,18 @@ impl Store {
         method: &str,
         lifetime_seconds: i64,
     ) -> Result<u64, DatabaseError> {
+        let mut tx = self.pool.begin().await?;
         let expiry: i64 = sqlx::query_scalar("INSERT INTO ironloom.sessions (session_id,operator_id,token_hash,csrf_hash,method,expires_at) VALUES ($1,$2,$3,$4,$5,now()+make_interval(secs=>$6::double precision)) RETURNING (extract(epoch FROM expires_at)*1000)::bigint")
-            .bind(session.as_str()).bind(operator.as_str()).bind(digest(token)).bind(digest(csrf)).bind(method).bind(lifetime_seconds as f64).fetch_one(&self.pool).await?;
+            .bind(session.as_str()).bind(operator.as_str()).bind(digest(token)).bind(digest(csrf)).bind(method).bind(lifetime_seconds as f64).fetch_one(&mut *tx).await?;
+        changes::append(
+            &mut tx,
+            &[changes::ChangeInput {
+                scope: changes::ChangeScope::Operator(operator.clone()),
+                change: changes::Change::StateChanged {},
+            }],
+        )
+        .await?;
+        tx.commit().await?;
         u64::try_from(expiry).map_err(|_| DatabaseError::Corrupt)
     }
     /// Resolves an unexpired, unrevoked session with optional CSRF proof for mutations.
@@ -323,13 +333,25 @@ impl Store {
         session: &ActorId,
         operator: &OperatorId,
     ) -> Result<(), DatabaseError> {
-        sqlx::query(
-            "UPDATE ironloom.sessions SET revoked_at=now() WHERE session_id=$1 AND operator_id=$2",
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE ironloom.sessions SET revoked_at=clock_timestamp() WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL",
         )
         .bind(session.as_str())
         .bind(operator.as_str())
-        .execute(&self.pool)
-        .await?;
+        .execute(&mut *tx)
+        .await?.rows_affected();
+        if changed != 0 {
+            changes::append(
+                &mut tx,
+                &[changes::ChangeInput {
+                    scope: changes::ChangeScope::Operator(operator.clone()),
+                    change: changes::Change::StateChanged {},
+                }],
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     /// Atomically consumes bootstrap for one account and retains recoverable grant initialization.
@@ -605,6 +627,18 @@ impl Store {
     ) -> Result<bool, DatabaseError> {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>now())")
             .bind(session.as_str()).bind(operator.as_str()).fetch_one(&self.pool).await?)
+    }
+    /// Reads the actual session's remaining database lifetime once for a conservative local deadline.
+    /// Capture the local start instant before this query; elapsed I/O must consume this lifetime.
+    /// Revocation is separately pushed through the existing Operator scope; no renewal is implied.
+    pub async fn session_valid_for(
+        &self,
+        session: &ActorId,
+        operator: &OperatorId,
+    ) -> Result<Option<Duration>, DatabaseError> {
+        let remaining: Option<i64> = sqlx::query_scalar("SELECT floor(extract(epoch FROM (expires_at-clock_timestamp()))*1000)::bigint FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()")
+            .bind(session.as_str()).bind(operator.as_str()).fetch_optional(&self.pool).await?;
+        Ok(remaining.map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0))))
     }
     /// Stores encrypted, expiring single-use OIDC state. No code, verifier or nonce is stored plaintext.
     pub async fn save_oidc_attempt(
@@ -1039,6 +1073,7 @@ impl Batch {
         .bind(sequence.to_string())
         .execute(&mut *self.tx)
         .await?;
+        changes::notify_conversation(&mut self.tx, conversation).await?;
         Ok(())
     }
     /// Persists one immutable item content version after this command has appended its event. Turn binding
