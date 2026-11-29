@@ -174,3 +174,6 @@ pub mod workflow;
 
 /// Pure normalized response validation before any workflow/tool dispatch.
 pub mod response;
+
+/// Typed model workflow proposals checked before service-side authority and effects.
+pub mod tools;

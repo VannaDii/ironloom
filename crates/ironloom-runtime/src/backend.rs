@@ -46,6 +46,12 @@ mod projects;
 mod source_access;
 pub use source_access::SourceAccessBinding;
 mod execution;
+mod role_authority;
+mod role_tools;
+mod roles;
+mod scheduler;
+pub use role_tools::RoleStep;
+pub use scheduler::AssignmentProgress;
 mod workflow;
 /// Trusted current execution bindings supplied by runtime/adapter composition, never browser claims.
 #[derive(Clone)]

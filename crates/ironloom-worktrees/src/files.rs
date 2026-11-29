@@ -125,3 +125,62 @@ mod tests {
         }
     }
 }
+
+/// Returns whether two workers in the same assignment request intersecting writable paths.
+/// Exact files do not reserve similarly prefixed siblings; subtrees include their descendants.
+pub fn overlapping_ownership(
+    left: &crate::factory::WorkerPaths,
+    right: &crate::factory::WorkerPaths,
+) -> bool {
+    if left.assignment_id != right.assignment_id {
+        return false;
+    }
+    let below = |path: &str, parent: &str| {
+        path == parent
+            || path
+                .strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with('/'))
+    };
+    left.write_files.iter().any(|path| {
+        right.write_files.contains(path)
+            || right
+                .write_directories
+                .iter()
+                .any(|directory| below(path, directory))
+    }) || left.write_directories.iter().any(|directory| {
+        right.write_files.iter().any(|path| below(path, directory))
+            || right
+                .write_directories
+                .iter()
+                .any(|other| below(directory, other) || below(other, directory))
+    })
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use ironloom_core::{AssignmentId, WorkerId};
+    fn paths(worker: &str, files: &[&str], directories: &[&str]) -> crate::factory::WorkerPaths {
+        crate::factory::WorkerPaths::new(crate::factory::WorkerPathsData {
+            assignment_id: AssignmentId::new("assignment").unwrap(),
+            worker_id: WorkerId::new(worker).unwrap(),
+            write_files: files.iter().map(|path| (*path).into()).collect(),
+            write_directories: directories.iter().map(|path| (*path).into()).collect(),
+            artifact_area: format!("roles/{worker}"),
+        })
+        .unwrap()
+    }
+    #[test]
+    fn independent_roles_cannot_hold_intersecting_files_or_subtrees() {
+        let file = paths("file", &["src/main.rs"], &[]);
+        let same = paths("same", &["src/main.rs"], &[]);
+        let parent = paths("parent", &[], &["src"]);
+        let sibling = paths("sibling", &["src/main.rs.bak"], &[]);
+        let prefix = paths("prefix", &[], &["src-other"]);
+        assert!(overlapping_ownership(&file, &same));
+        assert!(overlapping_ownership(&file, &parent));
+        assert!(overlapping_ownership(&parent, &file));
+        assert!(!overlapping_ownership(&file, &sibling));
+        assert!(!overlapping_ownership(&parent, &prefix));
+    }
+}
