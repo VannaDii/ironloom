@@ -22,6 +22,7 @@ final Map<String, WireModel Function(Object?)> decoders = {
   'budget_command': BudgetCommand.fromJson,
   'project_query': ProjectQuery.fromJson,
   'create_project': CreateProject.fromJson,
+  'credential_material_input': CredentialMaterialInput.fromJson,
   'credential_command': CredentialCommand.fromJson,
   'native_connection_command': NativeConnectionCommand.fromJson,
   'download_command': DownloadCommand.fromJson,
