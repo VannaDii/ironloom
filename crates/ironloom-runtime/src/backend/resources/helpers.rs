@@ -248,6 +248,28 @@ impl FactoryBackend {
         })
     }
 
+    /// Resolves the original saved child, then checks its exact connected peer outside the transaction.
+    pub(super) async fn engine_helper_connection(
+        &self,
+        admission: &EngineLoadAdmission,
+        id: &ActorId,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> Result<(), ServiceError> {
+        let helper = self.helper_snapshot(admission, id).await?;
+        let endpoint = url::Url::parse(&helper.endpoint).map_err(|_| ServiceError::Unavailable)?;
+        if helper.phase != HelperPhase::Running
+            || endpoint.host_str() != Some("127.0.0.1")
+            || endpoint.port_or_known_default() != Some(remote.port())
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let original = observed_identity(helper.child.as_ref().ok_or(ServiceError::Conflict)?)?;
+        process::verify_connection(&original, local, remote)
+            .await
+            .map_err(|_| ServiceError::Unavailable)
+    }
+
     async fn helper_intent(
         &self,
         admission: &EngineLoadAdmission,

@@ -481,6 +481,18 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
     let first = fixture.case("first", "4096").await;
     let second = fixture.case("second", "2048").await;
     let artifact = fixture.backend.engine_artifact(&first).await.unwrap();
+    assert_eq!(artifact.selected_files.len(), 1);
+    let selected = &artifact.selected_files[0];
+    assert_eq!(selected.path, "weights");
+    assert_eq!(selected.bytes, Some(Counter::new(40)));
+    assert_eq!(
+        selected.checksum_provenance,
+        FileChecksumProvenance::Computed
+    );
+    assert_eq!(
+        selected.sha256.as_ref().unwrap().as_str(),
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest([0u8; 40]))
+    );
     assert_eq!(artifact.root, installation_root.canonicalize().unwrap());
     assert_eq!(artifact.weights, vec![std::path::PathBuf::from("weights")]);
     assert_eq!(
@@ -670,7 +682,7 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         use ironloom_runtime::backend::{EngineCallbacks, EngineHelperPolicy};
         use std::os::unix::fs::MetadataExt;
         let key = tempfile::NamedTempFile::new().unwrap();
-        let executable = std::path::PathBuf::from("/bin/sleep");
+        let executable = std::path::PathBuf::from("/usr/bin/python3");
         let digest: [u8; 32] =
             <sha2::Sha256 as sha2::Digest>::digest(std::fs::read(&executable).unwrap()).into();
         let policy = EngineHelperPolicy::new(
@@ -711,15 +723,19 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         let changed_request = EngineLoadRequest::new(changed_request).unwrap();
         assert!(callbacks.artifact(&changed_request).await.is_err());
         let expected_executable = std::fs::metadata(&executable).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
         let mut command = tokio::process::Command::new(executable);
-        command.arg("60").env_clear().current_dir(&artifact.root);
+        command.args(["-c", "import socket,sys,time; s=socket.socket(); s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(1); c,a=s.accept(); time.sleep(60)"])
+            .arg(port.to_string()).env_clear().current_dir(&artifact.root);
         let mut helper = callbacks
             .spawn_helper(
                 &winner.load,
                 admission.resident_id.clone(),
                 HelperLaunch {
                     command,
-                    endpoint: url::Url::parse("http://127.0.0.1:32123/v1/").unwrap(),
+                    endpoint: url::Url::parse(&format!("http://127.0.0.1:{port}/v1/")).unwrap(),
                     credential_file: key.path().to_owned(),
                 },
             )
@@ -743,6 +759,34 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         })
         .await
         .expect("original pinned helper reached exec");
+        let connection = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(connection) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    break connection;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let local = connection.local_addr().unwrap();
+        let remote = connection.peer_addr().unwrap();
+        let before_connection = fixture.state().await;
+        callbacks
+            .helper_connection(&helper.process_id, local, remote)
+            .await
+            .unwrap();
+        assert!(
+            callbacks
+                .helper_connection(&id("foreign-helper"), local, remote)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture.state().await,
+            before_connection,
+            "peer verification never mutates resource ownership"
+        );
         let saved = fixture.state().await;
         let load = saved.1["loads"]
             .as_array()

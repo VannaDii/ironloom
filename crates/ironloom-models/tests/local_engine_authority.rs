@@ -68,6 +68,7 @@ impl EngineAuthority for Authority {
                 root: "/scripted-no-io".into(),
                 native_device: None,
                 weights: vec!["weight".into()],
+                selected_files: vec![],
                 tokenizer: None,
                 template: None,
                 requirements: EngineRequirements::new(EngineRequirementsData {
@@ -126,6 +127,14 @@ impl EngineAuthority for Authority {
         _: ResidentModelId,
         _: HelperLaunch,
     ) -> BoxFuture<'a, Result<OwnedHelper, AdapterError>> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+    fn helper_connection<'a>(
+        &'a self,
+        _: &'a ActorId,
+        _: std::net::SocketAddr,
+        _: std::net::SocketAddr,
+    ) -> BoxFuture<'a, Result<(), AdapterError>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
     fn helper_stopped(&self, _: ActorId) -> BoxFuture<'_, Result<(), AdapterError>> {
