@@ -58,6 +58,33 @@ pub struct LocalResources {
     owner_lease_ms: Counter,
 }
 impl LocalResources {
+    /// Returns only already-bound driver metadata; never discovers or probes an engine.
+    pub(super) fn assessment_capabilities(
+        &self,
+        engine: &EngineIdentity,
+    ) -> Option<&EngineCapabilities> {
+        self.engines.iter().find(|item| &item.engine == engine)
+    }
+    /// Retains only the profile’s explicitly enabled device observations, without reserving them.
+    pub(super) fn assessment_devices(
+        &self,
+        profile: &ModelProfileConfiguration,
+        preferences: &[ironloom_config::factory::DevicePreference],
+    ) -> Vec<DeviceResourceObservation> {
+        self.devices
+            .iter()
+            .filter(|item| {
+                profile
+                    .device_bindings
+                    .contains(&item.placement.device.device_id)
+                    && preferences.iter().any(|preference| {
+                        preference.device_id == item.placement.device.device_id
+                            && preference.enabled
+                    })
+            })
+            .map(|item| item.observation.clone())
+            .collect()
+    }
     /// Binds an existing model root, explicitly selected engine/device metadata and resource policy.
     /// Unknown observations stay unknown; no engine/device/default provider is selected here.
     pub fn new(

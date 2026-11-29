@@ -428,6 +428,19 @@ void _validateModel(WireModel model) {
           v.bytes == null) {
         _fail('bytes', 'measured_size_required');
       }
+    case ModelAssessmentQuery v:
+      if (v.contextTokens.value == BigInt.zero)
+        _fail('context_tokens', 'must_be_positive');
+      if (v.concurrency.value == BigInt.zero)
+        _fail('concurrency', 'must_be_positive');
+      final source =
+          v.host != null || v.repositoryId != null || v.revision != null;
+      if (v.inventoryId != null && source)
+        _fail('inventory_id', 'exclusive_assessment_selector_required');
+      if (v.inventoryId == null &&
+          !(v.host != null && v.repositoryId != null && v.revision != null)) {
+        _fail('host', 'complete_pinned_source_required');
+      }
     case ModelFilesQuery v:
       _pageLimit(v.limit);
       final source =

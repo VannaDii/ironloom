@@ -549,6 +549,15 @@ impl HubHttp {
         handle: ActorId,
         revision: ActorId,
     ) -> Result<ModelSource, AdapterError> {
+        Ok(self.card_at(handle, revision).await?.source.clone())
+    }
+    /// Reads a model card at the exact selected revision, without search or transfer.
+    /// Missing architecture, context or other source facts remain unknown.
+    pub async fn card_at(
+        &self,
+        handle: ActorId,
+        revision: ActorId,
+    ) -> Result<ModelCard, AdapterError> {
         let repo = self.repo(&handle)?;
         match self.hub {
             Hub::HuggingFace => {
@@ -563,9 +572,11 @@ impl HubHttp {
                 {
                     return Err(AdapterError::Unsupported);
                 }
-                let mut source = (*self.hf_card(&value)?.source).clone();
+                let mut card = (*self.hf_card(&value)?).clone();
+                let mut source = (*card.source).clone();
                 source.access = self.hf_access(&value, repo, revision.as_str()).await?;
-                ModelSource::new(source).map_err(|_| AdapterError::Unavailable)
+                card.source = ModelSource::new(source).map_err(|_| AdapterError::Unavailable)?;
+                ModelCard::new(card).map_err(|_| AdapterError::Unavailable)
             }
             Hub::ModelScope => {
                 if !GIT_OBJECT_ID_LENGTHS.contains(&revision.as_str().len())
@@ -583,12 +594,21 @@ impl HubHttp {
                 let access = self
                     .ms_access(&files, repo, revision.as_str(), SourceAccess::Accessible)
                     .await?;
-                self.source(
+                let source = self.source(
                     repo,
                     revision.as_str(),
                     None,
                     access,
                     format!("https://modelscope.cn/models/{repo}"),
+                )?;
+                card(
+                    handle.as_str().to_owned(),
+                    repo.into(),
+                    source,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
             }
             Hub::Kaggle => {
@@ -620,12 +640,21 @@ impl HubHttp {
                 if !value["files"].is_array() {
                     return Err(AdapterError::Unavailable);
                 }
-                self.source(
+                let source = self.source(
                     repo,
                     revision.as_str(),
                     None,
                     SourceAccess::Accessible,
                     format!("https://www.kaggle.com/models/{repo}/{}", revision.as_str()),
+                )?;
+                card(
+                    handle.as_str().to_owned(),
+                    repo.into(),
+                    source,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
             }
         }

@@ -238,6 +238,7 @@ class _ModelsPageState extends State<ModelsPage> {
       ),
       ModelInventory(
         client: widget.client,
+        configurationRevision: widget.configurationRevision,
         project: selectedProject,
         onRecover: (id) async {
           final value = await widget.client.downloadProgress(id);
