@@ -14,6 +14,7 @@ fn config(root: &Path) -> DependencyConfiguration {
         openfga_url: None,
         openfga_token: None,
         openfga_database_url: None,
+        openfga_grant_reader_url: None,
         managed_root: Some(root.join("database")),
         state_root: Some(root.join("private-state")),
         postgres_bin: Some(PathBuf::from(

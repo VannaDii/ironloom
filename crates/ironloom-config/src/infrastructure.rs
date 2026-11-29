@@ -133,6 +133,8 @@ pub struct DependencyConfiguration {
     pub openfga_token: Option<String>,
     /// Separately owned OpenFGA database or schema when managed against external PostgreSQL.
     pub openfga_database_url: Option<String>,
+    /// Explicit metadata-only connection to the selected OpenFGA database; never an API token.
+    pub openfga_grant_reader_url: Option<String>,
     /// Explicit PostgreSQL persistence root, required only for a managed PostgreSQL service.
     pub managed_root: Option<PathBuf>,
     /// Existing private service-state location, required if either dependency is managed.
@@ -167,7 +169,8 @@ fn selected_dependencies(
     use base64::Engine;
     use ironloom_core::{
         DATABASE_URL_ENV as DATABASE, OPENFGA_DATABASE_URL_ENV as OPENFGA_DATABASE,
-        OPENFGA_TOKEN_ENV as OPENFGA_TOKEN, OPENFGA_URL_ENV as OPENFGA,
+        OPENFGA_GRANT_READER_URL_ENV as GRANT_READER, OPENFGA_TOKEN_ENV as OPENFGA_TOKEN,
+        OPENFGA_URL_ENV as OPENFGA,
     };
     const POSTGRES_BIN: &str = "IRONLOOM_POSTGRES_BIN_DIR";
     const OPENFGA_BIN: &str = "IRONLOOM_OPENFGA_BIN";
@@ -229,6 +232,7 @@ fn selected_dependencies(
             openfga_url: None,
             openfga_token: None,
             openfga_database_url: None,
+            openfga_grant_reader_url: None,
             managed_root: None,
             state_root: None,
             postgres_bin: None,
@@ -291,6 +295,11 @@ fn selected_dependencies(
             None
         },
         openfga_database_url,
+        openfga_grant_reader_url: if include_openfga {
+            endpoint(GRANT_READER, &["postgres", "postgresql"], false)?
+        } else {
+            None
+        },
         managed_root,
         state_root,
         postgres_bin,

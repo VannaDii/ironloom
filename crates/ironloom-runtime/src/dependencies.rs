@@ -47,6 +47,7 @@ pub struct DependencyServices {
     database_url: String,
     openfga_url: Option<String>,
     openfga_token: Option<String>,
+    grant_reader_url: Option<String>,
     state: Option<ManagedState>,
     consumer: Option<ManagedConsumer>,
     postgres: Option<Child>,
@@ -149,6 +150,7 @@ impl DependencyServices {
             } else {
                 config.openfga_url.clone()
             },
+            grant_reader_url: config.openfga_grant_reader_url.clone(),
             openfga_token: if mode == DependencyMode::InitializeDatabase {
                 None
             } else {
@@ -276,6 +278,22 @@ impl DependencyServices {
                 let database = wait_database(&datastore).await?;
                 database.require_initialized().await?;
                 database.close().await;
+                if fresh {
+                    ironloom_storage::grant_changes::install_grant_hook(&datastore)
+                        .await
+                        .map_err(|_| DependencyError)?;
+                    if manage_pg {
+                        ironloom_storage::grant_changes::grant_reader_access(
+                            &datastore,
+                            APPLICATION_ROLE,
+                        )
+                        .await
+                        .map_err(|_| DependencyError)?;
+                    }
+                }
+                ironloom_storage::grant_changes::require_grant_hook(&datastore)
+                    .await
+                    .map_err(|_| DependencyError)?;
             }
             let already_ready = fga_ready(&endpoint, Some(&material.openfga_token)).await;
             if !already_ready
@@ -320,6 +338,18 @@ impl DependencyServices {
                 record_child(state_ref, ManagedService::OpenFga, material, &child).await?;
                 result.openfga = Some(child);
             }
+            ironloom_storage::grant_changes::require_grant_hook(&datastore)
+                .await
+                .map_err(|_| DependencyError)?;
+            if manage_pg {
+                result.grant_reader_url = Some(database_url(
+                    material.postgres_port.ok_or(DependencyError)?,
+                    APPLICATION_ROLE,
+                    &material.application_password,
+                    FGA_ROLE,
+                    None,
+                )?);
+            }
             wait_fga(&endpoint, Some(&material.openfga_token)).await?;
             result.openfga_url = Some(endpoint);
             result.openfga_token = Some(material.openfga_token.clone());
@@ -340,6 +370,10 @@ impl DependencyServices {
     /// Selected authorization endpoint, absent only for explicit database-only initialization.
     pub fn openfga_url(&self) -> Option<&str> {
         self.openfga_url.as_deref()
+    }
+    /// Explicit selected grant metadata reader; absent only for database-only initialization.
+    pub fn grant_reader_url(&self) -> Option<&str> {
+        self.grant_reader_url.as_deref()
     }
     /// Selected service token, trusted composition only.
     pub fn openfga_token(&self) -> Option<&str> {

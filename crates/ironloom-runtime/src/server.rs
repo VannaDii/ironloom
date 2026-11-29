@@ -104,6 +104,31 @@ pub async fn initialize_selected_database() -> Result<(), StartupError> {
     let shutdown = dependencies.shutdown().await.map_err(|_| StartupError);
     result.and(shutdown)
 }
+/// Installs the fresh-only grant metadata hook after the pinned upstream schema initializer.
+/// This command never migrates, changes existing tuples or initializes application storage.
+pub async fn initialize_grant_events() -> Result<(), StartupError> {
+    use ironloom_storage::grant_changes::{grant_reader_access, install_grant_hook};
+    let owner = required(OPENFGA_DATABASE_URL_ENV)?;
+    let reader = required(ironloom_core::OPENFGA_GRANT_READER_URL_ENV)?;
+    let selected = url::Url::parse(&reader).map_err(|_| StartupError)?;
+    if selected.username().is_empty() {
+        return Err(StartupError);
+    }
+    install_grant_hook(&owner).await.map_err(|_| StartupError)?;
+    grant_reader_access(&owner, selected.username())
+        .await
+        .map_err(|_| StartupError)?;
+    check_grant_events().await
+}
+/// Verifies an existing committed-grant reader without installing or repairing anything.
+pub async fn check_grant_events() -> Result<(), StartupError> {
+    let url = required(ironloom_core::OPENFGA_GRANT_READER_URL_ENV)?;
+    let reader = ironloom_storage::grant_changes::GrantChangeReader::connect(&url)
+        .await
+        .map_err(|_| StartupError)?;
+    reader.close().await;
+    Ok(())
+}
 /// Starts the authenticated service against the selected existing installation.
 /// Existing managed dependencies may start or attach; Serve never initializes storage or falls back.
 pub async fn serve(bind: &str) -> Result<(), StartupError> {
@@ -159,6 +184,9 @@ async fn serve_selected(
     let authority = Arc::new(
         LiveAuthority::open(store.clone(), client)
             .await
+            .map_err(|_| StartupError)?
+            .with_grant_reader(dependencies.grant_reader_url().ok_or(StartupError)?)
+            .await
             .map_err(|_| StartupError)?,
     );
     let encoded = required(ironloom_config::IRONLOOM_CONFIG_KEY_ENV)?;
@@ -213,7 +241,7 @@ async fn serve_selected(
     );
     let app = axum::Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))
-        .merge(crate::http::readiness_router(authority));
+        .merge(crate::http::readiness_router(authority.clone()));
     let prefix = url::Url::parse(&public_url)
         .map_err(|_| StartupError)?
         .path()
@@ -252,6 +280,7 @@ async fn serve_selected(
         .map_err(|_| StartupError);
     maintenance.abort();
     let _ = maintenance.await;
+    authority.close_grant_reader().await;
     result
 }
 async fn shutdown() {

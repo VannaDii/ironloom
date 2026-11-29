@@ -52,3 +52,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if .Values.openfga.enabled -}}http://{{ include "ironloom.fullname" . }}-openfga:8080
 {{- else -}}{{ required "openfga.url is required with external OpenFGA" .Values.openfga.url }}{{- end -}}
 {{- end -}}
+
+{{- define "ironloom.grantReaderSecret" -}}
+{{- if and .Values.postgresql.enabled .Values.openfga.enabled -}}{{ include "ironloom.postgresqlSecret" . }}
+{{- else -}}{{ required "openfga.grantReader.existingSecret is required for the actual external grant database" .Values.openfga.grantReader.existingSecret }}{{- end -}}
+{{- end -}}
+{{- define "ironloom.grantReaderKey" -}}
+{{- if and .Values.postgresql.enabled .Values.openfga.enabled -}}grant-reader-url{{- else -}}{{ .Values.openfga.grantReader.urlKey }}{{- end -}}
+{{- end -}}
