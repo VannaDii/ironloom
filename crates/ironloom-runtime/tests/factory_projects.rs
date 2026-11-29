@@ -303,6 +303,14 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
             .status(),
         401
     );
+    local_creation_http_cases(
+        (&backend, &authority, &store, &installation),
+        root.path(),
+        (&alice, &bob),
+        &endpoint,
+        &client,
+    )
+    .await;
     server.abort();
     let _ = server.await;
     auth.logout(bob.session.clone()).await.unwrap();
@@ -311,4 +319,296 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         Err(ServiceError::Authentication(_))
     ));
     store.close().await;
+}
+
+fn local_creation_http_cases<'a>(
+    service: (
+        &'a FactoryBackend,
+        &'a LiveAuthority,
+        &'a Store,
+        &'a ActorId,
+    ),
+    root: &'a std::path::Path,
+    accounts: (
+        &'a ironloom_runtime::authentication::SessionGrant,
+        &'a ironloom_runtime::authentication::SessionGrant,
+    ),
+    endpoint: &'a str,
+    client: &'a reqwest::Client,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let (backend, authority, store, installation) = service;
+        let (admin, creator) = accounts;
+        let request = json!({"command_id":"actual-create-local","name":"Actual creator-owned HTTP project","repository":null,"source_credential_id":null});
+        let post = |path: &str, account: &ironloom_runtime::authentication::SessionGrant| {
+            client
+                .post(path)
+                .header(
+                    "cookie",
+                    format!("ironloom_session={}", account.cookie_token()),
+                )
+                .header("origin", "http://localhost")
+                .header("x-ironloom-csrf", account.csrf_token())
+        };
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "project ownership elsewhere is not installation create authority"
+        );
+        let installation_operator = Relationship::new(
+            format!("operator:{}", creator.session.operator_id),
+            "operator",
+            format!("installation:{installation}"),
+        )
+        .unwrap();
+        authority
+            .write(vec![installation_operator.clone()], vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .post(endpoint)
+                .header(
+                    "cookie",
+                    format!("ironloom_session={}", creator.cookie_token())
+                )
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "project writes retain the existing CSRF boundary"
+        );
+        let response = post(endpoint, creator).json(&request).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let created: ProjectSummary = response.json().await.unwrap();
+        assert_eq!(created.owner, creator.session.operator_id);
+        assert_eq!(created.name, request["name"].as_str().unwrap());
+        assert_eq!(created.storage, ProjectStorageState::Available);
+        assert!(
+            created
+                .permissions
+                .contains(&ironloom_policy::factory::Permission::Manage)
+        );
+        let repository = root.join(created.project_id.as_str()).join("repository");
+        assert!(repository.join(".git").is_dir());
+        assert!(
+            !std::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(&repository)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "empty creation must not invent a baseline commit or author"
+        );
+        std::fs::write(
+            repository.join("kept-dirty.txt"),
+            b"creator work survives replay",
+        )
+        .unwrap();
+        let replay: ProjectSummary = post(endpoint, creator)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(replay.project_id, created.project_id);
+        assert_eq!(
+            std::fs::read(repository.join("kept-dirty.txt")).unwrap(),
+            b"creator work survives replay"
+        );
+        let mut changed = request.clone();
+        changed["name"] = json!("Different payload for the same command");
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&changed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        let metadata = store
+            .project_metadata(&created.project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.owner, creator.session.operator_id);
+        assert_eq!(metadata.name, created.name);
+        let query = ProjectQuery::new(ProjectQueryData {
+            after: None,
+            limit: Counter::new(100),
+        })
+        .unwrap();
+        assert!(
+            !backend
+                .projects(admin.session.clone(), query.clone())
+                .await
+                .unwrap()
+                .projects
+                .iter()
+                .any(|project| project.project_id == created.project_id),
+            "administrator status must not reveal another creator's private project"
+        );
+        let self_grant = format!("{endpoint}/{}/self-grant", created.project_id);
+        assert_eq!(
+            post(&self_grant, creator)
+                .json("creator-cannot-self-grant-admin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let granted: ProjectSummary = post(&self_grant, admin)
+            .json("explicit-private-admin-view")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(granted.project_id, created.project_id);
+        assert!(
+            granted
+                .permissions
+                .contains(&ironloom_policy::factory::Permission::View)
+        );
+        assert!(
+            !granted
+                .permissions
+                .contains(&ironloom_policy::factory::Permission::Operate)
+        );
+        assert!(
+            !granted
+                .permissions
+                .contains(&ironloom_policy::factory::Permission::Approve)
+        );
+        assert!(
+            !granted
+                .permissions
+                .contains(&ironloom_policy::factory::Permission::Manage)
+        );
+        let again: ProjectSummary = post(&self_grant, admin)
+            .json("explicit-private-admin-view")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(again.project_id, created.project_id);
+        assert!(
+            backend
+                .projects(admin.session.clone(), query.clone())
+                .await
+                .unwrap()
+                .projects
+                .iter()
+                .any(|project| project.project_id == created.project_id)
+        );
+        assert_eq!(
+            backend.recover_grants().await.unwrap(),
+            0,
+            "successful owner and explicit viewer projections consume their durable outbox"
+        );
+
+        let ids = backend
+            .projects(creator.session.clone(), query.clone())
+            .await
+            .unwrap()
+            .projects
+            .into_iter()
+            .map(|project| project.project_id)
+            .collect::<Vec<_>>();
+        let remote = json!({"command_id":"not-an-import","name":"Must not pretend to be a GitHub checkout","repository":"owner/repository","source_credential_id":null});
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&remote)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        let mut denied = remote.clone();
+        denied["source_credential_id"] = json!("private-ungranted-source");
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&denied)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            backend
+                .projects(creator.session.clone(), query.clone())
+                .await
+                .unwrap()
+                .projects
+                .into_iter()
+                .map(|project| project.project_id)
+                .collect::<Vec<_>>(),
+            ids,
+            "unsupported or unauthorized source inputs must create no project metadata"
+        );
+        assert_eq!(
+            std::fs::read(repository.join("kept-dirty.txt")).unwrap(),
+            b"creator work survives replay"
+        );
+        authority
+            .write(vec![], vec![installation_operator.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "a durable creation receipt is not current create authority"
+        );
+        authority
+            .write(vec![installation_operator], vec![])
+            .await
+            .unwrap();
+        let displaced = root.with_extension("fixture-unmounted");
+        std::fs::rename(root, &displaced).unwrap();
+        let missing = json!({"command_id":"missing-original-root","name":"Root must already exist","repository":null,"source_credential_id":null});
+        let failure = post(endpoint, creator)
+            .json(&missing)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        std::fs::rename(&displaced, root).unwrap();
+        assert_eq!(failure, 503);
+        assert_eq!(
+            backend
+                .projects(creator.session.clone(), query)
+                .await
+                .unwrap()
+                .projects
+                .into_iter()
+                .map(|project| project.project_id)
+                .collect::<Vec<_>>(),
+            ids,
+            "a missing configured root is not recreated and creates no metadata"
+        );
+    })
 }

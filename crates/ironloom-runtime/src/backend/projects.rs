@@ -305,6 +305,14 @@ impl FactoryBackend {
                 (original, false)
             }
             Operation::Write(mut batch) => {
+                if !batch
+                    .node_enrollment(&self.infrastructure.node_id)
+                    .await
+                    .map_err(database)?
+                    .is_some_and(|node| node.installation_id.as_str() == self.installation.as_str())
+                {
+                    return Err(ServiceError::Unavailable);
+                }
                 let native = ironloom_worktrees::projects::ProjectRepository::prepare(
                     &self.infrastructure.projects_root,
                     project.clone(),
