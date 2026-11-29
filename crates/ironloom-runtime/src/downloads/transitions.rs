@@ -155,6 +155,8 @@ pub(super) fn verify(
     }
     let progress = DownloadProgress::new(DownloadProgressData {
         source,
+        // Only this trusted completion transition replaces an earlier source size estimate.
+        total_bytes: Some(state.progress.received_bytes),
         terminated: true,
         ..(*state.progress).clone()
     })

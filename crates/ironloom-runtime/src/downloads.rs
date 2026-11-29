@@ -106,6 +106,7 @@ DownloadState, DownloadStateData {
         Some(manifest) if value.checkpoints.is_empty()
             || value.progress.source.checksum.as_ref()!=Some(manifest)
             || !value.progress.terminated || value.progress.cancel_requested
+            || value.progress.total_bytes!=Some(value.progress.received_bytes)
             || manifest.as_str()!=manifest_hash(&value.checkpoints) => {
             return Err(ValidationErrors::field("verified_manifest","verified_state_mismatch"));
         }

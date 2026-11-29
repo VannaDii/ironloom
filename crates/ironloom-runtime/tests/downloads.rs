@@ -453,6 +453,10 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
         ..(*attempt.source).clone()
     })
     .unwrap();
+    current
+        .progress(progress(&next_attempt, file.bytes, false, false))
+        .await
+        .unwrap();
     // Missing admitted inventory rolls the entire publication back, retaining the checkpoint.
     assert!(
         current
@@ -736,6 +740,11 @@ async fn archive_and_reused_file_publish_measured_counts_before_verification_cut
         .unwrap();
         let model: ModelCard =
             serde_json::from_value(inventory(&attempt)["model"].clone()).unwrap();
+        let model = ModelCard::new(ModelCardData {
+            weight_bytes: Some(Counter::new(4096)),
+            ..(*model).clone()
+        })
+        .unwrap();
         let initial = backend
             .admit_download(session, attempt.clone(), model)
             .await
@@ -752,6 +761,7 @@ async fn archive_and_reused_file_publish_measured_counts_before_verification_cut
         } else {
             b"already verified fixture bytes".to_vec()
         };
+        assert!(initial.progress.total_bytes.unwrap().get() > bytes.len() as u64);
         let path = if archive { ARCHIVE_FILE } else { "weights.bin" };
         if !archive {
             let target = root.join(installation_key(&source)).join(path);

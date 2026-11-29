@@ -116,9 +116,12 @@ fn verified_state_requires_exact_manifest_provenance_and_completed_non_cancelled
     final_state["verified_manifest"] = json!(manifest);
     final_state["progress"]["source"]["checksum"] = json!(manifest);
     final_state["progress"]["terminated"] = json!(true);
+    final_state["progress"]["total_bytes"] = json!("0");
     assert!(serde_json::from_value::<DownloadState>(final_state.clone()).is_ok());
     for (pointer, value) in [
         ("/progress/terminated", json!(false)),
+        ("/progress/total_bytes", json!("100")),
+        ("/progress/total_bytes", json!(null)),
         ("/progress/cancel_requested", json!(true)),
         ("/verified_manifest", json!("foreign")),
     ] {
@@ -261,6 +264,13 @@ fn verified_publication_matches_checkpoint_and_final_source_and_replays_idempote
     let file = staged(&state, "weights", 3);
     let checkpoint = transitions::file(&state.attempt, file.clone()).unwrap();
     let state = transitions::checkpoint(&state, &state.attempt.source, checkpoint.clone()).unwrap();
+    let measured = DownloadProgress::new(ironloom_models::factory::DownloadProgressData {
+        received_bytes: Counter::new(3),
+        total_bytes: Some(Counter::new(100)),
+        ..(*state.progress).clone()
+    })
+    .unwrap();
+    let state = transitions::progress(&state, measured).unwrap();
     let manifest = manifest_hash(&BTreeMap::from([(checkpoint.path.clone(), checkpoint)]));
     let source = ModelSource::new(ironloom_models::factory::ModelSourceData {
         checksum: Some(id(&manifest)),
@@ -275,6 +285,8 @@ fn verified_publication_matches_checkpoint_and_final_source_and_replays_idempote
     let complete = transitions::verify(&state, source.clone(), vec![file.clone()]).unwrap();
     assert_eq!(complete.verified_manifest, Some(id(&manifest)));
     assert!(complete.progress.terminated);
+    assert_eq!(complete.progress.received_bytes.get(), 3);
+    assert_eq!(complete.progress.total_bytes.unwrap().get(), 3);
     assert!(transitions::reset(&complete).is_err());
     assert_eq!(
         transitions::verify(&complete, source, vec![file]).unwrap(),
