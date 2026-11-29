@@ -68,6 +68,7 @@ struct ScriptedWorkflow(
 struct SchedulerGate {
     pool: sqlx::PgPool,
     worker: std::sync::Mutex<Option<WorkerId>>,
+    plan: std::sync::Mutex<Option<(WorkerId, ToolCallId)>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -81,6 +82,7 @@ impl SchedulerGate {
                 .await
                 .unwrap(),
                 worker: std::sync::Mutex::new(None),
+                plan: std::sync::Mutex::new(None),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
             })
@@ -113,6 +115,24 @@ impl Authority for FileGrantFixture {
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
         Box::pin(async move {
             use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            let plan = self.scheduler_gate.plan.lock().unwrap().clone();
+            if request.worker_id.is_none()
+                && request.resource.kind == ResourceKind::Assignment
+                && let Some((worker, call)) = plan
+                && self
+                    .store
+                    .get(
+                        "role_call",
+                        &ActorId::new(format!("{}:{}", worker.as_str(), call.as_str())).unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+                && self.scheduler_gate.plan.lock().unwrap().take().is_some()
+            {
+                self.scheduler_gate.entered.notify_one();
+                self.scheduler_gate.release.notified().await;
+            }
             // Gate only the inline workflow-intent authority check: its completed
             // dialog is already committed and require_dispatch holds the actual row.
             let worker = self.scheduler_gate.worker.lock().unwrap().clone();
@@ -1605,6 +1625,28 @@ async fn workflow_fixture() {
         .await
         .unwrap()
         .unwrap();
+    let unconfigured = backend
+        .configuration(alice.session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    assert!(unconfigured.validation.is_none() && unconfigured.validation_revision.is_none());
+    let policy = serde_json::json!({"required_gates":[{"gate_id":"fixture-required","argv":["check","--exact"],"timeout_ms":"1000"}],"reviewer_role_id":"product-manager"});
+    let configured = tokio::spawn({
+        let backend = backend.clone();
+        let store = store.clone();
+        let session = alice.session.clone();
+        let project = project.clone();
+        let node = node.clone();
+        async move {
+            Box::pin(unknown_policy_replan_fixture(
+                &backend, &store, &session, &project, &node, policy,
+            ))
+            .await
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(configured.validation_revision, Some(configured.revision));
     let draft_plan: ironloom_process_graph::factory::PlanRevision = serde_json::from_value(json!({
         "plan_id":"exact-work-plan","revision":"1","project_id":project,"scope":"The exact scoped work.",
         "assumptions":[],"acceptance_criteria":["The scripted workflow passes."],"content_hash":"untrusted-draft-hash",
@@ -2181,6 +2223,27 @@ async fn workflow_fixture() {
             .arguments["text"],
         question.text
     );
+    backend.command(alice.session.clone(),serde_json::from_value(json!({"command_id":"steer-does-not-bypass-question","project_id":project,"expected_revision":waiting.revision,"action":{"type":"steer","data":{"conversation_id":protocol.session.conversation_id,"expected_turn_id":waiting.session.active_turn_id,"text":"Retain the pending material question."}}})).unwrap()).await.unwrap();
+    let after_steer = backend
+        .snapshot(
+            alice.session.clone(),
+            protocol.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_steer.pending_questions, waiting.pending_questions);
+    assert!(
+        store
+            .claim_next(
+                &node,
+                &id("steer-cannot-answer-question"),
+                std::time::Duration::from_secs(30)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let waiting = after_steer;
     backend.command(alice.session.clone(),serde_json::from_value(json!({"command_id":"protocol-answer","project_id":project,"expected_revision":waiting.revision,"action":{"type":"answer","data":{"question_id":question.question_id,"turn_id":question.turn_id,"item_id":question.item_id,"expected_revision":question.revision,"choices":["small"],"text":"Keep the exact original answer"}}})).unwrap()).await.unwrap();
     protocol_claim = store
         .claim_next(
@@ -2686,8 +2749,35 @@ async fn workflow_fixture() {
     }
     .exercise()
     .await;
+    tokio::spawn({
+        let backend = backend.clone();
+        let store = store.clone();
+        let session = alice.session.clone();
+        let project = project.clone();
+        let node = node.clone();
+        let auth = auth.clone();
+        let gate = file_authority.scheduler_gate.clone();
+        async move {
+            Box::pin(validation_policy_fixture(
+                &backend, &store, &session, &project, &node, &auth, &gate,
+            ))
+            .await;
+        }
+    })
+    .await
+    .unwrap();
     // Accepted command replay is independent from later editable model/team configuration.
-    backend.configure(alice.session.clone(),serde_json::from_value(json!({"command_id":"disable-team","project_id":null,"expected_revision":"4","changes":{"roles":[],"models":[]}})).unwrap()).await.unwrap();
+    tokio::spawn({
+        let backend = backend.clone();
+        let session = alice.session.clone();
+        async move {
+            // Keep required role/profile validity while changing the later model selection.
+            let current = backend.configuration(session.clone(), None).await.unwrap();
+            let mut models = serde_json::to_value(&current.models).unwrap();
+            models[0]["model_id"] = json!("later-explicit-model");
+            Box::pin(backend.configure(session, serde_json::from_value(json!({"command_id":"change-team-model","project_id":null,"expected_revision":"4","changes":{"models":models}})).unwrap())).await.unwrap();
+        }
+    }).await.unwrap();
     let replay = backend
         .command(alice.session.clone(), command)
         .await
@@ -2713,4 +2803,819 @@ async fn workflow_fixture() {
             .is_none()
     );
     store.close().await;
+}
+
+struct PolicyCall {
+    call: &'static str,
+    name: &'static str,
+    arguments: serde_json::Value,
+}
+impl ironloom_models::providers::Provider for PolicyCall {
+    fn stream(
+        &self,
+        request: ironloom_models::factory::InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            let call =
+                json!({"tool_call_id":self.call,"name":self.name,"arguments":self.arguments});
+            for (kind, text, call_id) in [
+                ("tool_ready", call.to_string(), Some(self.call)),
+                ("completed", String::new(), None),
+            ] {
+                sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":call_id,"kind":kind,"text":text,"state":null})).unwrap()).await.unwrap();
+            }
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+fn policy_command(
+    key: &str,
+    project: &ProjectId,
+    revision: Counter,
+    policy: serde_json::Value,
+) -> ConfigurationCommand {
+    serde_json::from_value(json!({"command_id":key,"project_id":project,"expected_revision":revision,"changes":{"validation":policy}})).unwrap()
+}
+async fn validation_policy_fixture(
+    backend: &FactoryBackend,
+    store: &Store,
+    session: &AuthenticatedSession,
+    project: &ProjectId,
+    node: &NodeId,
+    auth: &AuthenticationBackend,
+    gate: &Arc<SchedulerGate>,
+) {
+    let original = backend
+        .configuration(session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    let policy = serde_json::to_value(original.validation.as_ref().unwrap()).unwrap();
+    let unknown = auth
+        .register(
+            serde_json::from_value(
+                json!({"username":"policy-outsider","password":"fixture-password-only"}),
+            )
+            .unwrap(),
+            Some(session.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend
+            .configure(
+                unknown.session,
+                policy_command(
+                    "outsider-policy",
+                    project,
+                    original.revision,
+                    policy.clone()
+                )
+            )
+            .await,
+        Err(ServiceError::Authentication(AuthenticationError::Forbidden))
+    ));
+    assert_eq!(
+        backend
+            .configuration(session.clone(), Some(project.clone()))
+            .await
+            .unwrap(),
+        original
+    );
+    let mut bad = policy.clone();
+    bad["reviewer_role_id"] = json!("unconfigured-reviewer");
+    assert!(matches!(
+        backend
+            .configure(
+                session.clone(),
+                policy_command("unknown-reviewer-policy", project, original.revision, bad)
+            )
+            .await,
+        Err(ServiceError::Validation(_))
+    ));
+    assert_eq!(
+        backend
+            .configuration(session.clone(), Some(project.clone()))
+            .await
+            .unwrap(),
+        original
+    );
+    let (a, b) = tokio::join!(
+        backend.configure(
+            session.clone(),
+            policy_command(
+                "same-policy-race-a",
+                project,
+                original.revision,
+                policy.clone()
+            )
+        ),
+        backend.configure(
+            session.clone(),
+            policy_command(
+                "same-policy-race-b",
+                project,
+                original.revision,
+                policy.clone()
+            )
+        )
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    assert!(matches!(
+        if a.is_err() { a } else { b },
+        Err(ServiceError::Conflict)
+    ));
+    let unchanged = backend
+        .configuration(session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged.validation_revision, original.validation_revision,
+        "same values keep their material epoch despite CAS revision advancement"
+    );
+    // Exercise the policy guard while approval is actually admissible by state.
+    let waiting = backend
+        .create_conversation(
+            session.clone(),
+            serde_json::from_value(
+                json!({"command_id":"stale-policy-conversation","project_id":project}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.command(session.clone(), serde_json::from_value(json!({"command_id":"stale-policy-input","project_id":project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":waiting.session.conversation_id,"text":"Check historical plan approval against current requirements"}}})).unwrap()).await.unwrap();
+    let waiting_claim = store
+        .claim_next(
+            node,
+            &id("stale-policy-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let plan_worker = WorkerId::new("stale-policy-root").unwrap();
+    let plan_arguments = json!({"action":"plan","scope":"Inspect exact requirements","assumptions":[],"acceptance_criteria":["Old policy epochs cannot approve"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
+    let plan_provider = |call| {
+        BTreeMap::from([(
+            id("fixture"),
+            Arc::new(PolicyCall {
+                call,
+                name: "workflow",
+                arguments: plan_arguments.clone(),
+            }) as Arc<dyn ironloom_models::providers::Provider>,
+        )])
+    };
+    Arc::new(backend.clone())
+        .start_role_response(
+            waiting_claim.clone(),
+            plan_worker.clone(),
+            id("product-manager"),
+            "Plan against exact requirements".into(),
+            plan_provider("stale-policy-plan"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    *gate.plan.lock().unwrap() = Some((
+        plan_worker.clone(),
+        ToolCallId::new("stale-policy-plan").unwrap(),
+    ));
+    let publication = tokio::spawn({
+        let backend = Arc::new(backend.clone());
+        let claim = waiting_claim.clone();
+        let worker = plan_worker.clone();
+        async move { backend.advance_role(claim, worker, BTreeMap::new()).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .expect("actual durable Plan intent must precede the publication barrier");
+    let intent_id = id("stale-policy-root:stale-policy-plan");
+    let saved_intent = store.get("role_call", &intent_id).await.unwrap().unwrap();
+    let captured_plan: ironloom_process_graph::factory::PlanRevision =
+        serde_json::from_value(saved_intent.body["effect"]["data"].clone()).unwrap();
+    assert_eq!(
+        captured_plan.validation_revision,
+        unchanged.validation_revision
+    );
+    let mut changed_policy = policy.clone();
+    changed_policy["required_gates"][0]["argv"] = json!(["different-check"]);
+    let changed = backend
+        .configure(
+            session.clone(),
+            policy_command(
+                "policy-between-intent-and-publication",
+                project,
+                unchanged.revision,
+                changed_policy,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        changed.validation_revision,
+        captured_plan.validation_revision
+    );
+    gate.release.notify_one();
+    let published = publication.await.unwrap();
+    assert!(
+        matches!(published, Ok(ironloom_runtime::backend::RoleStep::Waiting)),
+        "original bound intent must publish read-only despite policy drift: {:?}",
+        published.err()
+    );
+    assert_eq!(
+        store
+            .get("role_call", &intent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        saved_intent.body,
+        "publication must not resnapshot or overwrite original intent"
+    );
+    let waiting_snapshot = backend
+        .snapshot(session.clone(), waiting.session.conversation_id.clone())
+        .await
+        .unwrap();
+    let waiting_plan = waiting_snapshot.plan.as_ref().unwrap();
+    assert_eq!(waiting_plan, &captured_plan);
+    for (key, changed) in [
+        ("waiting-policy-B", true),
+        ("waiting-policy-restored-A", false),
+    ] {
+        let current = backend
+            .configuration(session.clone(), Some(project.clone()))
+            .await
+            .unwrap();
+        let mut next = policy.clone();
+        if changed {
+            next["required_gates"][0]["argv"] = json!(["different-check"]);
+        }
+        let updated = backend
+            .configure(
+                session.clone(),
+                policy_command(key, project, current.revision, next),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            updated.validation_revision,
+            waiting_plan.validation_revision
+        );
+        let before = backend
+            .snapshot(session.clone(), waiting.session.conversation_id.clone())
+            .await
+            .unwrap();
+        let rejected = backend.command(session.clone(), serde_json::from_value(json!({"command_id":format!("approve-{key}"),"project_id":project,"expected_revision":before.revision,"action":{"type":"approve","data":{"plan":{"plan_id":waiting_plan.plan_id,"revision":waiting_plan.revision,"content_hash":waiting_plan.content_hash,"approved_by":session.operator_id}}}})).unwrap()).await;
+        assert!(
+            matches!(rejected, Err(ServiceError::ApprovalRequired)),
+            "waiting old-policy approval: {rejected:?}"
+        );
+        assert_eq!(
+            backend
+                .snapshot(session.clone(), waiting.session.conversation_id.clone())
+                .await
+                .unwrap(),
+            before
+        );
+    }
+    let before = backend
+        .snapshot(session.clone(), waiting.session.conversation_id.clone())
+        .await
+        .unwrap();
+    backend.command(session.clone(), serde_json::from_value(json!({"command_id":"steer-after-intent-policy-drift","project_id":project,"expected_revision":before.revision,"action":{"type":"steer","data":{"conversation_id":waiting.session.conversation_id,"expected_turn_id":before.session.active_turn_id,"text":"Replan with the current exact requirements"}}})).unwrap()).await.unwrap();
+    let replanning = store
+        .claim_next(
+            node,
+            &id("stale-policy-replan"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replanning.assignment_id, waiting_claim.assignment_id);
+    assert!(replanning.fence > waiting_claim.fence);
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .advance_role(replanning.clone(), plan_worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .advance_role(
+                replanning.clone(),
+                plan_worker.clone(),
+                plan_provider("stale-policy-revised-plan")
+            )
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .advance_role(replanning, plan_worker, BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Waiting
+    ));
+    let revised = backend
+        .snapshot(session.clone(), waiting.session.conversation_id.clone())
+        .await
+        .unwrap();
+    let current = backend
+        .configuration(session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    let revised_plan = revised.plan.as_ref().unwrap();
+    assert_eq!(revised_plan.plan_id, waiting_plan.plan_id);
+    assert!(revised_plan.revision > waiting_plan.revision);
+    assert_eq!(
+        revised_plan.validation_revision,
+        current.validation_revision
+    );
+    assert_ne!(revised_plan.content_hash, waiting_plan.content_hash);
+    assert!(revised.approval.is_none());
+    backend.command(session.clone(), serde_json::from_value(json!({"command_id":"approve-policy-drift-revision","project_id":project,"expected_revision":revised.revision,"action":{"type":"approve","data":{"plan":{"plan_id":revised_plan.plan_id,"revision":revised_plan.revision,"content_hash":revised_plan.content_hash,"approved_by":session.operator_id}}}})).unwrap()).await.unwrap();
+    let before = backend
+        .snapshot(session.clone(), waiting.session.conversation_id.clone())
+        .await
+        .unwrap();
+    backend
+        .command(
+            session.clone(),
+            control(
+                "cancel-stale-policy",
+                project,
+                &waiting_claim.assignment_id,
+                before.revision.get(),
+                "cancel",
+            ),
+        )
+        .await
+        .unwrap();
+    let cancelled = store
+        .claim_next(
+            node,
+            &id("cancel-stale-policy-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.assignment_id, waiting_claim.assignment_id);
+    backend
+        .reconcile_control_boundary(&cancelled)
+        .await
+        .unwrap()
+        .unwrap();
+    let unchanged = backend
+        .configuration(session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    let conversation = backend
+        .create_conversation(
+            session.clone(),
+            serde_json::from_value(
+                json!({"command_id":"policy-conversation","project_id":project}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.command(session.clone(),serde_json::from_value(json!({"command_id":"policy-input","project_id":project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":conversation.session.conversation_id,"text":"Exercise exact project validation policy"}}})).unwrap()).await.unwrap();
+    let claim = store
+        .claim_next(
+            node,
+            &id("policy-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let draft=serde_json::from_value(json!({"plan_id":"policy-plan","revision":"1","project_id":project,"scope":"Write one explicitly owned file","assumptions":[],"acceptance_criteria":["Only current policy authorizes source mutation"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})).unwrap();
+    backend.publish_plan(&claim, draft).await.unwrap();
+    let snapshot = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    let plan = snapshot.plan.clone().unwrap();
+    assert_eq!(plan.validation, unchanged.validation);
+    assert_eq!(plan.validation_revision, unchanged.validation_revision);
+    let approve = |key: &str, revision: Counter| -> Command {
+        serde_json::from_value(json!({"command_id":key,"project_id":project,"expected_revision":revision,"action":{"type":"approve","data":{"plan":{"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash,"approved_by":session.operator_id}}}})).unwrap()
+    };
+    backend
+        .command(
+            session.clone(),
+            approve("policy-approval", snapshot.revision),
+        )
+        .await
+        .unwrap();
+    let claim = store
+        .claim_next(
+            node,
+            &id("policy-instance-approved"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let root = WorkerId::new("policy-root").unwrap();
+    let response = PolicyCall {
+        call: "policy-delegate",
+        name: "workflow",
+        arguments: json!({"action":"delegate","role_id":"product-manager","brief":"Policy-bound file mutation","write_files":["policy-owned.txt"],"write_directories":[]}),
+    };
+    Arc::new(backend.clone())
+        .start_role_response(
+            claim.clone(),
+            root.clone(),
+            id("product-manager"),
+            "Explicit policy delegation".into(),
+            BTreeMap::from([(
+                id("fixture"),
+                Arc::new(response) as Arc<dyn ironloom_models::providers::Provider>,
+            )]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ironloom_runtime::backend::RoleStep::Delegated(child) = Arc::new(backend.clone())
+        .advance_role(claim.clone(), root, BTreeMap::new())
+        .await
+        .unwrap()
+    else {
+        panic!("actual delegated child required")
+    };
+    for (key, contents, expect_allowed) in [
+        ("policy-write-current", "original", true),
+        ("policy-write-changed", "must not write B", false),
+        ("policy-write-restored", "must not write restored A", false),
+    ] {
+        if !expect_allowed {
+            let current = backend
+                .configuration(session.clone(), Some(project.clone()))
+                .await
+                .unwrap();
+            let mut next = policy.clone();
+            if key == "policy-write-changed" {
+                next["required_gates"][0]["argv"] = json!(["different-check"]);
+            }
+            let updated = backend
+                .configure(
+                    session.clone(),
+                    policy_command(key, project, current.revision, next),
+                )
+                .await
+                .unwrap();
+            assert_ne!(updated.validation_revision, plan.validation_revision);
+            if key == "policy-write-restored" {
+                assert_eq!(updated.validation, plan.validation);
+            }
+            let before = backend
+                .snapshot(
+                    session.clone(),
+                    conversation.session.conversation_id.clone(),
+                )
+                .await
+                .unwrap();
+            let rejected = backend
+                .command(session.clone(), approve(key, before.revision))
+                .await;
+            assert!(
+                matches!(rejected, Err(ServiceError::Conflict)),
+                "running assignment cannot accept another approval after {key}: {rejected:?}"
+            );
+            assert_eq!(
+                backend
+                    .snapshot(
+                        session.clone(),
+                        conversation.session.conversation_id.clone()
+                    )
+                    .await
+                    .unwrap(),
+                before,
+                "denied approval leaves original history unchanged"
+            );
+        }
+        let response = PolicyCall {
+            call: key,
+            name: "files",
+            arguments: json!({"action":"write","path":"policy-owned.txt","contents":contents}),
+        };
+        Arc::new(backend.clone())
+            .start_role_response(
+                claim.clone(),
+                child.clone(),
+                id("product-manager"),
+                "Policy-bound file mutation".into(),
+                BTreeMap::from([(
+                    id("fixture"),
+                    Arc::new(response) as Arc<dyn ironloom_models::providers::Provider>,
+                )]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            Arc::new(backend.clone())
+                .advance_role(claim.clone(), child.clone(), BTreeMap::new())
+                .await
+                .unwrap(),
+            ironloom_runtime::backend::RoleStep::Progress
+        ));
+        let workspace = backend.assignment_workspace(&claim, &child).await.unwrap();
+        assert_eq!(
+            tokio::fs::read(workspace.root().join("policy-owned.txt"))
+                .await
+                .unwrap(),
+            b"original"
+        );
+        let key = id(&format!("file-{}-{key}", child.as_str()));
+        assert_eq!(
+            store.get("file_outcome", &key).await.unwrap().is_some(),
+            expect_allowed,
+            "denied write never creates a physical outcome"
+        );
+        assert_eq!(
+            store.mutation(&key).await.unwrap().is_some(),
+            expect_allowed,
+            "denied write never creates a source journal"
+        );
+    }
+    let before = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        before.approval.is_some(),
+        "historical human approval is retained without current execution authority"
+    );
+    backend
+        .command(
+            session.clone(),
+            control(
+                "cancel-policy-fixture",
+                project,
+                &claim.assignment_id,
+                before.revision.get(),
+                "cancel",
+            ),
+        )
+        .await
+        .unwrap();
+    backend
+        .reconcile_control_boundary(&claim)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn unknown_policy_replan_fixture(
+    backend: &FactoryBackend,
+    store: &Store,
+    session: &AuthenticatedSession,
+    project: &ProjectId,
+    node: &NodeId,
+    policy: serde_json::Value,
+) -> ConfigurationSnapshot {
+    let conversation = backend
+        .create_conversation(
+            session.clone(),
+            serde_json::from_value(
+                json!({"command_id":"unknown-policy-conversation","project_id":project}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.command(session.clone(),serde_json::from_value(json!({"command_id":"unknown-policy-input","project_id":project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":conversation.session.conversation_id,"text":"Plan only with explicit project requirements"}}})).unwrap()).await.unwrap();
+    let claim = store
+        .claim_next(
+            node,
+            &id("unknown-policy-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let queued = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        queued.active_assignment_id.as_ref(),
+        Some(&claim.assignment_id)
+    );
+    let worker = WorkerId::new("unknown-policy-root").unwrap();
+    let args = json!({"action":"plan","scope":"Exact settings-bound work","assumptions":[],"acceptance_criteria":["Current requirements are visible"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
+    let provider = |call| {
+        BTreeMap::from([(
+            id("fixture"),
+            Arc::new(PolicyCall {
+                call,
+                name: "workflow",
+                arguments: args.clone(),
+            }) as Arc<dyn ironloom_models::providers::Provider>,
+        )])
+    };
+    Arc::new(backend.clone())
+        .start_role_response(
+            claim.clone(),
+            worker.clone(),
+            id("product-manager"),
+            "Plan under explicit project requirements".into(),
+            provider("unknown-policy-plan"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .advance_role(claim.clone(), worker.clone(), BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Waiting
+    ));
+    let before = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    let old = before.plan.as_ref().unwrap();
+    assert!(old.validation.is_none() && old.validation_revision.is_none());
+    let approve = |key: &str,
+                   revision: Counter,
+                   plan: &ironloom_process_graph::factory::PlanRevision|
+     -> Command {
+        serde_json::from_value(json!({"command_id":key,"project_id":project,"expected_revision":revision,"action":{"type":"approve","data":{"plan":{"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash,"approved_by":session.operator_id}}}})).unwrap()
+    };
+    assert!(matches!(
+        backend
+            .command(
+                session.clone(),
+                approve("unknown-policy-denied", before.revision, old)
+            )
+            .await,
+        Err(ServiceError::ApprovalRequired)
+    ));
+    assert_eq!(
+        backend
+            .snapshot(
+                session.clone(),
+                conversation.session.conversation_id.clone()
+            )
+            .await
+            .unwrap(),
+        before
+    );
+    let current = backend
+        .configuration(session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    let configured = backend
+        .configure(
+            session.clone(),
+            policy_command(
+                "configure-validation-requirements",
+                project,
+                current.revision,
+                policy,
+            ),
+        )
+        .await
+        .unwrap();
+    // A genuine human steering command requeues this same original root for a new decision.
+    backend.command(session.clone(),serde_json::from_value(json!({"command_id":"replan-after-configuring-policy","project_id":project,"expected_revision":before.revision,"action":{"type":"steer","data":{"conversation_id":conversation.session.conversation_id,"expected_turn_id":before.session.active_turn_id,"text":"Revise the plan against the explicit current validation requirements."}}})).unwrap()).await.unwrap();
+    let next = store
+        .claim_next(
+            node,
+            &id("policy-replan-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.assignment_id, claim.assignment_id);
+    assert!(next.fence > claim.fence);
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .advance_role(
+                next.clone(),
+                worker.clone(),
+                provider("configured-policy-plan")
+            )
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .advance_role(
+                next.clone(),
+                worker.clone(),
+                provider("configured-policy-plan")
+            )
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .advance_role(next.clone(), worker, BTreeMap::new())
+            .await
+            .unwrap(),
+        ironloom_runtime::backend::RoleStep::Waiting
+    ));
+    let rebound = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    let plan = rebound.plan.as_ref().unwrap();
+    assert_eq!(plan.plan_id, old.plan_id);
+    assert!(plan.revision > old.revision);
+    assert_eq!(plan.validation, configured.validation);
+    assert_eq!(plan.validation_revision, configured.validation_revision);
+    assert_ne!(plan.content_hash, old.content_hash);
+    assert!(rebound.approval.is_none());
+    assert!(
+        backend
+            .command(
+                session.clone(),
+                approve("old-unknown-plan-cannot-approve", rebound.revision, old)
+            )
+            .await
+            .is_err()
+    );
+    backend
+        .command(
+            session.clone(),
+            approve("approve-current-configured-plan", rebound.revision, plan),
+        )
+        .await
+        .unwrap();
+    let final_claim = store
+        .claim_next(
+            node,
+            &id("policy-configured-approved"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let final_snapshot = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    backend
+        .command(
+            session.clone(),
+            control(
+                "cancel-replan-fixture",
+                project,
+                &final_claim.assignment_id,
+                final_snapshot.revision.get(),
+                "cancel",
+            ),
+        )
+        .await
+        .unwrap();
+    backend
+        .reconcile_control_boundary(&final_claim)
+        .await
+        .unwrap()
+        .unwrap();
+    configured
 }

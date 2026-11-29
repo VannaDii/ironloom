@@ -3,7 +3,7 @@ use crate::factory::PlanRevision;
 use ironloom_core::{ActorId, validation::ValidationErrors};
 use sha2::{Digest, Sha256};
 
-const PLAN_DIGEST_DOMAIN: &[u8] = b"ironloom-plan-v1";
+const PLAN_DIGEST_DOMAIN: &[u8] = b"ironloom-plan-v2";
 fn text(hash: &mut Sha256, value: &str) {
     hash.update((value.len() as u64).to_be_bytes());
     hash.update(value.as_bytes());
@@ -40,6 +40,29 @@ pub fn content_hash(plan: &PlanRevision) -> Result<ActorId, ValidationErrors> {
             text(&mut hash, value);
         }
     }
+    match (&plan.validation, plan.validation_revision) {
+        (Some(validation), Some(revision)) => {
+            hash.update([1]);
+            hash.update(revision.get().to_be_bytes());
+            text(&mut hash, validation.reviewer_role_id.as_str());
+            hash.update((validation.required_gates.len() as u64).to_be_bytes());
+            for gate in &validation.required_gates {
+                text(&mut hash, gate.gate_id.as_str());
+                hash.update(gate.timeout_ms.get().to_be_bytes());
+                hash.update((gate.argv.len() as u64).to_be_bytes());
+                for argument in &gate.argv {
+                    text(&mut hash, argument);
+                }
+            }
+        }
+        (None, None) => hash.update([0]),
+        _ => {
+            return Err(ValidationErrors::field(
+                "validation_revision",
+                "validation_pair_required",
+            ));
+        }
+    }
     ActorId::new(hex::encode(hash.finalize()))
         .map_err(|_| ValidationErrors::field("content_hash", "invalid_plan_digest"))
 }
@@ -50,6 +73,8 @@ mod tests {
     use ironloom_core::*;
     fn plan() -> PlanRevision {
         PlanRevision::new(PlanRevisionData {
+            validation: None,
+            validation_revision: None,
             plan_id: PlanId::new("plan").unwrap(),
             revision: Counter::new(1),
             project_id: ProjectId::new("project").unwrap(),
@@ -103,6 +128,66 @@ mod tests {
             content_hash(&PlanRevision::new(ignored).unwrap()).unwrap(),
             expected
         );
+    }
+    #[test]
+    fn validation_policy_and_its_material_revision_are_approval_content() {
+        let mut data = (*plan()).clone();
+        data.validation = Some(
+            ironloom_gates::factory::ProjectValidation::new(
+                ironloom_gates::factory::ProjectValidationData {
+                    required_gates: vec![
+                        ironloom_gates::factory::GateSpec::new(
+                            ironloom_gates::factory::GateSpecData {
+                                gate_id: ActorId::new("tests").unwrap(),
+                                argv: vec!["check".into(), "".into()],
+                                timeout_ms: Counter::new(10),
+                            },
+                        )
+                        .unwrap(),
+                    ],
+                    reviewer_role_id: ActorId::new("reviewer").unwrap(),
+                },
+            )
+            .unwrap(),
+        );
+        assert!(PlanRevision::new(data.clone()).is_err());
+        data.validation_revision = Some(Counter::new(3));
+        let original = PlanRevision::new(data).unwrap();
+        let expected = content_hash(&original).unwrap();
+        assert_ne!(expected, content_hash(&plan()).unwrap());
+        for field in ["epoch", "reviewer", "argv", "timeout", "gate"] {
+            let mut changed = (*original).clone();
+            if field == "epoch" {
+                changed.validation_revision = Some(Counter::new(5));
+            } else {
+                let mut policy = (**changed.validation.as_ref().unwrap()).clone();
+                if field == "reviewer" {
+                    policy.reviewer_role_id = ActorId::new("other").unwrap();
+                } else {
+                    let mut gate = (*policy.required_gates[0]).clone();
+                    match field {
+                        "argv" => gate.argv.push("--all".into()),
+                        "timeout" => gate.timeout_ms = Counter::new(11),
+                        _ => gate.gate_id = ActorId::new("other").unwrap(),
+                    }
+                    policy.required_gates[0] =
+                        ironloom_gates::factory::GateSpec::new(gate).unwrap();
+                }
+                changed.validation =
+                    Some(ironloom_gates::factory::ProjectValidation::new(policy).unwrap());
+            }
+            assert_ne!(
+                expected,
+                content_hash(&PlanRevision::new(changed).unwrap()).unwrap(),
+                "{field}"
+            );
+        }
+        let mut missing = (*original).clone();
+        missing.validation = None;
+        assert!(PlanRevision::new(missing).is_err());
+        let mut zero = (*original).clone();
+        zero.validation_revision = Some(Counter::new(0));
+        assert!(PlanRevision::new(zero).is_err());
     }
     #[test]
     fn adjacent_values_cannot_collide_by_delimiter_or_vector_boundaries() {

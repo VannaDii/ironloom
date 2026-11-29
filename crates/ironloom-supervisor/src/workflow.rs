@@ -51,6 +51,8 @@ mod tests {
         let project = ProjectId::new("project").unwrap();
         let operator = OperatorId::new("owner").unwrap();
         let plan = PlanRevision::new(PlanRevisionData {
+            validation: None,
+            validation_revision: None,
             plan_id: PlanId::new("plan").unwrap(),
             revision: Counter::new(2),
             project_id: project.clone(),

@@ -18,7 +18,7 @@ impl FactoryBackend {
         claim: &ironloom_storage::postgres::dispatch::DispatchLease,
         question: ironloom_workers::factory::PendingQuestion,
     ) -> Result<CommandReceipt, ServiceError> {
-        self.publish_human_wait(claim, HumanWait::Question(question))
+        self.publish_human_wait(claim, HumanWait::Question(question), None)
             .await
     }
     /// Publishes an exact plan revision with a service-computed hash, invalidating prior approval.
@@ -37,6 +37,25 @@ impl FactoryBackend {
                 ironloom_process_graph::factory::PlanRevision::new(plan_data)
                     .map_err(ServiceError::Validation)?,
             ),
+            None,
+        )
+        .await
+    }
+    /// Retains the actual proposing dialog/call so steering resumes that role, including a child.
+    pub(super) async fn publish_role_plan(
+        &self,
+        claim: &ironloom_storage::postgres::dispatch::DispatchLease,
+        plan: ironloom_process_graph::factory::PlanRevision,
+        worker: &WorkerId,
+        call: &ToolCallId,
+    ) -> Result<CommandReceipt, ServiceError> {
+        self.publish_human_wait(
+            claim,
+            HumanWait::Plan(plan),
+            Some(PlanRoleOrigin {
+                worker: worker.clone(),
+                tool_call: call.clone(),
+            }),
         )
         .await
     }
@@ -44,6 +63,7 @@ impl FactoryBackend {
         &self,
         claim: &ironloom_storage::postgres::dispatch::DispatchLease,
         wait: HumanWait,
+        origin: Option<PlanRoleOrigin>,
     ) -> Result<CommandReceipt, ServiceError> {
         let original = stored_run(
             self.store
@@ -95,7 +115,7 @@ impl FactoryBackend {
             .begin(
                 &original.operator_id,
                 &command_id,
-                &value(&wait)?,
+                &serde_json::json!({"wait":wait,"origin":origin}),
                 &actor(&format!(
                     "conversation:{}",
                     original.conversation_id.as_str()
@@ -107,6 +127,7 @@ impl FactoryBackend {
             Operation::Replay(outcome) => return read(outcome),
             Operation::Write(batch) => batch,
         };
+        batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.require(
             &original.operator_id,
@@ -159,6 +180,17 @@ impl FactoryBackend {
                 next.pending_questions.push(question);
             }
             HumanWait::Plan(plan) => {
+                // A role intent already captured its immutable policy before commit. Publishing
+                // that historical proposal grants no execution authority: current approval still
+                // checks the policy epoch. Even a now-stale proposal must reach its original human
+                // wait so Steer can ask that actual dialog for a new decision, without rebinding.
+                let plan = if let Some(origin) = origin.as_ref() {
+                    self.require_original_plan_intent(&mut batch, &run, &plan, origin)
+                        .await?;
+                    plan
+                } else {
+                    self.bind_plan_validation(&mut batch, &plan).await?
+                };
                 let expected = snapshot
                     .plan
                     .as_ref()
@@ -187,8 +219,9 @@ impl FactoryBackend {
                     return Err(ServiceError::Conflict);
                 }
                 let key = actor(plan.plan_id.as_str())?;
-                if let Some(origin) = batch.get("workflow_plan", &key).await.map_err(database)? {
-                    let recorded: PlanOrigin = serde_json::from_value(origin.body)
+                let previous = batch.get("workflow_plan", &key).await.map_err(database)?;
+                if let Some(origin) = &previous {
+                    let recorded: PlanOrigin = serde_json::from_value(origin.body.clone())
                         .map_err(|_| ServiceError::Unavailable)?;
                     if recorded.conversation_id != run.conversation_id
                         || origin.project.as_ref() != Some(&run.project_id)
@@ -196,21 +229,22 @@ impl FactoryBackend {
                     {
                         return Err(ServiceError::Conflict);
                     }
-                } else {
-                    batch
-                        .put(
-                            "workflow_plan",
-                            &key,
-                            Some(&run.project_id),
-                            Some(&actor(run.assignment_id.as_str())?),
-                            None,
-                            &value(&PlanOrigin {
-                                conversation_id: run.conversation_id.clone(),
-                            })?,
-                        )
-                        .await
-                        .map_err(database)?;
                 }
+                batch
+                    .put(
+                        "workflow_plan",
+                        &key,
+                        Some(&run.project_id),
+                        Some(&actor(run.assignment_id.as_str())?),
+                        previous.map(|row| row.revision),
+                        &value(&PlanOrigin {
+                            conversation_id: run.conversation_id.clone(),
+                            revision: Some(plan.revision),
+                            role: origin.clone(),
+                        })?,
+                    )
+                    .await
+                    .map_err(database)?;
                 batch
                     .put(
                         "plan_revision",
@@ -369,6 +403,7 @@ impl FactoryBackend {
             }
             Operation::Write(batch) => batch,
         };
+        batch.lock_configuration().await.map_err(database)?;
         if !batch
             .session_active(&session.session_id)
             .await
@@ -515,6 +550,8 @@ impl FactoryBackend {
             }
             CommandAction::Approve(request) => {
                 let plan = next.plan.as_ref().ok_or(ServiceError::Conflict)?;
+                self.require_current_plan_validation(&mut batch, plan)
+                    .await?;
                 ironloom_supervisor::workflow::approve(
                     plan,
                     &request.plan,
