@@ -1,5 +1,5 @@
 //! Canonical current plan identity; approval binds exact scope, selected profiles and permissions.
-use crate::factory::PlanRevision;
+use crate::factory::{PlanRevision, PlanTask};
 use ironloom_core::{ActorId, validation::ValidationErrors};
 use sha2::{Digest, Sha256};
 
@@ -7,6 +7,35 @@ const PLAN_DIGEST_DOMAIN: &[u8] = b"ironloom-plan-v2";
 fn text(hash: &mut Sha256, value: &str) {
     hash.update((value.len() as u64).to_be_bytes());
     hash.update(value.as_bytes());
+}
+/// Validates unique plan-local task identities, exact dependency references and an acyclic graph.
+/// This checks the planner's supplied order constraints; it never chooses tasks or placement.
+pub fn validate_tasks(tasks: &[PlanTask]) -> Result<(), ValidationErrors> {
+    let mut remaining = std::collections::BTreeMap::new();
+    for task in tasks {
+        if remaining.insert(&task.task_id, task).is_some() {
+            return Err(ValidationErrors::field("tasks", "duplicate_task"));
+        }
+    }
+    for task in tasks {
+        if task.depends_on.iter().any(|id| !remaining.contains_key(id)) {
+            return Err(ValidationErrors::field("depends_on", "unknown_task"));
+        }
+    }
+    // Iterative removal keeps deep but valid plans independent of the call stack.
+    while !remaining.is_empty() {
+        let ready = remaining.iter().find_map(|(id, task)| {
+            task.depends_on
+                .iter()
+                .all(|dependency| !remaining.contains_key(dependency))
+                .then_some(*id)
+        });
+        let Some(ready) = ready else {
+            return Err(ValidationErrors::field("depends_on", "dependency_cycle"));
+        };
+        remaining.remove(ready);
+    }
+    Ok(())
 }
 /// Computes the service-owned digest, excluding any caller-supplied digest itself.
 /// Length-framed fields and vectors prevent delimiter ambiguity and JSON key-order differences.
@@ -17,6 +46,25 @@ pub fn content_hash(plan: &PlanRevision) -> Result<ActorId, ValidationErrors> {
     hash.update(plan.revision.get().to_be_bytes());
     text(&mut hash, plan.project_id.as_str());
     text(&mut hash, &plan.scope);
+    hash.update((plan.tasks.len() as u64).to_be_bytes());
+    for task in &plan.tasks {
+        text(&mut hash, task.task_id.as_str());
+        text(&mut hash, task.role_id.as_str());
+        text(&mut hash, &task.brief);
+        for values in [
+            task.write_files
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            task.write_directories.iter().map(String::as_str).collect(),
+            task.depends_on.iter().map(|id| id.as_str()).collect(),
+        ] {
+            hash.update((values.len() as u64).to_be_bytes());
+            for value in values {
+                text(&mut hash, value);
+            }
+        }
+    }
     for values in [
         plan.assumptions
             .iter()
@@ -73,6 +121,7 @@ mod tests {
     use ironloom_core::*;
     fn plan() -> PlanRevision {
         PlanRevision::new(PlanRevisionData {
+            tasks: vec![],
             validation: None,
             validation_revision: None,
             plan_id: PlanId::new("plan").unwrap(),
@@ -86,6 +135,105 @@ mod tests {
             allowed_permissions: vec![ActorId::new("workspace.read:v1").unwrap()],
         })
         .unwrap()
+    }
+    fn task(id: &str, dependencies: &[&str]) -> PlanTask {
+        PlanTask::new(crate::factory::PlanTaskData {
+            task_id: WorkItemId::new(id).unwrap(),
+            role_id: ActorId::new("implementor").unwrap(),
+            brief: "Implement exactly the approved change".into(),
+            write_files: vec!["src/change.rs".into()],
+            write_directories: vec![],
+            depends_on: dependencies
+                .iter()
+                .map(|id| WorkItemId::new(*id).unwrap())
+                .collect(),
+        })
+        .unwrap()
+    }
+    #[test]
+    fn task_graph_accepts_forward_dependencies_but_rejects_ambiguous_or_cyclic_work() {
+        let valid = vec![task("test", &["implement"]), task("implement", &[])];
+        assert!(validate_tasks(&valid).is_ok());
+        assert!(
+            validate_tasks(&[]).is_ok(),
+            "read-only plans need not invent implementation tasks"
+        );
+        for tasks in [
+            vec![task("same", &[]), task("same", &[])],
+            vec![task("test", &["missing"])],
+            vec![task("a", &["b"]), task("b", &["a"])],
+            vec![task("a", &["b"]), task("b", &["c"]), task("c", &["a"])],
+        ] {
+            assert!(validate_tasks(&tasks).is_err());
+            let mut plan = (*plan()).clone();
+            plan.tasks = tasks;
+            assert!(
+                PlanRevision::new(plan).is_err(),
+                "invalid dependencies must never reach approval"
+            );
+        }
+        let mut invalid = (*task("a", &[])).clone();
+        invalid.depends_on = vec![invalid.task_id.clone()];
+        assert!(PlanTask::new(invalid).is_err());
+        let mut invalid = (*task("a", &["b"])).clone();
+        invalid.depends_on.push(WorkItemId::new("b").unwrap());
+        assert!(PlanTask::new(invalid).is_err());
+        for path in [
+            "../outside",
+            ".git/config",
+            ".ironloom/private",
+            "a//b",
+            "",
+            "a\\b",
+        ] {
+            let mut invalid = (*task("a", &[])).clone();
+            invalid.write_files = vec![path.into()];
+            assert!(PlanTask::new(invalid).is_err(), "{path}");
+        }
+        let mut invalid = (*task("a", &[])).clone();
+        invalid.write_directories = invalid.write_files.clone();
+        assert!(PlanTask::new(invalid).is_err());
+        let mut invalid = (*task("a", &[])).clone();
+        invalid.brief = "  ".into();
+        assert!(PlanTask::new(invalid).is_err());
+    }
+    #[test]
+    fn every_task_authority_field_is_hashed_before_human_approval() {
+        let mut data = (*plan()).clone();
+        data.tasks = vec![task("first", &[]), task("second", &[])];
+        let original = PlanRevision::new(data).unwrap();
+        let expected = content_hash(&original).unwrap();
+        assert_ne!(expected, content_hash(&plan()).unwrap());
+        for field in [
+            "id",
+            "role",
+            "brief",
+            "files",
+            "directories",
+            "dependencies",
+            "order",
+        ] {
+            let mut changed = (*original).clone();
+            let mut selected = (*changed.tasks[1]).clone();
+            match field {
+                "id" => selected.task_id = WorkItemId::new("other").unwrap(),
+                "role" => selected.role_id = ActorId::new("tester").unwrap(),
+                "brief" => selected.brief.push('!'),
+                "files" => selected.write_files.push("src/other.rs".into()),
+                "directories" => selected.write_directories.push("tests".into()),
+                "dependencies" => selected.depends_on.push(WorkItemId::new("first").unwrap()),
+                _ => {}
+            }
+            changed.tasks[1] = PlanTask::new(selected).unwrap();
+            if field == "order" {
+                changed.tasks.reverse();
+            }
+            assert_ne!(
+                expected,
+                content_hash(&PlanRevision::new(changed).unwrap()).unwrap(),
+                "{field}"
+            );
+        }
     }
     #[test]
     fn every_approved_scope_component_changes_the_service_digest() {

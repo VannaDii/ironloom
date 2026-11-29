@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Typed Ironloom process graph definitions and validation."
 
 [dependencies]
+ironloom-worktrees = { path = "../ironloom-worktrees", version = "0.1.0" }
 ironloom-gates = { path = "../ironloom-gates", version = "0.1.0" }
 ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }
 ironloom-core = { path = "../ironloom-core", version = "0.1.0" }

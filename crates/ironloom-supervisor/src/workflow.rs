@@ -51,6 +51,7 @@ mod tests {
         let project = ProjectId::new("project").unwrap();
         let operator = OperatorId::new("owner").unwrap();
         let plan = PlanRevision::new(PlanRevisionData {
+            tasks: vec![],
             validation: None,
             validation_revision: None,
             plan_id: PlanId::new("plan").unwrap(),

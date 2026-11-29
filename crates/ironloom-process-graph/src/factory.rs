@@ -55,6 +55,44 @@ pub enum ActiveInstructionUpdate {
     UpdateSelectedCopies,
 }
 ironloom_core::contract! {
+/// One plan-local task; the service derives its actual worker from approved role and scope.
+PlanTask, PlanTaskData {
+    /// Stable task identity within this exact plan revision.
+    task_id: WorkItemId,
+    /// Exact enabled configured role; never a model or worker substitution.
+    role_id: ActorId,
+    /// Focused requirements supplied to the task's actual worker.
+    brief: String,
+    /// Exact source files this task may request for write ownership.
+    write_files: Vec<String>,
+    /// Exact source subtrees this task may request for write ownership.
+    write_directories: Vec<String>,
+    /// Plan-local tasks whose actual completion is required before dispatch.
+    depends_on: Vec<WorkItemId>,
+} |value| {
+    required("brief", &value.brief)?;
+    let mut paths = std::collections::BTreeSet::new();
+    for path in value.write_files.iter().chain(&value.write_directories) {
+        if !ironloom_worktrees::files::ordinary_path(path) {
+            return Err(ValidationErrors::field("paths", "relative_normal_path_required"));
+        }
+        if !paths.insert(path) {
+            return Err(ValidationErrors::field("paths", "duplicate_path"));
+        }
+    }
+    let mut dependencies = std::collections::BTreeSet::new();
+    for dependency in &value.depends_on {
+        if dependency == &value.task_id {
+            return Err(ValidationErrors::field("depends_on", "self_dependency"));
+        }
+        if !dependencies.insert(dependency) {
+            return Err(ValidationErrors::field("depends_on", "duplicate_dependency"));
+        }
+    }
+    Ok(())
+}
+}
+ironloom_core::contract! {
 /// Validated factory record.
 PlanRevision, PlanRevisionData {
     /// Exact project requirements shown for human approval; None is unknown.
@@ -69,6 +107,8 @@ PlanRevision, PlanRevisionData {
     project_id: ProjectId,
     /// Human-readable approved work scope.
     scope: String,
+    /// Explicit approved tasks and their dependencies; no implicit decomposition.
+    tasks: Vec<PlanTask>,
     /// Visible unanswered assumptions.
     assumptions: Vec<String>,
     /// Content-specific validation expectations.
@@ -83,6 +123,7 @@ PlanRevision, PlanRevisionData {
     let _ = value;
     positive("revision", value.revision)?;
     required("scope", &value.scope)?;
+    crate::plan::validate_tasks(&value.tasks)?;
     if value.validation.is_some() != value.validation_revision.is_some() {
         return Err(ValidationErrors::field("validation_revision","validation_pair_required"));
     }

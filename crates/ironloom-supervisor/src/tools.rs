@@ -1,6 +1,6 @@
 //! Typed workflow proposals. Model arguments describe work and never supply execution identities.
 use ironloom_core::{
-    ActorId, ModelProfileId,
+    ActorId, ModelProfileId, WorkItemId,
     validation::{Validate, Validated, ValidationErrors, decode, required},
 };
 use ironloom_models::factory::{ToolDefinition, ToolDefinitionData, ToolInvocation};
@@ -32,6 +32,8 @@ pub enum WorkflowActionData {
     Plan {
         /// Proposed work scope, including tasks and dependencies.
         scope: String,
+        /// Exact tasks and dependencies presented for human approval.
+        tasks: Vec<ironloom_process_graph::factory::PlanTask>,
         /// Unanswered assumptions retained for the approving human.
         assumptions: Vec<String>,
         /// Observable requirements that guide implementation, validation and review.
@@ -51,6 +53,11 @@ pub enum WorkflowActionData {
         write_files: Vec<String>,
         /// Proposed writable subtrees; the service enforces overlap and approved scope.
         write_directories: Vec<String>,
+    },
+    /// Dispatch one task from the exact current human-approved plan; the service derives its role and scope.
+    DelegateTask {
+        /// Plan-local identity, never an actual worker identity or arbitrary replacement scope.
+        task_id: WorkItemId,
     },
     /// Record the configured independent reviewer's opinion on its service-bound exact target.
     /// The service supplies the target and all authority; this never grants delivery permission.
@@ -77,7 +84,7 @@ pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
     schema["type"] = serde_json::Value::String("object".into());
     ToolDefinition::new(ToolDefinitionData {
         name: ActorId::new(WORKFLOW_TOOL).expect("static tool name"),
-        description: "Ask material questions, propose an exact plan, delegate configured roles with focused ownership, record an independent exact-target review, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
+        description: "Ask material questions, propose an exact plan, delegate approved task IDs with exact configured roles and ownership (or read-only planning roles before approval), record an independent exact-target review, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
         input_schema: schema,
     })
 }
@@ -117,12 +124,14 @@ impl Validate for WorkflowActionData {
             }
             WorkflowActionData::Plan {
                 scope,
+                tasks,
                 assumptions,
                 acceptance_criteria,
                 model_assignments,
                 allowed_permissions,
             } => {
                 required("scope", scope)?;
+                ironloom_process_graph::plan::validate_tasks(tasks)?;
                 if acceptance_criteria.is_empty() {
                     return Err(ValidationErrors::field("acceptance_criteria", "required"));
                 }
@@ -161,6 +170,7 @@ impl Validate for WorkflowActionData {
                     ));
                 }
             }
+            WorkflowActionData::DelegateTask { .. } => {}
             WorkflowActionData::Complete { summary }
             | WorkflowActionData::Review { summary, .. } => required("summary", summary)?,
         }
@@ -180,6 +190,30 @@ mod tests {
             arguments,
         })
         .unwrap()
+    }
+    #[test]
+    fn approved_task_delegation_accepts_only_the_plan_local_identity() {
+        let valid = serde_json::json!({"action":"delegate_task", "task_id":"implement"});
+        assert!(action(&call(valid.clone())).is_ok());
+        for field in [
+            "worker_id",
+            "role_id",
+            "brief",
+            "write_files",
+            "depends_on",
+            "approved",
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = serde_json::json!("replacement");
+            assert!(action(&call(invalid)).is_err(), "{field}");
+        }
+        for invalid in [
+            serde_json::json!({"action":"delegate_task"}),
+            serde_json::json!({"action":"delegate_task", "task_id":null}),
+            serde_json::json!({"action":"delegate_task", "task_id":""}),
+        ] {
+            assert!(action(&call(invalid)).is_err());
+        }
     }
     #[test]
     fn schema_describes_only_proposals_and_never_accepts_worker_supplied_authority() {
