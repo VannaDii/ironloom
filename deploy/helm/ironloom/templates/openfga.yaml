@@ -1,0 +1,85 @@
+{{- if .Values.openfga.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ironloom.fullname" . }}-openfga
+  labels:
+    {{- include "ironloom.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: {{ include "ironloom.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: openfga
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ironloom.fullname" . }}-openfga
+  labels:
+    {{- include "ironloom.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "ironloom.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: openfga
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "ironloom.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: openfga
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: openfga
+          image: {{ .Values.openfga.image | quote }}
+          args: [run]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: OPENFGA_DATASTORE_ENGINE
+              value: postgres
+            - name: OPENFGA_DATASTORE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.openfgaDatabaseSecret" . }}
+                  key: {{ include "ironloom.openfgaDatabaseKey" . }}
+            - name: OPENFGA_AUTHN_METHOD
+              value: preshared
+            - name: OPENFGA_AUTHN_PRESHARED_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.openfgaSecret" . }}
+                  key: {{ .Values.openfga.tokenKey }}
+            - name: OPENFGA_PLAYGROUND_ENABLED
+              value: "false"
+            - name: OPENFGA_METRICS_ENABLED
+              value: "false"
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.openfga.resources | nindent 12 }}
+{{- end }}

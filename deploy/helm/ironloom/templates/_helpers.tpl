@@ -24,3 +24,31 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "ironloom.postgresqlSecret" -}}
+{{- default (printf "%s-postgresql" (include "ironloom.fullname" .)) .Values.postgresql.existingSecret -}}
+{{- end -}}
+{{- define "ironloom.databaseSecret" -}}
+{{- if .Values.postgresql.enabled -}}
+{{- include "ironloom.postgresqlSecret" . -}}
+{{- else -}}
+{{- required "database.existingSecret is required with external PostgreSQL" .Values.database.existingSecret -}}
+{{- end -}}
+{{- end -}}
+{{- define "ironloom.databaseKey" -}}
+{{- if .Values.postgresql.enabled -}}database-url{{- else -}}{{ .Values.database.urlKey }}{{- end -}}
+{{- end -}}
+{{- define "ironloom.openfgaDatabaseSecret" -}}
+{{- if .Values.postgresql.enabled -}}{{ include "ironloom.postgresqlSecret" . }}
+{{- else -}}{{ required "openfga.database.existingSecret is required with external PostgreSQL" .Values.openfga.database.existingSecret }}{{- end -}}
+{{- end -}}
+{{- define "ironloom.openfgaDatabaseKey" -}}
+{{- if .Values.postgresql.enabled -}}openfga-database-url{{- else -}}{{ .Values.openfga.database.urlKey }}{{- end -}}
+{{- end -}}
+{{- define "ironloom.openfgaSecret" -}}
+{{- default (printf "%s-openfga-auth" (include "ironloom.fullname" .)) .Values.openfga.existingSecret -}}
+{{- end -}}
+{{- define "ironloom.openfgaUrl" -}}
+{{- if .Values.openfga.enabled -}}http://{{ include "ironloom.fullname" . }}-openfga:8080
+{{- else -}}{{ required "openfga.url is required with external OpenFGA" .Values.openfga.url }}{{- end -}}
+{{- end -}}

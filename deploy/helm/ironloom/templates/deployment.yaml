@@ -6,17 +6,22 @@ metadata:
     {{- include "ironloom.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "ironloom.name" . }}
       app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: runtime
   template:
     metadata:
       labels:
         app.kubernetes.io/name: {{ include "ironloom.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: runtime
     spec:
       serviceAccountName: {{ include "ironloom.serviceAccountName" . }}
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -27,7 +32,7 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ .Values.runtime.port }}
           envFrom:
             - configMapRef:
                 name: {{ include "ironloom.fullname" . }}-config
@@ -35,76 +40,35 @@ spec:
             - name: IRONLOOM_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
-                  key: {{ required "database.urlKey is required" .Values.database.urlKey }}
-{{- if .Values.openfga.existingSecret }}
-            - name: IRONLOOM_OPENFGA_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.openfga.existingSecret }}
-                  key: {{ .Values.openfga.tokenKey }}
-{{- end }}
+                  name: {{ include "ironloom.databaseSecret" . }}
+                  key: {{ include "ironloom.databaseKey" . }}
             - name: IRONLOOM_CONFIG_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.setup.existingSecret }}
                   key: {{ .Values.setup.configKeyKey }}
-                  optional: true
             - name: IRONLOOM_INSTALLER_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.setup.existingSecret }}
                   key: {{ .Values.setup.installerTokenKey }}
-                  optional: true
-{{- if not .Values.discord.applicationId }}
-            - name: IRONLOOM_DISCORD_APPLICATION_ID
+{{- if or .Values.openfga.enabled .Values.openfga.existingSecret }}
+            - name: IRONLOOM_OPENFGA_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.discord.existingSecret }}
-                  key: {{ .Values.discord.applicationIdKey }}
-                  optional: true
+                  name: {{ include "ironloom.openfgaSecret" . }}
+                  key: {{ .Values.openfga.tokenKey }}
 {{- end }}
-            - name: IRONLOOM_DISCORD_TOKEN
+{{- if .Values.authentication.oidcExistingSecret }}
+            - name: IRONLOOM_OIDC_CONNECTIONS
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.discord.existingSecret }}
-                  key: {{ .Values.discord.tokenKey }}
-                  optional: true
-            - name: IRONLOOM_DISCORD_PUBLIC_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.discord.existingSecret }}
-                  key: {{ .Values.discord.publicKeyKey }}
-                  optional: true
-            - name: IRONLOOM_GITHUB_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.github.existingSecret }}
-                  key: {{ .Values.github.tokenKey }}
-                  optional: true
-            - name: IRONLOOM_SONARCLOUD_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.sonarcloud.existingSecret }}
-                  key: {{ .Values.sonarcloud.tokenKey }}
-                  optional: true
-            - name: IRONLOOM_OPENAI_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.openai.existingSecret }}
-                  key: {{ .Values.openai.apiKeyKey }}
-                  optional: true
-            - name: IRONLOOM_OPENAI_OAUTH_SESSION
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.openai.existingSecret }}
-                  key: {{ .Values.openai.oauthSessionKey }}
-                  optional: true
+                  name: {{ .Values.authentication.oidcExistingSecret }}
+                  key: {{ .Values.authentication.oidcConnectionsKey }}
+{{- end }}
           volumeMounts:
             - name: state
               mountPath: {{ .Values.runtime.stateMountPath }}
-            - name: worktrees
-              mountPath: {{ .Values.runtime.worktreeMountPath }}
             - name: projects
               mountPath: {{ .Values.runtime.projectsMountPath }}
             - name: models
@@ -112,15 +76,11 @@ spec:
             - name: tmp
               mountPath: /tmp
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
+            httpGet: {path: /readyz, port: http}
             initialDelaySeconds: 3
             periodSeconds: 10
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
+            httpGet: {path: /healthz, port: http}
             initialDelaySeconds: 10
             periodSeconds: 20
           resources:
@@ -129,8 +89,6 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: {{ include "ironloom.fullname" . }}-state
-        - name: worktrees
-          emptyDir: {}
         - name: projects
           persistentVolumeClaim:
             claimName: {{ include "ironloom.fullname" . }}-projects
