@@ -13,6 +13,7 @@ pub struct EngineCallbacks {
     backend: Arc<FactoryBackend>,
     binding: EngineRequestBinding,
     admission: EngineLoadAdmission,
+    inference_admission: Option<Arc<InferenceAdmission>>,
     #[cfg(target_os = "linux")]
     helper: Option<EngineHelperPolicy>,
 }
@@ -27,9 +28,15 @@ impl EngineCallbacks {
             backend,
             binding,
             admission,
+            inference_admission: None,
             #[cfg(target_os = "linux")]
             helper: None,
         }
+    }
+    /// Tracks only successful admission of this exact opening before kernel side effects.
+    pub(crate) fn with_inference_admission(mut self, admission: Arc<InferenceAdmission>) -> Self {
+        self.inference_admission = Some(admission);
+        self
     }
     /// Selects the exact trusted helper pins; no process is opened or started here.
     #[cfg(target_os = "linux")]
@@ -43,6 +50,15 @@ impl EngineCallbacks {
         }
         Ok(())
     }
+}
+/// Per-opening provenance; a rejected callback never grants cancellation or uncertainty ownership.
+pub(crate) struct InferenceAdmission {
+    /// The original complete request for this opening.
+    pub(crate) request: InferenceRequest,
+    /// Set only after the owning backend has durably admitted the exact request.
+    pub(crate) admitted: std::sync::atomic::AtomicBool,
+    pub(crate) requests:
+        Arc<tokio::sync::Mutex<std::collections::BTreeSet<ironloom_core::InferenceId>>>,
 }
 fn adapter(error: ServiceError) -> AdapterError {
     match error {
@@ -75,7 +91,7 @@ impl EngineAuthority for EngineCallbacks {
             }
             let resident = self
                 .backend
-                .engine_load(&self.binding, request, reservations)
+                .engine_load_owned(&self.binding, &self.admission)
                 .await
                 .map_err(adapter)?;
             if resident != self.admission.resident_id {
@@ -93,11 +109,26 @@ impl EngineAuthority for EngineCallbacks {
             if resident.resident_id != self.admission.resident_id {
                 return Err(AdapterError::Interrupted);
             }
+            if let Some(admission) = &self.inference_admission
+                && request != &admission.request
+            {
+                return Err(AdapterError::Interrupted);
+            }
             self.backend
                 .engine_inference(&self.binding, request, resident)
                 .await
-                .map(|_| ())
-                .map_err(adapter)
+                .map_err(adapter)?;
+            if let Some(admission) = &self.inference_admission {
+                admission
+                    .requests
+                    .lock()
+                    .await
+                    .insert(request.inference_id.clone());
+                admission
+                    .admitted
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
         })
     }
     fn unload<'a>(&'a self, resident: &'a Residency) -> BoxFuture<'a, Result<(), AdapterError>> {

@@ -558,26 +558,33 @@ impl Provider for LlamaKernel {
             let (sender, receiver) = mpsc::channel(OUTPUT_CAPACITY);
             tokio::spawn(async move {
                 let id = request.inference_id.clone();
-                let mut terminal = false;
+                let mut completion = None;
                 if let Ok(mut output) = provider.stream(request.clone()).await {
                     while let Some(event) = output.recv().await {
-                        terminal |=
-                            matches!(event.kind, ironloom_workers::factory::StreamKind::Completed);
+                        if event.kind == ironloom_workers::factory::StreamKind::Completed {
+                            completion = Some(event);
+                            continue;
+                        }
                         // A slow service reader cannot prevent scoped helper cleanup indefinitely.
                         if tokio::time::timeout(STOP_TIMEOUT, sender.send(event))
                             .await
                             .is_err()
                         {
-                            terminal = false;
+                            completion = None;
                             break;
                         }
                     }
                 }
-                if terminal {
-                    let mut facts = inner.facts.lock().await;
-                    if facts.active.as_ref() == Some(&id) {
-                        facts.active = None;
+                if let Some(completion) = completion {
+                    {
+                        let mut facts = inner.facts.lock().await;
+                        if facts.active.as_ref() == Some(&id) {
+                            facts.active = None;
+                        }
                     }
+                    // Complete is published only after original output is drained and cached
+                    // execution is idle. A stalled/closed viewer cannot delay this cleanup.
+                    let _ = tokio::time::timeout(STOP_TIMEOUT, sender.send(completion)).await;
                 } else {
                     if stop(inner).await.is_ok() {
                         let event = ironloom_workers::factory::WorkerEvent::new(

@@ -336,6 +336,32 @@ impl FactoryBackend {
         request: &EngineLoadRequest,
         reservations: &[ResourceReservation],
     ) -> Result<ResidentModelId, ServiceError> {
+        self.verify_engine_load(binding, request, reservations, None)
+            .await
+    }
+    /// Rechecks an original service-owned admission while its lease is legitimately renewed.
+    /// Immutable reservation fields and node/instance/fence must match; only stored deadlines
+    /// may advance. Current DB state/lease and current role authority remain authoritative.
+    pub async fn engine_load_owned(
+        &self,
+        binding: &EngineRequestBinding,
+        admission: &EngineLoadAdmission,
+    ) -> Result<ResidentModelId, ServiceError> {
+        self.verify_engine_load(
+            binding,
+            &binding.load,
+            &admission.reservations,
+            Some(admission),
+        )
+        .await
+    }
+    async fn verify_engine_load(
+        &self,
+        binding: &EngineRequestBinding,
+        request: &EngineLoadRequest,
+        reservations: &[ResourceReservation],
+        original: Option<&EngineLoadAdmission>,
+    ) -> Result<ResidentModelId, ServiceError> {
         if request != &binding.load {
             return Err(ServiceError::Conflict);
         }
@@ -393,7 +419,11 @@ impl FactoryBackend {
             .find(|resident| resident.resident_id == matching.resident_id)
             .ok_or(ServiceError::Unavailable)?;
         let expected = allocation(&context.catalog.ledger, resident)?;
-        if expected.reservations != reservations {
+        if let Some(original) = original {
+            if !original_reservations(original, &expected) {
+                return Err(ServiceError::Conflict);
+            }
+        } else if expected.reservations != reservations {
             return Err(ServiceError::Conflict);
         }
         context.transaction.commit().await.map_err(database)?;
@@ -938,4 +968,87 @@ pub(super) fn allocation(
         owner: resident.owner.clone(),
         reservations,
     })
+}
+
+fn original_reservations(original: &EngineLoadAdmission, current: &EngineLoadAdmission) -> bool {
+    original.resident_id == current.resident_id
+        && original.owner.node_id == current.owner.node_id
+        && original.owner.instance == current.owner.instance
+        && original.owner.fence == current.owner.fence
+        && original.owner.expires_at_ms <= current.owner.expires_at_ms
+        && original.reservations.len() == current.reservations.len()
+        && original
+            .reservations
+            .iter()
+            .zip(&current.reservations)
+            .all(|(previous, current)| {
+                if previous.expires_at_ms != original.owner.expires_at_ms {
+                    return false;
+                }
+                let mut renewed = (**previous).clone();
+                renewed.expires_at_ms = current.expires_at_ms;
+                renewed == **current
+            })
+}
+
+#[cfg(test)]
+mod owned_reservation_tests {
+    use super::*;
+    fn admission(deadline: u64) -> EngineLoadAdmission {
+        EngineLoadAdmission {
+            resident_id: ResidentModelId::new("resident").unwrap(),
+            owner: ResidentOwner {
+                node_id: NodeId::new("node").unwrap(),
+                instance: ActorId::new("instance").unwrap(),
+                fence: Counter::new(7),
+                expires_at_ms: Counter::new(deadline),
+            },
+            reservations: vec![
+                serde_json::from_value(serde_json::json!({
+                    "reservation_id":"reservation","authority_id":"installation","node_id":"node",
+                    "device_id":"physical-pool","partition_id":null,"fence":"7","bytes":"60",
+                    "concurrency":"1","expires_at_ms":deadline.to_string()
+                }))
+                .unwrap(),
+            ],
+        }
+    }
+    #[test]
+    fn deadline_renewal_never_changes_original_generation_or_reserved_physical_scope() {
+        let original = admission(100);
+        let current = admission(200);
+        assert!(original_reservations(&original, &current));
+        assert!(
+            !original_reservations(&current, &original),
+            "a caller cannot invent a later deadline"
+        );
+        let mut changed = current.clone();
+        changed.owner.instance = ActorId::new("replacement").unwrap();
+        assert!(!original_reservations(&original, &changed));
+        changed = current.clone();
+        changed.owner.fence = Counter::new(8);
+        assert!(!original_reservations(&original, &changed));
+        changed = current.clone();
+        changed.resident_id = ResidentModelId::new("replacement").unwrap();
+        assert!(!original_reservations(&original, &changed));
+        for (field, value) in [
+            ("reservation_id", "replacement"),
+            ("authority_id", "other-installation"),
+            ("node_id", "other-node"),
+            ("device_id", "other-pool"),
+            ("partition_id", "other-partition"),
+            ("fence", "8"),
+            ("bytes", "59"),
+            ("concurrency", "2"),
+        ] {
+            let mut changed = current.clone();
+            let mut reservation = serde_json::to_value(&changed.reservations[0]).unwrap();
+            reservation[field] = serde_json::json!(value);
+            changed.reservations[0] = serde_json::from_value(reservation).unwrap();
+            assert!(
+                !original_reservations(&original, &changed),
+                "changed {field} cannot borrow original authority"
+            );
+        }
+    }
 }

@@ -103,6 +103,24 @@ async fn owned_helper_streams_scripted_output_and_stops_only_its_own_process() {
     let mut output = kernel.stream(request()).await.unwrap();
     let mut events = Vec::new();
     while let Some(event) = output.recv().await {
+        if event.kind == StreamKind::Completed {
+            assert_eq!(
+                kernel.state().await.unwrap().active,
+                Some(vec![]),
+                "completion cannot publish before the original active request is cleared"
+            );
+            let mut next = (*request()).clone();
+            next.inference_id = InferenceId::new("immediate-reuse").unwrap();
+            let mut reused = kernel
+                .stream(InferenceRequest::new(next).unwrap())
+                .await
+                .unwrap();
+            while let Some(event) = reused.recv().await {
+                if event.kind == StreamKind::Completed {
+                    break;
+                }
+            }
+        }
         events.push(event);
     }
     assert!(

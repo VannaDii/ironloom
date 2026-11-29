@@ -9,6 +9,7 @@ mod state;
 mod templates;
 pub use authority::EngineLoadAdmission;
 pub use callbacks::EngineCallbacks;
+pub(crate) use callbacks::InferenceAdmission;
 #[cfg(target_os = "linux")]
 pub use helpers::EngineHelperPolicy;
 use ironloom_core::validation::ValidationErrors;
