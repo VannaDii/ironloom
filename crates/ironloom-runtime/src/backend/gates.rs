@@ -22,7 +22,8 @@ const NO_EXIT_CODE: i32 = -1;
 
 /// One exact configured required check and its confirmed, bounded observed result.
 /// A result alone grants no review, source write, integration or delivery permission.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequiredGateResult {
     spec: GateSpec,
     result: GateResult,
@@ -39,12 +40,22 @@ impl RequiredGateResult {
 }
 /// Required gate results bound to one original claim, worker, exact plan and frozen content.
 /// Consumers must recheck this token at each later validation boundary; it is not a reviewer verdict.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssignmentGateResults {
     binding: GateBinding,
     gates: Vec<RequiredGateResult>,
 }
 impl AssignmentGateResults {
+    /// Compares immutable ownership only; current DB liveness and content checks remain separate.
+    pub(super) fn original_claim(&self, claim: &DispatchLease, worker: &WorkerId) -> bool {
+        self.binding.assignment == claim.assignment_id
+            && self.binding.project == claim.project_id
+            && self.binding.node == claim.node_id
+            && self.binding.instance == claim.instance
+            && self.binding.fence == claim.fence
+            && self.binding.worker == *worker
+    }
     /// Exact original inspected content and frozen revision.
     pub fn content(&self) -> SourceValidationContent {
         self.binding.content()
@@ -180,6 +191,18 @@ impl FactoryBackend {
         }
         self.require_gate_binding(claim, worker, &expected.binding)
             .await
+    }
+    /// Locks the original current gate/content binding for the sibling review stage.
+    pub(super) async fn review_gate_batch(
+        &self,
+        claim: &DispatchLease,
+        root: &WorkerId,
+        expected: &AssignmentGateResults,
+    ) -> Result<(Box<Batch>, AssignmentRun), ServiceError> {
+        let (batch, _, run) = self
+            .gate_batch(claim, root, &expected.content(), Some(&expected.binding))
+            .await?;
+        Ok((batch, run))
     }
     async fn run_required_gates(
         self: Arc<Self>,

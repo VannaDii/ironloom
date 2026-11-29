@@ -52,6 +52,14 @@ pub enum WorkflowActionData {
         /// Proposed writable subtrees; the service enforces overlap and approved scope.
         write_directories: Vec<String>,
     },
+    /// Record the configured independent reviewer's opinion on its service-bound exact target.
+    /// The service supplies the target and all authority; this never grants delivery permission.
+    Review {
+        /// Explicit original opinion, separate from role completion prose.
+        decision: ironloom_gates::factory::ReviewDecision,
+        /// Focused explanation bound to the exact inspected target.
+        summary: String,
+    },
     /// Report this role task's outcome; this alone never proves assignment gates or delivery.
     Complete {
         /// Focused outcome passed back to the assigning role.
@@ -69,7 +77,7 @@ pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
     schema["type"] = serde_json::Value::String("object".into());
     ToolDefinition::new(ToolDefinitionData {
         name: ActorId::new(WORKFLOW_TOOL).expect("static tool name"),
-        description: "Ask material questions, propose an exact plan, delegate configured roles with focused ownership, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
+        description: "Ask material questions, propose an exact plan, delegate configured roles with focused ownership, record an independent exact-target review, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
         input_schema: schema,
     })
 }
@@ -153,7 +161,8 @@ impl Validate for WorkflowActionData {
                     ));
                 }
             }
-            WorkflowActionData::Complete { summary } => required("summary", summary)?,
+            WorkflowActionData::Complete { summary }
+            | WorkflowActionData::Review { summary, .. } => required("summary", summary)?,
         }
         Ok(())
     }
@@ -214,6 +223,37 @@ mod tests {
             assert!(WorkflowAction::new(draft).is_err());
             assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_err());
             assert!(decode::<WorkflowAction>(&bytes).is_err());
+        }
+    }
+    #[test]
+    fn review_preserves_explicit_decision_and_rejects_invented_target_authority() {
+        let valid = serde_json::json!({"action":"review","decision":"approve","summary":"Exact target inspected"});
+        assert!(action(&call(valid.clone())).is_ok());
+        let constructed = WorkflowAction::new(WorkflowActionData::Review {
+            decision: ironloom_gates::factory::ReviewDecision::ChangesRequested,
+            summary: "Correct the inspected target".into(),
+        })
+        .unwrap();
+        let bytes = serde_json::to_vec(&constructed).unwrap();
+        assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_ok());
+        assert!(decode::<WorkflowAction>(&bytes).is_ok());
+        for field in [
+            "worker_id",
+            "target",
+            "plan_id",
+            "approved_by",
+            "source_digest",
+        ] {
+            let mut changed = valid.clone();
+            changed[field] = serde_json::json!("invented");
+            assert!(action(&call(changed)).is_err(), "{field}");
+        }
+        for invalid in [
+            serde_json::json!({"action":"review","decision":"approve","summary":" "}),
+            serde_json::json!({"action":"review","decision":"complete","summary":"Done"}),
+            serde_json::json!({"action":"review","decision":null,"summary":"Done"}),
+        ] {
+            assert!(action(&call(invalid)).is_err());
         }
     }
     #[test]

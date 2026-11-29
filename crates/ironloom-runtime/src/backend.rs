@@ -57,6 +57,10 @@ mod file_tools;
 #[cfg(target_os = "linux")]
 mod gates;
 #[cfg(target_os = "linux")]
+mod review;
+#[cfg(target_os = "linux")]
+pub use review::{AssignmentReview, AssignmentReviewResult};
+#[cfg(target_os = "linux")]
 mod owned_process;
 #[cfg(target_os = "linux")]
 pub use gates::{AssignmentGateResults, RequiredGateResult};

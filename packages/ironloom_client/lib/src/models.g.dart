@@ -630,6 +630,22 @@ enum LessonHandling implements WireModel {
   void validate() {}
 }
 
+enum ReviewDecision implements WireModel {
+  approve('approve'),
+  changesRequested('changes_requested');
+
+  const ReviewDecision(this.value);
+  final String value;
+  static ReviewDecision fromJson(Object? json) => values.firstWhere(
+    (v) => v.value == json,
+    orElse: () => _fail(r'$', 'invalid_structure'),
+  );
+  @override
+  String toJson() => value;
+  @override
+  void validate() {}
+}
+
 enum FileChecksumProvenance implements WireModel {
   unknown('unknown'),
   publisher('publisher'),
