@@ -448,14 +448,16 @@ impl FactoryBackend {
         worker: WorkerId,
         target: AssignmentIntegrationTarget,
         message: String,
+        call: ToolCallId,
     ) -> Result<IntegrationEffect<AssignmentIntegrationMaterialization>, ServiceError> {
         match self
             .clone()
-            .materialize_assignment_integration(
+            .materialize_integration_for_call(
                 claim.clone(),
                 worker.clone(),
                 target.clone(),
                 message,
+                Some(call),
             )
             .await
         {
@@ -484,6 +486,7 @@ impl FactoryBackend {
         review: AssignmentReviewResult,
         paths: Vec<String>,
         message: String,
+        call: ToolCallId,
     ) -> Result<IntegrationEffect<AssignmentIntegrationResult>, ServiceError> {
         let request = FinalizationRequest {
             review: review.clone(),
@@ -492,13 +495,14 @@ impl FactoryBackend {
         };
         match self
             .clone()
-            .finalize_assignment_integration(
+            .finalize_integration_for_call(
                 claim.clone(),
                 worker.clone(),
                 materialized.clone(),
                 review,
                 paths,
                 message,
+                Some(call),
             )
             .await
         {
@@ -534,8 +538,39 @@ impl FactoryBackend {
         finalization: Option<(&AssignmentIntegrationMaterialization, &FinalizationRequest)>,
     ) -> Result<bool, ServiceError> {
         let mut batch = self.commit_batch(claim, worker).await?;
+        self.integration_effect_unadmitted_in_batch(
+            &mut batch,
+            claim,
+            worker,
+            target,
+            finalization.map(|(materialized, request)| {
+                (
+                    materialized,
+                    &request.review,
+                    request.paths.as_slice(),
+                    request.message.as_str(),
+                )
+            }),
+        )
+        .await
+    }
+
+    // The caller retains conversation/project/config/dispatch locks through Failed persistence.
+    pub(super) async fn integration_effect_unadmitted_in_batch(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        target: &AssignmentIntegrationTarget,
+        finalization: Option<(
+            &AssignmentIntegrationMaterialization,
+            &AssignmentReviewResult,
+            &[String],
+            &str,
+        )>,
+    ) -> Result<bool, ServiceError> {
         if self
-            .require_current_assignment_task(&mut batch, claim, worker)
+            .require_current_assignment_task(batch, claim, worker)
             .await?
             != target.task
         {
@@ -543,7 +578,7 @@ impl FactoryBackend {
         }
         let key = integration_key(claim, &target.task.plan, target.position)?;
         let saved = batch.get(INTEGRATION_KIND, &key).await.map_err(database)?;
-        let operation = if let Some((materialized, request)) = finalization {
+        let operation = if let Some((materialized, review, paths, message)) = finalization {
             let Some(saved) = saved else {
                 return Ok(false);
             };
@@ -557,7 +592,14 @@ impl FactoryBackend {
             {
                 return Ok(false);
             }
-            finalization_key(&key, request)?
+            finalization_key(
+                &key,
+                &FinalizationRequest {
+                    review: review.clone(),
+                    paths: paths.to_vec(),
+                    message: message.to_owned(),
+                },
+            )?
         } else {
             if saved.is_some() {
                 return Ok(false);
@@ -582,8 +624,19 @@ impl FactoryBackend {
         target: AssignmentIntegrationTarget,
         message: String,
     ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
+        self.materialize_integration_for_call(claim, worker, target, message, None)
+            .await
+    }
+    async fn materialize_integration_for_call(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        target: AssignmentIntegrationTarget,
+        message: String,
+        call: Option<ToolCallId>,
+    ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
         tokio::spawn(async move {
-            self.materialize_integration_owned(&claim, &worker, &target, message)
+            self.materialize_integration_owned(&claim, &worker, &target, message, call.as_ref())
                 .await
         })
         .await
@@ -595,6 +648,7 @@ impl FactoryBackend {
         worker: &WorkerId,
         target: &AssignmentIntegrationTarget,
         message: String,
+        call: Option<&ToolCallId>,
     ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
         let key = integration_key(claim, &target.task.plan, target.position)?;
         // A repeated admitted operation is observed, never silently re-prepared or re-applied.
@@ -624,6 +678,10 @@ impl FactoryBackend {
             )
             .await?;
         let mut batch = self.commit_batch(claim, worker).await?;
+        if let Some(call) = call {
+            self.require_original_role_call_pending(&mut batch, claim, worker, call)
+                .await?;
+        }
         if self
             .require_current_assignment_task(&mut batch, claim, worker)
             .await?
@@ -1144,6 +1202,27 @@ impl FactoryBackend {
         paths: Vec<String>,
         message: String,
     ) -> Result<AssignmentIntegrationResult, ServiceError> {
+        self.finalize_integration_for_call(
+            claim,
+            worker,
+            materialized,
+            review,
+            paths,
+            message,
+            None,
+        )
+        .await
+    }
+    async fn finalize_integration_for_call(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        materialized: AssignmentIntegrationMaterialization,
+        review: AssignmentReviewResult,
+        paths: Vec<String>,
+        message: String,
+        call: Option<ToolCallId>,
+    ) -> Result<AssignmentIntegrationResult, ServiceError> {
         tokio::spawn(async move {
             self.finalize_integration_owned(
                 &claim,
@@ -1154,6 +1233,7 @@ impl FactoryBackend {
                     paths,
                     message,
                 },
+                call.as_ref(),
             )
             .await
         })
@@ -1166,6 +1246,7 @@ impl FactoryBackend {
         worker: &WorkerId,
         materialized: &AssignmentIntegrationMaterialization,
         request: FinalizationRequest,
+        call: Option<&ToolCallId>,
     ) -> Result<AssignmentIntegrationResult, ServiceError> {
         if request.review.decision() != ReviewDecision::Approve
             || request.review.target().plan() != &materialized.target.task.plan
@@ -1199,6 +1280,10 @@ impl FactoryBackend {
         .await?;
         let operation = finalization_key(&materialized.operation, &request)?;
         let mut batch = self.commit_batch(claim, worker).await?;
+        if let Some(call) = call {
+            self.require_original_role_call_pending(&mut batch, claim, worker, call)
+                .await?;
+        }
         if self
             .require_current_assignment_task(&mut batch, claim, worker)
             .await?
