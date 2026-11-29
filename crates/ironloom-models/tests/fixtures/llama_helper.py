@@ -29,7 +29,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
     def authorized(self):
+        assert getattr(self, "public_head_seen", False), "protected request replaced the HEAD stream"
         return self.headers.get('Authorization') == 'Bearer ' + key
+    def do_HEAD(self):
+        assert self.path == '/health'
+        assert set(self.headers) == {'Host', 'Connection'}
+        assert self.headers['Host'] == '127.0.0.1'
+        assert self.headers['Connection'] == 'keep-alive'
+        assert not getattr(self, 'public_head_seen', False), 'duplicate HEAD on one connection'
+        self.public_head_seen = True
+        self.send_response(200)
+        self.send_header('Content-Length', '0')
+        self.send_header('Connection', 'keep-alive')
+        self.end_headers()
+        self.close_connection = False
     def do_GET(self):
         authorized = self.authorized()
         self.send_response(200 if authorized else 403)

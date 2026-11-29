@@ -1185,12 +1185,25 @@ fn foreign_listener(root: &std::path::Path) -> tokio::net::TcpListener {
     socket.listen(8).unwrap()
 }
 async fn foreign_connection_bytes(listener: tokio::net::TcpListener) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut connection, _) = listener.accept().await.unwrap();
-        let mut bytes = vec![0; 8192];
-        let count = connection.read(&mut bytes).await.unwrap();
-        bytes.truncate(count);
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert!(bytes.len() < 1024);
+            bytes.push(connection.read_u8().await.unwrap());
+        }
+        // A foreign server can successfully answer health but still cannot pass original proof.
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut extra = Vec::new();
+        connection.take(1024).read_to_end(&mut extra).await.unwrap();
+        assert!(
+            extra.is_empty(),
+            "foreign peer received traffic after its public HEAD"
+        );
         bytes
     })
     .await
@@ -1198,7 +1211,7 @@ async fn foreign_connection_bytes(listener: tokio::net::TcpListener) -> Vec<u8> 
 }
 
 #[tokio::test]
-async fn live_unbound_helper_never_sends_http_bytes_to_a_foreign_listener() {
+async fn live_unbound_helper_sends_only_public_head_to_a_foreign_listener() {
     let (root, driver, load, artifact) = fixture();
     std::fs::write(root.path().join("hold-startup"), []).unwrap();
     let task = tokio::spawn(async move {
@@ -1226,14 +1239,14 @@ async fn live_unbound_helper_never_sends_http_bytes_to_a_foreign_listener() {
     .await
     .unwrap();
     assert!(
-        bytes.is_empty(),
-        "foreign listener received HTTP bytes before ownership admission"
+        bytes == b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        "foreign listener received data beyond the fixed public handshake"
     );
     assert!(!root.path().join("generation-requested").exists());
 }
 
 #[tokio::test]
-async fn reconnect_never_sends_http_bytes_to_a_replacement_listener_while_helper_lives() {
+async fn reconnect_sends_only_public_head_to_a_replacement_listener_while_helper_lives() {
     let source = "exact verified source before endpoint replacement";
     let (root, driver, load, artifact) = template_fixture(source, None, None);
     std::fs::write(
@@ -1268,8 +1281,8 @@ async fn reconnect_never_sends_http_bytes_to_a_replacement_listener_while_helper
     .unwrap();
     kernel.stop().await.unwrap();
     assert!(
-        bytes.is_empty(),
-        "replacement listener received HTTP bytes on reconnect"
+        bytes == b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        "replacement listener received data beyond the fixed public handshake"
     );
     assert!(!completed);
     assert!(!root.path().join("generation-requested").exists());

@@ -1,4 +1,4 @@
-//! Original-child ownership of a connected loopback TCP peer before any request bytes.
+//! One-shot original-child ownership of a connected loopback TCP peer.
 use super::{Identity, identity};
 use crate::sandbox::SandboxError;
 use std::{
@@ -6,13 +6,10 @@ use std::{
     io::Read,
     net::{Ipv4Addr, SocketAddr},
     os::unix::fs::MetadataExt,
-    time::Duration,
 };
 
 const MAX_TCP_TABLE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROCESS_DESCRIPTORS: usize = 16_384;
-const ACCEPT_TIMEOUT: Duration = Duration::from_secs(1);
-const ACCEPT_INTERVAL: Duration = Duration::from_millis(10);
 const ESTABLISHED: &str = "01";
 
 fn address(value: &str) -> Result<SocketAddr, SandboxError> {
@@ -96,8 +93,9 @@ fn owns(expected: &Identity, local: SocketAddr, remote: SocketAddr) -> Result<bo
 }
 /// Verifies the accepted server socket of one already connected IPv4 loopback stream.
 /// The original boot/start identity and network namespace must still match. The caller must
-/// retain this exact connection without sending request bytes until success; every reconnect
-/// needs a new check. Accept delay is bounded; missing, replaced or inaccessible facts deny use.
+/// retain this exact connection. The local connector may first complete its one fixed public
+/// HEAD handshake; all protected traffic waits for success. Every reconnect needs a new check.
+/// Missing, replaced or inaccessible facts deny use immediately, without polling for acceptance.
 pub async fn verify_connection(
     expected: &Identity,
     local: SocketAddr,
@@ -112,16 +110,11 @@ pub async fn verify_connection(
     {
         return Err(SandboxError);
     }
-    tokio::time::timeout(ACCEPT_TIMEOUT, async {
-        loop {
-            if owns(expected, local, remote)? {
-                return Ok(());
-            }
-            tokio::time::sleep(ACCEPT_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_| SandboxError)?
+    if owns(expected, local, remote)? {
+        Ok(())
+    } else {
+        Err(SandboxError)
+    }
 }
 
 #[cfg(test)]
@@ -142,6 +135,9 @@ mod tests {
         let mut wrong = original.clone();
         wrong.start = ironloom_core::Counter::new(original.start.get() + 1);
         assert!(verify_connection(&wrong, local, remote).await.is_err());
+        let mut wrong_boot = original.clone();
+        wrong_boot.boot = ironloom_core::ActorId::new("foreign-boot").unwrap();
+        assert!(verify_connection(&wrong_boot, local, remote).await.is_err());
         let mut child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
             .kill_on_drop(true)
