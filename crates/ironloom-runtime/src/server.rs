@@ -138,10 +138,21 @@ pub async fn serve(bind: &str) -> Result<(), StartupError> {
     let routes = router(transport.clone()).merge(crate::http::factory::router(
         crate::http::factory::FactoryTransport::new(backend.clone(), transport),
     ));
+    let routes =
+        match ironloom_config::infrastructure::operator_assets_root(&std::env::vars().collect())
+            .map_err(|_| StartupError)?
+        {
+            Some(root) => routes.merge(
+                crate::http::operator_assets::router(root, &prefix)
+                    .await
+                    .map_err(|_| StartupError)?,
+            ),
+            None => routes,
+        };
     let app = if prefix.is_empty() {
         app.merge(routes)
     } else {
-        app.nest(&prefix, routes)
+        app.nest_service(&prefix, routes)
     };
     let listener = tokio::net::TcpListener::bind(bind)
         .await
