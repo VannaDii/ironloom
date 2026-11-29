@@ -24,6 +24,8 @@ pub mod native;
 pub mod paths;
 /// Original process launch intents and confirmed kernel ownership facts.
 pub mod processes;
+/// Original project repository native admission and observation.
+pub mod project_native;
 /// Durable project discovery independent from workspace mounts.
 pub mod projects;
 /// Persisted inference identities and confirmed/uncertain execution observations.

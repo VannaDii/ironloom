@@ -587,6 +587,13 @@ fn local_creation_http_cases<'a>(
             !original_path.exists(),
             "grant failure must precede native effects"
         );
+        let native_before = store
+            .get("project_native", &id(pending.project.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(native_before.body["phase"], "never_started");
+        assert!(native_before.body["claim"].is_null());
         assert_eq!(backend.recover_grants().await.unwrap(), 1);
         let recovered = post(endpoint, creator)
             .json(&interrupted)
@@ -601,6 +608,111 @@ fn local_creation_http_cases<'a>(
         let recovered: ProjectSummary = recovered.json().await.unwrap();
         assert_eq!(recovered.project_id, pending.project);
         assert!(original_path.join(".git").is_dir());
+        let native_after = store
+            .get("project_native", &id(pending.project.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(native_after.body["phase"], "observed");
+        assert_eq!(
+            native_after.body["identity"],
+            native_before.body["identity"]
+        );
+        assert_eq!(native_after.body["claim"]["fence"], "1");
+        let again = post(endpoint, creator)
+            .json(&interrupted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), 200);
+        let again: ProjectSummary = again.json().await.unwrap();
+        assert_eq!(again.project_id, pending.project);
+        assert_eq!(
+            store
+                .get("project_native", &id(pending.project.as_str()))
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            native_after.revision
+        );
+        assert_eq!(
+            store
+                .project_page(None, 101)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|row| row.name == "Original grant failure project")
+                .count(),
+            1
+        );
+        // A later admitted attempt encountering retained partial state must never recreate it.
+        let partial_request = json!({"command_id":"create-partial-admission","name":"Retained admitted partial project","repository":null,"source_credential_id":null});
+        authority
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&partial_request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        let partial = store
+            .project_page(None, 101)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "Retained admitted partial project")
+            .unwrap();
+        assert_eq!(backend.recover_grants().await.unwrap(), 1);
+        let retained = root.join(partial.project.as_str());
+        std::fs::create_dir(&retained).unwrap();
+        std::fs::write(retained.join("retained"), b"partial original state").unwrap();
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&partial_request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        let admitted = store
+            .get("project_native", &id(partial.project.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.body["phase"], "started");
+        assert!(!retained.join("repository").exists());
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&partial_request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        assert_eq!(
+            std::fs::read(retained.join("retained")).unwrap(),
+            b"partial original state"
+        );
+        assert!(
+            !retained.join("repository").exists(),
+            "absent repository never proves non-admission"
+        );
+        assert_eq!(
+            store
+                .get("project_native", &id(partial.project.as_str()))
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            admitted.revision
+        );
         let ids = backend
             .projects(creator.session.clone(), query.clone())
             .await

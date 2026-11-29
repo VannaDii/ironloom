@@ -3,6 +3,13 @@ use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ironloom_policy::live::Relationship;
 use ironloom_storage::postgres::projects::ProjectMetadata;
+use ironloom_storage::postgres::{
+    changes::{Change, ChangeInput, ChangeScope},
+    project_native::{ProjectNativeIdentity, ProjectNativePhase},
+};
+use std::time::Duration;
+
+const PROJECT_NATIVE_LEASE: Duration = Duration::from_secs(60);
 
 pub(super) const ACCESS_KIND: &str = "project_access";
 const CREATION_KIND: &str = "project_creation";
@@ -28,6 +35,23 @@ struct ProjectCreation {
     node: NodeId,
     request: CreateProject,
     native: ironloom_worktrees::projects::ProjectRepository,
+}
+
+impl ProjectCreation {
+    fn native_identity(&self) -> ProjectNativeIdentity {
+        ProjectNativeIdentity {
+            project: self.project.clone(),
+            command: self.request.command_id.clone(),
+            operation: self.native.operation().clone(),
+            node: self.node.clone(),
+        }
+    }
+    fn change(&self) -> ChangeInput {
+        ChangeInput {
+            scope: ChangeScope::Project(self.project.clone()),
+            change: Change::StateChanged {},
+        }
+    }
 }
 
 fn access(record: Record, metadata: &ProjectMetadata) -> Result<ProjectAccess, ServiceError> {
@@ -267,7 +291,7 @@ impl FactoryBackend {
             .map_err(|_| ServiceError::Unavailable)?;
         let key = actor(project.as_str())?;
         let payload = serde_json::json!({"operation":"create_project","request":request});
-        let (original, initialize) = match self
+        let original = match self
             .store
             .begin(
                 &session.operator_id,
@@ -302,7 +326,7 @@ impl FactoryBackend {
                 {
                     return Err(ServiceError::Conflict);
                 }
-                (original, false)
+                original
             }
             Operation::Write(mut batch) => {
                 if batch
@@ -349,6 +373,10 @@ impl FactoryBackend {
                     .await
                     .map_err(database)?;
                 batch
+                    .prepare_project_native(&original.native_identity())
+                    .await
+                    .map_err(database)?;
+                batch
                     .insert_record(
                         CREATION_KIND,
                         &key,
@@ -376,15 +404,32 @@ impl FactoryBackend {
                     .await
                     .map_err(database)?;
                 batch.audit(Some(&project), "project.created", &serde_json::json!({"project_id":project,"owner":session.operator_id,"node":self.infrastructure.node_id,"repository":null})).await.map_err(database)?;
+                batch
+                    .append_changes(&[original.change()])
+                    .await
+                    .map_err(database)?;
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(forbidden());
+                }
+                self.require(
+                    &session.operator_id,
+                    self.resource(None).await?,
+                    Permission::Operate,
+                )
+                .await?;
                 (*batch)
                     .commit(&serde_json::json!({"project_id":project}))
                     .await
                     .map_err(database)?;
-                (original, true)
+                original
             }
         };
         self.synchronize_project_access(&original.project).await?;
-        self.initialize_original_project(&session, &original, initialize)
+        self.initialize_original_project(&session, &original)
             .await?;
         self.project_summary(&session, &original.project).await
     }
@@ -393,7 +438,6 @@ impl FactoryBackend {
         &self,
         session: &AuthenticatedSession,
         original: &ProjectCreation,
-        initialize: bool,
     ) -> Result<(), ServiceError> {
         if original.node != self.infrastructure.node_id
             || original.native.path()
@@ -405,9 +449,10 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Unavailable);
         }
+        let identity = original.native_identity();
         let command = CommandId::new(format!("project-native-{}", original.project.as_str()))
             .map_err(|_| ServiceError::Unavailable)?;
-        match self
+        let initialize = match self
             .store
             .begin(
                 &original.owner,
@@ -418,40 +463,93 @@ impl FactoryBackend {
             .await
             .map_err(database)?
         {
-            Operation::Replay(_) => original
-                .native
-                .observe()
-                .await
-                .map_err(|_| ServiceError::Unavailable),
+            Operation::Replay(_) => false,
             Operation::Write(mut batch) => {
-                if initialize {
-                    if !batch
-                        .session_active(&session.session_id)
-                        .await
-                        .map_err(database)?
-                    {
-                        return Err(forbidden());
-                    }
-                    self.require(
-                        &session.operator_id,
-                        self.resource(None).await?,
-                        Permission::Operate,
-                    )
-                    .await?;
-                    original
-                        .native
-                        .initialize()
-                        .await
-                        .map_err(|_| ServiceError::Unavailable)?;
-                } else {
-                    original
-                        .native
-                        .observe()
-                        .await
-                        .map_err(|_| ServiceError::Unavailable)?;
+                let attempt = actor(&format!(
+                    "project-attempt-{}",
+                    uuid::Uuid::new_v4().simple()
+                ))?;
+                let claim = batch
+                    .start_project_native(&identity, attempt, PROJECT_NATIVE_LEASE)
+                    .await
+                    .map_err(database)?;
+                batch
+                    .append_changes(&[original.change()])
+                    .await
+                    .map_err(database)?;
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(forbidden());
                 }
-                // Physical observation is persisted independently of later delivery authorization.
+                self.require(
+                    &session.operator_id,
+                    self.resource(None).await?,
+                    Permission::Operate,
+                )
+                .await?;
+                batch
+                    .require_project_native_claim(&identity, &claim)
+                    .await
+                    .map_err(database)?;
+                (*batch)
+                    .commit(&serde_json::json!({"project_id":original.project,"admitted":true}))
+                    .await
+                    .map_err(database)?;
+                true
+            }
+        };
+        // Started was durably admitted before this call. Failure, expiry and an absent path
+        // never permit another initialize; the owning detached create future retains this work.
+        if initialize {
+            original
+                .native
+                .initialize()
+                .await
+                .map_err(|_| ServiceError::Unavailable)?;
+        }
+        original
+            .native
+            .observe()
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+        let state = self
+            .store
+            .project_native_state(&identity)
+            .await
+            .map_err(database)?;
+        if state.phase == ProjectNativePhase::Observed {
+            return Ok(());
+        }
+        let claim = state.claim.ok_or(ServiceError::Unavailable)?;
+        let observed_command =
+            CommandId::new(format!("project-observed-{}", original.project.as_str()))
+                .map_err(|_| ServiceError::Unavailable)?;
+        match self
+            .store
+            .begin(
+                &original.owner,
+                &observed_command,
+                &value(original)?,
+                &workspaces::workspace_scope(&original.project)?,
+            )
+            .await
+            .map_err(database)?
+        {
+            Operation::Replay(_) => Ok(()),
+            Operation::Write(mut batch) => {
+                batch
+                    .observe_project_native(&identity, &claim)
+                    .await
+                    .map_err(database)?;
                 batch.audit(Some(&original.project), "project.repository_initialized", &serde_json::json!({"project_id":original.project,"node":original.node,"has_initial_commit":false})).await.map_err(database)?;
+                batch
+                    .append_changes(&[original.change()])
+                    .await
+                    .map_err(database)?;
+                // Only exact original physical observation is recorded here, not current use.
                 (*batch)
                     .commit(&serde_json::json!({"project_id":original.project,"initialized":true}))
                     .await

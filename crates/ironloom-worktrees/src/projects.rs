@@ -44,6 +44,11 @@ impl ProjectRepository {
             operation,
         })
     }
+    /// Returns the immutable service-owned native creation identity.
+    #[must_use]
+    pub fn operation(&self) -> &ActorId {
+        &self.operation
+    }
     /// Returns only this service-assigned repository location, never an arbitrary source root.
     #[must_use]
     pub fn path(&self) -> PathBuf {
