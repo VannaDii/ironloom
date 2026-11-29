@@ -11,12 +11,46 @@
       "type": "string",
       "minLength": 1
     },
+    "AssignmentId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom AssignmentId value.",
+      "type": "string",
+      "minLength": 1
+    },
     "Counter": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "string",
       "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
       "type": "string",
       "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "GateSpecData": {
+      "description": "Unchecked construction draft for `GateSpec`; validate before use.",
+      "type": "object",
+      "properties": {
+        "argv": {
+          "description": "Exact executable and arguments. No inferred shell or substituted command is selected.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gate_id": {
+          "description": "Stable project-local identity, not an executable or a role-selected shortcut.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "timeout_ms": {
+          "description": "Explicit bounded lifetime in milliseconds.",
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "gate_id",
+        "argv",
+        "timeout_ms"
+      ]
     },
     "ModelProfileId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -31,6 +65,45 @@
       "description": "Validated Ironloom PlanId value.",
       "type": "string",
       "minLength": 1
+    },
+    "PlanIntegrationData": {
+      "description": "Unchecked construction draft for `PlanIntegration`; validate before use.",
+      "type": "object",
+      "properties": {
+        "source_assignment": {
+          "description": "Existing source assignment in the same project.",
+          "$ref": "#/$defs/AssignmentId"
+        },
+        "source_plan_hash": {
+          "description": "Canonical approved source plan content hash.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "source_plan_id": {
+          "description": "Exact approved source plan identity.",
+          "$ref": "#/$defs/PlanId"
+        },
+        "source_plan_revision": {
+          "description": "Exact approved source plan revision, never a later resnapshot.",
+          "$ref": "#/$defs/Counter"
+        },
+        "source_start_revision": {
+          "description": "Original source worktree starting revision.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Destination plan-local implementor task, resolved to its actual registered worker.",
+          "$ref": "#/$defs/WorkItemId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_assignment",
+        "source_start_revision",
+        "source_plan_id",
+        "source_plan_revision",
+        "source_plan_hash",
+        "task_id"
+      ]
     },
     "PlanRevisionData": {
       "description": "Unchecked construction draft for `PlanRevision`; validate before use.",
@@ -61,6 +134,13 @@
           "description": "Canonical hash including model assignments and permissions.",
           "$ref": "#/$defs/ActorId"
         },
+        "integration_order": {
+          "description": "Explicit cross-assignment integration order; the destination is this plan's actual assignment.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated4"
+          }
+        },
         "model_assignments": {
           "description": "Human-selected configured role profiles.",
           "type": "array",
@@ -83,6 +163,35 @@
         "scope": {
           "description": "Human-readable approved work scope.",
           "type": "string"
+        },
+        "tasks": {
+          "description": "Explicit approved tasks and their dependencies; no implicit decomposition.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated3"
+          }
+        },
+        "validation": {
+          "description": "Exact project requirements shown for human approval; None is unknown.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Validated"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "validation_revision": {
+          "description": "Existing project configuration CAS revision of that material validation selection.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -91,6 +200,8 @@
         "revision",
         "project_id",
         "scope",
+        "tasks",
+        "integration_order",
         "assumptions",
         "acceptance_criteria",
         "content_hash",
@@ -98,10 +209,114 @@
         "allowed_permissions"
       ]
     },
+    "PlanTaskData": {
+      "description": "Unchecked construction draft for `PlanTask`; validate before use.",
+      "type": "object",
+      "properties": {
+        "brief": {
+          "description": "Focused requirements supplied to the task's actual worker.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Plan-local tasks whose actual completion is required before dispatch.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkItemId"
+          }
+        },
+        "role_id": {
+          "description": "Exact enabled configured role; never a model or worker substitution.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Stable task identity within this exact plan revision.",
+          "$ref": "#/$defs/WorkItemId"
+        },
+        "write_directories": {
+          "description": "Exact source subtrees this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_files": {
+          "description": "Exact source files this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "role_id",
+        "brief",
+        "write_files",
+        "write_directories",
+        "depends_on"
+      ]
+    },
     "ProjectId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "string",
       "description": "Validated Ironloom ProjectId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "ProjectValidationData": {
+      "description": "Unchecked construction draft for `ProjectValidation`; validate before use.",
+      "type": "object",
+      "properties": {
+        "max_repair_rounds": {
+          "description": "Explicit finite automatic repair budget; absent disables automatic repair.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required_gates": {
+          "description": "Exact owner/repository-required gate selections; no additional gates are invented.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated2"
+          }
+        },
+        "reviewer_role_id": {
+          "description": "Exact existing enabled reviewer role; effective configuration checks role membership.",
+          "$ref": "#/$defs/ActorId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "required_gates",
+        "reviewer_role_id"
+      ]
+    },
+    "Validated": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/ProjectValidationData"
+    },
+    "Validated2": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/GateSpecData"
+    },
+    "Validated3": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanTaskData"
+    },
+    "Validated4": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanIntegrationData"
+    },
+    "WorkItemId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom WorkItemId value.",
       "type": "string",
       "minLength": 1
     }

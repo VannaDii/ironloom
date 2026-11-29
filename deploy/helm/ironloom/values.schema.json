@@ -1,105 +1,336 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
+  "additionalProperties": false,
   "required": [
+    "replicaCount",
     "image",
     "runtime",
     "setup",
-    "discord",
-    "github",
-    "sonarcloud",
-    "openai",
     "storage",
     "service",
     "resources",
     "ingress",
-    "networkPolicy"
+    "networkPolicy",
+    "authentication",
+    "initialization",
+    "postgresql",
+    "database",
+    "openfga",
+    "download",
+    "serviceAccount",
+    "podSecurityContext",
+    "securityContext"
   ],
   "properties": {
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    },
     "replicaCount": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 1
     },
     "image": {
       "type": "object",
-      "required": ["repository", "tag"],
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "tag",
+        "pullPolicy"
+      ],
       "properties": {
-        "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string", "minLength": 1 },
-        "pullPolicy": { "type": "string" }
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "create",
+        "name"
+      ],
+      "properties": {
+        "create": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "securityContext": {
+      "type": "object"
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "port"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "ClusterIP",
+            "NodePort",
+            "LoadBalancer"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
       }
     },
     "runtime": {
       "type": "object",
-      "required": ["bindAddress", "publicUrl", "stateMountPath", "worktreeMountPath"],
+      "additionalProperties": false,
+      "required": [
+        "port",
+        "publicUrl",
+        "nodeId",
+        "projectsMountPath",
+        "modelsMountPath",
+        "stateMountPath",
+        "operatorAssetsRoot"
+      ],
       "properties": {
-        "bindAddress": { "type": "string", "minLength": 1 },
-        "publicUrl": { "type": "string", "minLength": 1 },
-        "stateMountPath": { "type": "string", "minLength": 1 },
-        "worktreeMountPath": { "type": "string", "minLength": 1 }
-      }
-    },
-    "storage": {
-      "type": "object",
-      "required": ["size"],
-      "properties": {
-        "size": { "type": "string", "minLength": 1 },
-        "storageClassName": { "type": "string" }
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "publicUrl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nodeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "projectsMountPath": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "modelsMountPath": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "stateMountPath": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "operatorAssetsRoot": {
+          "type": "string",
+          "pattern": "^/"
+        }
       }
     },
     "setup": {
       "type": "object",
-      "required": ["existingSecret", "configKeyKey", "installerTokenKey"],
+      "additionalProperties": false,
+      "required": [
+        "existingSecret",
+        "configKeyKey",
+        "installerTokenKey"
+      ],
       "properties": {
-        "existingSecret": { "type": "string", "minLength": 1 },
-        "configKeyKey": { "type": "string", "minLength": 1 },
-        "installerTokenKey": { "type": "string", "minLength": 1 }
+        "existingSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "configKeyKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "installerTokenKey": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
-    "discord": {
+    "authentication": {
       "type": "object",
-      "required": ["existingSecret", "applicationId", "applicationIdKey", "tokenKey", "publicKeyKey"],
+      "additionalProperties": false,
+      "required": [
+        "oidcExistingSecret",
+        "oidcConnectionsKey"
+      ],
       "properties": {
-        "existingSecret": { "type": "string", "minLength": 1 },
-        "applicationId": { "type": "string" },
-        "applicationIdKey": { "type": "string", "minLength": 1 },
-        "tokenKey": { "type": "string", "minLength": 1 },
-        "publicKeyKey": { "type": "string", "minLength": 1 }
+        "oidcExistingSecret": {
+          "type": "string"
+        },
+        "oidcConnectionsKey": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
-    "github": {
+    "storage": {
       "type": "object",
-      "required": ["existingSecret", "tokenKey"],
+      "additionalProperties": false,
+      "required": [
+        "size",
+        "projectsSize",
+        "modelsSize",
+        "storageClassName"
+      ],
       "properties": {
-        "existingSecret": { "type": "string", "minLength": 1 },
-        "tokenKey": { "type": "string", "minLength": 1 }
+        "size": {
+          "type": "string",
+          "minLength": 1
+        },
+        "projectsSize": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modelsSize": {
+          "type": "string",
+          "minLength": 1
+        },
+        "storageClassName": {
+          "type": "string"
+        }
       }
     },
-    "sonarcloud": {
+    "initialization": {
       "type": "object",
-      "required": ["existingSecret", "tokenKey"],
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "deadlineSeconds"
+      ],
       "properties": {
-        "existingSecret": { "type": "string", "minLength": 1 },
-        "tokenKey": { "type": "string", "minLength": 1 },
-        "organization": { "type": "string" },
-        "projectKey": { "type": "string" }
+        "enabled": {
+          "type": "boolean"
+        },
+        "deadlineSeconds": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
-    "openai": {
+    "postgresql": {
       "type": "object",
-      "required": ["existingSecret", "apiKeyKey", "oauthSessionKey"],
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "image",
+        "existingSecret",
+        "size",
+        "resources"
+      ],
       "properties": {
-        "existingSecret": { "type": "string", "minLength": 1 },
-        "apiKeyKey": { "type": "string", "minLength": 1 },
-        "oauthSessionKey": { "type": "string", "minLength": 1 }
+        "enabled": {
+          "type": "boolean"
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "existingSecret": {
+          "type": "string"
+        },
+        "size": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resources": {
+          "type": "object"
+        }
       }
     },
-    "service": {
+    "database": {
       "type": "object",
-      "required": ["type", "port"],
+      "additionalProperties": false,
+      "required": [
+        "existingSecret",
+        "urlKey"
+      ],
       "properties": {
-        "type": { "type": "string", "minLength": 1 },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        "existingSecret": {
+          "type": "string"
+        },
+        "urlKey": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "openfga": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "image",
+        "url",
+        "existingSecret",
+        "tokenKey",
+        "database",
+        "resources"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string"
+        },
+        "existingSecret": {
+          "type": "string"
+        },
+        "tokenKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "existingSecret",
+            "urlKey"
+          ],
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "urlKey": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "resources": {
+          "type": "object"
+        }
       }
     },
     "resources": {
@@ -107,19 +338,56 @@
     },
     "networkPolicy": {
       "type": "object",
-      "required": ["enabled"],
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
       "properties": {
-        "enabled": { "type": "boolean" }
+        "enabled": {
+          "type": "boolean"
+        }
       }
     },
     "ingress": {
       "type": "object",
-      "required": ["enabled", "hosts", "tls"],
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "className",
+        "hosts",
+        "tls"
+      ],
       "properties": {
-        "enabled": { "type": "boolean" },
-        "className": { "type": "string" },
-        "hosts": { "type": "array" },
-        "tls": { "type": "array" }
+        "enabled": {
+          "type": "boolean"
+        },
+        "className": {
+          "type": "string"
+        },
+        "hosts": {
+          "type": "array"
+        },
+        "tls": {
+          "type": "array"
+        }
+      }
+    },
+    "download": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxFileBytes",
+        "maxTransferBytes"
+      ],
+      "properties": {
+        "maxFileBytes": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "maxTransferBytes": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        }
       }
     }
   }

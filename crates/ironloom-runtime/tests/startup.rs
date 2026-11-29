@@ -2,8 +2,6 @@
 
 use std::process::Command;
 
-use ironloom_discord::{DiscordInteractionRequest, verify_discord_interaction};
-
 #[test]
 fn binary_without_serve_prints_runtime_banner() {
     let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
@@ -19,33 +17,6 @@ fn binary_without_serve_prints_runtime_banner() {
         stdout.contains("ironloom runtime"),
         "runtime banner should identify the binary"
     );
-}
-
-#[test]
-fn binary_signs_discord_fixture_payloads_for_acceptance_tests() {
-    let seed = "0707070707070707070707070707070707070707070707070707070707070707";
-    let timestamp = "1700000000";
-    let body = r#"{"type":1}"#;
-    let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
-        .args(["sign-discord-fixture", seed, timestamp, body])
-        .output()
-        .expect("runtime binary should execute");
-
-    assert!(
-        output.status.success(),
-        "fixture signing command should succeed"
-    );
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf-8");
-    let public_key = output_value(&stdout, "public_key");
-    let signature = output_value(&stdout, "signature");
-
-    verify_discord_interaction(&DiscordInteractionRequest {
-        public_key,
-        signature,
-        timestamp: timestamp.to_owned(),
-        body: body.to_owned(),
-    })
-    .expect("signed fixture payload should verify");
 }
 
 #[test]
@@ -70,17 +41,10 @@ fn binary_external_probe_rejects_missing_runtime_config_before_network_calls() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ironloom"));
     command.args(["external-probe", "VannaDii/ironloom"]);
     for name in [
-        "IRONLOOM_PUBLIC_URL",
-        "IRONLOOM_STATE_ROOT",
-        "IRONLOOM_DISCORD_APPLICATION_ID",
-        "IRONLOOM_DISCORD_TOKEN",
-        "IRONLOOM_DISCORD_PUBLIC_KEY",
         "IRONLOOM_GITHUB_TOKEN",
         "IRONLOOM_SONARCLOUD_TOKEN",
         "IRONLOOM_SONARCLOUD_ORGANIZATION",
         "IRONLOOM_SONARCLOUD_PROJECT_KEY",
-        "IRONLOOM_OPENAI_API_KEY",
-        "IRONLOOM_OPENAI_OAUTH_SESSION",
     ] {
         command.env_remove(name);
     }
@@ -99,10 +63,127 @@ fn binary_external_probe_rejects_missing_runtime_config_before_network_calls() {
     );
 }
 
-fn output_value(output: &str, name: &str) -> String {
-    output
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("{name}=")))
-        .expect("output field should exist")
-        .to_owned()
+#[test]
+fn authenticated_service_and_explicit_initializer_require_selected_database() {
+    for operation in ["serve", "initialize"] {
+        let directory = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+            .arg(operation)
+            .env_remove("IRONLOOM_DATABASE_URL")
+            .env("IRONLOOM_INSTALLER_TOKEN", "must-not-appear-in-errors")
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("configuration or dependency unavailable"));
+        assert!(!stderr.contains("must-not-appear-in-errors"));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_contained_release_guard_rejects_eof_invalid_and_repeated_input() {
+    use std::{io::Write, process::Stdio};
+    for (input, admitted) in [
+        (&b""[..], false),
+        (&b"x"[..], false),
+        (&b"rr"[..], false),
+        (&b"r"[..], true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("admitted");
+        // The real private guard runs here without namespace setup solely to test its
+        // input/exec boundary. This does not qualify containment or expose a service route.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+            .arg(ironloom_core::SANDBOX_RELEASE_EXEC)
+            .arg(std::process::id().to_string())
+            .args(["/bin/sh", "-c", "printf admitted > \"$1\"", "guard"])
+            .arg(&marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            admitted,
+            "input {input:?}, status {:?}, stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(marker.exists(), admitted);
+        if admitted {
+            assert_eq!(std::fs::read(marker).unwrap(), b"admitted");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_release_guard_rejects_wrong_or_already_lost_original_parent() {
+    use std::{io::Write, process::Stdio};
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("not-admitted");
+    let mut wrong = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+        .arg(ironloom_core::SANDBOX_RELEASE_EXEC)
+        .arg(i32::MAX.to_string())
+        .args(["/bin/sh", "-c", "printf admitted > \"$1\"", "guard"])
+        .arg(&marker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _ = wrong.stdin.take().unwrap().write_all(b"r");
+    assert!(!wrong.wait().unwrap().success());
+    assert!(!marker.exists());
+
+    // Only this isolated fixture supervisor becomes a subreaper. The actual original parent
+    // exits before the real guard starts; the supervisor reaps the adopted guard afterward.
+    let script = r#"
+import ctypes,os,sys
+PR_SET_CHILD_SUBREAPER=36
+assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0)==0
+read,write=os.pipe()
+parent=os.fork()
+if parent==0:
+    expected=os.getpid()
+    child=os.fork()
+    if child==0:
+        os.close(write)
+        assert os.read(read,1)==b'r'
+        os.close(read)
+        os.execv(sys.argv[1],[sys.argv[1],sys.argv[2],str(expected),'/bin/sh','-c','printf admitted > "$1"','guard',sys.argv[3]])
+    os._exit(0)
+os.close(read)
+assert os.waitpid(parent,0)[1]==0
+os.write(write,b'r')
+os.close(write)
+_,status=os.waitpid(-1,0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status)!=0
+assert not os.path.exists(sys.argv[3])
+"#;
+    let mut lost = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args(["-c", script])
+        .arg(env!("CARGO_BIN_EXE_ironloom"))
+        .arg(ironloom_core::SANDBOX_RELEASE_EXEC)
+        .arg(&marker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    lost.stdin.take().unwrap().write_all(b"r").unwrap();
+    let output = lost.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists());
 }

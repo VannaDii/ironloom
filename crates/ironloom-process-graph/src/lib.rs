@@ -157,24 +157,8 @@ impl ProcessGraph {
     }
 }
 
-/// Builds the first-release graph that routes Discord commands to the gate worker.
-#[must_use]
-pub fn default_gate_graph() -> ProcessGraph {
-    ProcessGraph::new(
-        vec![
-            ProcessNode::new(
-                "discord_command_received",
-                vec!["thread_id", "actor_id", "work_item_id"],
-            ),
-            ProcessNode::new("run_gate_worker", vec!["thread_id", "work_item_id"]),
-        ],
-        vec![Transition::new(
-            "discord_command_received",
-            "run_gate_worker",
-            RetryPolicy::bounded(1),
-        )],
-    )
-}
-
 /// Software factory contracts for the unreleased application.
 pub mod factory;
+
+/// Canonical plan content identity for exact human approval.
+pub mod plan;

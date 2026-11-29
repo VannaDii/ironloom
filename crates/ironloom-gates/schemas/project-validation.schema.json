@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/ProjectValidationData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "GateSpecData": {
+      "description": "Unchecked construction draft for `GateSpec`; validate before use.",
+      "type": "object",
+      "properties": {
+        "argv": {
+          "description": "Exact executable and arguments. No inferred shell or substituted command is selected.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gate_id": {
+          "description": "Stable project-local identity, not an executable or a role-selected shortcut.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "timeout_ms": {
+          "description": "Explicit bounded lifetime in milliseconds.",
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "gate_id",
+        "argv",
+        "timeout_ms"
+      ]
+    },
+    "ProjectValidationData": {
+      "description": "Unchecked construction draft for `ProjectValidation`; validate before use.",
+      "type": "object",
+      "properties": {
+        "max_repair_rounds": {
+          "description": "Explicit finite automatic repair budget; absent disables automatic repair.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required_gates": {
+          "description": "Exact owner/repository-required gate selections; no additional gates are invented.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated"
+          }
+        },
+        "reviewer_role_id": {
+          "description": "Exact existing enabled reviewer role; effective configuration checks role membership.",
+          "$ref": "#/$defs/ActorId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "required_gates",
+        "reviewer_role_id"
+      ]
+    },
+    "Validated": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/GateSpecData"
+    }
+  }
+}

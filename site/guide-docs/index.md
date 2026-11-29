@@ -5,7 +5,7 @@ titleTemplate: false
 hero:
   name: Ironloom
   text: Auditable engineering operations.
-  tagline: A Rust supervisor runtime for Discord-operated work, GitHub source-of-truth state, SonarCloud gates, immutable artifacts, and k3s deployment.
+  tagline: Authorized engineering through web and native control.
   image:
     src: /ironloom-mark.svg
     alt: Ironloom mark
@@ -21,10 +21,10 @@ hero:
 <div class="ironloom-home">
   <section class="ironloom-section">
     <div>
-      <h2>Operate from one thread-bound control plane.</h2>
+      <h2>Operate through authenticated conversations.</h2>
     </div>
     <div>
-      <p>Ironloom keeps operator intent, source-of-truth repository state, quality gates, worker dispatch, and immutable artifacts inside one auditable runtime boundary.</p>
+      <p>Ironloom is a Rust service for authorized engineering workflows through the web operator and native remote-host adapters. GitHub remains the source of truth; SonarCloud supplies quality checks. Transport adapters do not own business rules.</p>
       <div class="ironloom-list">
         <a href="/guides/operator-workflows">Operator workflows</a>
         <a href="/developers/architecture">Runtime architecture</a>
@@ -34,10 +34,10 @@ hero:
 
   <section class="ironloom-section">
     <div>
-      <h2>Deploy with explicit setup gates.</h2>
+      <h2>Initialize explicitly. Preserve current state.</h2>
     </div>
     <div>
-      <p>Environment variables bind secrets in Docker and Kubernetes. Missing runtime values block readiness and expose a first-run setup page on the same HTTP port.</p>
+      <p>Configure the selected PostgreSQL and OpenFGA services, then run explicit fresh initialization before serving. Existing installations are never reset or upgraded automatically. Register the first operator with the installer token, then configure projects, credentials and the editable team through authenticated factory APIs.</p>
       <div class="ironloom-list">
         <a href="/guides/setup">Initial setup</a>
         <a href="/guides/deployment">k3s deployment</a>

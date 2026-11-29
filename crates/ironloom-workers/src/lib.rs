@@ -1,5 +1,17 @@
 #![forbid(unsafe_code)]
 
+/// Native Linux command containment. No worker executes when required enforcement fails.
+#[cfg(target_os = "linux")]
+pub mod sandbox;
+
+/// Exact Linux kernel identity for owned command cancellation and recovery.
+#[cfg(target_os = "linux")]
+pub mod process;
+
+/// Bounded continuously drained output from original owned command children.
+#[cfg(target_os = "linux")]
+pub mod output;
+
 use std::collections::BTreeMap;
 
 use ironloom_core::{CorrelationId, WorkItemId};
@@ -107,3 +119,7 @@ pub struct WorkerResponse {
 
 /// Software factory contracts for the unreleased application.
 pub mod factory;
+
+/// Descriptor-relative native filesystem tools for scope-checked gateway requests.
+#[cfg(target_os = "linux")]
+pub mod files;

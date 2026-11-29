@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/TemplateCapabilitiesData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "CapabilitySupport": {
+      "description": "Explicit optional capability status; unknown is distinct from unsupported.",
+      "oneOf": [
+        {
+          "description": "Supported by this engine/version/backend.",
+          "type": "string",
+          "const": "supported"
+        },
+        {
+          "description": "Known absent; do not invent an adaptation.",
+          "type": "string",
+          "const": "unsupported"
+        },
+        {
+          "description": "Insufficient metadata; no inference capability probe.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "EngineIdentityData": {
+      "description": "Unchecked construction draft for `EngineIdentity`; validate before use.",
+      "type": "object",
+      "properties": {
+        "backend": {
+          "description": "Selected accelerator backend.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "configuration_hash": {
+          "description": "Engine configuration identity.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "name": {
+          "description": "Explicit selected engine, never silently substituted.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "version": {
+          "description": "Pinned version.",
+          "$ref": "#/$defs/ActorId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "backend",
+        "configuration_hash"
+      ]
+    },
+    "TemplateCapabilitiesData": {
+      "description": "Unchecked construction draft for `TemplateCapabilities`; validate before use.",
+      "type": "object",
+      "properties": {
+        "engine": {
+          "description": "Exact engine build and configuration to which these facts apply.",
+          "$ref": "#/$defs/Validated"
+        },
+        "interpreter": {
+          "description": "Explicit template interpreter/build identity; never inferred from a model family.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "reasoning_efforts": {
+          "description": "Unknown when absent; an empty list explicitly means no supported effort controls.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ActorId"
+          }
+        },
+        "template_sha256": {
+          "description": "SHA-256 of the exact effective template content; source revision alone is insufficient.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "tools": {
+          "description": "Known tool-call formatting support of this exact template/interpreter pair.",
+          "$ref": "#/$defs/CapabilitySupport"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "template_sha256",
+        "engine",
+        "interpreter",
+        "tools"
+      ]
+    },
+    "Validated": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/EngineIdentityData"
+    }
+  }
+}

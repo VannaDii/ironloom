@@ -5,17 +5,12 @@ metadata:
   labels:
     {{- include "ironloom.labels" . | nindent 4 }}
 data:
-  IRONLOOM_BIND_ADDR: {{ .Values.runtime.bindAddress | quote }}
+  IRONLOOM_BIND_ADDR: {{ printf "0.0.0.0:%v" .Values.runtime.port | quote }}
   IRONLOOM_PUBLIC_URL: {{ .Values.runtime.publicUrl | quote }}
-  IRONLOOM_STATE_ROOT: {{ .Values.runtime.stateMountPath | quote }}
-  IRONLOOM_WORKTREE_ROOT: {{ .Values.runtime.worktreeMountPath | quote }}
-  IRONLOOM_LOG_LEVEL: {{ .Values.observability.logLevel | quote }}
-{{ if .Values.discord.applicationId }}
-  IRONLOOM_DISCORD_APPLICATION_ID: {{ .Values.discord.applicationId | quote }}
-{{ end }}
-{{ if .Values.sonarcloud.organization }}
-  IRONLOOM_SONARCLOUD_ORGANIZATION: {{ .Values.sonarcloud.organization | quote }}
-{{ end }}
-{{ if .Values.sonarcloud.projectKey }}
-  IRONLOOM_SONARCLOUD_PROJECT_KEY: {{ .Values.sonarcloud.projectKey | quote }}
-{{ end }}
+  IRONLOOM_NODE_ID: {{ .Values.runtime.nodeId | quote }}
+  IRONLOOM_PROJECTS_ROOT: {{ .Values.runtime.projectsMountPath | quote }}
+  IRONLOOM_MODELS_ROOT: {{ .Values.runtime.modelsMountPath | quote }}
+  IRONLOOM_OPERATOR_ASSETS_ROOT: {{ .Values.runtime.operatorAssetsRoot | quote }}
+  IRONLOOM_DOWNLOAD_MAX_FILE_BYTES: {{ .Values.download.maxFileBytes | quote }}
+  IRONLOOM_DOWNLOAD_MAX_TRANSFER_BYTES: {{ .Values.download.maxTransferBytes | quote }}
+  IRONLOOM_OPENFGA_URL: {{ include "ironloom.openfgaUrl" . | quote }}

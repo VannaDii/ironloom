@@ -5,7 +5,7 @@ titleTemplate: false
 hero:
   name: Ironloom
   text: 可审计的工程运营。
-  tagline: 一个 Rust 监督运行时，用于 Discord 驱动的工作、GitHub 事实源状态、SonarCloud 关卡、不可变工件和 k3s 部署。
+  tagline: 通过网页和原生控制执行授权工程。
   image:
     src: /ironloom-mark.svg
     alt: Ironloom 标志
@@ -21,10 +21,10 @@ hero:
 <div class="ironloom-home">
   <section class="ironloom-section">
     <div>
-      <h2>从一个绑定线程的控制平面运行。</h2>
+      <h2>通过已认证会话操作。</h2>
     </div>
     <div>
-      <p>Ironloom 将操作员意图、事实源仓库状态、质量关卡、工作器调度和不可变工件保持在同一个可审计的运行时边界内。</p>
+      <p>Ironloom 是通过网页操作界面和原生远程主机适配器执行授权工程流程的 Rust 服务。GitHub 仍是真实来源，SonarCloud 提供质量检查。传输适配器不拥有业务规则。</p>
       <div class="ironloom-list">
         <a href="/zh-hans/guides/operator-workflows">操作员工作流</a>
         <a href="/zh-hans/developers/architecture">运行时架构</a>
@@ -34,10 +34,10 @@ hero:
 
   <section class="ironloom-section">
     <div>
-      <h2>使用明确的设置关卡部署。</h2>
+      <h2>显式初始化，保留当前状态。</h2>
     </div>
     <div>
-      <p>环境变量在 Docker 和 Kubernetes 中绑定密钥。缺少运行时值会阻止就绪状态，并在同一个 HTTP 端口暴露首次运行设置页面。</p>
+      <p>先配置选定的 PostgreSQL 和 OpenFGA，再显式初始化全新架构后启动服务。现有安装不会自动重置或升级。使用安装令牌注册首位操作者，再通过已认证 API 配置项目、凭据和团队。</p>
       <div class="ironloom-list">
         <a href="/zh-hans/guides/setup">初始设置</a>
         <a href="/zh-hans/guides/deployment">k3s 部署</a>

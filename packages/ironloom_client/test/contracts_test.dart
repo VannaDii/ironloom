@@ -5,6 +5,29 @@ import 'package:ironloom_client/ironloom_client.dart';
 import 'package:test/test.dart';
 
 final Map<String, WireModel Function(Object?)> decoders = {
+  'local_model_binding': LocalModelBinding.fromJson,
+  'template_capabilities': TemplateCapabilities.fromJson,
+  'model_card': ModelCard.fromJson,
+  'model_file_metadata': ModelFileMetadata.fromJson,
+  'model_files_query': ModelFilesQuery.fromJson,
+  'model_files_page': ModelFilesPage.fromJson,
+  'stored_command': StoredCommand.fromJson,
+  'command_receipt': CommandReceipt.fromJson,
+  'session_query': SessionQuery.fromJson,
+  'service_event': ServiceEvent.fromJson,
+  'model_inventory_item': ModelInventoryItem.fromJson,
+  'model_assessment_query': ModelAssessmentQuery.fromJson,
+  'instruction_command': InstructionCommand.fromJson,
+  'engine_assessment': EngineAssessment.fromJson,
+  'download_progress': DownloadProgress.fromJson,
+  'download_limits': DownloadLimits.fromJson,
+  'budget_command': BudgetCommand.fromJson,
+  'project_query': ProjectQuery.fromJson,
+  'create_project': CreateProject.fromJson,
+  'credential_material_input': CredentialMaterialInput.fromJson,
+  'credential_command': CredentialCommand.fromJson,
+  'native_connection_command': NativeConnectionCommand.fromJson,
+  'download_command': DownloadCommand.fromJson,
   'create_conversation': CreateConversation.fromJson,
   'source_query': SourceQuery.fromJson,
   'source_page': SourcePage.fromJson,
@@ -12,6 +35,13 @@ final Map<String, WireModel Function(Object?)> decoders = {
   'engine_requirements': EngineRequirements.fromJson,
   'engine_observation': EngineObservation.fromJson,
   'device_observation': DeviceResourceObservation.fromJson,
+  'plan_revision': PlanRevision.fromJson,
+  'plan_task': PlanTask.fromJson,
+  'plan_integration_selection': PlanIntegrationSelection.fromJson,
+  'plan_integration': PlanIntegration.fromJson,
+  'review_decision': ReviewDecision.fromJson,
+  'gate_spec': GateSpec.fromJson,
+  'project_validation': ProjectValidation.fromJson,
   'configuration_command': ConfigurationCommand.fromJson,
   'configuration_snapshot': ConfigurationSnapshot.fromJson,
   'lesson_mutation': LessonMutation.fromJson,
@@ -37,13 +67,126 @@ final Map<String, WireModel Function(Object?)> decoders = {
   'model_selection': ModelSelection.fromJson,
   'residency': Residency.fromJson,
   'worker_event': WorkerEvent.fromJson,
+  'command_proposal': CommandProposal.fromJson,
   'worker_paths': WorkerPaths.fromJson,
   'factory_artifact': FactoryArtifact.fromJson,
 };
 
 void main() {
+  test('integration constructors retain exact source provenance and immutable order', () {
+    final step = PlanIntegration(
+      sourceAssignment: AssignmentId('source'),
+      sourceStartRevision: ActorId('exact-start'),
+      sourcePlanId: PlanId('source-plan'),
+      sourcePlanRevision: Counter('2'),
+      sourcePlanHash: ActorId('exact-approved-hash'),
+      taskId: WorkItemId('implement'),
+    );
+    expect(PlanIntegration.fromJson(step.toJson()).toJson(), step.toJson());
+    expect(
+      () => PlanIntegration(
+        sourceAssignment: step.sourceAssignment,
+        sourceStartRevision: step.sourceStartRevision,
+        sourcePlanId: step.sourcePlanId,
+        sourcePlanRevision: Counter('0'),
+        sourcePlanHash: step.sourcePlanHash,
+        taskId: step.taskId,
+      ),
+      throwsA(isA<ValidationErrors>()),
+    );
+    final order = [step.toJson()];
+    final plan = PlanRevision.fromJson({
+      'validation': null,
+      'validation_revision': null,
+      'plan_id': 'destination-plan',
+      'revision': '1',
+      'project_id': 'project',
+      'scope': 'Integrate exact approved source',
+      'assumptions': <String>[],
+      'tasks': [
+        {
+          'task_id': 'implement',
+          'role_id': 'configured-role',
+          'brief': 'Integrate only approved source',
+          'write_files': ['src/change.dart'],
+          'write_directories': <String>[],
+          'depends_on': <String>[],
+        },
+      ],
+      'integration_order': order,
+      'acceptance_criteria': ['Fresh combined validation'],
+      'content_hash': 'service-hash',
+      'model_assignments': <String>[],
+      'allowed_permissions': <String>[],
+    });
+    order.clear();
+    expect(plan.integrationOrder.single.toJson(), step.toJson());
+    expect(() => plan.integrationOrder.add(step), throwsUnsupportedError);
+  });
+  test('task constructors reject mutable authority replacements and invalid prerequisites', () {
+    final files = ['src/change.dart'];
+    final task = PlanTask(
+      taskId: WorkItemId('implement'),
+      roleId: ActorId('custom-role'),
+      brief: 'Implement exact approved scope',
+      writeFiles: files,
+      writeDirectories: [],
+      dependsOn: [],
+    );
+    files.add('../outside');
+    expect(task.writeFiles, ['src/change.dart']);
+    expect(
+      () => task.writeFiles.add('unapproved.dart'),
+      throwsUnsupportedError,
+    );
+    expect(PlanTask.fromJson(task.toJson()).toJson(), task.toJson());
+    for (final dependencies in [
+      [WorkItemId('implement')],
+      [WorkItemId('other'), WorkItemId('other')],
+    ]) {
+      expect(
+        () => PlanTask(
+          taskId: task.taskId,
+          roleId: task.roleId,
+          brief: task.brief,
+          writeFiles: task.writeFiles,
+          writeDirectories: [],
+          dependsOn: dependencies,
+        ),
+        throwsA(isA<ValidationErrors>()),
+      );
+    }
+    expect(
+      () => PlanTask(
+        taskId: task.taskId,
+        roleId: task.roleId,
+        brief: task.brief,
+        writeFiles: ['.git/config'],
+        writeDirectories: [],
+        dependsOn: [],
+      ),
+      throwsA(isA<ValidationErrors>()),
+    );
+  });
+
+  test('anonymous source access rejects credential presence including null in both key orders', () {
+    for (final input in [
+      '{"type":"anonymous","credential_id":null}',
+      '{"credential_id":null,"type":"anonymous"}',
+      '{"type":"anonymous","credential_id":"reference"}',
+      '{"credential_id":"reference","type":"anonymous"}',
+    ]) {
+      expect(
+        () => decode(input, SourceAccountAccess.fromJson),
+        throwsA(isA<ValidationErrors>()),
+      );
+    }
+  });
+
   final corpus = jsonDecode(
-    File('../../fixtures/contracts/decode.json').readAsStringSync(),
+    File(
+      '${Platform.environment['IRONLOOM_CONTRACT_ROOT'] ?? '../..'}/fixtures/contracts/decode.json',
+    ).readAsStringSync(),
   ) as Map<String, Object?>;
   for (final entry in corpus['cases']! as List<Object?>) {
     final fixture = entry! as Map<String, Object?>;

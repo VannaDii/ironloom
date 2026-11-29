@@ -1,0 +1,410 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/WorkflowActionData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "AssignmentId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom AssignmentId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "ModelProfileId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ModelProfileId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "PlanIntegrationSelectionData": {
+      "description": "Unchecked construction draft for `PlanIntegrationSelection`; validate before use.",
+      "type": "object",
+      "properties": {
+        "source_assignment": {
+          "description": "Existing source assignment, never an arbitrary repository ref or alternate destination.",
+          "$ref": "#/$defs/AssignmentId"
+        },
+        "task_id": {
+          "description": "Plan-local destination implementor task; the service resolves its actual worker.",
+          "$ref": "#/$defs/WorkItemId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_assignment",
+        "task_id"
+      ]
+    },
+    "PlanTaskData": {
+      "description": "Unchecked construction draft for `PlanTask`; validate before use.",
+      "type": "object",
+      "properties": {
+        "brief": {
+          "description": "Focused requirements supplied to the task's actual worker.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Plan-local tasks whose actual completion is required before dispatch.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkItemId"
+          }
+        },
+        "role_id": {
+          "description": "Exact enabled configured role; never a model or worker substitution.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Stable task identity within this exact plan revision.",
+          "$ref": "#/$defs/WorkItemId"
+        },
+        "write_directories": {
+          "description": "Exact source subtrees this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_files": {
+          "description": "Exact source files this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "role_id",
+        "brief",
+        "write_files",
+        "write_directories",
+        "depends_on"
+      ]
+    },
+    "ReviewDecision": {
+      "description": "The configured independent reviewer's explicit decision on one exact inspected target.\nNeither decision grants human plan approval, source writes, GitHub merge or deployment rights.",
+      "oneOf": [
+        {
+          "description": "The exact current content satisfies the approved requirements and configured checks.",
+          "type": "string",
+          "const": "approve"
+        },
+        {
+          "description": "The exact target needs corrections; this does not automatically reopen frozen source.",
+          "type": "string",
+          "const": "changes_requested"
+        }
+      ]
+    },
+    "Validated": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanTaskData"
+    },
+    "Validated2": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanIntegrationSelectionData"
+    },
+    "WorkItemId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom WorkItemId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "WorkflowActionData": {
+      "description": "A role's complete proposed workflow action; the service supplies all authority and correlation.",
+      "oneOf": [
+        {
+          "description": "Ask the human a material question and await its scoped durable answer.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "ask"
+            },
+            "allow_multiple": {
+              "description": "Whether more than one offered choice is permitted.",
+              "type": "boolean"
+            },
+            "allow_text": {
+              "description": "Whether the human may supply free text.",
+              "type": "boolean"
+            },
+            "choices": {
+              "description": "Exact offered choice identifiers.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ActorId"
+              }
+            },
+            "text": {
+              "description": "Original question wording, retained with the answer.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "text",
+            "choices",
+            "allow_multiple",
+            "allow_text"
+          ]
+        },
+        {
+          "description": "Publish reviewable scope; the service assigns revision/hash and clears older approval.",
+          "type": "object",
+          "properties": {
+            "acceptance_criteria": {
+              "description": "Observable requirements that guide implementation, validation and review.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "action": {
+              "type": "string",
+              "const": "plan"
+            },
+            "allowed_permissions": {
+              "description": "Requested operation identifiers, still subject to grants and delivery configuration.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ActorId"
+              }
+            },
+            "assumptions": {
+              "description": "Unanswered assumptions retained for the approving human.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "integration_order": {
+              "description": "Ordered source assignment/task selections; the service binds exact source provenance.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Validated2"
+              }
+            },
+            "model_assignments": {
+              "description": "Explicit existing configured profiles used by the proposed work.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ModelProfileId"
+              }
+            },
+            "scope": {
+              "description": "Proposed work scope, including tasks and dependencies.",
+              "type": "string"
+            },
+            "tasks": {
+              "description": "Exact tasks and dependencies presented for human approval.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Validated"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "scope",
+            "tasks",
+            "integration_order",
+            "assumptions",
+            "acceptance_criteria",
+            "model_assignments",
+            "allowed_permissions"
+          ]
+        },
+        {
+          "description": "Schedule focused work for an enabled role, without selecting or substituting its model.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "delegate"
+            },
+            "brief": {
+              "description": "Focused requirements and expected result, excluding another role's private transcript.",
+              "type": "string"
+            },
+            "role_id": {
+              "description": "Existing human-configured role identity.",
+              "$ref": "#/$defs/ActorId"
+            },
+            "write_directories": {
+              "description": "Proposed writable subtrees; the service enforces overlap and approved scope.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "write_files": {
+              "description": "Exact files proposed for this worker's write ownership.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "role_id",
+            "brief",
+            "write_files",
+            "write_directories"
+          ]
+        },
+        {
+          "description": "Dispatch one task from the exact current human-approved plan; the service derives its role and scope.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "delegate_task"
+            },
+            "task_id": {
+              "description": "Plan-local identity, never an actual worker identity or arbitrary replacement scope.",
+              "$ref": "#/$defs/WorkItemId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "task_id"
+          ]
+        },
+        {
+          "description": "Record the configured independent reviewer's opinion on its service-bound exact target.\nThe service supplies the target and all authority; this never grants delivery permission.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "review"
+            },
+            "decision": {
+              "description": "Explicit original opinion, separate from role completion prose.",
+              "$ref": "#/$defs/ReviewDecision"
+            },
+            "summary": {
+              "description": "Focused explanation bound to the exact inspected target.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "decision",
+            "summary"
+          ]
+        },
+        {
+          "description": "Commit explicit approved source paths in a service-prepared exact-content decision round.\nThe service supplies the original target and authority; this never permits publication.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "commit_source"
+            },
+            "message": {
+              "description": "Original commit message, retained before native Git effects.",
+              "type": "string"
+            },
+            "paths": {
+              "description": "Exact ordinary task paths to include, without ignored-file overrides.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "paths",
+            "message"
+          ]
+        },
+        {
+          "description": "Materialize the next approved ordered source in a service-prepared exact-target round.\nDestination, source record and parents are derived by the service, never model arguments.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "integrate_source"
+            },
+            "message": {
+              "description": "Original intended integration message, retained before native effects.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "message"
+          ]
+        },
+        {
+          "description": "Finalize an exact saved materialization after real repair and fresh combined gates/review.\nNo remote publication or source/parent replacement is authorized by this proposal.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "finalize_integration"
+            },
+            "message": {
+              "description": "Original final two-parent commit message.",
+              "type": "string"
+            },
+            "paths": {
+              "description": "Exact approved ordinary paths; ignored files are never force-added.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "paths",
+            "message"
+          ]
+        },
+        {
+          "description": "Report this role task's outcome; this alone never proves assignment gates or delivery.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "complete"
+            },
+            "summary": {
+              "description": "Focused outcome passed back to the assigning role.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "summary"
+          ]
+        }
+      ]
+    }
+  }
+}

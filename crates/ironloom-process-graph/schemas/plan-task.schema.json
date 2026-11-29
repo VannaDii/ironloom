@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/PlanTaskData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "PlanTaskData": {
+      "description": "Unchecked construction draft for `PlanTask`; validate before use.",
+      "type": "object",
+      "properties": {
+        "brief": {
+          "description": "Focused requirements supplied to the task's actual worker.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Plan-local tasks whose actual completion is required before dispatch.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkItemId"
+          }
+        },
+        "role_id": {
+          "description": "Exact enabled configured role; never a model or worker substitution.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Stable task identity within this exact plan revision.",
+          "$ref": "#/$defs/WorkItemId"
+        },
+        "write_directories": {
+          "description": "Exact source subtrees this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_files": {
+          "description": "Exact source files this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "role_id",
+        "brief",
+        "write_files",
+        "write_directories",
+        "depends_on"
+      ]
+    },
+    "WorkItemId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom WorkItemId value.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

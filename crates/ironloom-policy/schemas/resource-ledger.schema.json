@@ -1,0 +1,440 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/ResourceLedgerData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "DeviceEvidence": {
+      "description": "Current hardware facts from a selected discovery mechanism on an enrolled physical host.",
+      "type": "object",
+      "properties": {
+        "hardware_key": {
+          "description": "Vendor UUID or hardware key whose scope is explicitly known by the mechanism.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "host_id": {
+          "description": "Physical host, distinct from every service/container node identifier.",
+          "$ref": "#/$defs/HostId"
+        },
+        "parent_id": {
+          "description": "Physical parent view for a partition; absence denotes a full physical device.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "description": "Whether the key is global or host-local.",
+          "$ref": "#/$defs/HardwareScope"
+        },
+        "view_id": {
+          "description": "View identity; different containers may expose aliases of the same physical device.",
+          "$ref": "#/$defs/DeviceId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "view_id",
+        "host_id",
+        "hardware_key",
+        "scope"
+      ]
+    },
+    "DeviceId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom DeviceId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "DeviceMapping": {
+      "description": "Durable relation from one observed alias or partition to one canonical physical pool.",
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "description": "Exact evidence accepted when this mapping was reconciled.",
+          "$ref": "#/$defs/DeviceEvidence"
+        },
+        "pool_id": {
+          "description": "Shared capacity identity, including for overlapping partitions.",
+          "$ref": "#/$defs/DeviceId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "evidence",
+        "pool_id"
+      ]
+    },
+    "HardwareScope": {
+      "description": "Scope supplied by the selected trusted discovery mechanism, never inferred from a node ID.",
+      "oneOf": [
+        {
+          "description": "A vendor hardware UUID; observation on another host requires explicit reconciliation.",
+          "type": "string",
+          "const": "global"
+        },
+        {
+          "description": "A hardware identity meaningful only within the enrolled physical host.",
+          "type": "string",
+          "const": "host"
+        }
+      ]
+    },
+    "HostId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom HostId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "InferenceId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom InferenceId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "NodeId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom NodeId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "PoolRecord": {
+      "description": "Explicit infrastructure policy plus one actual pressure observation.",
+      "type": "object",
+      "properties": {
+        "concurrency": {
+          "description": "Shared configured concurrency across all enabled engines.",
+          "$ref": "#/$defs/Counter"
+        },
+        "device_id": {
+          "description": "Canonical physical pool, never a partition or ordinal.",
+          "$ref": "#/$defs/DeviceId"
+        },
+        "external_used_bytes": {
+          "description": "Unrelated allocation only when separately measured.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headroom_bytes": {
+          "description": "Explicit reserved margin, not an estimated default.",
+          "$ref": "#/$defs/Counter"
+        },
+        "max_age_ms": {
+          "description": "Explicit freshness policy for admission to this pool.",
+          "$ref": "#/$defs/Counter"
+        },
+        "observed_at_ms": {
+          "description": "Actual observation timestamp, not a reservation renewal.",
+          "$ref": "#/$defs/Counter"
+        },
+        "total_bytes": {
+          "description": "Physical capacity; unknown remains unknown.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "used_bytes": {
+          "description": "Total allocation, including unrelated processes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "device_id",
+        "observed_at_ms",
+        "max_age_ms",
+        "headroom_bytes",
+        "concurrency"
+      ]
+    },
+    "ReservationId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ReservationId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "ResidentModelId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ResidentModelId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "ResidentOwner": {
+      "description": "Original service process and generation owning one reusable resident.",
+      "type": "object",
+      "properties": {
+        "expires_at_ms": {
+          "description": "Current execution-owner deadline; expiry requires reconciliation.",
+          "$ref": "#/$defs/Counter"
+        },
+        "fence": {
+          "description": "Centrally issued monotonic residency generation.",
+          "$ref": "#/$defs/Counter"
+        },
+        "instance": {
+          "description": "Exact original process instance, not another process on the same node.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "node_id": {
+          "description": "Enrolled service node; not the physical host identity.",
+          "$ref": "#/$defs/NodeId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "instance",
+        "fence",
+        "expires_at_ms"
+      ]
+    },
+    "ResidentRecord": {
+      "description": "Stable loaded-instance identity and active inference protection, independent of worker lifetime.",
+      "type": "object",
+      "properties": {
+        "active": {
+          "description": "Admitted requests remain present until confirmed completion/termination.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InferenceId"
+          }
+        },
+        "helper_id": {
+          "description": "Original helper identity, when the selected engine uses a managed process.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "key": {
+          "description": "Exact checkpoint, engine, configuration, load options and canonical placement digest.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "last_used_at_ms": {
+          "description": "Last actual request use; status polling and worker tool waits never renew LRU use.",
+          "$ref": "#/$defs/Counter"
+        },
+        "owner": {
+          "description": "Original execution owner; replacement instances cannot adopt it implicitly.",
+          "$ref": "#/$defs/ResidentOwner"
+        },
+        "reservations": {
+          "description": "Exact centrally issued pool reservations.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReservationId"
+          }
+        },
+        "resident_id": {
+          "description": "Reusable resident, distinct from an inference/request/session.",
+          "$ref": "#/$defs/ResidentModelId"
+        },
+        "state": {
+          "description": "Actual phase; only confirmed Ready permits inference admission.",
+          "$ref": "#/$defs/ResidentState"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "resident_id",
+        "key",
+        "owner",
+        "state",
+        "reservations",
+        "active",
+        "last_used_at_ms"
+      ]
+    },
+    "ResidentState": {
+      "description": "Residency execution phase; uncertainty is not idle or freed capacity.",
+      "oneOf": [
+        {
+          "description": "Reservation is durable before any load side effect.",
+          "type": "string",
+          "const": "loading"
+        },
+        {
+          "description": "Exact loaded execution has been confirmed by its original owner.",
+          "type": "string",
+          "const": "ready"
+        },
+        {
+          "description": "Idle eviction is admitted; capacity is retained until confirmed unload.",
+          "type": "string",
+          "const": "unloading"
+        },
+        {
+          "description": "Owner or execution state is lost; neither reuse nor reclamation is allowed.",
+          "type": "string",
+          "const": "uncertain"
+        },
+        {
+          "description": "Original execution is confirmed stopped and reservations have been released.",
+          "type": "string",
+          "const": "stopped"
+        }
+      ]
+    },
+    "ResourceLedgerData": {
+      "description": "Current authority payload. Construct or decode through ResourceLedger, never use unchecked data.",
+      "type": "object",
+      "properties": {
+        "devices": {
+          "description": "Reconciled aliases and partitions; none supplies independent capacity.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeviceMapping"
+          }
+        },
+        "fence": {
+          "description": "Last issued residency generation, never reset by owner expiry.",
+          "$ref": "#/$defs/Counter"
+        },
+        "installation_id": {
+          "description": "Installation authority shared by every node/container in this database.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "pools": {
+          "description": "Explicit pool policy and latest trusted observation.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PoolRecord"
+          }
+        },
+        "reservations": {
+          "description": "Retained claims, including lost owners until actual execution reconciliation.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated"
+          }
+        },
+        "residents": {
+          "description": "Original residency identities, including stopped tombstones preventing identity reuse.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResidentRecord"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "installation_id",
+        "fence",
+        "devices",
+        "pools",
+        "reservations",
+        "residents"
+      ]
+    },
+    "ResourceReservationData": {
+      "description": "Unchecked construction draft for `ResourceReservation`; validate before use.",
+      "type": "object",
+      "properties": {
+        "authority_id": {
+          "description": "One authority for all aliases/partitions of a physical pool.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "bytes": {
+          "description": "Resident/caches/drafts/active request memory plus headroom.",
+          "$ref": "#/$defs/Counter"
+        },
+        "concurrency": {
+          "description": "Configured concurrent request capacity.",
+          "$ref": "#/$defs/Counter"
+        },
+        "device_id": {
+          "description": "Canonical physical capacity pool.",
+          "$ref": "#/$defs/DeviceId"
+        },
+        "expires_at_ms": {
+          "description": "Renewable ownership deadline.",
+          "$ref": "#/$defs/Counter"
+        },
+        "fence": {
+          "description": "Monotonic ownership token; expired lease alone does not free capacity.",
+          "$ref": "#/$defs/Counter"
+        },
+        "node_id": {
+          "description": "Current execution owner.",
+          "$ref": "#/$defs/NodeId"
+        },
+        "partition_id": {
+          "description": "Child view consuming parent capacity.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reservation_id": {
+          "description": "Durable unique claim.",
+          "$ref": "#/$defs/ReservationId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reservation_id",
+        "authority_id",
+        "node_id",
+        "device_id",
+        "fence",
+        "bytes",
+        "concurrency",
+        "expires_at_ms"
+      ]
+    },
+    "Validated": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/ResourceReservationData"
+    }
+  }
+}

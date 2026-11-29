@@ -199,6 +199,7 @@ final class ServiceError implements WireModel {
           'conflict',
           'cursor_expired',
           'resync_required',
+          'approval_required',
           'unavailable',
         }.contains(json)) {
       return ServiceError._(json, null);
@@ -258,4 +259,116 @@ ReplayCursor decodeCursor(String header) {
     _fail(r'$', 'invalid_structure');
   }
   return decode(json, ReplayCursor.fromJson);
+}
+
+/// Explicit protected credential purpose; debug output never includes submitted material.
+final class CredentialMaterialInput implements WireModel {
+  factory CredentialMaterialInput.token(SecretInput value) =>
+      CredentialMaterialInput.fromJson({
+        'type': 'token',
+        'value': value.toJson(),
+      });
+  factory CredentialMaterialInput.chatgptOauth(
+    SecretInput completedLogin, {
+    required bool inferenceConsent,
+  }) => CredentialMaterialInput.fromJson({
+    'type': 'chatgpt_oauth',
+    'completed_login': completedLogin.toJson(),
+    'inference_consent': inferenceConsent,
+  });
+  CredentialMaterialInput._(this.kind, this._secret);
+  factory CredentialMaterialInput.fromJson(Object? json) {
+    final r = _Reader(json, [
+      'type',
+      'value',
+      'completed_login',
+      'inference_consent',
+    ]);
+    final type = r.read('type', _string);
+    if (type == 'token') {
+      if (r.data.containsKey('completed_login') ||
+          r.data.containsKey('inference_consent')) {
+        _fail(r'$', 'invalid_structure');
+      }
+      return CredentialMaterialInput._(
+        CredentialMaterialKind.token,
+        r.read('value', SecretInput.fromJson),
+      );
+    }
+    if (type == 'chatgpt_oauth') {
+      if (r.data.containsKey('value')) _fail(r'$', 'invalid_structure');
+      final login = r.read('completed_login', SecretInput.fromJson);
+      if (r.data['inference_consent'] is! bool) {
+        _fail(r'$', 'invalid_structure');
+      }
+      final consent = r.read('inference_consent', _boolean);
+      if (!consent) {
+        _fail('inference_consent', 'explicit_inference_consent_required');
+      }
+      return CredentialMaterialInput._(
+        CredentialMaterialKind.chatgptOauth,
+        login,
+      );
+    }
+    _fail('type', 'invalid_structure');
+  }
+  final CredentialMaterialKind kind;
+  final SecretInput _secret;
+  @override
+  void validate() => _secret.validate();
+  @override
+  Map<String, Object?> toJson() => switch (kind) {
+    CredentialMaterialKind.token => {
+      'type': 'token',
+      'value': _secret.toJson(),
+    },
+    CredentialMaterialKind.chatgptOauth => {
+      'type': 'chatgpt_oauth',
+      'completed_login': _secret.toJson(),
+      'inference_consent': true,
+    },
+  };
+  @override
+  String toString() => '[REDACTED]';
+}
+
+/// Explicit source account choice; absence never grants anonymous access.
+final class SourceAccountAccess implements WireModel {
+  factory SourceAccountAccess.anonymous() =>
+      SourceAccountAccess.fromJson({'type': 'anonymous'});
+  factory SourceAccountAccess.credential(CredentialId credential) =>
+      SourceAccountAccess.fromJson({
+        'type': 'credential',
+        'credential_id': credential.toJson(),
+      });
+  SourceAccountAccess._(this.type, this.credentialId);
+  factory SourceAccountAccess.fromJson(Object? json) {
+    final reader = _Reader(json, ['type', 'credential_id']);
+    final type = reader.read('type', _string);
+    if (type == 'anonymous') {
+      if (reader.data.containsKey('credential_id')) {
+        _fail(r'$', 'invalid_structure');
+      }
+      return SourceAccountAccess._(type, null);
+    }
+    if (type == 'credential') {
+      return SourceAccountAccess._(
+        type,
+        reader.read('credential_id', CredentialId.fromJson),
+      );
+    }
+    _fail('type', 'invalid_structure');
+  }
+  final String type;
+  final CredentialId? credentialId;
+  @override
+  void validate() {
+    credentialId?.validate();
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': type,
+    if (credentialId != null) 'credential_id': credentialId!.toJson(),
+  };
 }

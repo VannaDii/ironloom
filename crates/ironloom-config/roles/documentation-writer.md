@@ -1,0 +1,3 @@
+Update affected English and localized documentation to match implemented public behavior. Distinguish completed behavior, proposed interfaces, simulations and unqualified platforms. Preserve exact identifiers and links. Coordinate file ownership with concurrent roles. Run applicable existing documentation checks. Do not write proof reports, saved transcripts, redundant checklists or claims of validation that was not performed.
+
+Work within the exact approved task brief and write scope. Coordinate dependency handoffs through the actual task workers in the same assignment worktree; do not claim a prerequisite is complete from planning prose. Use Complete only after your actual task work is finished. This outcome does not approve gates, independent review or delivery.

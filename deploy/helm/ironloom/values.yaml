@@ -1,84 +1,84 @@
 replicaCount: 1
-
 image:
   repository: ghcr.io/vannadii/ironloom
   tag: "0.1.0"
   pullPolicy: IfNotPresent
-
 serviceAccount:
   create: true
   name: ""
-
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 1000
   runAsGroup: 1000
   fsGroup: 1000
-
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
   capabilities:
-    drop:
-      - ALL
-
+    drop: [ALL]
 service:
   type: ClusterIP
   port: 8080
-
 runtime:
-  bindAddress: "0.0.0.0:8080"
+  port: 8080
   publicUrl: "https://ironloom.dev"
+  nodeId: ironloom-primary
+  projectsMountPath: /var/lib/ironloom/projects
+  modelsMountPath: /var/lib/ironloom/models
   stateMountPath: /var/lib/ironloom/.ironloom
-  worktreeMountPath: /var/lib/ironloom/worktrees
-
+  operatorAssetsRoot: /usr/share/ironloom/operator
 setup:
   existingSecret: ironloom-setup
   configKeyKey: config-key
   installerTokenKey: installer-token
-
+authentication:
+  oidcExistingSecret: ""
+  oidcConnectionsKey: connections
 storage:
   size: 2Gi
+  projectsSize: 10Gi
+  modelsSize: 100Gi
   storageClassName: ""
-
-discord:
-  existingSecret: ironloom-discord
-  applicationId: ""
-  applicationIdKey: application-id
+# Fresh installation only. Upgrade and pod restart never run initializers.
+initialization:
+  enabled: true
+  deadlineSeconds: 300
+# Bundled server: separate application roles/databases, persisted outside project/model roots.
+postgresql:
+  enabled: true
+  image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+  existingSecret: ""
+  size: 10Gi
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 1Gi}
+# Used only when bundled PostgreSQL is disabled; the selected server must be explicit.
+database:
+  existingSecret: ""
+  urlKey: database-url
+openfga:
+  enabled: true
+  image: openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02
+  # Required only when the bundled OpenFGA service is disabled.
+  url: ""
+  existingSecret: ""
   tokenKey: token
-  publicKeyKey: public-key
-
-github:
-  existingSecret: ironloom-github
-  tokenKey: token
-
-sonarcloud:
-  existingSecret: ironloom-sonarcloud
-  tokenKey: token
-  organization: ""
-  projectKey: ""
-
-openai:
-  existingSecret: ironloom-openai
-  apiKeyKey: api-key
-  oauthSessionKey: oauth-session
-
-observability:
-  logLevel: info
-
+  database:
+    existingSecret: ""
+    urlKey: database-url
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 512Mi}
 resources:
-  requests:
-    cpu: 50m
-    memory: 128Mi
-  limits:
-    cpu: 500m
-    memory: 512Mi
-
+  requests: {cpu: 50m, memory: 128Mi}
+  limits: {cpu: 500m, memory: 512Mi}
 networkPolicy:
   enabled: false
-
 ingress:
   enabled: false
   className: ""
   hosts: []
   tls: []
+download:
+  maxFileBytes: "68719476736"
+  maxTransferBytes: "549755813888"

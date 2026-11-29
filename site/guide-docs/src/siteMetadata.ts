@@ -3,7 +3,7 @@ export const SITE_NAME = 'Ironloom'
 
 /** Public site description used for HTML metadata, manifests, and structured data. */
 export const SITE_DESCRIPTION =
-  'Ironloom is a Rust supervisor runtime for auditable engineering operations across Discord, GitHub, SonarCloud, and k3s.'
+  'Ironloom is a Rust service for authorized engineering workflows through web and native remote-host control, with GitHub source-of-truth state and SonarCloud quality checks.'
 
 /** Canonical production URL for the Ironloom website. */
 export const DEFAULT_SITE_URL = 'https://ironloom.dev'

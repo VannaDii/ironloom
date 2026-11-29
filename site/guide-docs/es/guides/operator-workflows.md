@@ -1,44 +1,7 @@
 # Flujos de operación
 
-Las acciones de Discord que cambian ciclo de vida deben estar vinculadas exactamente a un work item persistido y a un hilo. Un contexto de hilo faltante o ambiguo falla cerrado antes de que se ejecute cualquier worker.
+Use una conversación autenticada y el proyecto, asignación y revisión actuales. Las preguntas y la aprobación exacta del plan conservan sus comandos duraderos. Solicitar pausa o cancelación no confirma el fin; mandan los permisos actuales y las observaciones reales. Actualice GitHub antes de decidir sobre repositorios, revisiones o entregas.
 
-## Secuencia de comandos
+Se retiran el control de Discord, los enlaces de hilos, el formulario local y la generación de aplicaciones estáticas. No existe la ruta `/setup` ni una alternativa mediante archivo de configuración cifrado. Faltas de infraestructura obligatoria impiden el arranque.
 
-```mermaid
-sequenceDiagram
-  participant Operator as Operador
-  participant Discord as Discord
-  participant Runtime as Runtime
-  participant Supervisor as Supervisor
-  participant GitHub as GitHub
-  participant Worker as Worker
-  participant Storage as Storage
-  Operator->>Discord: Envía slash command en un hilo
-  Discord->>Runtime: POST de interacción firmada
-  Runtime->>Runtime: Verifica firma y resuelve vínculo de hilo
-  alt vínculo faltante o ambiguo
-    Runtime-->>Discord: Devuelve respuesta fail-closed de canal
-    Discord-->>Operator: Explica el vínculo fallido en el hilo
-  else vínculo válido
-    Runtime->>Supervisor: Enruta comando vinculado al hilo
-    Supervisor->>GitHub: Refresca estado fuente de verdad
-    Supervisor->>Worker: Despacha worker elegido por el grafo y el registro
-    Worker->>Storage: Escribe artefacto inmutable
-    Worker-->>Supervisor: Devuelve resultado estructurado
-    Supervisor-->>Runtime: Publica resultado
-    Runtime-->>Discord: Devuelve respuesta de mensaje de canal
-    Discord-->>Operator: Responde al hilo original
-  end
-```
-
-## Vinculación de hilo
-
-Ironloom trata el hilo de Discord como el contexto del operador. Un comando debe resolverse a un único work item antes de ejecutar políticas o despacho de workers.
-
-## Estado de GitHub
-
-El estado de GitHub debe refrescarse antes de decisiones sobre pull requests, ramas, checks, reviews o merges. El estado cacheado puede ayudar con visualización e indexación, pero no es la fuente de verdad.
-
-## Artefactos
-
-El supervisor almacena artefactos inmutables bajo `.ironloom` y los indexa por hilo y work item. Las respuestas para operadores deben apuntar de vuelta al hilo de origen.
+La ejecución completa de comandos, la admisión de recursos, los controles finales y la entrega siguen pendientes. Las pruebas simuladas no califican plataformas nativas ni inferencia real.

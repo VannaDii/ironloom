@@ -4,6 +4,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Explicit selected PostgreSQL connection; failure never selects another installation.
+pub const DATABASE_URL_ENV: &str = "IRONLOOM_DATABASE_URL";
+/// Explicit selected OpenFGA endpoint.
+pub const OPENFGA_URL_ENV: &str = "IRONLOOM_OPENFGA_URL";
+/// Service-to-service OpenFGA authentication, independent from provider inference.
+pub const OPENFGA_TOKEN_ENV: &str = "IRONLOOM_OPENFGA_TOKEN";
+
 /// Shared result type for Ironloom domain validation.
 pub type IronloomResult<T> = Result<T, IronloomError>;
 
@@ -215,3 +222,24 @@ impl JsonSchema for RepositorySlug {
 
 typed_id!(ServerId, "server_id");
 typed_id!(EnvironmentId, "environment_id");
+
+/// Shipped concept-refinement role; operators edit its instructions and select its model.
+pub const PRODUCT_MANAGER_ROLE_ID: &str = "product-manager";
+/// Optional explicitly configured coordination role.
+pub const ORCHESTRATOR_ROLE_ID: &str = "orchestrator";
+
+/// Current private credential metadata kind shared by protected storage and service authority.
+pub const CREDENTIAL_RECORD_KIND: &str = "credential";
+/// Shared serialization scope for source configuration changes and current download authorization.
+pub const CONFIGURATION_SCOPE: &str = "configuration";
+
+/// Explicit separately owned PostgreSQL storage selected for a managed authorization service.
+pub const OPENFGA_DATABASE_URL_ENV: &str = "IRONLOOM_OPENFGA_DATABASE_URL";
+/// Maximum UTF-8 file content carried by one workspace tool operation, bounding memory and results.
+pub const MAX_WORKSPACE_FILE_BYTES: usize = 1024 * 1024;
+
+/// Private trusted-helper entrypoint used only after command containment is established.
+pub const SANDBOX_RELEASE_EXEC: &str = "sandbox-exec";
+
+/// Shared argument and lifetime validation for controlled commands and required gates.
+pub mod commands;

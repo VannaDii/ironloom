@@ -1,0 +1,122 @@
+{{- if and .Release.IsInstall .Values.initialization.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ironloom.fullname" . }}-initialize
+  labels:
+    {{- include "ironloom.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ .Values.initialization.deadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "ironloom.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: initializer
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      initContainers:
+        - name: wait-database
+          image: {{ .Values.postgresql.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.databaseSecret" . }}
+                  key: {{ include "ironloom.databaseKey" . }}
+          command: [/bin/sh, -ec]
+          args:
+            - until pg_isready --quiet --dbname="$DATABASE_URL"; do sleep 1; done
+      containers:
+        - name: initialize
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args: [initialize]
+          env:
+            - name: IRONLOOM_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.databaseSecret" . }}
+                  key: {{ include "ironloom.databaseKey" . }}
+            - name: IRONLOOM_INSTALLER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.setup.existingSecret }}
+                  key: {{ .Values.setup.installerTokenKey }}
+{{- if .Values.openfga.enabled }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ironloom.fullname" . }}-openfga-initialize
+  labels:
+    {{- include "ironloom.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ .Values.initialization.deadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "ironloom.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: initializer
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      initContainers:
+        - name: require-fresh-database
+          image: {{ .Values.postgresql.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.openfgaDatabaseSecret" . }}
+                  key: {{ include "ironloom.openfgaDatabaseKey" . }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              until pg_isready --quiet --dbname="$DATABASE_URL"; do sleep 1; done
+              empty="$(psql --dbname="$DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 --tuples-only --no-align --command="SELECT NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema'))")"
+              if [ "$empty" != t ]; then
+                echo 'OpenFGA database is not empty; fresh initialization refused' >&2
+                exit 1
+              fi
+      containers:
+        - name: initialize
+          image: {{ .Values.openfga.image | quote }}
+          args: [migrate]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: OPENFGA_DATASTORE_ENGINE
+              value: postgres
+            - name: OPENFGA_DATASTORE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.openfgaDatabaseSecret" . }}
+                  key: {{ include "ironloom.openfgaDatabaseKey" . }}
+{{- end }}
+{{- end }}

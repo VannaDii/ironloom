@@ -5,18 +5,18 @@ Ironloom mantiene estrictas las responsabilidades de cada crate para que la orqu
 | Crate | Responsabilidad |
 | --- | --- |
 | `ironloom-core` | IDs tipados, primitivas de repositorio y rama, errores compartidos. |
-| `ironloom-config` | Resolución de configuración de runtime, controles de configuración y precedencia del entorno. |
+| `ironloom-service` | Contratos validados del servicio, autenticación y registro nativo, y puertos independientes de la composición. |
+| `ironloom-config` | Infraestructura y configuración editable de la fábrica; consultas externas explícitas. |
 | `ironloom-artifacts` | Envoltorios de artefactos inmutables y contratos de esquema. |
-| `ironloom-storage` | Estado del sistema de archivos `.ironloom/`, índices de artefactos, configuración cifrada y vínculos persistidos de hilo. |
+| `ironloom-storage` | Registros duraderos, cifrado privado, dependencias administradas e índices por elemento de trabajo. |
 | `ironloom-policy` | Decisiones de política que fallan de forma cerrada. |
 | `ironloom-process-graph` | Validación y enrutamiento del process graph tipado. |
 | `ironloom-queue` | Contratos duraderos del ciclo de vida de work items. |
 | `ironloom-observability` | Registros de auditoría y telemetría. |
 | `ironloom-worktrees` | Seguridad de worktrees locales de git. |
-| `ironloom-gates` | Contratos de controles y ejecución de comandos permitidos con timeouts, directorios de trabajo, control de entorno y streams capturados. |
+| `ironloom-gates` | Política de validación y contratos de resultados de los controles. El runtime gestiona la ejecución física mediante el límite de procesos de los trabajadores. |
 | `ironloom-workers` | Envoltorios de solicitud/respuesta y registro de workers en proceso. |
-| `ironloom-supervisor` | Selección de rutas del process graph y despacho de workers mediante registro. |
-| `ironloom-discord` | Adaptador de operador consciente de hilos con verificación de interacciones HTTP firmadas. |
+| `ironloom-supervisor` | Reglas puras de roles configurados y despacho de workers. |
 | `ironloom-github` | Solicitudes API de GitHub como fuente de verdad, transporte HTTP y proyecciones de repositorio, pull request y check-runs. |
 | `ironloom-sonarcloud` | Bootstrap de SonarCloud, transporte HTTP, polling de quality gate y normalización de issues. |
-| `ironloom-runtime` | Composición del servicio, health, readiness y superficie HTTP de configuración inicial. |
+| `ironloom-runtime` | Composición autenticada, HTTP/SSE y vida útil de adaptadores. |

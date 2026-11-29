@@ -1,31 +1,11 @@
 # Storage API
 
-Only `ironloom-storage` reads or writes `.ironloom/` paths directly.
+Only `ironloom-storage` accesses `.ironloom/` paths. Domain artifacts retain checksum, work-item and correlation identities and are indexed by work item; no thread identity or binding index is created. PostgreSQL owns current service records, sessions, command replay, history and fences. Private credential encryption and managed dependency storage remain separate from writable project/model roots. Removing the retired setup reader does not delete existing files.
 
-## Artifact Storage
+Discord control, thread bindings, the local setup form and static app generation are retired. There is no `/setup` route or encrypted setup-file fallback. The service rejects missing required infrastructure settings.
 
-Artifacts are persisted under the runtime state root and indexed by Discord thread and work item. Writes use a temporary file followed by an atomic rename.
+Complete command execution, resource admission, final gates and delivery remain in progress. Scripted checks do not qualify native platforms or real inference.
 
-## Thread Bindings
+The internal PostgreSQL state-change feed provides committed cursors per assignment, node, project, operator, installation, canonical resource pool, or download. Owning transactions call `append_changes` once with the complete scope set after state writes, then perform final authority/session/claim checks and use the original commit. `ResourceTransaction::commit_with_changes` appends before its retained final session/claim checks; existing commits still emit no changes until their producers are connected. One listener shared across store clones continuously receives notification hints, while bounded local subscriptions replay durable pages and explicitly resynchronize after lag or reconnect. Lease events retain the original dispatch identity, fence, and database deadline without the private job body; renewals serve expiry scheduling, not repeated status queries. `get_with_change_cursor` reads a record and its current scope watermark in one statement snapshot: this coalesces current state rather than assigning it an older event cursor. These are internal ports, not authorized UI updates; runtime must project typed current-authorized updates. Existing conversation history remains separate. Producer/consumer conversion, removal of existing status polling, and missing external resource/readiness producers remain unfinished; no migration or native-platform qualification is claimed. `Store::close` also closes the shared listener and terminates live subscriptions; retained clones cannot reopen it.
 
-Thread bindings are persisted under the `.ironloom` index tree. Runtime command intake resolves a Discord thread to exactly one work item before policy, process graph routing, or worker dispatch can run. Missing, invalid, or ambiguous bindings fail closed.
-
-## Encrypted Setup Storage
-
-Local setup configuration is stored at:
-
-```text
-${IRONLOOM_STATE_ROOT}/setup/config.enc.json
-```
-
-The file stores:
-
-- encrypted JSON setup payload
-- random nonce
-- setup storage version
-
-The plaintext setup values are not written to disk. Unix writes use owner-only file permissions.
-
-## Key Requirement
-
-`IRONLOOM_CONFIG_KEY` must be base64-encoded 32-byte key material. A recreated pod with the same PVC must receive the same key to decrypt saved setup.
+Dispatch producers now commit node queue and assignment control/terminal notifications with their owning state. Claim acquisition publishes `Claimed` with the actual initial database deadline; renewal publishes only its exact assignment deadline, without waking unrelated queue/status readers. Yield, terminal confirmation and reconciliation expose the actual locked lease for a `Released` fact. `expire_claim` is a one-shot exact fence/deadline check: stale, renewed, replaced or already-fenced claims emit nothing. Actual expiry requests existing reconciliation and retains unresolved effects; it never proves termination or releases ownership. Owning runtime commits append the complete scope set before final live session/claim checks. Existing consumers, background claiming and status-poll removal are not implemented by these producers. Confirmed control observations retain the original node/project/control identity, live lease and full quiescence checks after origin logout; human commands and new work still require a current session.
