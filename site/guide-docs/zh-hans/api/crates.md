@@ -14,7 +14,7 @@ Ironloom 严格保持 crate 职责边界，使运行时编排与领域逻辑分�
 | `ironloom-queue` | 持久工作项生命周期契约。 |
 | `ironloom-observability` | 审计和遥测记录。 |
 | `ironloom-worktrees` | 本地 git worktree 安全。 |
-| `ironloom-gates` | 关卡契约，以及带超时、工作目录、环境控制和捕获流的 allow-list 命令执行。 |
+| `ironloom-gates` | 关卡验证策略与结果契约。运行时通过工作进程边界负责实际关卡执行。 |
 | `ironloom-workers` | 工作器请求/响应信封和进程内工作器注册表。 |
 | `ironloom-supervisor` | 配置角色路由及工作器分发的纯规则。 |
 | `ironloom-github` | GitHub 事实源 API 请求、HTTP transport，以及仓库、拉取请求和 check-run 投影。 |
