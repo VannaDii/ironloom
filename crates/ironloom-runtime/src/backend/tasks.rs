@@ -332,7 +332,10 @@ impl FactoryBackend {
         batch.lock_configuration().await.map_err(database)?;
         self.require_current_assignment_task(&mut batch, claim, worker)
             .await?;
-        batch.commit(&Value::Null).await.map_err(database)?;
+        batch
+            .commit(&serde_json::json!({"worker_id": worker}))
+            .await
+            .map_err(database)?;
         Ok(())
     }
 }
