@@ -2837,18 +2837,7 @@ impl ironloom_models::providers::Provider for PolicyCall {
             ironloom_models::providers::AdapterError,
         >,
     > {
-        Box::pin(async move {
-            let (sender, receiver) = tokio::sync::mpsc::channel(2);
-            let call =
-                json!({"tool_call_id":self.call,"name":self.name,"arguments":self.arguments});
-            for (kind, text, call_id) in [
-                ("tool_ready", call.to_string(), Some(self.call)),
-                ("completed", String::new(), None),
-            ] {
-                sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":call_id,"kind":kind,"text":text,"state":null})).unwrap()).await.unwrap();
-            }
-            Ok(receiver)
-        })
+        policy_calls(request, std::slice::from_ref(self))
     }
     fn cancel(
         &self,
@@ -2856,6 +2845,45 @@ impl ironloom_models::providers::Provider for PolicyCall {
     ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
         Box::pin(async { Ok(()) })
     }
+}
+struct PolicyCalls(Vec<PolicyCall>);
+impl ironloom_models::providers::Provider for PolicyCalls {
+    fn stream(
+        &self,
+        request: ironloom_models::factory::InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        policy_calls(request, &self.0)
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+fn policy_calls(
+    request: ironloom_models::factory::InferenceRequest,
+    calls: &[PolicyCall],
+) -> BoxFuture<
+    '_,
+    Result<ironloom_models::providers::InferenceStream, ironloom_models::providers::AdapterError>,
+> {
+    Box::pin(async move {
+        let (sender, receiver) = tokio::sync::mpsc::channel(calls.len() + 1);
+        for call in calls {
+            let invocation =
+                json!({"tool_call_id":call.call,"name":call.name,"arguments":call.arguments});
+            sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":call.call,"kind":"tool_ready","text":invocation.to_string(),"state":null})).unwrap()).await.unwrap();
+        }
+        sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":null,"kind":"completed","text":"","state":null})).unwrap()).await.unwrap();
+        Ok(receiver)
+    })
 }
 fn policy_command(
     key: &str,
@@ -3281,11 +3309,38 @@ async fn validation_policy_fixture(
     else {
         panic!("actual delegated child required")
     };
-    for (key, contents, expect_allowed) in [
+    let writes = [
         ("policy-write-current", "original", true),
         ("policy-write-changed", "must not write B", false),
         ("policy-write-restored", "must not write restored A", false),
-    ] {
+    ];
+    // All three real calls are admitted before the policy interleave. Only their saved effects
+    // may resolve afterwards; no new response can be opened for an obsolete task context.
+    let response = PolicyCalls(
+        writes
+            .iter()
+            .map(|(key, contents, _)| PolicyCall {
+                call: key,
+                name: "files",
+                arguments: json!({"action":"write","path":"policy-owned.txt","contents":contents}),
+            })
+            .collect(),
+    );
+    Arc::new(backend.clone())
+        .start_role_response(
+            claim.clone(),
+            child.clone(),
+            id("product-manager"),
+            "Policy-bound file mutation".into(),
+            BTreeMap::from([(
+                id("fixture"),
+                Arc::new(response) as Arc<dyn ironloom_models::providers::Provider>,
+            )]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    for (key, _, expect_allowed) in writes {
         if !expect_allowed {
             let current = backend
                 .configuration(session.clone(), Some(project.clone()))
@@ -3332,25 +3387,6 @@ async fn validation_policy_fixture(
                 "denied approval leaves original history unchanged"
             );
         }
-        let response = PolicyCall {
-            call: key,
-            name: "files",
-            arguments: json!({"action":"write","path":"policy-owned.txt","contents":contents}),
-        };
-        Arc::new(backend.clone())
-            .start_role_response(
-                claim.clone(),
-                child.clone(),
-                id("product-manager"),
-                "Policy-bound file mutation".into(),
-                BTreeMap::from([(
-                    id("fixture"),
-                    Arc::new(response) as Arc<dyn ironloom_models::providers::Provider>,
-                )]),
-            )
-            .await
-            .unwrap()
-            .unwrap();
         assert!(matches!(
             Arc::new(backend.clone())
                 .advance_role(claim.clone(), child.clone(), BTreeMap::new())
@@ -3377,6 +3413,20 @@ async fn validation_policy_fixture(
             "denied write never creates a source journal"
         );
     }
+    let denied = Arc::new(backend.clone())
+        .start_role_response(
+            claim.clone(),
+            child.clone(),
+            id("product-manager"),
+            "Policy-bound file mutation".into(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied, Err(ServiceError::ApprovalRequired)),
+        "a new response must not reuse the obsolete approved task"
+    );
     let before = backend
         .snapshot(
             session.clone(),
