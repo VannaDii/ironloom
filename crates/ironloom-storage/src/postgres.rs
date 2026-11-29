@@ -30,6 +30,8 @@ pub mod requests;
 pub mod resources;
 /// Historical turn outcomes and exact item lookup at durable service watermarks.
 pub mod turns;
+/// Dispatch-fenced source freezes and mutation drain observations.
+pub mod validation;
 
 /// Redacted durable storage failures; callers never receive SQL or connection secrets.
 #[derive(Debug, Error)]

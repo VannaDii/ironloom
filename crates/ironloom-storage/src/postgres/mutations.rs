@@ -79,7 +79,7 @@ impl Batch {
         operation: &ActorId,
         body: &Value,
     ) -> Result<bool, DatabaseError> {
-        self.require_dispatch(claim).await?;
+        self.require_source_mutable(claim).await?;
         if !body.is_object() {
             return Err(DatabaseError::Conflict);
         }

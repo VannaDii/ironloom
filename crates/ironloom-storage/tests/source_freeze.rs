@@ -1,0 +1,302 @@
+//! Actual PostgreSQL source admission and drain ordering, without filesystem/process execution.
+use ironloom_core::*;
+use ironloom_storage::{
+    factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData},
+    postgres::{
+        Batch, DatabaseError, Operation, Store,
+        mutations::MutationState,
+        paths::{PathAccess, PathArea, PathOperation},
+        processes::ProcessState,
+    },
+};
+use serde_json::json;
+use sqlx::{ConnectOptions, postgres::PgPoolOptions};
+use std::{str::FromStr, time::Duration};
+
+fn id(value: &str) -> ActorId {
+    ActorId::new(value).unwrap()
+}
+async fn batch(store: &Store, operator: &OperatorId, name: &str) -> Batch {
+    let Operation::Write(batch) = store
+        .begin(
+            operator,
+            &CommandId::new(name).unwrap(),
+            &json!({"operation":name}),
+            &id(name),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh operation")
+    };
+    *batch
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL"]
+async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_resume_invalidates()
+{
+    let options = sqlx::postgres::PgConnectOptions::from_str(
+        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
+    )
+    .unwrap()
+    .disable_statement_logging();
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let name = format!("ironloom_source_freeze_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.database(&name))
+        .await
+        .unwrap();
+    let store = Store::from_pool(pool.clone());
+    let operator = OperatorId::new("operator").unwrap();
+    let project = ProjectId::new("project").unwrap();
+    let assignment = AssignmentId::new("assignment").unwrap();
+    let node = NodeId::new("node").unwrap();
+    store
+        .initialize(&id("installation"), b"fixture-bootstrap")
+        .await
+        .unwrap();
+    store
+        .register_local(&operator, "operator", "fixture-password-hash")
+        .await
+        .unwrap();
+    store
+        .enroll_node(
+            NodeEnrollment::new(NodeEnrollmentData {
+                installation_id: InstallationId::new("installation").unwrap(),
+                node_id: node.clone(),
+                host_id: HostId::new("host").unwrap(),
+                approved_by: operator.clone(),
+                public_key: id("fixture-key"),
+                key_access_ref: CredentialId::new("key").unwrap(),
+                protocol_revision: Counter::new(1),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut setup = batch(&store, &operator, "setup").await;
+    setup
+        .create_project(&project, "Fixture", None)
+        .await
+        .unwrap();
+    setup
+        .put(
+            "assignment",
+            &id(assignment.as_str()),
+            Some(&project),
+            None,
+            None,
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    setup
+        .enqueue_dispatch(&assignment, &project, &node, &json!({}))
+        .await
+        .unwrap();
+    setup.commit(&json!({})).await.unwrap();
+    let claim = store
+        .claim_next(&node, &id("instance"), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    let worker = WorkerId::new("worker").unwrap();
+    let mutation = id("original-mutation");
+    let process = id("original-process");
+    let mut original = batch(&store, &operator, "admit-original").await;
+    assert!(
+        original
+            .prepare_mutation(
+                &claim,
+                &mutation,
+                &id("source-write"),
+                &json!({"path":"source.rs"})
+            )
+            .await
+            .unwrap()
+    );
+    original
+        .acquire_paths(
+            &claim,
+            &worker,
+            &PathOperation::Mutation(mutation.clone()),
+            &[PathAccess::new(PathArea::Workspace, "source.rs".into(), false).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert!(
+        original
+            .prepare_process(&claim, &process, &worker, &id("fixture-boot"), &json!({}))
+            .await
+            .unwrap()
+    );
+    original
+        .acquire_paths(
+            &claim,
+            &worker,
+            &PathOperation::Process(process.clone()),
+            &[PathAccess::new(PathArea::Workspace, "other.rs".into(), false).unwrap()],
+        )
+        .await
+        .unwrap();
+    original.commit(&json!({})).await.unwrap();
+    let mut freezing = batch(&store, &operator, "freeze").await;
+    let frozen = freezing.freeze_source(&claim).await.unwrap();
+    assert!(frozen.frozen && !frozen.drained);
+    // Different operation scopes still serialize through the same actual dispatch row.
+    let contender_store = store.clone();
+    let contender_operator = operator.clone();
+    let contender_claim = claim.clone();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let mut contender = tokio::spawn(async move {
+        let mut batch = batch(&contender_store, &contender_operator, "racing-write").await;
+        entered.send(()).unwrap();
+        batch
+            .prepare_mutation(
+                &contender_claim,
+                &id("racing-mutation"),
+                &id("source-write"),
+                &json!({}),
+            )
+            .await
+    });
+    waiting.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut contender)
+            .await
+            .is_err()
+    );
+    freezing.commit(&json!({})).await.unwrap();
+    assert!(matches!(
+        contender.await.unwrap(),
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(
+        store
+            .mutation(&id("racing-mutation"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut blocked = batch(&store, &operator, "blocked-path").await;
+    assert!(matches!(
+        blocked
+            .acquire_paths(
+                &claim,
+                &worker,
+                &PathOperation::Process(process.clone()),
+                &[PathAccess::new(PathArea::Workspace, "new.rs".into(), false).unwrap()]
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    drop(blocked);
+    let mut observe = batch(&store, &operator, "observe-original").await;
+    observe
+        .observe_mutation(&claim, &mutation, MutationState::Uncertain)
+        .await
+        .unwrap();
+    assert!(matches!(
+        observe.require_source_frozen(&claim, frozen.revision).await,
+        Err(DatabaseError::Conflict)
+    ));
+    observe
+        .observe_mutation(&claim, &mutation, MutationState::Applied)
+        .await
+        .unwrap();
+    observe
+        .release_paths(&claim, &PathOperation::Mutation(mutation.clone()))
+        .await
+        .unwrap();
+    // Prepared with no PID has a genuine no-launch outcome; never fabricate a stopped process.
+    observe
+        .observe_process(&claim, &process, ProcessState::NotStarted)
+        .await
+        .unwrap();
+    observe
+        .release_paths(&claim, &PathOperation::Process(process))
+        .await
+        .unwrap();
+    let drained = observe
+        .require_source_frozen(&claim, frozen.revision)
+        .await
+        .unwrap();
+    assert!(drained.drained);
+    observe.commit(&json!({})).await.unwrap();
+    let mut outputs = batch(&store, &operator, "artifact-output").await;
+    let output = id("artifact-process");
+    outputs
+        .prepare_process(&claim, &output, &worker, &id("fixture-boot"), &json!({}))
+        .await
+        .unwrap();
+    outputs
+        .acquire_paths(
+            &claim,
+            &worker,
+            &PathOperation::Process(output.clone()),
+            &[PathAccess::new(PathArea::Artifacts, "validation-output".into(), true).unwrap()],
+        )
+        .await
+        .unwrap();
+    outputs
+        .observe_process(&claim, &output, ProcessState::NotStarted)
+        .await
+        .unwrap();
+    outputs
+        .release_paths(&claim, &PathOperation::Process(output))
+        .await
+        .unwrap();
+    outputs.commit(&json!({})).await.unwrap();
+    let mut reopen = batch(&store, &operator, "resume").await;
+    assert!(matches!(
+        reopen.resume_source(&claim, frozen.revision + 1).await,
+        Err(DatabaseError::Conflict)
+    ));
+    let resumed = reopen.resume_source(&claim, frozen.revision).await.unwrap();
+    assert!(!resumed.frozen && resumed.revision > frozen.revision);
+    assert!(matches!(
+        reopen.require_source_frozen(&claim, frozen.revision).await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(
+        reopen
+            .prepare_mutation(
+                &claim,
+                &id("corrective-edit"),
+                &id("source-write"),
+                &json!({})
+            )
+            .await
+            .unwrap()
+    );
+    reopen
+        .observe_mutation(&claim, &id("corrective-edit"), MutationState::NotApplied)
+        .await
+        .unwrap();
+    let next = reopen.freeze_source(&claim).await.unwrap();
+    assert!(next.frozen && next.drained && next.revision > resumed.revision);
+    let mut foreign = claim.clone();
+    foreign.fence = Counter::new(claim.fence.get() + 1);
+    assert!(matches!(
+        reopen.resume_source(&foreign, next.revision).await,
+        Err(DatabaseError::Conflict)
+    ));
+    reopen.commit(&json!({})).await.unwrap();
+    drop(store);
+    pool.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}

@@ -80,6 +80,9 @@ impl Batch {
             return Err(DatabaseError::Conflict);
         }
         self.require_dispatch(claim).await?;
+        if paths.iter().any(|path| path.area == PathArea::Workspace) {
+            self.require_source_mutable(claim).await?;
+        }
         self.path_activity(claim, operation, false).await?;
         let (kind, id) = operation.parts();
         let rows=sqlx::query("SELECT area,relative_path,subtree,operation_kind,operation_id,worker_id,fence FROM ironloom.file_owners WHERE assignment_id=$1")
