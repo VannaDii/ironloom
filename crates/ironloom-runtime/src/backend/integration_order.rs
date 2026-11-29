@@ -484,10 +484,10 @@ impl FactoryBackend {
         worker: WorkerId,
         materialized: AssignmentIntegrationMaterialization,
         review: AssignmentReviewResult,
-        paths: Vec<String>,
-        message: String,
+        content: (Vec<String>, String),
         call: ToolCallId,
     ) -> Result<IntegrationEffect<AssignmentIntegrationResult>, ServiceError> {
+        let (paths, message) = content;
         let request = FinalizationRequest {
             review: review.clone(),
             paths: paths.clone(),
@@ -500,8 +500,7 @@ impl FactoryBackend {
                 worker.clone(),
                 materialized.clone(),
                 review,
-                paths,
-                message,
+                (paths, message),
                 Some(call),
             )
             .await
@@ -1207,8 +1206,7 @@ impl FactoryBackend {
             worker,
             materialized,
             review,
-            paths,
-            message,
+            (paths, message),
             None,
         )
         .await
@@ -1219,10 +1217,10 @@ impl FactoryBackend {
         worker: WorkerId,
         materialized: AssignmentIntegrationMaterialization,
         review: AssignmentReviewResult,
-        paths: Vec<String>,
-        message: String,
+        content: (Vec<String>, String),
         call: Option<ToolCallId>,
     ) -> Result<AssignmentIntegrationResult, ServiceError> {
+        let (paths, message) = content;
         tokio::spawn(async move {
             self.finalize_integration_owned(
                 &claim,

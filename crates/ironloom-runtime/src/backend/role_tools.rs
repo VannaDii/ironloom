@@ -877,6 +877,7 @@ impl FactoryBackend {
                             dialog.worker_id.clone(),
                             target.clone(),
                             message,
+                            call.tool_call_id.clone(),
                         ))
                         .await?
                         {
@@ -917,8 +918,8 @@ impl FactoryBackend {
                             dialog.worker_id.clone(),
                             materialized.clone(),
                             round.review().clone(),
-                            paths,
-                            message,
+                            (paths, message),
+                            call.tool_call_id.clone(),
                         ))
                         .await?
                         {
@@ -944,6 +945,116 @@ impl FactoryBackend {
             Ok(RoleStep::Progress)
         })
     }
+    /// Requires the immutable actual integration call to remain unresolved under admission locks.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn require_unresolved_integration_call(
+        &self,
+        batch: &mut ironloom_storage::postgres::Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        call: &ToolCallId,
+    ) -> Result<(), ServiceError> {
+        let row = batch
+            .get(
+                ROLE_CALL,
+                &actor(&format!("{}:{}", worker.as_str(), call.as_str()))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(row.body)?;
+        let saved = batch
+            .get("role_dialog", &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let dialog: RoleDialog = read(saved.body)?;
+        if intent.worker != *worker
+            || intent.assignment != claim.assignment_id
+            || intent.invocation.tool_call_id != *call
+            || row.assignment.as_ref() != Some(&claim.assignment_id)
+            || dialog.worker_id != *worker
+            || dialog.assignment_id != claim.assignment_id
+            || row.project != saved.project
+            || row.assignment != saved.assignment
+            || !matches!(
+                intent.effect,
+                Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. }
+            )
+            || !roles::pending_role_calls(&dialog).contains(&intent.invocation)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn require_integration_rejection(
+        &self,
+        batch: &mut ironloom_storage::postgres::Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        call: &ToolInvocation,
+    ) -> Result<(), ServiceError> {
+        self.require_unresolved_integration_call(
+            batch,
+            claim,
+            &dialog.worker_id,
+            &call.tool_call_id,
+        )
+        .await?;
+        let row = batch
+            .get(
+                ROLE_CALL,
+                &actor(&format!(
+                    "{}:{}",
+                    dialog.worker_id.as_str(),
+                    call.tool_call_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(row.body)?;
+        if intent.invocation != *call || row.project.as_ref() != Some(&run.project_id) {
+            return Err(ServiceError::Conflict);
+        }
+        let unadmitted = match intent.effect {
+            Effect::IntegrateSource { round, .. } => {
+                self.integration_effect_unadmitted_in_batch(
+                    batch,
+                    claim,
+                    &dialog.worker_id,
+                    round.integration_target().ok_or(ServiceError::Conflict)?,
+                    None,
+                )
+                .await?
+            }
+            Effect::FinalizeIntegration {
+                round,
+                paths,
+                message,
+            } => {
+                let materialized = round
+                    .integration_materialization()
+                    .ok_or(ServiceError::Conflict)?;
+                self.integration_effect_unadmitted_in_batch(
+                    batch,
+                    claim,
+                    &dialog.worker_id,
+                    materialized.target(),
+                    Some((materialized, round.review(), &paths, &message)),
+                )
+                .await?
+            }
+            _ => return Err(ServiceError::Conflict),
+        };
+        if !unadmitted {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     async fn reject_original_integration(
         &self,
@@ -952,10 +1063,10 @@ impl FactoryBackend {
         dialog: &mut RoleDialog,
         call: &ToolInvocation,
     ) -> Result<(), ServiceError> {
-        self.role_tool_result_value(claim,run,dialog,call,ToolResult::new(ToolResultData {
+        self.role_tool_result_checked(claim,run,dialog,call,(ToolResult::new(ToolResultData {
             tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,
             content:"The original integration target became obsolete before admission; prepare a new explicitly reviewed decision.".into(),
-        }).map_err(ServiceError::Validation)?,None).await
+        }).map_err(ServiceError::Validation)?,None),true).await
     }
     /// Requires the exact actual original Review call and its immutable service-bound target.
     /// Historical target capture never grants current review eligibility or retargets this call.
@@ -1539,6 +1650,20 @@ impl FactoryBackend {
         result: ToolResult,
         summary: Option<&String>,
     ) -> Result<(), ServiceError> {
+        self.role_tool_result_checked(claim, run, dialog, call, (result, summary), false)
+            .await
+    }
+
+    async fn role_tool_result_checked(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &mut RoleDialog,
+        call: &ToolInvocation,
+        outcome: (ToolResult, Option<&String>),
+        integration_rejection: bool,
+    ) -> Result<(), ServiceError> {
+        let (result, summary) = outcome;
         if result.tool_call_id != call.tool_call_id {
             return Err(ServiceError::Conflict);
         }
@@ -1569,9 +1694,24 @@ impl FactoryBackend {
         let Operation::Write(mut batch) = operation else {
             return Ok(());
         };
+        if integration_rejection {
+            batch
+                .lock_source_commit_scope(&workspaces::workspace_scope(&run.project_id)?)
+                .await
+                .map_err(database)?;
+        }
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, run).await?;
+        #[cfg(target_os = "linux")]
+        if integration_rejection {
+            self.require_integration_rejection(&mut batch, claim, run, dialog, call)
+                .await?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if integration_rejection {
+            return Err(ServiceError::Unavailable);
+        }
         let snapshot = conversations::stored_snapshot(
             batch
                 .get("conversation", &actor(run.conversation_id.as_str())?)
