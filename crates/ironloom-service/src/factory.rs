@@ -1364,6 +1364,61 @@ CreateProject, CreateProjectData {
     required("name", &value.name)
 }
 }
+/// Explicit protected material purpose; control enrollment never supplies inference credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialMaterialKind {
+    /// Opaque API key or source bearer token, used only by the explicitly selected transport.
+    Token,
+    /// Supported completed ChatGPT OAuth login explicitly consented for eligible inference.
+    ChatgptOauth,
+}
+/// Secret submission draft. No field is returned by metadata/read APIs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CredentialMaterialInputData {
+    /// Opaque API key or source bearer token.
+    Token {
+        /// Actual protected token, never interpreted as account JSON.
+        value: SecretInput,
+    },
+    /// Explicit import of the current supported completed-login record for eligible inference.
+    ChatgptOauth {
+        /// Complete current login record, validated by the owning service before encryption.
+        completed_login: SecretInput,
+        /// Explicit inference authorization for this import; must be true.
+        inference_consent: bool,
+    },
+}
+/// Strict purpose-tagged input; construction, deserialization and shared decode enforce consent.
+pub type CredentialMaterialInput =
+    ironloom_core::validation::Validated<CredentialMaterialInputData>;
+impl CredentialMaterialInputData {
+    /// Returns only the nonsecret material purpose for authorized metadata projection.
+    pub fn kind(&self) -> CredentialMaterialKind {
+        match self {
+            Self::Token { .. } => CredentialMaterialKind::Token,
+            Self::ChatgptOauth { .. } => CredentialMaterialKind::ChatgptOauth,
+        }
+    }
+}
+impl ironloom_core::validation::Validate for CredentialMaterialInputData {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        if matches!(
+            self,
+            Self::ChatgptOauth {
+                inference_consent: false,
+                ..
+            }
+        ) {
+            return Err(ValidationErrors::field(
+                "inference_consent",
+                "explicit_inference_consent_required",
+            ));
+        }
+        Ok(())
+    }
+}
 /// Credential management, independent from session login or inference billing.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1386,6 +1441,8 @@ CredentialSummary, CredentialSummaryData {
     owner: OperatorId,
     /// Nonsecret human label.
     label: ActorId,
+    /// Protected material purpose, without account identity, login provenance or secrets.
+    material_kind: CredentialMaterialKind,
     /// Current management revision.
     revision: Counter,
     /// Current operation-specific effective grants; no plaintext secret.
@@ -1409,7 +1466,7 @@ CredentialCommand, CredentialCommandData {
     /// Required for creation; optional on replacement.
     label: Option<ActorId>,
     /// Required only for create/replace, never emitted by read APIs.
-    secret: Option<SecretInput>,
+    secret: Option<CredentialMaterialInput>,
     /// Required only for share/revoke.
     grantee: Option<OperatorId>,
     /// Share grants limited to credential operations.

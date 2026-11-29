@@ -3,6 +3,7 @@ import 'package:ironloom_client/ironloom_client.dart';
 import 'package:uuid/uuid.dart';
 
 import '../widgets.dart';
+import 'credential_material_editor.dart';
 
 class AccessPage extends StatefulWidget {
   const AccessPage({super.key, required this.client});
@@ -15,7 +16,6 @@ class _AccessPageState extends State<AccessPage> {
   List<CredentialSummary> credentials = [];
   String? error, notice;
   final label = TextEditingController(),
-      secret = TextEditingController(),
       node = TextEditingController(),
       registration = TextEditingController(),
       grantee = TextEditingController();
@@ -29,7 +29,7 @@ class _AccessPageState extends State<AccessPage> {
 
   @override
   void dispose() {
-    for (final field in [label, secret, node, registration, grantee]) {
+    for (final field in [label, node, registration, grantee]) {
       field.dispose();
     }
     super.dispose();
@@ -52,7 +52,7 @@ class _AccessPageState extends State<AccessPage> {
   Future<void> mutate(
     CredentialSummary record,
     CredentialOperation operation, {
-    SecretInput? value,
+    CredentialMaterialInput? value,
     OperatorId? recipient,
     List<Permission> permissions = const [],
     bool revoke = false,
@@ -128,29 +128,20 @@ class _AccessPageState extends State<AccessPage> {
             decoration: const InputDecoration(labelText: 'Nonsecret label'),
           ),
           const SizedBox(height: 12),
-          TextField(
-            controller: secret,
-            obscureText: true,
-            enableSuggestions: false,
-            autocorrect: false,
-            decoration: const InputDecoration(labelText: 'Credential material'),
-          ),
-          const SizedBox(height: 12),
-          AsyncAction(
-            label: 'Save private credential',
-            action: () async {
+          CredentialMaterialEditor(
+            actionLabel: 'Save private credential',
+            onSave: (material) async {
               final created = await widget.client.credential(
                 CredentialCommand(
                   commandId: CommandId(const Uuid().v4()),
                   expectedRevision: Counter('0'),
                   operation: CredentialOperation.create,
                   label: ActorId(label.text.trim()),
-                  secret: SecretInput(secret.text),
+                  secret: material,
                   permissions: [],
                   revoke: false,
                 ),
               );
-              secret.clear();
               if (mounted) {
                 setState(
                   () => notice = created == null
@@ -168,7 +159,7 @@ class _AccessPageState extends State<AccessPage> {
           credential.label.value,
           children: [
             SelectableText(
-              'Reference: ${credential.credentialId.value}\nOwner: ${credential.owner.value}\nCurrent permissions: ${credential.permissions.map((p) => p.value.replaceAll('_', ' ')).join(', ')}',
+              'Reference: ${credential.credentialId.value}\nOwner: ${credential.owner.value}\nType: ${credential.materialKind == CredentialMaterialKind.token ? "API key or source token" : "ChatGPT account for inference"}\nCurrent permissions: ${credential.permissions.map((p) => p.value.replaceAll('_', ' ')).join(', ')}',
             ),
             const SizedBox(height: 12),
             Wrap(
@@ -183,18 +174,26 @@ class _AccessPageState extends State<AccessPage> {
                       )
                       ? null
                       : () async {
-                          final controller = TextEditingController();
-                          final value = await showDialog<String>(
+                          await showDialog<void>(
                             context: context,
                             builder: (context) => AlertDialog(
                               title: const Text('Replace credential material'),
-                              content: TextField(
-                                controller: controller,
-                                obscureText: true,
-                                enableSuggestions: false,
-                                autocorrect: false,
-                                decoration: const InputDecoration(
-                                  labelText: 'New material',
+                              content: SizedBox(
+                                width: 440,
+                                child: SingleChildScrollView(
+                                  child: CredentialMaterialEditor(
+                                    actionLabel: 'Use replacement',
+                                    onSave: (value) async {
+                                      await mutate(
+                                        credential,
+                                        CredentialOperation.replace,
+                                        value: value,
+                                      );
+                                      if (context.mounted) {
+                                        Navigator.pop(context);
+                                      }
+                                    },
+                                  ),
                                 ),
                               ),
                               actions: [
@@ -202,23 +201,9 @@ class _AccessPageState extends State<AccessPage> {
                                   onPressed: () => Navigator.pop(context),
                                   child: const Text('Keep existing'),
                                 ),
-                                FilledButton(
-                                  onPressed: () =>
-                                      Navigator.pop(context, controller.text),
-                                  child: const Text('Replace'),
-                                ),
                               ],
                             ),
                           );
-                          controller.clear();
-                          controller.dispose();
-                          if (value != null) {
-                            await mutate(
-                              credential,
-                              CredentialOperation.replace,
-                              value: SecretInput(value),
-                            );
-                          }
                         },
                 ),
                 AsyncAction(
