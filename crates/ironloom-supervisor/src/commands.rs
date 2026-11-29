@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 pub const COMMAND_TOOL: &str = "command";
 /// Exact approved-plan permission needed before any contained command is released.
 pub const COMMAND_EXECUTE_PERMISSION: &str = "command.execute";
-const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
-const MAX_DURATION_MS: u64 = 300_000;
+
 /// Model supplies only argv and a bounded lifetime, never identity, environment or host paths.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -26,24 +25,7 @@ pub struct CommandProposalData {
 pub type CommandProposal = Validated<CommandProposalData>;
 impl Validate for CommandProposalData {
     fn validate(&self) -> Result<(), ValidationErrors> {
-        if self.argv.is_empty()
-            || self.argv[0].trim().is_empty()
-            || self.argv.iter().any(|arg| arg.contains('\0'))
-            || self
-                .argv
-                .iter()
-                .try_fold(0usize, |total, arg| total.checked_add(arg.len()))
-                .is_none_or(|total| total > MAX_ARGUMENT_BYTES)
-        {
-            return Err(ValidationErrors::field("argv", "bounded_command_required"));
-        }
-        if self.timeout_ms.get() == 0 || self.timeout_ms.get() > MAX_DURATION_MS {
-            return Err(ValidationErrors::field(
-                "timeout_ms",
-                "bounded_duration_required",
-            ));
-        }
-        Ok(())
+        ironloom_core::commands::validate_command(&self.argv, self.timeout_ms)
     }
 }
 /// Advertises only complete validated proposals; adapters cannot execute them.
@@ -89,7 +71,7 @@ mod tests {
             serde_json::json!({"argv":["x"],"timeout_ms":"1","worker_id":"injected"}),
         ];
         invalid
-            .push(serde_json::json!({"argv":["x".repeat(MAX_ARGUMENT_BYTES+1)],"timeout_ms":"1"}));
+            .push(serde_json::json!({"argv":["x".repeat(ironloom_core::commands::MAX_COMMAND_ARGUMENT_BYTES+1)],"timeout_ms":"1"}));
         for value in invalid {
             assert!(serde_json::from_value::<CommandProposal>(value.clone()).is_err());
             assert!(decode::<CommandProposal>(&serde_json::to_vec(&value).unwrap()).is_err());
