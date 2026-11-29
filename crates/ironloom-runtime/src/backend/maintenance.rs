@@ -53,6 +53,15 @@ impl FactoryBackend {
                         }
                         _ => Err(ServiceError::Unavailable),
                     }
+                } else if body.get("resource_kind").and_then(Value::as_str) == Some("role_worker") {
+                    match body
+                        .get("resource_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| ActorId::new(id).ok())
+                    {
+                        Some(worker) => self.recover_worker_grants(&worker).await,
+                        None => Err(ServiceError::Unavailable),
+                    }
                 } else if body.get("resource_kind").and_then(Value::as_str) == Some("credential") {
                     match body
                         .get("resource_id")

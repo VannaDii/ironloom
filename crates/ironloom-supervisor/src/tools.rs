@@ -1,0 +1,230 @@
+//! Typed workflow proposals. Model arguments describe work and never supply execution identities.
+use ironloom_core::{
+    ActorId, ModelProfileId,
+    validation::{Validate, Validated, ValidationErrors, decode, required},
+};
+use ironloom_models::factory::{ToolDefinition, ToolDefinitionData, ToolInvocation};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// The workflow gateway tool advertised to configured roles.
+pub const WORKFLOW_TOOL: &str = "workflow";
+
+/// Plan permission required before a role can receive workspace write ownership.
+pub const WORKSPACE_WRITE_PERMISSION: &str = "workspace.write";
+
+/// A role's complete proposed workflow action; the service supplies all authority and correlation.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkflowActionData {
+    /// Ask the human a material question and await its scoped durable answer.
+    Ask {
+        /// Original question wording, retained with the answer.
+        text: String,
+        /// Exact offered choice identifiers.
+        choices: Vec<ActorId>,
+        /// Whether more than one offered choice is permitted.
+        allow_multiple: bool,
+        /// Whether the human may supply free text.
+        allow_text: bool,
+    },
+    /// Publish reviewable scope; the service assigns revision/hash and clears older approval.
+    Plan {
+        /// Proposed work scope, including tasks and dependencies.
+        scope: String,
+        /// Unanswered assumptions retained for the approving human.
+        assumptions: Vec<String>,
+        /// Observable requirements that guide implementation, validation and review.
+        acceptance_criteria: Vec<String>,
+        /// Explicit existing configured profiles used by the proposed work.
+        model_assignments: Vec<ModelProfileId>,
+        /// Requested operation identifiers, still subject to grants and delivery configuration.
+        allowed_permissions: Vec<ActorId>,
+    },
+    /// Schedule focused work for an enabled role, without selecting or substituting its model.
+    Delegate {
+        /// Existing human-configured role identity.
+        role_id: ActorId,
+        /// Focused requirements and expected result, excluding another role's private transcript.
+        brief: String,
+        /// Exact files proposed for this worker's write ownership.
+        write_files: Vec<String>,
+        /// Proposed writable subtrees; the service enforces overlap and approved scope.
+        write_directories: Vec<String>,
+    },
+    /// Report this role task's outcome; this alone never proves assignment gates or delivery.
+    Complete {
+        /// Focused outcome passed back to the assigning role.
+        summary: String,
+    },
+}
+
+/// Validated immutable workflow proposal; construction and every decode enforce the same invariants.
+pub type WorkflowAction = Validated<WorkflowActionData>;
+
+/// Builds the single typed workflow schema; adapters only transport it and never execute it.
+pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
+    let mut schema = serde_json::to_value(schemars::schema_for!(WorkflowAction))
+        .map_err(|_| ValidationErrors::field("tools", "schema_unavailable"))?;
+    schema["type"] = serde_json::Value::String("object".into());
+    ToolDefinition::new(ToolDefinitionData {
+        name: ActorId::new(WORKFLOW_TOOL).expect("static tool name"),
+        description: "Ask material questions, propose an exact plan, delegate configured roles with focused ownership, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
+        input_schema: schema,
+    })
+}
+
+/// Decodes only complete advertised workflow arguments, rejecting invented identity/authority fields.
+pub fn action(call: &ToolInvocation) -> Result<WorkflowAction, ValidationErrors> {
+    if call.name.as_str() != WORKFLOW_TOOL {
+        return Err(ValidationErrors::field("name", "workflow_tool_required"));
+    }
+    decode(
+        &serde_json::to_vec(&call.arguments)
+            .map_err(|_| ValidationErrors::field("arguments", "invalid_workflow_action"))?,
+    )
+}
+
+impl Validate for WorkflowActionData {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        match self {
+            WorkflowActionData::Ask {
+                text,
+                choices,
+                allow_text,
+                ..
+            } => {
+                required("text", text)?;
+                if choices.is_empty() && !allow_text {
+                    return Err(ValidationErrors::field("choices", "answer_mode_required"));
+                }
+                if choices
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != choices.len()
+                {
+                    return Err(ValidationErrors::field("choices", "duplicate_choice"));
+                }
+            }
+            WorkflowActionData::Plan {
+                scope,
+                assumptions,
+                acceptance_criteria,
+                model_assignments,
+                allowed_permissions,
+            } => {
+                required("scope", scope)?;
+                if acceptance_criteria.is_empty() {
+                    return Err(ValidationErrors::field("acceptance_criteria", "required"));
+                }
+                for text in assumptions.iter().chain(acceptance_criteria) {
+                    required("plan", text)?;
+                }
+                if model_assignments
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != model_assignments.len()
+                    || allowed_permissions
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        != allowed_permissions.len()
+                {
+                    return Err(ValidationErrors::field("plan", "duplicate_selection"));
+                }
+            }
+            WorkflowActionData::Delegate {
+                brief,
+                write_files,
+                write_directories,
+                ..
+            } => {
+                required("brief", brief)?;
+                if write_files
+                    .iter()
+                    .chain(write_directories)
+                    .any(|path| !ironloom_worktrees::files::ordinary_path(path))
+                {
+                    return Err(ValidationErrors::field(
+                        "paths",
+                        "relative_normal_path_required",
+                    ));
+                }
+            }
+            WorkflowActionData::Complete { summary } => required("summary", summary)?,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironloom_core::ToolCallId;
+    use ironloom_models::factory::ToolInvocationData;
+    fn call(arguments: serde_json::Value) -> ToolInvocation {
+        ToolInvocation::new(ToolInvocationData {
+            tool_call_id: ToolCallId::new("call").unwrap(),
+            name: ActorId::new(WORKFLOW_TOOL).unwrap(),
+            arguments,
+        })
+        .unwrap()
+    }
+    #[test]
+    fn schema_describes_only_proposals_and_never_accepts_worker_supplied_authority() {
+        assert_eq!(definition().unwrap().input_schema["type"], "object");
+        let valid = serde_json::json!({"action":"delegate", "role_id":"reviewer", "brief":"Review these changes independently", "write_files":[], "write_directories":[]});
+        assert!(action(&call(valid.clone())).is_ok());
+        for field in [
+            "operator_id",
+            "worker_id",
+            "model_id",
+            "approved",
+            "credential_id",
+        ] {
+            let mut changed = valid.clone();
+            changed[field] = serde_json::json!("invented");
+            assert!(action(&call(changed)).is_err(), "{field}");
+        }
+    }
+    #[test]
+    fn shared_construction_deserialization_and_decode_enforce_identical_invariants() {
+        let valid = WorkflowActionData::Complete {
+            summary: "Recorded task result".into(),
+        };
+        let constructed = WorkflowAction::new(valid).unwrap();
+        let bytes = serde_json::to_vec(&constructed).unwrap();
+        assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_ok());
+        assert!(decode::<WorkflowAction>(&bytes).is_ok());
+        assert!(
+            WorkflowAction::new(WorkflowActionData::Complete {
+                summary: " ".into()
+            })
+            .is_err()
+        );
+        for invalid in [
+            serde_json::json!({"action":"complete","summary":" "}),
+            serde_json::json!({"action":"ask","text":"Choose","choices":[],"allow_multiple":false,"allow_text":false}),
+            serde_json::json!({"action":"delegate","role_id":"implementor","brief":"Work","write_files":["../escape"],"write_directories":[]}),
+        ] {
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            let draft: WorkflowActionData = serde_json::from_slice(&bytes).unwrap();
+            assert!(WorkflowAction::new(draft).is_err());
+            assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_err());
+            assert!(decode::<WorkflowAction>(&bytes).is_err());
+        }
+    }
+    #[test]
+    fn incomplete_questions_empty_outcomes_and_escaping_write_scope_fail_before_dispatch() {
+        for invalid in [
+            serde_json::json!({"action":"ask","text":"Choose","choices":[],"allow_multiple":false,"allow_text":false}),
+            serde_json::json!({"action":"complete","summary":" "}),
+            serde_json::json!({"action":"delegate","role_id":"implementor","brief":"Work","write_files":["../secret"],"write_directories":[]}),
+            serde_json::json!({"action":"plan","scope":"Work","assumptions":[],"acceptance_criteria":[],"model_assignments":[],"allowed_permissions":[]}),
+        ] {
+            assert!(action(&call(invalid)).is_err());
+        }
+    }
+}

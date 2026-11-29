@@ -3384,6 +3384,7 @@ dependencies = [
  "ironloom-queue",
  "ironloom-storage",
  "ironloom-workers",
+ "ironloom-worktrees",
  "schemars 1.2.1",
  "serde",
  "serde_json",

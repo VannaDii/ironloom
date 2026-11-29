@@ -1,0 +1,700 @@
+//! Workflow tool effects retain their original call identity across human waits and restart.
+use super::*;
+use assignments::AssignmentRun;
+use ironloom_models::factory::{
+    InferenceMessage, InferenceMessageData, MessageRole, ToolInvocation, ToolResult,
+    ToolResultData, ToolResultStatus,
+};
+use ironloom_process_graph::factory::{PlanRevision, PlanRevisionData};
+use ironloom_storage::postgres::dispatch::DispatchLease;
+use ironloom_supervisor::tools::WorkflowActionData as WorkflowAction;
+use ironloom_workers::factory::{PendingQuestion, PendingQuestionData};
+use roles::RoleDialog;
+
+const ROLE_CALL: &str = "role_call";
+/// One role decision's scheduler result; human waits do not assert assignment completion.
+pub enum RoleStep {
+    /// A normalized response was persisted; the next decision may resolve its tools.
+    Response(ironloom_supervisor::response::CompletedResponse),
+    /// One correlated tool result was committed; the next decision is ready.
+    Progress,
+    /// The service awaits a durable human decision; the executor claim was released.
+    Waiting,
+    /// The assigning role waits for this focused child worker's actual outcome.
+    Delegated(WorkerId),
+    /// This role's task ended; assignment validation and delivery remain separate authorities.
+    Completed(String),
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum Effect {
+    Question(PendingQuestion),
+    Plan(PlanRevision),
+    Delegate {
+        worker: WorkerId,
+        role: ActorId,
+        brief: String,
+        paths: ironloom_worktrees::factory::WorkerPaths,
+    },
+    Complete(String),
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallIntent {
+    worker: WorkerId,
+    assignment: AssignmentId,
+    invocation: ToolInvocation,
+    effect: Effect,
+}
+impl FactoryBackend {
+    /// Advances one durable role decision. All tool calls come from its completed stored response.
+    /// This method never infers assignment success from a provider completion or a role report.
+    pub fn advance_role(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        providers: BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>>,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        Box::pin(async move {
+            let record = self
+                .store
+                .get("role_dialog", &actor(worker.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?;
+            let existing: RoleDialog =
+                serde_json::from_value(record.body).map_err(|_| ServiceError::Unavailable)?;
+            let brief = existing
+                .messages
+                .first()
+                .and_then(|message| message.text.as_deref())
+                .ok_or(ServiceError::Unavailable)?;
+            let (run, mut dialog) = self
+                .role_dialog(&claim, &worker, &existing.role_id, brief)
+                .await?;
+            if let Some(record) = self
+                .store
+                .get("role_outcome", &actor(worker.as_str())?)
+                .await
+                .map_err(database)?
+            {
+                if record.project.as_ref() != Some(&run.project_id)
+                    || record.assignment.as_ref() != Some(&run.assignment_id)
+                {
+                    return Err(ServiceError::Unavailable);
+                }
+                let summary = record
+                    .body
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .ok_or(ServiceError::Unavailable)?
+                    .to_owned();
+                return Ok(RoleStep::Completed(summary));
+            }
+            let mut pending = vec![];
+            for message in &dialog.messages {
+                pending.extend(message.tool_calls.clone());
+                if let Some(result) = &message.tool_result {
+                    pending.retain(|call| call.tool_call_id != result.tool_call_id);
+                }
+            }
+            let remaining = pending.len();
+            let Some(call) = pending.into_iter().next() else {
+                return self
+                    .clone()
+                    .start_role_response(claim, worker, dialog.role_id, brief.into(), providers)
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)?
+                    .map(RoleStep::Response);
+            };
+            self.require_worker(
+                &run.operator_id,
+                &worker,
+                &run.assignment_id,
+                &run.project_id,
+            )
+            .await?;
+            let intent = self.role_call_intent(&claim, &run, &dialog, &call).await?;
+            match &intent.effect {
+                Effect::Question(question) => {
+                    let record = self
+                        .store
+                        .get("question", &actor(question.question_id.as_str())?)
+                        .await
+                        .map_err(database)?;
+                    let Some(record) = record else {
+                        self.publish_question(&claim, question.clone()).await?;
+                        return Ok(RoleStep::Waiting);
+                    };
+                    let resolved: PendingQuestion = read(record.body)?;
+                    if resolved.assignment_id != run.assignment_id
+                        || resolved.question_id != question.question_id
+                        || resolved.text != question.text
+                        || record.project.as_ref() != Some(&run.project_id)
+                        || record.assignment.as_ref() != Some(&run.assignment_id)
+                    {
+                        return Err(ServiceError::Unavailable);
+                    }
+                    let Some(answer) = resolved.resolved_by.as_ref() else {
+                        return Ok(RoleStep::Waiting);
+                    };
+                    let record = self
+                        .store
+                        .get("remembered_answer", &actor(answer.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .ok_or(ServiceError::Unavailable)?;
+                    let answer_id = answer.clone();
+                    let answer: ironloom_storage::factory::RememberedAnswer = read(record.body)?;
+                    if answer.answer_id != answer_id
+                        || answer.assignment_id.as_ref() != Some(&run.assignment_id)
+                        || answer.project_id != run.project_id
+                        || answer.question != question.text
+                        || record.project.as_ref() != Some(&run.project_id)
+                        || record.assignment.as_ref() != Some(&run.assignment_id)
+                    {
+                        return Err(ServiceError::Unavailable);
+                    }
+                    self.role_tool_result(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        answer.answer.clone(),
+                        None,
+                    )
+                    .await?;
+                }
+                Effect::Plan(plan) => {
+                    let snapshot = self.role_snapshot(&run).await?;
+                    if snapshot.plan.as_ref() != Some(plan) {
+                        self.publish_plan(&claim, plan.clone()).await?;
+                        return Ok(RoleStep::Waiting);
+                    }
+                    let Some(approval) = snapshot.approval.as_ref() else {
+                        return Ok(RoleStep::Waiting);
+                    };
+                    ironloom_supervisor::workflow::approve(
+                        plan,
+                        approval,
+                        &approval.approved_by,
+                        &run.project_id,
+                    )
+                    .map_err(ServiceError::Validation)?;
+                    self.role_tool_result(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        serde_json::to_string(approval).map_err(|_| ServiceError::Unavailable)?,
+                        None,
+                    )
+                    .await?;
+                }
+                Effect::Delegate {
+                    worker,
+                    role,
+                    brief,
+                    paths,
+                } => {
+                    self.register_role_child(&claim, &run, role, paths).await?;
+                    let _ = self.role_dialog(&claim, worker, role, brief).await?;
+                    let Some(outcome) = self
+                        .store
+                        .get("role_outcome", &actor(worker.as_str())?)
+                        .await
+                        .map_err(database)?
+                    else {
+                        return Ok(RoleStep::Delegated(worker.clone()));
+                    };
+                    if outcome.project.as_ref() != Some(&run.project_id)
+                        || outcome.assignment.as_ref() != Some(&run.assignment_id)
+                    {
+                        return Err(ServiceError::Unavailable);
+                    }
+                    self.role_tool_result(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        serde_json::to_string(&outcome.body)
+                            .map_err(|_| ServiceError::Unavailable)?,
+                        None,
+                    )
+                    .await?;
+                }
+                Effect::Complete(summary) => {
+                    self.role_tool_result(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        format!("Task report: {summary}. Assignment gates and delivery are separate; all remaining tool calls must be resolved."),
+                        (remaining == 1).then_some(summary),
+                    )
+                    .await?;
+                    if remaining == 1 {
+                        return Ok(RoleStep::Completed(summary.clone()));
+                    }
+                }
+            }
+            Ok(RoleStep::Progress)
+        })
+    }
+    async fn role_call_intent(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        call: &ToolInvocation,
+    ) -> Result<CallIntent, ServiceError> {
+        let key = actor(&format!(
+            "{}:{}",
+            dialog.worker_id.as_str(),
+            call.tool_call_id.as_str()
+        ))?;
+        if let Some(record) = self.store.get(ROLE_CALL, &key).await.map_err(database)? {
+            let intent: CallIntent =
+                serde_json::from_value(record.body).map_err(|_| ServiceError::Unavailable)?;
+            if intent.worker != dialog.worker_id
+                || intent.assignment != run.assignment_id
+                || intent.invocation != *call
+                || record.project.as_ref() != Some(&run.project_id)
+                || record.assignment.as_ref() != Some(&run.assignment_id)
+            {
+                return Err(ServiceError::Unavailable);
+            }
+            return Ok(intent);
+        }
+        let snapshot = self.role_snapshot(run).await?;
+        let effect = match (*ironloom_supervisor::tools::action(call)
+            .map_err(ServiceError::Validation)?)
+        .clone()
+        {
+            WorkflowAction::Ask {
+                text,
+                choices,
+                allow_multiple,
+                allow_text,
+            } => Effect::Question(
+                PendingQuestion::new(PendingQuestionData {
+                    question_id: QuestionId::new(uuid::Uuid::new_v4().to_string())
+                        .map_err(|_| ServiceError::Unavailable)?,
+                    assignment_id: run.assignment_id.clone(),
+                    conversation_id: run.conversation_id.clone(),
+                    turn_id: run.turn_id.clone(),
+                    item_id: dialog.last_item.clone().ok_or(ServiceError::Unavailable)?,
+                    revision: Counter::new(1),
+                    text,
+                    choices,
+                    allow_multiple,
+                    allow_text,
+                    resolved_by: None,
+                })
+                .map_err(ServiceError::Validation)?,
+            ),
+            WorkflowAction::Plan {
+                scope,
+                assumptions,
+                acceptance_criteria,
+                model_assignments,
+                allowed_permissions,
+            } => {
+                let mut draft = PlanRevisionData {
+                    plan_id: match &snapshot.plan {
+                        Some(plan) => plan.plan_id.clone(),
+                        None => PlanId::new(uuid::Uuid::new_v4().to_string())
+                            .map_err(|_| ServiceError::Unavailable)?,
+                    },
+                    revision: Counter::new(match &snapshot.plan {
+                        Some(plan) => plan
+                            .revision
+                            .get()
+                            .checked_add(1)
+                            .ok_or(ServiceError::Conflict)?,
+                        None => 1,
+                    }),
+                    project_id: run.project_id.clone(),
+                    scope,
+                    assumptions,
+                    acceptance_criteria,
+                    model_assignments,
+                    allowed_permissions,
+                    content_hash: actor("pending-service-hash")?,
+                };
+                draft.content_hash = ironloom_process_graph::plan::content_hash(
+                    &PlanRevision::new(draft.clone()).map_err(ServiceError::Validation)?,
+                )
+                .map_err(ServiceError::Validation)?;
+                Effect::Plan(PlanRevision::new(draft).map_err(ServiceError::Validation)?)
+            }
+            WorkflowAction::Delegate {
+                role_id,
+                brief,
+                write_files,
+                write_directories,
+            } => {
+                let worker = WorkerId::new(uuid::Uuid::new_v4().to_string())
+                    .map_err(|_| ServiceError::Unavailable)?;
+                Effect::Delegate {
+                    paths: ironloom_worktrees::factory::WorkerPaths::new(
+                        ironloom_worktrees::factory::WorkerPathsData {
+                            assignment_id: run.assignment_id.clone(),
+                            worker_id: worker.clone(),
+                            write_files,
+                            write_directories,
+                            artifact_area: format!("roles/{}", worker.as_str()),
+                        },
+                    )
+                    .map_err(ServiceError::Validation)?,
+                    worker,
+                    role: role_id,
+                    brief,
+                }
+            }
+            WorkflowAction::Complete { summary } => Effect::Complete(summary),
+        };
+        let intent = CallIntent {
+            worker: dialog.worker_id.clone(),
+            assignment: run.assignment_id.clone(),
+            invocation: call.clone(),
+            effect,
+        };
+        let command = CommandId::new(format!(
+            "role-call-{}-{}",
+            dialog.worker_id.as_str(),
+            call.tool_call_id.as_str()
+        ))
+        .map_err(|_| ServiceError::Unavailable)?;
+        let body = serde_json::to_value(&intent).map_err(|_| ServiceError::Unavailable)?;
+        let operation = self
+            .store
+            .begin(
+                &run.operator_id,
+                &command,
+                &value(call)?,
+                &actor(&format!("conversation:{}", run.conversation_id.as_str()))?,
+            )
+            .await
+            .map_err(database)?;
+        match operation {
+            Operation::Replay(value) => {
+                serde_json::from_value(value).map_err(|_| ServiceError::Unavailable)
+            }
+            Operation::Write(mut batch) => {
+                batch.require_dispatch(claim).await.map_err(database)?;
+                self.role_authority(claim, run).await?;
+                batch
+                    .put(
+                        ROLE_CALL,
+                        &key,
+                        Some(&run.project_id),
+                        Some(&actor(run.assignment_id.as_str())?),
+                        None,
+                        &body,
+                    )
+                    .await
+                    .map_err(database)?;
+                (*batch).commit(&body).await.map_err(database)?;
+                Ok(intent)
+            }
+        }
+    }
+}
+
+impl FactoryBackend {
+    async fn register_role_child(
+        &self,
+        claim: &DispatchLease,
+        original: &AssignmentRun,
+        role: &ActorId,
+        paths: &ironloom_worktrees::factory::WorkerPaths,
+    ) -> Result<(), ServiceError> {
+        let body = serde_json::json!({"role_id":role,"paths":paths});
+        let command = CommandId::new(format!("role-scope-{}", paths.worker_id.as_str()))
+            .map_err(|_| ServiceError::Unavailable)?;
+        let operation = self
+            .store
+            .begin(
+                &original.operator_id,
+                &command,
+                &body,
+                &actor(&format!(
+                    "conversation:{}",
+                    original.conversation_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?;
+        let Operation::Write(mut batch) = operation else {
+            return Ok(());
+        };
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.role_authority(claim, original).await?;
+        let mut run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(original.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &original.assignment_id,
+        )?;
+        if run.pause_requested
+            || !matches!(
+                run.state,
+                ironloom_queue::factory::ExecutionState::Queued
+                    | ironloom_queue::factory::ExecutionState::Running
+            )
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let (_, profile) =
+            ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, role)
+                .map_err(ServiceError::Validation)?;
+        let snapshot = conversations::stored_snapshot(
+            batch
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        let write = !paths.write_files.is_empty() || !paths.write_directories.is_empty();
+        if write {
+            let plan = snapshot
+                .plan
+                .as_ref()
+                .ok_or(ServiceError::ApprovalRequired)?;
+            let approval = snapshot
+                .approval
+                .as_ref()
+                .ok_or(ServiceError::ApprovalRequired)?;
+            ironloom_supervisor::workflow::approve(
+                plan,
+                approval,
+                &approval.approved_by,
+                &run.project_id,
+            )
+            .map_err(ServiceError::Validation)?;
+            if !plan.model_assignments.contains(&profile.profile_id)
+                || !plan.allowed_permissions.iter().any(|permission| {
+                    permission.as_str() == ironloom_supervisor::tools::WORKSPACE_WRITE_PERMISSION
+                })
+            {
+                return Err(ServiceError::ApprovalRequired);
+            }
+        }
+        let mut after = None;
+        loop {
+            let rows = batch
+                .assigned_records(
+                    "role_scope",
+                    &run.assignment_id,
+                    after.as_ref(),
+                    MAX_SESSION_PAGE as i64,
+                )
+                .await
+                .map_err(database)?;
+            let exhausted = rows.len() < MAX_SESSION_PAGE as usize;
+            for (id, record) in rows {
+                after = Some(id.clone());
+                if batch
+                    .get("role_outcome", &id)
+                    .await
+                    .map_err(database)?
+                    .is_some()
+                {
+                    continue;
+                }
+                let other: ironloom_worktrees::factory::WorkerPaths = read(
+                    record
+                        .body
+                        .get("paths")
+                        .cloned()
+                        .ok_or(ServiceError::Unavailable)?,
+                )?;
+                if other.assignment_id != run.assignment_id
+                    || record.project.as_ref() != Some(&run.project_id)
+                {
+                    return Err(ServiceError::Unavailable);
+                }
+                if ironloom_worktrees::files::overlapping_ownership(paths, &other) {
+                    return Err(ServiceError::Conflict);
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        for path in paths.write_files.iter().chain(&paths.write_directories) {
+            self.require(
+                &run.operator_id,
+                Resource::new(ResourceData {
+                    kind: ResourceKind::File,
+                    id: actor(&format!("{}/{}", run.project_id.as_str(), path))?,
+                    project_id: Some(run.project_id.clone()),
+                })
+                .map_err(ServiceError::Validation)?,
+                Permission::Operate,
+            )
+            .await?;
+        }
+        let body = serde_json::json!({"role_id":role,"paths":paths,"plan":snapshot.plan.as_ref().map(|plan|serde_json::json!({"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash}))});
+        batch
+            .put(
+                "role_scope",
+                &actor(paths.worker_id.as_str())?,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                None,
+                &body,
+            )
+            .await
+            .map_err(database)?;
+        if !run.next_roles.contains(role) {
+            run.next_roles.push(role.clone());
+            let previous = run.revision;
+            run.revision = Counter::new(
+                previous
+                    .get()
+                    .checked_add(1)
+                    .ok_or(ServiceError::Conflict)?,
+            );
+            batch
+                .put(
+                    "assignment",
+                    &actor(run.assignment_id.as_str())?,
+                    Some(&run.project_id),
+                    Some(&actor(run.assignment_id.as_str())?),
+                    Some(previous.get()),
+                    &value(&run)?,
+                )
+                .await
+                .map_err(database)?;
+        }
+        (*batch).commit(&body).await.map_err(database)?;
+        Ok(())
+    }
+    async fn role_tool_result(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &mut RoleDialog,
+        call: &ToolInvocation,
+        content: String,
+        summary: Option<&String>,
+    ) -> Result<(), ServiceError> {
+        let result = ToolResult::new(ToolResultData {
+            tool_call_id: call.tool_call_id.clone(),
+            status: ToolResultStatus::Succeeded,
+            content,
+        })
+        .map_err(ServiceError::Validation)?;
+        let message = InferenceMessage::new(InferenceMessageData {
+            role: MessageRole::Tool,
+            text: None,
+            tool_calls: vec![],
+            tool_result: Some(result),
+        })
+        .map_err(ServiceError::Validation)?;
+        let command = CommandId::new(format!(
+            "role-result-{}-{}",
+            dialog.worker_id.as_str(),
+            call.tool_call_id.as_str()
+        ))
+        .map_err(|_| ServiceError::Unavailable)?;
+        let body = serde_json::json!({"worker":dialog.worker_id,"call":call,"message":message,"summary":summary});
+        let operation = self
+            .store
+            .begin(
+                &run.operator_id,
+                &command,
+                &body,
+                &actor(&format!("conversation:{}", run.conversation_id.as_str()))?,
+            )
+            .await
+            .map_err(database)?;
+        let Operation::Write(mut batch) = operation else {
+            return Ok(());
+        };
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.role_authority(claim, run).await?;
+        let snapshot = conversations::stored_snapshot(
+            batch
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        let current = assignments::stored_run(
+            batch
+                .get("assignment", &actor(run.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.assignment_id,
+        )?;
+        if current.pause_requested
+            || !matches!(
+                current.state,
+                ironloom_queue::factory::ExecutionState::Queued
+                    | ironloom_queue::factory::ExecutionState::Running
+            )
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let mut next = dialog.clone();
+        next.messages.push(message.clone());
+        next.revision = Counter::new(
+            dialog
+                .revision
+                .get()
+                .checked_add(1)
+                .ok_or(ServiceError::Conflict)?,
+        );
+        batch
+            .put(
+                "role_dialog",
+                &actor(dialog.worker_id.as_str())?,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                Some(dialog.revision.get()),
+                &serde_json::to_value(&next).map_err(|_| ServiceError::Unavailable)?,
+            )
+            .await
+            .map_err(database)?;
+        if let Some(summary) = summary {
+            batch.put("role_outcome",&actor(dialog.worker_id.as_str())?,Some(&run.project_id),Some(&actor(run.assignment_id.as_str())?),None,&serde_json::json!({"worker_id":dialog.worker_id,"role_id":dialog.role_id,"summary":summary})).await.map_err(database)?;
+        }
+        self.commit_conversation_change(
+            batch,
+            commands::ConversationChange {
+                command_id: command,
+                project_id: run.project_id.clone(),
+                human_interaction: false,
+                worker_event: None,
+            },
+            &snapshot,
+            (*snapshot).clone(),
+            Some(
+                HistoryItem::new(HistoryItemData {
+                    conversation_id: run.conversation_id.clone(),
+                    turn_id: run.turn_id.clone(),
+                    item_id: ItemId::new(uuid::Uuid::new_v4().to_string())
+                        .map_err(|_| ServiceError::Unavailable)?,
+                    message,
+                })
+                .map_err(ServiceError::Validation)?,
+            ),
+        )
+        .await?;
+        *dialog = next;
+        Ok(())
+    }
+}

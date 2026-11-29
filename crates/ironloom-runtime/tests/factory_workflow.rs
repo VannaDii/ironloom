@@ -57,6 +57,80 @@ impl ironloom_models::providers::Provider for ScriptedResponse {
         Box::pin(async { Ok(()) })
     }
 }
+struct ScriptedWorkflow(Arc<std::sync::Mutex<Vec<ironloom_models::factory::InferenceRequest>>>);
+impl ironloom_models::providers::Provider for ScriptedWorkflow {
+    fn stream(
+        &self,
+        request: ironloom_models::factory::InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(request.clone());
+            let brief = request
+                .messages
+                .iter()
+                .find(|message| message.role == ironloom_models::factory::MessageRole::User)
+                .and_then(|message| message.text.as_deref())
+                .unwrap();
+            let results = request
+                .messages
+                .iter()
+                .filter(|message| {
+                    message
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id.as_str() != "early-outcome")
+                })
+                .count();
+            let args = if brief == "Independent child context" {
+                json!({"action":"complete","summary":"Child reviewed only its focused context"})
+            } else {
+                match results {
+                    0 => {
+                        json!({"action":"ask","text":"Which exact scope?","choices":["small"],"allow_multiple":false,"allow_text":true})
+                    }
+                    1 => {
+                        json!({"action":"plan","scope":"Implement the selected small scope","assumptions":[],"acceptance_criteria":["Scripted role flow passes"],"model_assignments":["fixture-profile"],"allowed_permissions":[]})
+                    }
+                    2 => {
+                        json!({"action":"delegate","role_id":"product-manager","brief":"Independent child context","write_files":[],"write_directories":[]})
+                    }
+                    _ => {
+                        json!({"action":"complete","summary":"Root task accounted for the child outcome"})
+                    }
+                }
+            };
+            let call = json!({"tool_call_id":format!("{}-call-{results}",request.worker_id.as_str()),"name":"workflow","arguments":args});
+            let (sender, receiver) = tokio::sync::mpsc::channel(3);
+            if results == 0 && brief != "Independent child context" {
+                let early = json!({"tool_call_id":"early-outcome","name":"workflow","arguments":{"action":"complete","summary":"An early report cannot discard my following question"}});
+                sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"usage":null,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"tool_call_id":"early-outcome","kind":"tool_ready","text":early.to_string(),"state":null})).unwrap()).await.unwrap();
+            }
+            for (kind, text, call_id) in [
+                (
+                    "tool_ready",
+                    call.to_string(),
+                    Some(call["tool_call_id"].as_str().unwrap()),
+                ),
+                ("completed", String::new(), None),
+            ] {
+                sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"usage":null,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"tool_call_id":call_id,"kind":kind,"text":text,"state":null})).unwrap()).await.unwrap();
+            }
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 fn id(text: &str) -> ActorId {
     ActorId::new(text).unwrap()
 }
@@ -1550,6 +1624,376 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         backend.reconcile_control_boundary(&resumed_claim).await,
         Err(ServiceError::Conflict)
     ));
+    // Focused role dialogs build exact configured requests and survive loss of the requesting caller.
+    let role_conversation = backend
+        .create_conversation(
+            alice.session.clone(),
+            CreateConversation::new(CreateConversationData {
+                command_id: CommandId::new("role-dialog-conversation").unwrap(),
+                project_id: project.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.command(alice.session.clone(),serde_json::from_value(json!({"command_id":"role-dialog-input","project_id":project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":role_conversation.session.conversation_id,"text":"Focused original idea"}}})).unwrap()).await.unwrap();
+    let role_snapshot = backend
+        .snapshot(
+            alice.session.clone(),
+            role_conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    let role_assignment = role_snapshot.active_assignment_id.clone().unwrap();
+    let role_claim = store
+        .claim_next(
+            &node,
+            &id("dialog-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(role_claim.assignment_id, role_assignment);
+    let role_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let role_providers: BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>> =
+        BTreeMap::from([(
+            id("fixture"),
+            Arc::new(ScriptedResponse(role_calls.clone()))
+                as Arc<dyn ironloom_models::providers::Provider>,
+        )]);
+    let owned = Arc::new(backend.clone()).start_role_response(
+        role_claim.clone(),
+        WorkerId::new("focused-role-worker").unwrap(),
+        id("product-manager"),
+        "Only this focused brief".into(),
+        role_providers.clone(),
+    );
+    drop(owned);
+    let dialog_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let dialog_record = loop {
+        assert!(
+            tokio::time::Instant::now() < dialog_deadline,
+            "owned role response did not commit"
+        );
+        let record = store
+            .get("role_dialog", &id("focused-role-worker"))
+            .await
+            .unwrap();
+        if let Some(record) = record
+            && record.body["messages"].as_array().unwrap().len() == 2
+        {
+            break record;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        dialog_record.body["messages"][0]["text"],
+        "Only this focused brief"
+    );
+    assert_eq!(
+        dialog_record.body["messages"][1]["text"],
+        "A scripted scoped response."
+    );
+    assert!(dialog_record.body["request"].is_null());
+    assert_eq!(role_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .start_role_response(
+                role_claim.clone(),
+                WorkerId::new("focused-role-worker").unwrap(),
+                id("product-manager"),
+                "Changed task identity".into(),
+                role_providers.clone()
+            )
+            .await
+            .unwrap(),
+        Err(ServiceError::Conflict)
+    ));
+    assert_eq!(role_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A completed initial projection must never restore an explicitly revoked worker grant.
+    authority
+        .write(
+            vec![],
+            vec![
+                Relationship::new(
+                    "worker:focused-role-worker",
+                    "delegated",
+                    format!("assignment:{}", role_assignment.as_str()),
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        backend.recover_grants().await.unwrap();
+        assert!(matches!(
+            Arc::new(backend.clone())
+                .start_role_response(
+                    role_claim.clone(),
+                    WorkerId::new("focused-role-worker").unwrap(),
+                    id("product-manager"),
+                    "Only this focused brief".into(),
+                    role_providers.clone(),
+                )
+                .await
+                .unwrap(),
+            Err(ServiceError::Authentication(AuthenticationError::Forbidden))
+        ));
+        assert_eq!(role_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    let role_current = backend
+        .snapshot(
+            alice.session.clone(),
+            role_conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    backend
+        .command(
+            alice.session.clone(),
+            control(
+                "cancel-dialog",
+                &project,
+                &role_assignment,
+                role_current.revision.get(),
+                "cancel",
+            ),
+        )
+        .await
+        .unwrap();
+    backend
+        .reconcile_control_boundary(&role_claim)
+        .await
+        .unwrap()
+        .unwrap();
+    // Owned scheduling drives actual questions, exact approval and focused child tool results.
+    let protocol = backend
+        .create_conversation(
+            alice.session.clone(),
+            CreateConversation::new(CreateConversationData {
+                command_id: CommandId::new("protocol-conversation").unwrap(),
+                project_id: project.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.command(alice.session.clone(),serde_json::from_value(json!({"command_id":"protocol-input","project_id":project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":protocol.session.conversation_id,"text":"Exercise the actual scripted workflow"}}})).unwrap()).await.unwrap();
+    let protocol_snapshot = backend
+        .snapshot(
+            alice.session.clone(),
+            protocol.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    let protocol_assignment = protocol_snapshot.active_assignment_id.clone().unwrap();
+    let mut protocol_claim = store
+        .claim_next(
+            &node,
+            &id("protocol-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(protocol_claim.assignment_id, protocol_assignment);
+    let root_worker = WorkerId::new(format!("{}-root", protocol_assignment.as_str())).unwrap();
+    let protocol_requests = Arc::new(std::sync::Mutex::new(vec![]));
+    let protocol_providers: BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>> =
+        BTreeMap::from([(
+            id("fixture"),
+            Arc::new(ScriptedWorkflow(protocol_requests.clone()))
+                as Arc<dyn ironloom_models::providers::Provider>,
+        )]);
+    let running = Arc::new(backend.clone())
+        .start_assignment(protocol_claim.clone(), protocol_providers.clone());
+    drop(running);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let waiting = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "owned assignment did not publish its question"
+        );
+        let snapshot = backend
+            .snapshot(
+                alice.session.clone(),
+                protocol.session.conversation_id.clone(),
+            )
+            .await
+            .unwrap();
+        if !snapshot.pending_questions.is_empty() {
+            break snapshot;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(
+        store
+            .claim_next(
+                &node,
+                &id("not-a-human-answer"),
+                std::time::Duration::from_secs(30)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get("role_outcome", &id(root_worker.as_str()))
+            .await
+            .unwrap()
+            .is_none(),
+        "early completion must not hide later calls"
+    );
+    let dialog = store
+        .get("role_dialog", &id(root_worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let early_results = dialog.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["tool_result"]["tool_call_id"] == "early-outcome")
+        .count();
+    assert_eq!(
+        early_results, 1,
+        "completion proposal still receives its matched result"
+    );
+    let question = &waiting.pending_questions[0];
+    let question_items = store
+        .history_items(
+            &protocol.session.conversation_id,
+            waiting.cursor.sequence.get(),
+            &question.turn_id,
+            std::slice::from_ref(&question.item_id),
+        )
+        .await
+        .unwrap();
+    let question_item: HistoryItem = serde_json::from_value(question_items[0].clone()).unwrap();
+    assert_eq!(
+        question_item
+            .message
+            .tool_calls
+            .iter()
+            .find(|call| call.arguments["action"] == "ask")
+            .unwrap()
+            .arguments["text"],
+        question.text
+    );
+    backend.command(alice.session.clone(),serde_json::from_value(json!({"command_id":"protocol-answer","project_id":project,"expected_revision":waiting.revision,"action":{"type":"answer","data":{"question_id":question.question_id,"turn_id":question.turn_id,"item_id":question.item_id,"expected_revision":question.revision,"choices":["small"],"text":"Keep the exact original answer"}}})).unwrap()).await.unwrap();
+    protocol_claim = store
+        .claim_next(
+            &node,
+            &id("protocol-instance-resumed"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        Arc::new(backend.clone())
+            .start_assignment(protocol_claim.clone(), protocol_providers.clone())
+            .await
+            .unwrap()
+            .unwrap(),
+        ironloom_runtime::backend::AssignmentProgress::WaitingForHuman
+    ));
+    let waiting = backend
+        .snapshot(
+            alice.session.clone(),
+            protocol.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    let plan = waiting.plan.as_ref().unwrap();
+    backend.command(alice.session.clone(),serde_json::from_value(json!({"command_id":"protocol-approval","project_id":project,"expected_revision":waiting.revision,"action":{"type":"approve","data":{"plan":{"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash,"approved_by":alice.session.operator_id}}}})).unwrap()).await.unwrap();
+    protocol_claim = store
+        .claim_next(
+            &node,
+            &id("protocol-approved"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let result = Arc::new(backend.clone())
+        .start_assignment(protocol_claim.clone(), protocol_providers)
+        .await
+        .unwrap()
+        .unwrap();
+    let ironloom_runtime::backend::AssignmentProgress::RoleWorkFinished(summary) = result else {
+        panic!("expected actual role outcome, not assignment completion");
+    };
+    assert_eq!(summary, "Root task accounted for the child outcome");
+    let requests = protocol_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .filter_map(|message| message.tool_result.as_ref())
+            .any(|result| result.content == "small\nKeep the exact original answer")
+    );
+    let child_request = requests
+        .iter()
+        .find(|request| request.worker_id != root_worker)
+        .unwrap();
+    assert_eq!(
+        child_request
+            .messages
+            .iter()
+            .filter(|message| message.role == ironloom_models::factory::MessageRole::User)
+            .count(),
+        1
+    );
+    assert_eq!(
+        child_request
+            .messages
+            .iter()
+            .find(|message| message.role == ironloom_models::factory::MessageRole::User)
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("Independent child context")
+    );
+    assert!(
+        !child_request
+            .messages
+            .iter()
+            .any(|message| message.role == ironloom_models::factory::MessageRole::Assistant)
+    );
+    let after = backend
+        .snapshot(
+            alice.session.clone(),
+            protocol.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after.execution_state,
+        Some(ironloom_queue::factory::ExecutionState::Running)
+    );
+    backend
+        .command(
+            alice.session.clone(),
+            control(
+                "cancel-protocol",
+                &project,
+                &protocol_assignment,
+                after.revision.get(),
+                "cancel",
+            ),
+        )
+        .await
+        .unwrap();
+    backend
+        .reconcile_control_boundary(&protocol_claim)
+        .await
+        .unwrap()
+        .unwrap();
     // Accepted command replay is independent from later editable model/team configuration.
     backend.configure(alice.session.clone(),serde_json::from_value(json!({"command_id":"disable-team","project_id":null,"expected_revision":"4","changes":{"roles":[],"models":[]}})).unwrap()).await.unwrap();
     let replay = backend

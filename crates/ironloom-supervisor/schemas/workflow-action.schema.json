@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/WorkflowActionData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "ModelProfileId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ModelProfileId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "WorkflowActionData": {
+      "description": "A role's complete proposed workflow action; the service supplies all authority and correlation.",
+      "oneOf": [
+        {
+          "description": "Ask the human a material question and await its scoped durable answer.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "ask"
+            },
+            "allow_multiple": {
+              "description": "Whether more than one offered choice is permitted.",
+              "type": "boolean"
+            },
+            "allow_text": {
+              "description": "Whether the human may supply free text.",
+              "type": "boolean"
+            },
+            "choices": {
+              "description": "Exact offered choice identifiers.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ActorId"
+              }
+            },
+            "text": {
+              "description": "Original question wording, retained with the answer.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "text",
+            "choices",
+            "allow_multiple",
+            "allow_text"
+          ]
+        },
+        {
+          "description": "Publish reviewable scope; the service assigns revision/hash and clears older approval.",
+          "type": "object",
+          "properties": {
+            "acceptance_criteria": {
+              "description": "Observable requirements that guide implementation, validation and review.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "action": {
+              "type": "string",
+              "const": "plan"
+            },
+            "allowed_permissions": {
+              "description": "Requested operation identifiers, still subject to grants and delivery configuration.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ActorId"
+              }
+            },
+            "assumptions": {
+              "description": "Unanswered assumptions retained for the approving human.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "model_assignments": {
+              "description": "Explicit existing configured profiles used by the proposed work.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ModelProfileId"
+              }
+            },
+            "scope": {
+              "description": "Proposed work scope, including tasks and dependencies.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "scope",
+            "assumptions",
+            "acceptance_criteria",
+            "model_assignments",
+            "allowed_permissions"
+          ]
+        },
+        {
+          "description": "Schedule focused work for an enabled role, without selecting or substituting its model.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "delegate"
+            },
+            "brief": {
+              "description": "Focused requirements and expected result, excluding another role's private transcript.",
+              "type": "string"
+            },
+            "role_id": {
+              "description": "Existing human-configured role identity.",
+              "$ref": "#/$defs/ActorId"
+            },
+            "write_directories": {
+              "description": "Proposed writable subtrees; the service enforces overlap and approved scope.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "write_files": {
+              "description": "Exact files proposed for this worker's write ownership.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "role_id",
+            "brief",
+            "write_files",
+            "write_directories"
+          ]
+        },
+        {
+          "description": "Report this role task's outcome; this alone never proves assignment gates or delivery.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "complete"
+            },
+            "summary": {
+              "description": "Focused outcome passed back to the assigning role.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "summary"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -62,8 +62,16 @@ impl FactoryBackend {
         query: LessonQuery,
     ) -> Result<LessonPage, ServiceError> {
         self.authenticated(&session).await?;
+        self.lessons_for(&session.operator_id, query).await
+    }
+    /// Retrieves current decision context for the original background principal without minting a session.
+    pub(super) async fn lessons_for(
+        &self,
+        operator: &OperatorId,
+        query: LessonQuery,
+    ) -> Result<LessonPage, ServiceError> {
         self.require(
-            &session.operator_id,
+            operator,
             self.resource(Some(&query.project_id)).await?,
             Permission::View,
         )
@@ -79,7 +87,7 @@ impl FactoryBackend {
                 return Err(forbidden());
             }
             self.require(
-                &session.operator_id,
+                operator,
                 Resource::new(ResourceData {
                     kind: ResourceKind::Assignment,
                     id: actor(assignment.as_str())?,
@@ -111,7 +119,7 @@ impl FactoryBackend {
                 let current = lesson(record, &id)?;
                 match self
                     .require(
-                        &session.operator_id,
+                        operator,
                         resource(&id, &current.origin_project, &current.scope)?,
                         Permission::View,
                     )
