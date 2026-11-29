@@ -56,7 +56,7 @@ struct Inner {
     sender: mpsc::Sender<Request>,
     facts: StdMutex<Facts>,
     tools: bool,
-    efforts: Vec<String>,
+    efforts: Option<Vec<String>>,
     _view: tempfile::TempDir,
 }
 struct MistralKernel(Arc<Inner>);
@@ -71,6 +71,13 @@ impl Driver for MistralDriver {
         _resident: ironloom_core::ResidentModelId,
     ) -> BoxFuture<'a, Result<Arc<dyn Kernel>, AdapterError>> {
         Box::pin(async move {
+            super::templates::require_effort(
+                request.selection.reasoning_effort.as_ref(),
+                artifact.reasoning_efforts.as_deref(),
+            )?;
+            if let Some(effort) = &request.selection.reasoning_effort {
+                sdk_effort(effort.as_str())?;
+            }
             if request.selection.engine.as_ref() != Some(&self.capabilities.engine)
                 || request.options.concurrency.get() != 1
                 || artifact.weights.is_empty()
@@ -296,17 +303,20 @@ fn messages(request: &InferenceRequest) -> Result<RequestBuilder, AdapterError> 
     let tools=request.tools.iter().map(|tool|serde_json::from_value(json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":tool.input_schema}})).map_err(|_|AdapterError::Unsupported)).collect::<Result<Vec<_>,_>>()?;
     builder = builder.set_tools(tools); // No callbacks, MCP, code/shell execution or agentic tool rounds.
     if let Some(effort) = &request.selection.reasoning_effort {
-        let effort = match effort.as_str() {
-            "off" => mistralrs::ReasoningEffort::Off,
-            "low" => mistralrs::ReasoningEffort::Low,
-            "medium" => mistralrs::ReasoningEffort::Medium,
-            "high" => mistralrs::ReasoningEffort::High,
-            "xhigh" => mistralrs::ReasoningEffort::XHigh,
-            _ => return Err(AdapterError::Unsupported),
-        };
+        let effort = sdk_effort(effort.as_str())?;
         builder = builder.with_reasoning_effort(effort);
     }
     Ok(builder)
+}
+fn sdk_effort(effort: &str) -> Result<mistralrs::ReasoningEffort, AdapterError> {
+    match effort {
+        "off" => Ok(mistralrs::ReasoningEffort::Off),
+        "low" => Ok(mistralrs::ReasoningEffort::Low),
+        "medium" => Ok(mistralrs::ReasoningEffort::Medium),
+        "high" => Ok(mistralrs::ReasoningEffort::High),
+        "xhigh" => Ok(mistralrs::ReasoningEffort::XHigh),
+        _ => Err(AdapterError::Unsupported),
+    }
 }
 fn sdk_request(mut input: RequestBuilder, response: mpsc::Sender<Response>) -> Request {
     let (tools, tool_choice) = input
@@ -412,7 +422,12 @@ impl Provider for MistralKernel {
                     .selection
                     .reasoning_effort
                     .as_ref()
-                    .is_some_and(|effort| !inner.efforts.iter().any(|v| v == effort.as_str()))
+                    .is_some_and(|effort| {
+                        !inner
+                            .efforts
+                            .as_ref()
+                            .is_some_and(|labels| labels.iter().any(|v| v == effort.as_str()))
+                    })
             {
                 return Err(AdapterError::Unsupported);
             }
