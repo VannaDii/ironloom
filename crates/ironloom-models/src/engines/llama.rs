@@ -92,6 +92,10 @@ impl Driver for LlamaDriver {
         resident: ironloom_core::ResidentModelId,
     ) -> BoxFuture<'a, Result<Arc<dyn Kernel>, AdapterError>> {
         Box::pin(async move {
+            super::templates::require_effort(
+                request.selection.reasoning_effort.as_ref(),
+                artifact.reasoning_efforts.as_deref(),
+            )?;
             if request.selection.engine.as_ref() != Some(&self.capabilities.engine)
                 || artifact.weights.len() != 1
                 || artifact.tokenizer.is_some()
@@ -202,7 +206,7 @@ impl Driver for LlamaDriver {
                         streaming: true,
                         tools: self.capabilities.tools
                             && artifact.tools == CapabilitySupport::Supported,
-                        reasoning_efforts: artifact.reasoning_efforts,
+                        reasoning_efforts: artifact.reasoning_efforts.unwrap_or_default(),
                         stream_usage: true,
                     },
                 },

@@ -900,6 +900,7 @@ fn card(
         quantization: quantization.map(id).transpose()?,
         weight_bytes: bytes.map(Counter::new),
         context_tokens: None,
+        template_capabilities: None,
     })
     .map_err(|_| AdapterError::Unavailable)
 }

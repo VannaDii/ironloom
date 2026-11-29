@@ -81,7 +81,7 @@ impl EngineAuthority for Authority {
                 })
                 .unwrap(),
                 tools: CapabilitySupport::Supported,
-                reasoning_efforts: vec![],
+                reasoning_efforts: None,
             })
         })
     }

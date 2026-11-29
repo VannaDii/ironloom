@@ -6,6 +6,8 @@ import 'package:test/test.dart';
 
 final Map<String, WireModel Function(Object?)> decoders = {
   'local_model_binding': LocalModelBinding.fromJson,
+  'template_capabilities': TemplateCapabilities.fromJson,
+  'model_card': ModelCard.fromJson,
   'model_file_metadata': ModelFileMetadata.fromJson,
   'model_files_query': ModelFilesQuery.fromJson,
   'model_files_page': ModelFilesPage.fromJson,

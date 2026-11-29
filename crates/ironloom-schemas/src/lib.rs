@@ -170,6 +170,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_models::factory::SourceQuery>(
             "crates/ironloom-models/schemas/source-query.schema.json",
         )?,
+        schema::<ironloom_models::factory::TemplateCapabilities>(
+            "crates/ironloom-models/schemas/template-capabilities.schema.json",
+        )?,
         schema::<ironloom_models::factory::ModelCard>(
             "crates/ironloom-models/schemas/model-card.schema.json",
         )?,
