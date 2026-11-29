@@ -8,12 +8,10 @@ use std::{
     fs::File,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     process::Stdio,
-    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HASH_BUFFER_BYTES: usize = 8192;
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Explicit trusted driver and service-guard executable selection, never obtained from a browser.
 #[derive(Clone)]
@@ -397,7 +395,7 @@ impl FactoryBackend {
             return Ok(());
         }
         let identity = observed_identity(original.child.as_ref().ok_or(ServiceError::Conflict)?)?;
-        if process::wait_gone(&identity, STOP_TIMEOUT).await.is_err() {
+        if process::verify_gone(&identity).is_err() {
             self.engine_uncertain(admission).await?;
             return Err(ServiceError::Conflict);
         }

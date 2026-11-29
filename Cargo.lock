@@ -3387,6 +3387,7 @@ dependencies = [
  "ironloom-queue",
  "ironloom-worktrees",
  "nix 0.32.0",
+ "rustix",
  "schemars 1.2.1",
  "serde",
  "serde_json",

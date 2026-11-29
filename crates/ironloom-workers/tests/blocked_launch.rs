@@ -94,6 +94,7 @@ async fn original_helper_cannot_execute_before_both_durable_identity_releases() 
     let mut pending = runner.prepare(launch(root.path())).await.unwrap();
     let identity = process::identity(pending.child().id().unwrap()).unwrap();
     assert!(!marker.exists());
+    assert!(pending.take_namespace_exit(&identity).is_err());
     assert!(
         pending.release().await.is_err(),
         "payload cannot bypass namespace capture"
@@ -111,9 +112,12 @@ async fn original_helper_cannot_execute_before_both_durable_identity_releases() 
     assert!(pending.stage(&identity).await.is_err());
     pending.release().await.unwrap();
     assert!(pending.release().await.is_err());
+    assert!(pending.take_namespace_exit(&identity).is_err());
+    let observation = pending.take_namespace_exit(&namespace).unwrap();
+    assert!(pending.take_namespace_exit(&namespace).is_err());
     let mut child = pending.into_child();
     assert!(child.wait().await.unwrap().success());
-    process::wait_gone(&namespace, STOP_TIMEOUT).await.unwrap();
+    observation.wait_gone(STOP_TIMEOUT).await.unwrap();
     assert_eq!(std::fs::read(marker).unwrap(), b"released");
 }
 #[tokio::test]
@@ -158,12 +162,13 @@ async fn staged_namespace_cannot_execute_when_service_release_writer_closes() {
     // Simulate the service losing its release writer after identity persistence but
     // before final admission. The faithful outer gate proceeds on this EOF.
     drop(pending.child().stdin.take().unwrap());
+    let observation = pending.take_namespace_exit(&namespace).unwrap();
     let mut child = pending.into_child();
     let status = tokio::time::timeout(STOP_TIMEOUT, child.wait())
         .await
         .unwrap()
         .unwrap();
-    process::wait_gone(&namespace, STOP_TIMEOUT).await.unwrap();
+    observation.wait_gone(STOP_TIMEOUT).await.unwrap();
     assert!(
         !status.success(),
         "the production guard must reject missing explicit release"

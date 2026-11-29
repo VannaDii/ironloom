@@ -629,10 +629,13 @@ impl FactoryBackend {
         drop(chunks);
         let (cancel, cancelled) = watch::channel(false);
         let (done, completed) = watch::channel(false);
+        let namespace_exit = pending
+            .take_namespace_exit(&namespace)
+            .map_err(|_| ServiceError::Unavailable)?;
         let monitor = tokio::spawn(output::monitor(
             pending.into_child(),
             identity,
-            namespace,
+            namespace_exit,
             Duration::from_millis(spec.timeout_ms.get()),
             cancelled,
             sink,
