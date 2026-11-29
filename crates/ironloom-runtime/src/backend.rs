@@ -101,10 +101,60 @@ pub struct FactoryBackend {
     #[cfg(target_os = "linux")]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanOrigin {
     conversation_id: ConversationId,
+    revision: Option<Counter>,
+    role: Option<PlanRoleOrigin>,
+}
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PlanRoleOrigin {
+    worker: WorkerId,
+    tool_call: ToolCallId,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanReplan {
+    plan: ironloom_process_graph::factory::PlanRevision,
+    origin: PlanRoleOrigin,
+    text: String,
+}
+impl validation::Validate for PlanOrigin {
+    fn validate(&self) -> Result<(), validation::ValidationErrors> {
+        if self.revision.is_some_and(|revision| revision.get() == 0)
+            || (self.role.is_some() && self.revision.is_none())
+        {
+            return Err(validation::ValidationErrors::field(
+                "origin",
+                "plan_revision_required",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Wire for PlanOrigin {
+    fn decode(bytes: &[u8]) -> Result<Self, validation::ValidationErrors> {
+        Ok((*decode::<validation::Validated<Self>>(bytes)?).clone())
+    }
+}
+impl validation::Validate for PlanReplan {
+    fn validate(&self) -> Result<(), validation::ValidationErrors> {
+        validation::required("text", &self.text)?;
+        if ironloom_process_graph::plan::content_hash(&self.plan)? != self.plan.content_hash {
+            return Err(validation::ValidationErrors::field(
+                "plan",
+                "content_hash_mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Wire for PlanReplan {
+    fn decode(bytes: &[u8]) -> Result<Self, validation::ValidationErrors> {
+        Ok((*decode::<validation::Validated<Self>>(bytes)?).clone())
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
