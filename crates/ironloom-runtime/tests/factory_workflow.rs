@@ -69,6 +69,7 @@ struct SchedulerGate {
     pool: sqlx::PgPool,
     worker: std::sync::Mutex<Option<WorkerId>>,
     plan: std::sync::Mutex<Option<(WorkerId, ToolCallId)>>,
+    task_registration: std::sync::Mutex<Option<AssignmentId>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -83,6 +84,7 @@ impl SchedulerGate {
                 .unwrap(),
                 worker: std::sync::Mutex::new(None),
                 plan: std::sync::Mutex::new(None),
+                task_registration: std::sync::Mutex::new(None),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
             })
@@ -115,6 +117,22 @@ impl Authority for FileGrantFixture {
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
         Box::pin(async move {
             use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            let task_assignment = self
+                .scheduler_gate
+                .task_registration
+                .lock()
+                .unwrap()
+                .clone();
+            if request.worker_id.is_none() && request.resource.kind == ResourceKind::Assignment
+                && let Some(assignment) = task_assignment
+                && request.resource.id.as_str() == assignment.as_str()
+                && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ironloom.records task JOIN ironloom.records scope ON scope.kind='role_scope' AND scope.record_id=task.record_id LEFT JOIN ironloom.records worker ON worker.kind='role_worker' AND worker.record_id=task.record_id WHERE task.kind='plan_task_worker' AND task.assignment_id=$1 AND worker.record_id IS NULL)")
+                    .bind(assignment.as_str()).fetch_one(&self.scheduler_gate.pool).await.unwrap()
+                && self.scheduler_gate.task_registration.lock().unwrap().take().is_some()
+            {
+                self.scheduler_gate.entered.notify_one();
+                self.scheduler_gate.release.notified().await;
+            }
             let plan = self.scheduler_gate.plan.lock().unwrap().clone();
             if request.worker_id.is_none()
                 && request.resource.kind == ResourceKind::Assignment
@@ -262,10 +280,10 @@ impl ironloom_models::providers::Provider for ScriptedWorkflow {
                         json!({"action":"ask","text":"Which exact scope?","choices":["small"],"allow_multiple":false,"allow_text":true})
                     }
                     1 => {
-                        json!({"action":"plan","scope":"Implement the selected small scope","assumptions":[],"acceptance_criteria":["Scripted role flow passes"],"model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})
+                        json!({"action":"plan","scope":"Implement the selected small scope","assumptions":[],"tasks":[{"task_id":"focused-child","role_id":"product-manager","brief":"Independent child context","write_files":["tool-one.txt","tool-two.txt"],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Scripted role flow passes"],"model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})
                     }
                     2 => {
-                        json!({"action":"delegate","role_id":"product-manager","brief":"Independent child context","write_files":["tool-one.txt","tool-two.txt"],"write_directories":[]})
+                        json!({"action":"delegate_task","task_id":"focused-child"})
                     }
                     _ => {
                         json!({"action":"complete","summary":"Root task accounted for the child outcome"})
@@ -1649,7 +1667,7 @@ async fn workflow_fixture() {
     assert_eq!(configured.validation_revision, Some(configured.revision));
     let draft_plan: ironloom_process_graph::factory::PlanRevision = serde_json::from_value(json!({
         "plan_id":"exact-work-plan","revision":"1","project_id":project,"scope":"The exact scoped work.",
-        "assumptions":[],"acceptance_criteria":["The scripted workflow passes."],"content_hash":"untrusted-draft-hash",
+        "assumptions":[],"tasks":[],"acceptance_criteria":["The scripted workflow passes."],"content_hash":"untrusted-draft-hash",
         "model_assignments":["fixture-profile"],"allowed_permissions":["workspace.read:v1"]
     })).unwrap();
     backend
@@ -2481,8 +2499,9 @@ async fn workflow_fixture() {
         .await
         .unwrap();
     assert!(
-        matches!(interrupted, Err(ServiceError::Authentication(_))),
-        "fixture must interrupt result delivery after confirmed file persistence"
+        matches!(&interrupted, Err(ServiceError::Authentication(_))),
+        "fixture must interrupt result delivery after confirmed file persistence; actual error: {:?}",
+        interrupted.as_ref().err()
     );
     let saved_read = completed_effect.lock().unwrap().clone().unwrap();
     let observed_read = store
@@ -2766,6 +2785,22 @@ async fn workflow_fixture() {
     })
     .await
     .unwrap();
+    tokio::spawn({
+        let backend = backend.clone();
+        let store = store.clone();
+        let session = alice.session.clone();
+        let project = project.clone();
+        let node = node.clone();
+        let gate = file_authority.scheduler_gate.clone();
+        async move {
+            Box::pin(approved_task_fixture(
+                &backend, &store, &session, &project, &node, &gate,
+            ))
+            .await;
+        }
+    })
+    .await
+    .unwrap();
     // Accepted command replay is independent from later editable model/team configuration.
     tokio::spawn({
         let backend = backend.clone();
@@ -2821,18 +2856,7 @@ impl ironloom_models::providers::Provider for PolicyCall {
             ironloom_models::providers::AdapterError,
         >,
     > {
-        Box::pin(async move {
-            let (sender, receiver) = tokio::sync::mpsc::channel(2);
-            let call =
-                json!({"tool_call_id":self.call,"name":self.name,"arguments":self.arguments});
-            for (kind, text, call_id) in [
-                ("tool_ready", call.to_string(), Some(self.call)),
-                ("completed", String::new(), None),
-            ] {
-                sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":call_id,"kind":kind,"text":text,"state":null})).unwrap()).await.unwrap();
-            }
-            Ok(receiver)
-        })
+        policy_calls(request, std::slice::from_ref(self))
     }
     fn cancel(
         &self,
@@ -2840,6 +2864,45 @@ impl ironloom_models::providers::Provider for PolicyCall {
     ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
         Box::pin(async { Ok(()) })
     }
+}
+struct PolicyCalls(Vec<PolicyCall>);
+impl ironloom_models::providers::Provider for PolicyCalls {
+    fn stream(
+        &self,
+        request: ironloom_models::factory::InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        policy_calls(request, &self.0)
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+fn policy_calls(
+    request: ironloom_models::factory::InferenceRequest,
+    calls: &[PolicyCall],
+) -> BoxFuture<
+    '_,
+    Result<ironloom_models::providers::InferenceStream, ironloom_models::providers::AdapterError>,
+> {
+    Box::pin(async move {
+        let (sender, receiver) = tokio::sync::mpsc::channel(calls.len() + 1);
+        for call in calls {
+            let invocation =
+                json!({"tool_call_id":call.call,"name":call.name,"arguments":call.arguments});
+            sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":call.call,"kind":"tool_ready","text":invocation.to_string(),"state":null})).unwrap()).await.unwrap();
+        }
+        sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":null,"kind":"completed","text":"","state":null})).unwrap()).await.unwrap();
+        Ok(receiver)
+    })
 }
 fn policy_command(
     key: &str,
@@ -2968,7 +3031,7 @@ async fn validation_policy_fixture(
         .unwrap()
         .unwrap();
     let plan_worker = WorkerId::new("stale-policy-root").unwrap();
-    let plan_arguments = json!({"action":"plan","scope":"Inspect exact requirements","assumptions":[],"acceptance_criteria":["Old policy epochs cannot approve"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
+    let plan_arguments = json!({"action":"plan","scope":"Inspect exact requirements","assumptions":[],"tasks":[],"acceptance_criteria":["Old policy epochs cannot approve"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
     let plan_provider = |call| {
         BTreeMap::from([(
             id("fixture"),
@@ -3207,7 +3270,7 @@ async fn validation_policy_fixture(
         .await
         .unwrap()
         .unwrap();
-    let draft=serde_json::from_value(json!({"plan_id":"policy-plan","revision":"1","project_id":project,"scope":"Write one explicitly owned file","assumptions":[],"acceptance_criteria":["Only current policy authorizes source mutation"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})).unwrap();
+    let draft=serde_json::from_value(json!({"plan_id":"policy-plan","revision":"1","project_id":project,"scope":"Write one explicitly owned file","assumptions":[],"tasks":[{"task_id":"policy-write","role_id":"product-manager","brief":"Policy-bound file mutation","write_files":["policy-owned.txt"],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Only current policy authorizes source mutation"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})).unwrap();
     backend.publish_plan(&claim, draft).await.unwrap();
     let snapshot = backend
         .snapshot(
@@ -3242,7 +3305,7 @@ async fn validation_policy_fixture(
     let response = PolicyCall {
         call: "policy-delegate",
         name: "workflow",
-        arguments: json!({"action":"delegate","role_id":"product-manager","brief":"Policy-bound file mutation","write_files":["policy-owned.txt"],"write_directories":[]}),
+        arguments: json!({"action":"delegate_task","task_id":"policy-write"}),
     };
     Arc::new(backend.clone())
         .start_role_response(
@@ -3265,11 +3328,38 @@ async fn validation_policy_fixture(
     else {
         panic!("actual delegated child required")
     };
-    for (key, contents, expect_allowed) in [
+    let writes = [
         ("policy-write-current", "original", true),
         ("policy-write-changed", "must not write B", false),
         ("policy-write-restored", "must not write restored A", false),
-    ] {
+    ];
+    // All three real calls are admitted before the policy interleave. Only their saved effects
+    // may resolve afterwards; no new response can be opened for an obsolete task context.
+    let response = PolicyCalls(
+        writes
+            .iter()
+            .map(|(key, contents, _)| PolicyCall {
+                call: key,
+                name: "files",
+                arguments: json!({"action":"write","path":"policy-owned.txt","contents":contents}),
+            })
+            .collect(),
+    );
+    Arc::new(backend.clone())
+        .start_role_response(
+            claim.clone(),
+            child.clone(),
+            id("product-manager"),
+            "Policy-bound file mutation".into(),
+            BTreeMap::from([(
+                id("fixture"),
+                Arc::new(response) as Arc<dyn ironloom_models::providers::Provider>,
+            )]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    for (key, _, expect_allowed) in writes {
         if !expect_allowed {
             let current = backend
                 .configuration(session.clone(), Some(project.clone()))
@@ -3316,25 +3406,6 @@ async fn validation_policy_fixture(
                 "denied approval leaves original history unchanged"
             );
         }
-        let response = PolicyCall {
-            call: key,
-            name: "files",
-            arguments: json!({"action":"write","path":"policy-owned.txt","contents":contents}),
-        };
-        Arc::new(backend.clone())
-            .start_role_response(
-                claim.clone(),
-                child.clone(),
-                id("product-manager"),
-                "Policy-bound file mutation".into(),
-                BTreeMap::from([(
-                    id("fixture"),
-                    Arc::new(response) as Arc<dyn ironloom_models::providers::Provider>,
-                )]),
-            )
-            .await
-            .unwrap()
-            .unwrap();
         assert!(matches!(
             Arc::new(backend.clone())
                 .advance_role(claim.clone(), child.clone(), BTreeMap::new())
@@ -3361,6 +3432,20 @@ async fn validation_policy_fixture(
             "denied write never creates a source journal"
         );
     }
+    let denied = Arc::new(backend.clone())
+        .start_role_response(
+            claim.clone(),
+            child.clone(),
+            id("product-manager"),
+            "Policy-bound file mutation".into(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied, Err(ServiceError::ApprovalRequired)),
+        "a new response must not reuse the obsolete approved task"
+    );
     let before = backend
         .snapshot(
             session.clone(),
@@ -3432,7 +3517,7 @@ async fn unknown_policy_replan_fixture(
         Some(&claim.assignment_id)
     );
     let worker = WorkerId::new("unknown-policy-root").unwrap();
-    let args = json!({"action":"plan","scope":"Exact settings-bound work","assumptions":[],"acceptance_criteria":["Current requirements are visible"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
+    let args = json!({"action":"plan","scope":"Exact settings-bound work","assumptions":[],"tasks":[],"acceptance_criteria":["Current requirements are visible"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
     let provider = |call| {
         BTreeMap::from([(
             id("fixture"),
@@ -3618,4 +3703,381 @@ async fn unknown_policy_replan_fixture(
         .unwrap()
         .unwrap();
     configured
+}
+
+async fn actual_task_call(
+    backend: &FactoryBackend,
+    claim: &ironloom_storage::postgres::dispatch::DispatchLease,
+    worker: &WorkerId,
+    brief: &str,
+    call: PolicyCall,
+) -> ironloom_runtime::backend::RoleStep {
+    Arc::new(backend.clone())
+        .start_role_response(
+            claim.clone(),
+            worker.clone(),
+            id("product-manager"),
+            brief.into(),
+            BTreeMap::from([(
+                id("fixture"),
+                Arc::new(call) as Arc<dyn ironloom_models::providers::Provider>,
+            )]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    Arc::new(backend.clone())
+        .advance_role(claim.clone(), worker.clone(), BTreeMap::new())
+        .await
+        .unwrap()
+}
+
+async fn approved_task_fixture(
+    backend: &FactoryBackend,
+    store: &Store,
+    session: &AuthenticatedSession,
+    project: &ProjectId,
+    node: &NodeId,
+    gate: &Arc<SchedulerGate>,
+) {
+    use ironloom_runtime::backend::RoleStep;
+    let conversation = backend
+        .create_conversation(
+            session.clone(),
+            serde_json::from_value(json!({"command_id":"task-conversation", "project_id":project}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.command(session.clone(), serde_json::from_value(json!({"command_id":"task-input", "project_id":project,
+        "expected_revision":"1", "action":{"type":"input", "data":{"conversation_id":conversation.session.conversation_id,
+        "text":"Exercise exact approved task dependencies"}}})).unwrap()).await.unwrap();
+    let mut claim = store
+        .claim_next(
+            node,
+            &id("task-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let root = WorkerId::new("task-root").unwrap();
+    let mut first_worker = None;
+    for revision in 1..=2 {
+        let first_brief = format!("Original prerequisite for revision {revision}");
+        let second_brief = format!("Dependent verification for revision {revision}");
+        let plan = serde_json::from_value(json!({"plan_id":"task-plan", "revision":revision.to_string(),
+            "project_id":project, "scope":"Exact task dependency dispatch", "assumptions":[],
+            "tasks":[{"task_id":"first", "role_id":"product-manager", "brief":first_brief,
+                "write_files":["task-owned.txt"], "write_directories":[], "depends_on":[]},
+                {"task_id":"second", "role_id":"product-manager", "brief":second_brief,
+                "write_files":[], "write_directories":[], "depends_on":["first"]}],
+            "acceptance_criteria":["Prerequisites complete before dependent dispatch"], "content_hash":"untrusted",
+            "model_assignments":["fixture-profile"], "allowed_permissions":["workspace.write"]})).unwrap();
+        if revision == 2 {
+            Arc::new(backend.clone())
+                .start_role_response(
+                    claim.clone(),
+                    root.clone(),
+                    id("product-manager"),
+                    "Coordinate only the approved tasks".into(),
+                    BTreeMap::from([(
+                        id("fixture"),
+                        Arc::new(PolicyCall {
+                            call: "task-before-new-plan",
+                            name: "workflow",
+                            arguments: json!({"action":"delegate_task","task_id":"first"}),
+                        }) as Arc<dyn ironloom_models::providers::Provider>,
+                    )]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        backend.publish_plan(&claim, plan).await.unwrap();
+        let snapshot = backend
+            .snapshot(
+                session.clone(),
+                conversation.session.conversation_id.clone(),
+            )
+            .await
+            .unwrap();
+        let plan = snapshot.plan.as_ref().unwrap();
+        backend.command(session.clone(), serde_json::from_value(json!({"command_id":format!("task-approve-{revision}"),
+            "project_id":project, "expected_revision":snapshot.revision, "action":{"type":"approve", "data":{"plan":{
+                "plan_id":plan.plan_id, "revision":plan.revision, "content_hash":plan.content_hash, "approved_by":session.operator_id}}}})).unwrap()).await.unwrap();
+        claim = store
+            .claim_next(
+                node,
+                &id("task-instance-approved"),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        if revision == 2 {
+            let before = store
+                .assignment_records("plan_task_worker", &claim.assignment_id, None, 10)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    Arc::new(backend.clone())
+                        .advance_role(claim.clone(), root.clone(), BTreeMap::new())
+                        .await
+                        .unwrap(),
+                    RoleStep::Progress
+                ),
+                "an old response cannot select a new plan's task"
+            );
+            let after = store
+                .assignment_records("plan_task_worker", &claim.assignment_id, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                before
+                    .iter()
+                    .map(|(id, row)| (id, &row.body, row.revision))
+                    .collect::<Vec<_>>(),
+                after
+                    .iter()
+                    .map(|(id, row)| (id, &row.body, row.revision))
+                    .collect::<Vec<_>>(),
+                "old response creates no worker under the replacement plan"
+            );
+            let dialog = store
+                .get("role_dialog", &id(root.as_str()))
+                .await
+                .unwrap()
+                .unwrap();
+            let result = dialog.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|message| {
+                    let result = &message["tool_result"];
+                    (result["tool_call_id"] == "task-before-new-plan").then_some(result)
+                })
+                .expect("actual old call receives its correlated result");
+            assert_eq!(result["status"], "failed");
+        }
+        // Every decision is a real admitted provider response and correlated tool invocation.
+        let step = actual_task_call(
+            backend,
+            &claim,
+            &root,
+            "Coordinate only the approved tasks",
+            PolicyCall {
+                call: if revision == 1 {
+                    "task-premature-one"
+                } else {
+                    "task-premature-two"
+                },
+                name: "workflow",
+                arguments: json!({"action":"delegate_task", "task_id":"second"}),
+            },
+        )
+        .await;
+        assert!(
+            matches!(step, RoleStep::Progress),
+            "an incomplete dependency returns a result, never an invented worker"
+        );
+        let call = PolicyCall {
+            call: if revision == 1 {
+                "task-first-one"
+            } else {
+                "task-first-two"
+            },
+            name: "workflow",
+            arguments: json!({"action":"delegate_task","task_id":"first"}),
+        };
+        let step = if revision == 1 {
+            Arc::new(backend.clone())
+                .start_role_response(
+                    claim.clone(),
+                    root.clone(),
+                    id("product-manager"),
+                    "Coordinate only the approved tasks".into(),
+                    BTreeMap::from([(
+                        id("fixture"),
+                        Arc::new(call) as Arc<dyn ironloom_models::providers::Provider>,
+                    )]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            *gate.task_registration.lock().unwrap() = Some(claim.assignment_id.clone());
+            let pending = tokio::spawn({
+                let backend = Arc::new(backend.clone());
+                let claim = claim.clone();
+                let root = root.clone();
+                async move { backend.advance_role(claim, root, BTreeMap::new()).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("actual task scope registration did not reach its committed boundary");
+            let workers = store
+                .assignment_records("plan_task_worker", &claim.assignment_id, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(workers.len(), 1);
+            let child = workers[0].0.clone();
+            assert!(store.get("role_scope", &child).await.unwrap().is_some());
+            assert!(store.get("role_worker", &child).await.unwrap().is_none());
+            pending.abort();
+            assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
+            let resumed = Arc::new(backend.clone())
+                .advance_role(claim.clone(), root.clone(), BTreeMap::new())
+                .await
+                .unwrap();
+            assert!(
+                matches!(&resumed,RoleStep::Delegated(worker) if worker.as_str()==child.as_str()),
+                "partial registration must resume the exact original worker"
+            );
+            resumed
+        } else {
+            actual_task_call(
+                backend,
+                &claim,
+                &root,
+                "Coordinate only the approved tasks",
+                call,
+            )
+            .await
+        };
+        let RoleStep::Delegated(first) = step else {
+            panic!("first approved task must create an actual worker")
+        };
+        if let Some(old) = &first_worker {
+            assert_ne!(
+                &first, old,
+                "new plan revision cannot borrow the old completion or worker context"
+            );
+        }
+        first_worker = Some(first.clone());
+        let source = backend.assignment_workspace(&claim, &first).await.unwrap();
+        assert_eq!(
+            source.root(),
+            backend
+                .assignment_workspace(&claim, &root)
+                .await
+                .unwrap()
+                .root()
+        );
+        let result = actual_task_call(
+            backend,
+            &claim,
+            &first,
+            &first_brief,
+            PolicyCall {
+                call: if revision == 1 {
+                    "task-first-complete-one"
+                } else {
+                    "task-first-complete-two"
+                },
+                name: "workflow",
+                arguments: json!({"action":"complete", "summary":"Actual prerequisite completed"}),
+            },
+        )
+        .await;
+        assert!(matches!(result, RoleStep::Completed(_)));
+        assert!(
+            matches!(
+                Arc::new(backend.clone())
+                    .advance_role(claim.clone(), root.clone(), BTreeMap::new())
+                    .await
+                    .unwrap(),
+                RoleStep::Progress
+            ),
+            "the original parent delegation consumes the actual child outcome"
+        );
+        let step = actual_task_call(
+            backend,
+            &claim,
+            &root,
+            "Coordinate only the approved tasks",
+            PolicyCall {
+                call: if revision == 1 {
+                    "task-second-one"
+                } else {
+                    "task-second-two"
+                },
+                name: "workflow",
+                arguments: json!({"action":"delegate_task", "task_id":"second"}),
+            },
+        )
+        .await;
+        let RoleStep::Delegated(second) = step else {
+            panic!("actual completion must unlock the approved dependent task")
+        };
+        assert_ne!(first, second);
+        let retry = Arc::new(backend.clone())
+            .advance_role(claim.clone(), root.clone(), BTreeMap::new())
+            .await
+            .unwrap();
+        let RoleStep::Delegated(repeated) = retry else {
+            panic!("retry must reference the actual pending worker")
+        };
+        assert_eq!(
+            repeated, second,
+            "another invocation must not create a duplicate task worker"
+        );
+        let result = actual_task_call(backend, &claim, &second, &second_brief, PolicyCall {
+            call: if revision == 1 {"task-second-complete-one"} else {"task-second-complete-two"}, name:"workflow",
+            arguments:json!({"action":"complete", "summary":"Actual dependent task completed"}),
+        }).await;
+        assert!(matches!(result, RoleStep::Completed(_)));
+        assert!(matches!(
+            Arc::new(backend.clone())
+                .advance_role(claim.clone(), root.clone(), BTreeMap::new())
+                .await
+                .unwrap(),
+            RoleStep::Progress
+        ));
+        let result = actual_task_call(
+            backend,
+            &claim,
+            &root,
+            "Coordinate only the approved tasks",
+            PolicyCall {
+                call: if revision == 1 {
+                    "task-observe-one"
+                } else {
+                    "task-observe-two"
+                },
+                name: "workflow",
+                arguments: json!({"action":"delegate_task", "task_id":"second"}),
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, RoleStep::Progress),
+            "completed task replay observes the original result without re-running it"
+        );
+    }
+    let snapshot = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    backend
+        .command(
+            session.clone(),
+            control(
+                "task-fixture-cancel",
+                project,
+                &claim.assignment_id,
+                snapshot.revision.get(),
+                "cancel",
+            ),
+        )
+        .await
+        .unwrap();
+    backend
+        .reconcile_control_boundary(&claim)
+        .await
+        .unwrap()
+        .unwrap();
 }

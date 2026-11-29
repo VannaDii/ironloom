@@ -73,10 +73,10 @@ impl Provider for CommandProvider {
                     "workflow",
                     match results {
                         0 => {
-                            json!({"action":"plan","scope":"Exercise owned command","assumptions":[],"acceptance_criteria":["Original process is observed"],"model_assignments":["fixture-profile"],"allowed_permissions":if self.mode=="denied" {json!(["workspace.write"])} else {json!(["workspace.write","command.execute"])}})
+                            json!({"action":"plan","scope":"Exercise owned command","assumptions":[],"tasks":[{"task_id":"command-child","role_id":"product-manager","brief":format!("command child {}",self.mode),"write_files":["before-restart.txt"],"write_directories":["command-owned"],"depends_on":[]}],"acceptance_criteria":["Original process is observed"],"model_assignments":["fixture-profile"],"allowed_permissions":if self.mode=="denied" {json!(["workspace.write"])} else {json!(["workspace.write","command.execute"])}})
                         }
                         1 => {
-                            json!({"action":"delegate","role_id":"product-manager","brief":format!("command child {}",self.mode),"write_files":["before-restart.txt"],"write_directories":["command-owned"]})
+                            json!({"action":"delegate_task","task_id":"command-child"})
                         }
                         _ => json!({"action":"complete","summary":"command root accounted"}),
                     },

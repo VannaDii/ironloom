@@ -18,6 +18,54 @@
       "type": "string",
       "minLength": 1
     },
+    "PlanTaskData": {
+      "description": "Unchecked construction draft for `PlanTask`; validate before use.",
+      "type": "object",
+      "properties": {
+        "brief": {
+          "description": "Focused requirements supplied to the task's actual worker.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Plan-local tasks whose actual completion is required before dispatch.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkItemId"
+          }
+        },
+        "role_id": {
+          "description": "Exact enabled configured role; never a model or worker substitution.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Stable task identity within this exact plan revision.",
+          "$ref": "#/$defs/WorkItemId"
+        },
+        "write_directories": {
+          "description": "Exact source subtrees this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_files": {
+          "description": "Exact source files this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "role_id",
+        "brief",
+        "write_files",
+        "write_directories",
+        "depends_on"
+      ]
+    },
     "ReviewDecision": {
       "description": "The configured independent reviewer's explicit decision on one exact inspected target.\nNeither decision grants human plan approval, source writes, GitHub merge or deployment rights.",
       "oneOf": [
@@ -32,6 +80,17 @@
           "const": "changes_requested"
         }
       ]
+    },
+    "Validated": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanTaskData"
+    },
+    "WorkItemId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom WorkItemId value.",
+      "type": "string",
+      "minLength": 1
     },
     "WorkflowActionData": {
       "description": "A role's complete proposed workflow action; the service supplies all authority and correlation.",
@@ -112,12 +171,20 @@
             "scope": {
               "description": "Proposed work scope, including tasks and dependencies.",
               "type": "string"
+            },
+            "tasks": {
+              "description": "Exact tasks and dependencies presented for human approval.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Validated"
+              }
             }
           },
           "additionalProperties": false,
           "required": [
             "action",
             "scope",
+            "tasks",
             "assumptions",
             "acceptance_criteria",
             "model_assignments",
@@ -162,6 +229,25 @@
             "brief",
             "write_files",
             "write_directories"
+          ]
+        },
+        {
+          "description": "Dispatch one task from the exact current human-approved plan; the service derives its role and scope.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "delegate_task"
+            },
+            "task_id": {
+              "description": "Plan-local identity, never an actual worker identity or arbitrary replacement scope.",
+              "$ref": "#/$defs/WorkItemId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "task_id"
           ]
         },
         {

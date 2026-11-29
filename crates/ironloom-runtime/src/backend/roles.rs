@@ -14,6 +14,14 @@ pub(super) struct RoleProviders {
     pub(super) configured: bool,
 }
 
+/// Original service request context for one actual response, never a later plan snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoleDecisionContext {
+    pub(super) inference: InferenceId,
+    pub(super) plan: Option<ironloom_process_graph::factory::PlanRevision>,
+    pub(super) approval: Option<ironloom_process_graph::factory::PlanApproval>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Current focused worker context and its prepared response, independent from viewer history.
@@ -24,12 +32,27 @@ pub(super) struct RoleDialog {
     pub(super) revision: Counter,
     pub(super) messages: Vec<InferenceMessage>,
     pub(super) request: Option<InferenceRequest>,
+    pub(super) request_context: Option<Box<RoleDecisionContext>>,
+    pub(super) call_contexts: BTreeMap<ToolCallId, RoleDecisionContext>,
     pub(super) last_item: Option<ItemId>,
 }
 impl validation::Validate for RoleDialog {
     fn validate(&self) -> Result<(), validation::ValidationErrors> {
         validation::positive("revision", self.revision)?;
         if self.messages.is_empty()
+            || match (&self.request, &self.request_context) {
+                (Some(request), Some(context)) => request.inference_id != context.inference,
+                (None, None) => false,
+                _ => true,
+            }
+            || self.call_contexts.keys().any(|id| {
+                !self.messages.iter().any(|message| {
+                    message
+                        .tool_calls
+                        .iter()
+                        .any(|call| &call.tool_call_id == id)
+                })
+            })
             || self.request.as_ref().is_some_and(|request| {
                 request.worker_id != self.worker_id || request.assignment_id != self.assignment_id
             })
@@ -46,6 +69,32 @@ impl Wire for RoleDialog {
     fn decode(bytes: &[u8]) -> Result<Self, validation::ValidationErrors> {
         Ok((*decode::<validation::Validated<Self>>(bytes)?).clone())
     }
+}
+
+fn bind_call_contexts(
+    dialog: &mut RoleDialog,
+    inference: &InferenceId,
+    calls: &[ToolInvocation],
+) -> Result<(), ServiceError> {
+    let context = dialog
+        .request_context
+        .as_deref()
+        .filter(|context| &context.inference == inference)
+        .ok_or(ServiceError::Unavailable)?;
+    if calls.iter().any(|call| {
+        dialog
+            .call_contexts
+            .get(&call.tool_call_id)
+            .is_some_and(|original| original != context)
+    }) {
+        return Err(ServiceError::Conflict);
+    }
+    for call in calls {
+        dialog
+            .call_contexts
+            .insert(call.tool_call_id.clone(), context.clone());
+    }
+    Ok(())
 }
 
 impl FactoryBackend {
@@ -110,6 +159,16 @@ impl FactoryBackend {
                 self.require_assignment_review_target(&claim, &worker)
                     .await?;
             }
+            if needs_provider
+                && self
+                    .store
+                    .get(tasks::TASK_WORKER_KIND, &actor(worker.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .is_some()
+            {
+                self.require_task_request(&claim, &run, &worker).await?;
+            }
             let (_, profile) =
                 ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
                     .map_err(ServiceError::Validation)?;
@@ -146,8 +205,9 @@ impl FactoryBackend {
             let request = match dialog.request.clone() {
                 Some(request) => request,
                 None => {
-                    let request = self.role_request(&claim, &run, &dialog).await?;
+                    let (request, context) = self.role_request(&claim, &run, &dialog).await?;
                     dialog.request = Some(request.clone());
+                    dialog.request_context = Some(context);
                     self.save_role_dialog(&claim, &run, &mut dialog).await?;
                     request
                 }
@@ -177,6 +237,7 @@ impl FactoryBackend {
                                 .is_none()
                             {
                                 dialog.request = None;
+                                dialog.request_context = None;
                                 self.save_role_dialog(&claim, &run, &mut dialog).await?;
                             }
                             return Err(error);
@@ -221,6 +282,7 @@ impl FactoryBackend {
                     }
                 }
             };
+            bind_call_contexts(&mut dialog, &request.inference_id, &response.calls)?;
             dialog.messages.push(
                 InferenceMessage::new(InferenceMessageData {
                     role: MessageRole::Assistant,
@@ -231,6 +293,7 @@ impl FactoryBackend {
                 .map_err(ServiceError::Validation)?,
             );
             dialog.request = None;
+            dialog.request_context = None;
             dialog.last_item = Some(request.item_id.clone());
             self.save_role_dialog(&claim, &run, &mut dialog).await?;
             Ok(response)
@@ -312,6 +375,8 @@ impl FactoryBackend {
                 .map_err(ServiceError::Validation)?,
             ],
             request: None,
+            request_context: None,
+            call_contexts: BTreeMap::new(),
             last_item: None,
         };
         self.save_role_dialog(claim, &run, &mut dialog).await?;
@@ -427,7 +492,7 @@ impl FactoryBackend {
         claim: &DispatchLease,
         run: &AssignmentRun,
         dialog: &RoleDialog,
-    ) -> Result<InferenceRequest, ServiceError> {
+    ) -> Result<(InferenceRequest, Box<RoleDecisionContext>), ServiceError> {
         let (configured, profile) = ironloom_supervisor::workflow::configured_role(
             &run.roles,
             &run.models,
@@ -562,7 +627,9 @@ impl FactoryBackend {
             }
         }
         let snapshot = self.role_snapshot(run).await?;
-        let context = serde_json::json!({"applicable_lessons":lessons,"assignment_answers":answers,"plan":snapshot.plan,"approval":snapshot.approval});
+        let original_plan = snapshot.plan.clone();
+        let original_approval = snapshot.approval.clone();
+        let context = serde_json::json!({"applicable_lessons":lessons,"assignment_answers":answers,"plan":original_plan,"approval":original_approval});
         messages.push(
             InferenceMessage::new(InferenceMessageData {
                 role: MessageRole::System,
@@ -606,7 +673,7 @@ impl FactoryBackend {
             })
             .map_err(ServiceError::Validation)?
         };
-        InferenceRequest::new(InferenceRequestData {
+        let request = InferenceRequest::new(InferenceRequestData {
             inference_id: InferenceId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| ServiceError::Unavailable)?,
             assignment_id: run.assignment_id.clone(),
@@ -625,6 +692,101 @@ impl FactoryBackend {
                 ironloom_supervisor::commands::definition().map_err(ServiceError::Validation)?,
             ],
         })
-        .map_err(ServiceError::Validation)
+        .map_err(ServiceError::Validation)?;
+        let context = Box::new(RoleDecisionContext {
+            inference: request.inference_id.clone(),
+            plan: original_plan,
+            approval: original_approval,
+        });
+        Ok((request, context))
+    }
+}
+
+#[cfg(test)]
+mod decision_context_tests {
+    use super::*;
+    fn dialog() -> RoleDialog {
+        RoleDialog {
+            worker_id: WorkerId::new("worker").unwrap(),
+            assignment_id: AssignmentId::new("assignment").unwrap(),
+            role_id: ActorId::new("role").unwrap(),
+            revision: Counter::new(1),
+            messages: vec![
+                InferenceMessage::new(InferenceMessageData {
+                    role: MessageRole::User,
+                    text: Some("Original brief".into()),
+                    tool_calls: vec![],
+                    tool_result: None,
+                })
+                .unwrap(),
+            ],
+            request: None,
+            request_context: None,
+            call_contexts: BTreeMap::new(),
+            last_item: None,
+        }
+    }
+    fn context(inference: &str) -> RoleDecisionContext {
+        RoleDecisionContext {
+            inference: InferenceId::new(inference).unwrap(),
+            plan: None,
+            approval: None,
+        }
+    }
+    fn call(id: &str) -> ToolInvocation {
+        ToolInvocation::new(ToolInvocationData {
+            tool_call_id: ToolCallId::new(id).unwrap(),
+            name: ActorId::new("workflow").unwrap(),
+            arguments: serde_json::json!({"action":"delegate_task","task_id":"task"}),
+        })
+        .unwrap()
+    }
+    #[test]
+    fn missing_or_foreign_response_never_creates_a_task_context() {
+        let mut dialog = dialog();
+        let original = context("original");
+        let call = call("call");
+        assert!(matches!(
+            bind_call_contexts(
+                &mut dialog,
+                &original.inference,
+                std::slice::from_ref(&call)
+            ),
+            Err(ServiceError::Unavailable)
+        ));
+        dialog.request_context = Some(Box::new(context("foreign")));
+        assert!(matches!(
+            bind_call_contexts(&mut dialog, &original.inference, &[call]),
+            Err(ServiceError::Unavailable)
+        ));
+        assert!(dialog.call_contexts.is_empty());
+    }
+    #[test]
+    fn another_response_cannot_retarget_a_call_or_partially_bind_its_batch() {
+        let mut dialog = dialog();
+        let original = context("original");
+        dialog.request_context = Some(Box::new(original.clone()));
+        let call = call("call");
+        bind_call_contexts(
+            &mut dialog,
+            &original.inference,
+            std::slice::from_ref(&call),
+        )
+        .unwrap();
+        let next = context("next");
+        dialog.request_context = Some(Box::new(next.clone()));
+        assert!(matches!(
+            bind_call_contexts(
+                &mut dialog,
+                &next.inference,
+                &[self::call("new"), call.clone()]
+            ),
+            Err(ServiceError::Conflict)
+        ));
+        assert_eq!(dialog.call_contexts.len(), 1);
+        assert_eq!(
+            dialog.call_contexts.get(&call.tool_call_id),
+            Some(&original)
+        );
     }
 }

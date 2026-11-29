@@ -96,7 +96,7 @@
           "description": "Approval only for the exact visible plan, if approved.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated6"
+              "$ref": "#/$defs/Validated7"
             },
             {
               "type": "null"
@@ -107,7 +107,7 @@
           "description": "Current budget independent of plan approval.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated8"
+              "$ref": "#/$defs/Validated9"
             },
             {
               "type": "null"
@@ -140,7 +140,7 @@
           "description": "Unresolved questions as of the same watermark.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated7"
+            "$ref": "#/$defs/Validated8"
           }
         },
         "plan": {
@@ -437,6 +437,13 @@
           "description": "Human-readable approved work scope.",
           "type": "string"
         },
+        "tasks": {
+          "description": "Explicit approved tasks and their dependencies; no implicit decomposition.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated6"
+          }
+        },
         "validation": {
           "description": "Exact project requirements shown for human approval; None is unknown.",
           "anyOf": [
@@ -466,11 +473,60 @@
         "revision",
         "project_id",
         "scope",
+        "tasks",
         "assumptions",
         "acceptance_criteria",
         "content_hash",
         "model_assignments",
         "allowed_permissions"
+      ]
+    },
+    "PlanTaskData": {
+      "description": "Unchecked construction draft for `PlanTask`; validate before use.",
+      "type": "object",
+      "properties": {
+        "brief": {
+          "description": "Focused requirements supplied to the task's actual worker.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Plan-local tasks whose actual completion is required before dispatch.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkItemId"
+          }
+        },
+        "role_id": {
+          "description": "Exact enabled configured role; never a model or worker substitution.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Stable task identity within this exact plan revision.",
+          "$ref": "#/$defs/WorkItemId"
+        },
+        "write_directories": {
+          "description": "Exact source subtrees this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_files": {
+          "description": "Exact source files this task may request for write ownership.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "role_id",
+        "brief",
+        "write_files",
+        "write_directories",
+        "depends_on"
       ]
     },
     "ProjectId": {
@@ -597,15 +653,26 @@
     },
     "Validated6": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PlanApprovalData"
+      "$ref": "#/$defs/PlanTaskData"
     },
     "Validated7": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PendingQuestionData"
+      "$ref": "#/$defs/PlanApprovalData"
     },
     "Validated8": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PendingQuestionData"
+    },
+    "Validated9": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
       "$ref": "#/$defs/BudgetData"
+    },
+    "WorkItemId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom WorkItemId value.",
+      "type": "string",
+      "minLength": 1
     }
   }
 }

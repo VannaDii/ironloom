@@ -36,6 +36,7 @@ final Map<String, WireModel Function(Object?)> decoders = {
   'engine_observation': EngineObservation.fromJson,
   'device_observation': DeviceResourceObservation.fromJson,
   'plan_revision': PlanRevision.fromJson,
+  'plan_task': PlanTask.fromJson,
   'review_decision': ReviewDecision.fromJson,
   'gate_spec': GateSpec.fromJson,
   'project_validation': ProjectValidation.fromJson,
@@ -70,6 +71,52 @@ final Map<String, WireModel Function(Object?)> decoders = {
 };
 
 void main() {
+  test('task constructors reject mutable authority replacements and invalid prerequisites', () {
+    final files = ['src/change.dart'];
+    final task = PlanTask(
+      taskId: WorkItemId('implement'),
+      roleId: ActorId('custom-role'),
+      brief: 'Implement exact approved scope',
+      writeFiles: files,
+      writeDirectories: [],
+      dependsOn: [],
+    );
+    files.add('../outside');
+    expect(task.writeFiles, ['src/change.dart']);
+    expect(
+      () => task.writeFiles.add('unapproved.dart'),
+      throwsUnsupportedError,
+    );
+    expect(PlanTask.fromJson(task.toJson()).toJson(), task.toJson());
+    for (final dependencies in [
+      [WorkItemId('implement')],
+      [WorkItemId('other'), WorkItemId('other')],
+    ]) {
+      expect(
+        () => PlanTask(
+          taskId: task.taskId,
+          roleId: task.roleId,
+          brief: task.brief,
+          writeFiles: task.writeFiles,
+          writeDirectories: [],
+          dependsOn: dependencies,
+        ),
+        throwsA(isA<ValidationErrors>()),
+      );
+    }
+    expect(
+      () => PlanTask(
+        taskId: task.taskId,
+        roleId: task.roleId,
+        brief: task.brief,
+        writeFiles: ['.git/config'],
+        writeDirectories: [],
+        dependsOn: [],
+      ),
+      throwsA(isA<ValidationErrors>()),
+    );
+  });
+
   test('anonymous source access rejects credential presence including null in both key orders', () {
     for (final input in [
       '{"type":"anonymous","credential_id":null}',

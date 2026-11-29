@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -614,6 +615,23 @@ class _ChatPageState extends State<ChatPage> {
                       'Plan revision ${state!.plan!.revision}',
                       children: [
                         Text(state.plan!.scope),
+                        if (state.plan!.tasks.isEmpty)
+                          const Text('No implementation tasks are proposed.'),
+                        for (final task in state.plan!.tasks) ...[
+                          Text(
+                            'Task ${task.taskId.value} · role ${task.roleId.value}',
+                          ),
+                          Text(task.brief),
+                          Text(
+                            'Writable files: ${jsonEncode(task.writeFiles)}',
+                          ),
+                          Text(
+                            'Writable directories: ${jsonEncode(task.writeDirectories)}',
+                          ),
+                          Text(
+                            'Depends on: ${jsonEncode(task.dependsOn.map((id) => id.value).toList())}',
+                          ),
+                        ],
                         if (state.plan!.assumptions.isNotEmpty)
                           Text(
                             'Assumptions\n${state.plan!.assumptions.join('\n')}',

@@ -82,6 +82,7 @@ pub use resources::{
 mod role_tools;
 mod roles;
 mod scheduler;
+mod tasks;
 pub use role_tools::RoleStep;
 pub use scheduler::AssignmentProgress;
 #[path = "backend/validation.rs"]
