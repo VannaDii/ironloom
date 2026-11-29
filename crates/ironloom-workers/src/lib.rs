@@ -8,6 +8,10 @@ pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod process;
 
+/// Bounded continuously drained output from original owned command children.
+#[cfg(target_os = "linux")]
+pub mod output;
+
 use std::collections::BTreeMap;
 
 use ironloom_core::{CorrelationId, WorkItemId};
