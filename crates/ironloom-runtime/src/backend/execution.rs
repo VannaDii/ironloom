@@ -337,6 +337,7 @@ impl FactoryBackend {
         let Operation::Write(mut batch) = operation else {
             return Err(ServiceError::Conflict);
         };
+        batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.require(
             &original.operator_id,
@@ -439,6 +440,34 @@ impl FactoryBackend {
                 })
                 .map_err(ServiceError::Validation)?,
                 Permission::UseCredential,
+            )
+            .await?;
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .assignment_commit_round(claim, &request.worker_id)
+            .await?
+            .is_some()
+        {
+            let saved = batch
+                .get("role_dialog", &actor(request.worker_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?;
+            let dialog: roles::RoleDialog =
+                serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+            let original = dialog
+                .request_context
+                .as_ref()
+                .filter(|context| context.inference == request.inference_id)
+                .and_then(|context| context.commit_round.as_deref())
+                .ok_or(ServiceError::Conflict)?;
+            self.require_commit_round_record(&mut batch, claim, original)
+                .await?;
+            self.require_validation_record(
+                &mut batch,
+                claim,
+                &original.review().target().content(),
             )
             .await?;
         }
