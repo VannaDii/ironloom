@@ -164,6 +164,16 @@ impl LocalEngine {
             })),
         }
     }
+    /// Shares this exact driver and resident state with a separately captured request authority.
+    /// Existing handles and in-flight operations retain their original callbacks. This does not
+    /// select a different engine, create a resident, or grant cancellation/admission authority.
+    pub fn with_authority(&self, authority: Arc<dyn EngineAuthority>) -> Self {
+        Self {
+            driver: self.driver.clone(),
+            authority,
+            state: self.state.clone(),
+        }
+    }
     fn check(&self, request: &EngineLoadRequest) -> Result<(), AdapterError> {
         if request.selection.engine.as_ref() != Some(&self.driver.capabilities().engine)
             || request.selection.devices.len() != 1
