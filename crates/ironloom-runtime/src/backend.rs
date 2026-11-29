@@ -43,6 +43,7 @@ mod native_connections;
 mod native_support;
 pub use native_support::native_turn_metadata;
 mod model_files;
+mod plan_validation;
 mod projects;
 mod provider_credentials;
 mod remote_providers;
@@ -110,6 +111,7 @@ struct PlanOrigin {
 struct StoredConfiguration {
     project_id: Option<ProjectId>,
     revision: Counter,
+    validation_revision: Option<Counter>,
     changes: ConfigurationChange,
 }
 impl FactoryBackend {
@@ -366,6 +368,7 @@ impl FactoryBackend {
             global
                 .map(|state| state.revision)
                 .unwrap_or(Counter::new(1)),
+            global.and_then(|state| state.validation_revision),
             None,
             global.map(|state| &state.changes),
             self.infrastructure.devices.clone(),
@@ -376,6 +379,7 @@ impl FactoryBackend {
             effective_snapshot(
                 Some(project.clone()),
                 local.map(|state| state.revision).unwrap_or(Counter::new(1)),
+                local.and_then(|state| state.validation_revision),
                 Some(&base),
                 local.map(|state| &state.changes),
                 self.infrastructure.devices.clone(),
@@ -430,6 +434,7 @@ impl FactoryBackend {
         effective_snapshot(
             effective.project_id.clone(),
             effective.revision,
+            effective.validation_revision,
             Some(&effective),
             None,
             effective.discovered_devices.clone(),
@@ -462,6 +467,15 @@ impl FactoryBackend {
     }
     /// Commits an actor-scoped retry outcome with optimistic settings revision checks before projects exist.
     pub async fn configure(
+        &self,
+        session: AuthenticatedSession,
+        request: ConfigurationCommand,
+    ) -> Result<ConfigurationSnapshot, ServiceError> {
+        // Effective project/global composition holds several configuration snapshots. Keep its
+        // frame off nested command/workflow callers as the public typed configuration grows.
+        Box::pin(self.configure_current(session, request)).await
+    }
+    async fn configure_current(
         &self,
         session: AuthenticatedSession,
         request: ConfigurationCommand,
@@ -543,6 +557,17 @@ impl FactoryBackend {
         let state = StoredConfiguration {
             project_id: request.project_id.clone(),
             revision: Counter::new(revision),
+            validation_revision: if previous
+                .as_ref()
+                .and_then(|state| state.changes.validation.as_ref())
+                == changes.validation.as_ref()
+            {
+                previous
+                    .as_ref()
+                    .and_then(|state| state.validation_revision)
+            } else {
+                changes.validation.as_ref().map(|_| Counter::new(revision))
+            },
             changes,
         };
         let global = if request.project_id.is_some() {
@@ -617,6 +642,7 @@ impl FactoryBackend {
                     let candidate = effective_snapshot(
                         Some(project.clone()),
                         local.revision,
+                        local.validation_revision,
                         Some(&snapshot),
                         Some(&local.changes),
                         vec![],
@@ -633,6 +659,7 @@ impl FactoryBackend {
                     let previous = effective_snapshot(
                         Some(project),
                         local.revision,
+                        local.validation_revision,
                         Some(&before),
                         Some(&local.changes),
                         vec![],
@@ -983,6 +1010,10 @@ fn configuration_record(
         || state.project_id.as_ref() != project
         || record.project.as_ref() != project
         || record.assignment.is_some()
+        || state.changes.validation.is_some() != state.validation_revision.is_some()
+        || state
+            .validation_revision
+            .is_some_and(|revision| revision.get() == 0 || revision > state.revision)
     {
         return Err(ServiceError::Unavailable);
     }

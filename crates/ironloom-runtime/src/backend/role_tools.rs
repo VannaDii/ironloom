@@ -321,6 +321,8 @@ impl FactoryBackend {
                 allowed_permissions,
             } => {
                 let mut draft = PlanRevisionData {
+                    validation: None,
+                    validation_revision: None,
                     plan_id: match &snapshot.plan {
                         Some(plan) => plan.plan_id.clone(),
                         None => PlanId::new(uuid::Uuid::new_v4().to_string())
@@ -402,6 +404,7 @@ impl FactoryBackend {
                 serde_json::from_value(value).map_err(|_| ServiceError::Unavailable)
             }
             Operation::Write(mut batch) => {
+                batch.lock_configuration().await.map_err(database)?;
                 batch.require_dispatch(claim).await.map_err(database)?;
                 self.role_authority(claim, run).await?;
                 batch
@@ -449,6 +452,7 @@ impl FactoryBackend {
         let Operation::Write(mut batch) = operation else {
             return Ok(());
         };
+        batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, original).await?;
         let mut run = assignments::stored_run(
@@ -489,6 +493,8 @@ impl FactoryBackend {
                 .approval
                 .as_ref()
                 .ok_or(ServiceError::ApprovalRequired)?;
+            self.require_current_plan_validation(&mut batch, plan)
+                .await?;
             ironloom_supervisor::workflow::approve(
                 plan,
                 approval,
@@ -645,6 +651,7 @@ impl FactoryBackend {
         let Operation::Write(mut batch) = operation else {
             return Ok(());
         };
+        batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, run).await?;
         let snapshot = conversations::stored_snapshot(

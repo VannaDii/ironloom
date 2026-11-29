@@ -775,6 +775,11 @@ pub struct Batch {
     command: CommandId,
 }
 impl Batch {
+    /// Serializes material configuration checks through the command commit. Acquire after the
+    /// conversation scope and before dispatch/session rows to retain the shared lock order.
+    pub async fn lock_configuration(&mut self) -> Result<(), DatabaseError> {
+        scope_lock(&mut self.tx, ironloom_core::CONFIGURATION_SCOPE).await
+    }
     /// Checks an existing human account before recording a credential share.
     pub async fn operator_exists(&mut self, operator: &OperatorId) -> Result<bool, DatabaseError> {
         Ok(sqlx::query_scalar(
