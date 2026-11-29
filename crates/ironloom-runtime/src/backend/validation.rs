@@ -244,6 +244,35 @@ impl FactoryBackend {
         }
     }
 
+    /// Checks the exact persisted content token and drained freeze under the caller's existing
+    /// dispatch serialization. This does not scan source, authorize a caller or grant result use.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn require_validation_record(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &SourceValidationContent,
+    ) -> Result<(), ServiceError> {
+        if expected.content.assignment_id != claim.assignment_id
+            || expected.content.mutation_fence != claim.fence
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch
+            .require_source_frozen(claim, expected.freeze_revision)
+            .await
+            .map_err(database)?;
+        let record = batch
+            .get(CONTENT_KIND, &actor(claim.assignment_id.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if !content_record(&record, claim)?.matches(expected) {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+
     async fn require_source_session(
         &self,
         batch: &mut Batch,
