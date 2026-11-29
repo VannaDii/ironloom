@@ -16,6 +16,39 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+struct ProjectGrantFixture {
+    inner: Arc<LiveAuthority>,
+    fail_next: std::sync::atomic::AtomicBool,
+}
+impl Authority for ProjectGrantFixture {
+    fn check(
+        &self,
+        request: ironloom_policy::factory::AuthorityCheck,
+    ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
+        self.inner.check(request)
+    }
+    fn write(
+        &self,
+        writes: Vec<Relationship>,
+        deletes: Vec<Relationship>,
+    ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
+        Box::pin(async move {
+            if self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(ironloom_policy::live::AuthorizationError::Unavailable);
+            }
+            self.inner.write(writes, deletes).await
+        })
+    }
+    fn bootstrap(
+        &self,
+        operator: OperatorId,
+    ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
+        self.inner.bootstrap(operator)
+    }
+}
 fn id(text: &str) -> ActorId {
     ActorId::new(text).unwrap()
 }
@@ -30,14 +63,17 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         .initialize(&installation, b"projects-fixture-token")
         .await
         .unwrap();
-    let authority = Arc::new(
-        LiveAuthority::open(
-            store.clone(),
-            OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-        )
-        .await
-        .unwrap(),
-    );
+    let authority = Arc::new(ProjectGrantFixture {
+        inner: Arc::new(
+            LiveAuthority::open(
+                store.clone(),
+                OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
+            )
+            .await
+            .unwrap(),
+        ),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
+    });
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -324,7 +360,7 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
 fn local_creation_http_cases<'a>(
     service: (
         &'a FactoryBackend,
-        &'a LiveAuthority,
+        &'a ProjectGrantFixture,
         &'a Store,
         &'a ActorId,
     ),
@@ -524,6 +560,47 @@ fn local_creation_http_cases<'a>(
             "successful owner and explicit viewer projections consume their durable outbox"
         );
 
+        // Fail actual grant publication after durable metadata, before native initialization.
+        let interrupted = json!({"command_id":"create-grant-failure","name":"Original grant failure project","repository":null,"source_credential_id":null});
+        authority
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&interrupted)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        let pending = store
+            .project_page(None, 101)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "Original grant failure project")
+            .unwrap();
+        assert_eq!(pending.owner, creator.session.operator_id);
+        let original_path = root.join(pending.project.as_str()).join("repository");
+        assert!(
+            !original_path.exists(),
+            "grant failure must precede native effects"
+        );
+        assert_eq!(backend.recover_grants().await.unwrap(), 1);
+        let recovered = post(endpoint, creator)
+            .json(&interrupted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.status(),
+            200,
+            "same command must finish its positively never-started native operation"
+        );
+        let recovered: ProjectSummary = recovered.json().await.unwrap();
+        assert_eq!(recovered.project_id, pending.project);
+        assert!(original_path.join(".git").is_dir());
         let ids = backend
             .projects(creator.session.clone(), query.clone())
             .await
