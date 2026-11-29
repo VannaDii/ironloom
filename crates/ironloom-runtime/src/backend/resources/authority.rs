@@ -48,6 +48,33 @@ pub struct EngineLoadAdmission {
     pub reservations: Vec<ResourceReservation>,
 }
 impl FactoryBackend {
+    /// Prepares the actual claimed role dialog and original worker grants before local loading.
+    /// No inference identity is invented and no model, process or device is started by this method.
+    pub async fn prepare_role_engine(
+        &self,
+        claim: DispatchLease,
+        worker: WorkerId,
+        role: ActorId,
+        brief: &str,
+    ) -> Result<EngineRequestBinding, ServiceError> {
+        let original = stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or_else(forbidden)?,
+            &claim.assignment_id,
+        )?;
+        self.authenticated(&original.origin_session).await?;
+        let (run, _) = self.role_dialog(&claim, &worker, &role, brief).await?;
+        if run.origin_session != original.origin_session {
+            return Err(ServiceError::Conflict);
+        }
+        self.authorize_role_worker(&claim, &run, &role, &worker)
+            .await?;
+        self.bind_engine_request(run.origin_session.clone(), claim, worker, role)
+            .await
+    }
     /// Captures the actual claimed role/worker and exact current local selection before load.
     /// It creates no inference, replacement claim or fallback model, and performs no engine I/O.
     pub async fn bind_engine_request(
@@ -499,6 +526,7 @@ impl FactoryBackend {
         if manifest.inventory_id != inventory.inventory_id
             || manifest.source != inventory.model.source
             || inventory.verified_manifest_hash.as_ref() != Some(&manifest.manifest_hash)
+            || inventory.model.source.checksum.as_ref() != Some(&manifest.manifest_hash)
             || manifest.files.is_empty()
         {
             return Err(ServiceError::Unavailable);
@@ -509,7 +537,19 @@ impl FactoryBackend {
             .chain(binding.tokenizer.iter())
             .chain(binding.template.iter())
         {
-            if !manifest.files.iter().any(|file| &file.path == path) {
+            let selected = manifest
+                .files
+                .iter()
+                .find(|file| &file.path == path)
+                .ok_or(ServiceError::Unavailable)?;
+            if selected.bytes.is_none()
+                || selected.checksum.is_none()
+                || !matches!(
+                    selected.checksum_provenance,
+                    ironloom_models::factory::FileChecksumProvenance::Computed
+                        | ironloom_models::factory::FileChecksumProvenance::PublisherVerified
+                )
+            {
                 return Err(ServiceError::Unavailable);
             }
         }

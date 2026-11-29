@@ -3,29 +3,48 @@ use super::*;
 use ironloom_core::validation::{Validate, Validated};
 use schemars::JsonSchema;
 
+/// Validated current resource payload; direct decoding uses the same construction checks.
 pub(super) type ResourceCatalog = Validated<ResourceCatalogData>;
+/// Current resource ledger with immutable per-resident selection provenance.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResourceCatalogData {
+    /// Current validated capacity and exact execution ownership.
     pub ledger: ResourceLedger,
+    /// Original selection provenance, retained alongside stopped residency tombstones.
     pub loads: Vec<LoadRecord>,
 }
+/// Original nonsecret local-load provenance needed to reconcile execution after caller loss.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoadRecord {
+    /// Original centrally issued resident identity.
     pub resident_id: ironloom_core::ResidentModelId,
+    /// Original exact load request; later callers receive separate authority bindings.
     pub load: EngineLoadRequest,
+    /// Verified inventory selected at admission.
     pub inventory_id: ActorId,
+    /// Exact selected installation-relative weight paths.
     pub weights: Vec<String>,
+    /// Explicit selected installation-relative tokenizer.
     pub tokenizer: Option<String>,
+    /// Explicit selected installation-relative template.
     pub template: Option<String>,
+    /// Effective configuration revision namespace at original admission.
     pub configuration_binding: ActorId,
+    /// Original human/source-account credential revision namespace.
     pub source_binding: ActorId,
+    /// Original authorizing human, distinct from later authorized weight reuse.
     pub operator_id: OperatorId,
+    /// Original nonsecret database session reference.
     pub session_id: ActorId,
+    /// Actual claimed assignment which admitted this load.
     pub assignment_id: AssignmentId,
+    /// Actual originally delegated role worker.
     pub worker_id: WorkerId,
+    /// Explicit configured role at original admission.
     pub role_id: ActorId,
+    /// Original assignment claim generation, separate from the residency generation.
     pub dispatch_fence: Counter,
 }
 impl Validate for ResourceCatalogData {
@@ -65,6 +84,7 @@ impl Validate for ResourceCatalogData {
     }
 }
 impl LoadRecord {
+    /// Returns this original selection's reusable weights identity.
     pub fn key(&self) -> Result<ActorId, ValidationErrors> {
         Self::selection_key(
             &self.load,
