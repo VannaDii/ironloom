@@ -120,15 +120,7 @@ impl SourceCredentials for BoundSourceCredentials {
             {
                 return Err(AdapterError::Unsupported);
             }
-            let expected = match hub {
-                Hub::HuggingFace => "huggingface.co",
-                Hub::ModelScope => "modelscope.cn",
-                Hub::Kaggle => "api.kaggle.com",
-            };
-            if built.url().scheme() != "https"
-                || built.url().host_str() != Some(expected)
-                || built.url().port_or_known_default() != Some(443)
-            {
+            if !official_target(hub, &built) {
                 return Err(AdapterError::Unsupported);
             }
             let mut request = reqwest::RequestBuilder::from_parts(client, built);
@@ -138,5 +130,80 @@ impl SourceCredentials for BoundSourceCredentials {
             }
             Ok(request)
         })
+    }
+}
+
+fn official_target(hub: Hub, request: &reqwest::Request) -> bool {
+    let url = request.url();
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    match (hub, url.host_str()) {
+        (Hub::HuggingFace, Some("huggingface.co"))
+        | (Hub::ModelScope, Some("modelscope.cn"))
+        | (Hub::Kaggle, Some("api.kaggle.com")) => true,
+        (Hub::Kaggle, Some("www.kaggle.com")) if request.method() == reqwest::Method::GET => {
+            let parts = url
+                .path()
+                .trim_start_matches('/')
+                .split('/')
+                .collect::<Vec<_>>();
+            let [
+                "api",
+                "v1",
+                "models",
+                publisher,
+                model,
+                framework,
+                variation,
+                version,
+                "download",
+            ] = parts.as_slice()
+            else {
+                return false;
+            };
+            [publisher, model, framework, variation].iter().all(|part| {
+                !part.is_empty()
+                    && **part != "."
+                    && **part != ".."
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            }) && version.parse::<u64>().is_ok_and(|value| value > 0)
+                && url.query().is_none()
+                && url.fragment().is_none()
+        }
+        _ => false,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kaggle_canonical_archive_destination_does_not_authorize_other_account_routes() {
+        let client = reqwest::Client::new();
+        let allowed =
+            "https://www.kaggle.com/api/v1/models/owner/model/framework/variation/3/download";
+        assert!(official_target(
+            Hub::Kaggle,
+            &client.get(allowed).build().unwrap()
+        ));
+        assert!(!official_target(
+            Hub::Kaggle,
+            &client.post(allowed).build().unwrap()
+        ));
+        for denied in [
+            "https://www.kaggle.com/account/login",
+            "https://www.kaggle.com/api/v1/models/owner/model/framework/variation/0/download",
+            "https://www.kaggle.com/api/v1/models/owner/model/framework/variation/3/download?other=account",
+            "https://www.kaggle.com/api/v1/models/owner/model/framework/variation/3/download/extra",
+            "https://www.kaggle.com:444/api/v1/models/owner/model/framework/variation/3/download",
+            "https://www.kaggle.com/api/v1/models/owner/model/framework/variation/3/download#other",
+        ] {
+            assert!(
+                !official_target(Hub::Kaggle, &client.get(denied).build().unwrap()),
+                "{denied}"
+            );
+        }
     }
 }

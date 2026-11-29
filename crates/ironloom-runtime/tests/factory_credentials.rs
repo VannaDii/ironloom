@@ -198,7 +198,8 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
                 "command_id":"bind-source-account","project_id":null,"expected_revision":"1",
                 "changes":{"source_accounts":[
                     {"host":"huggingface","access":{"type":"credential","credential_id":id}},
-                    {"host":"modelscope","access":{"type":"anonymous"}}
+                    {"host":"modelscope","access":{"type":"anonymous"}},
+            {"host":"kaggle","access":{"type":"anonymous"}}
                 ]}
             }))
             .unwrap(),
@@ -265,6 +266,24 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .unwrap()
             .headers()
             .contains_key(reqwest::header::AUTHORIZATION)
+    );
+    let kaggle = restarted
+        .source_access(&alice.session, None, &ActorId::new("kaggle").unwrap())
+        .await
+        .unwrap();
+    let catalog =
+        ironloom_models::sources::hubs::HubHttp::official(kaggle.hub, kaggle.credentials).unwrap();
+    let pinned: ironloom_models::factory::ModelSource = serde_json::from_value(json!({
+        "publisher":"owner","host":"kaggle","repository_url":"https://www.kaggle.com/models/owner/model/framework/variation/3",
+        "revision":"3","checksum":null,"access":"accessible","license":null
+    })).unwrap();
+    let files = ironloom_models::sources::downloads::FileCatalog::files(&catalog, &pinned)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].url.as_str(),
+        "https://www.kaggle.com/api/v1/models/owner/model/framework/variation/3/download"
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
