@@ -143,9 +143,19 @@ impl FactoryBackend {
                 {
                     return Ok(previous.clone());
                 }
-                // The same live decision never adopts a newer target. After an actual human
-                // yield, an explicit new preparation requires freshly bound gates/review.
-                if previous.review.target().gates().original_claim(claim, root) {
+                // A new explicit round may follow an actually resolved old response, but
+                // cannot replace an unobserved/pending decision or retry uncertain work.
+                // require_completed_role_call above rejects every pending request/tool.
+                let resolved = dialog.call_contexts.iter().any(|(call, context)| {
+                    context.commit_round.as_deref() == Some(previous)
+                        && dialog.messages.iter().any(|message| {
+                            message
+                                .tool_result
+                                .as_ref()
+                                .is_some_and(|result| &result.tool_call_id == call)
+                        })
+                });
+                if previous.review.target().gates().original_claim(claim, root) && !resolved {
                     return Err(ServiceError::Conflict);
                 }
             }
