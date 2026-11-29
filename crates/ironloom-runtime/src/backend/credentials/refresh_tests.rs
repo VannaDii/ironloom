@@ -47,26 +47,29 @@ async fn saved(
     backend: &FactoryBackend,
     credential: &CredentialId,
 ) -> (CredentialState, credential_material::AccountMaterial) {
-    let state = stored(
-        &backend
-            .store
-            .get(KIND, &id(credential.as_str()))
-            .await
-            .unwrap()
-            .unwrap(),
-        credential,
+    use sqlx::Row;
+    // One MVCC statement observes the atomic metadata/material commit, even during caller loss.
+    let pool = sqlx::PgPool::connect(
+        &std::env::var("IRONLOOM_ACCOUNT_REFRESH_TEST_DATABASE_URL").unwrap(),
     )
+    .await
     .unwrap();
-    let protected = backend
-        .store
-        .credential_ciphertext(credential)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(protected.revision, state.revision.get());
+    let row=sqlx::query("SELECT r.body,r.revision::text AS metadata_revision,c.revision::text AS secret_revision,c.protected_secret FROM ironloom.records r JOIN ironloom.credentials c ON c.credential_id=r.record_id WHERE r.kind=$1 AND r.record_id=$2")
+        .bind(KIND).bind(credential.as_str()).fetch_one(&pool).await.unwrap();
+    let state: CredentialState = serde_json::from_value(row.get("body")).unwrap();
+    assert_eq!(
+        row.get::<String, _>("metadata_revision"),
+        row.get::<String, _>("secret_revision")
+    );
+    assert_eq!(
+        state.revision.get().to_string(),
+        row.get::<String, _>("secret_revision")
+    );
+    let ciphertext: Vec<u8> = row.get("protected_secret");
+    pool.close().await;
     let bytes = backend
         .authentication
-        .open_credential(&state.owner, credential, &protected.ciphertext)
+        .open_credential(&state.owner, credential, &ciphertext)
         .unwrap();
     let credential_material::Material::ChatgptOauth { account } =
         serde_json::from_slice(&bytes).unwrap()
@@ -151,9 +154,12 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
     .unwrap();
     for scenario in [
         "caller-deadline",
+        "caller-loss",
         "response-lost",
         "process-loss",
         "identity-change",
+        "changed-access-user",
+        "conflicting-access-users",
         "expired-response",
         "omitted-fields",
         "cancel-during-refresh",
@@ -275,6 +281,8 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
             }
             let body=match scenario {
                 "identity-change"=>serde_json::json!({"access_token":jwt(serde_json::json!({"exp":4_100_000_000u64})),"id_token":jwt(serde_json::json!({"https://api.openai.com/auth":{"chatgpt_account_id":"other-account","chatgpt_user_id":"original-user"}})),"refresh_token":"rotated-refresh"}),
+                "changed-access-user"=>serde_json::json!({"access_token":jwt(serde_json::json!({"exp":4_100_000_000u64,"https://api.openai.com/auth":{"user_id":"other-user"}})),"refresh_token":"rotated-refresh"}),
+                "conflicting-access-users"=>serde_json::json!({"access_token":jwt(serde_json::json!({"exp":4_100_000_000u64,"https://api.openai.com/auth":{"chatgpt_user_id":"original-user","user_id":"other-user"}})),"refresh_token":"rotated-refresh"}),
                 "expired-response"=>serde_json::json!({"access_token":jwt(serde_json::json!({"exp":1})),"refresh_token":"rotated-refresh"}),
                 "omitted-fields"=>serde_json::json!({}),
                 _=>serde_json::json!({"access_token":jwt(serde_json::json!({"exp":4_100_000_000u64})),"refresh_token":"rotated-refresh"}),
@@ -346,11 +354,19 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
         let (intent, pending) = saved(&backend, &credential).await;
         assert_eq!(intent.revision.get(), 2);
         assert!(pending.refresh_pending, "intent committed before send");
-        if scenario == "caller-deadline" {
-            // Dropping the caller's wait does not cancel its already owned rotation task.
-            let waiter = tokio::spawn(job);
-            waiter.abort();
-            let _ = waiter.await;
+        if matches!(scenario, "caller-deadline" | "caller-loss") {
+            // Deadline/caller loss drops only the wait, never its already owned rotation task.
+            if scenario == "caller-deadline" {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(5), job)
+                        .await
+                        .is_err()
+                );
+            } else {
+                let waiter = tokio::spawn(job);
+                waiter.abort();
+                let _ = waiter.await;
+            }
             release_tx.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -374,6 +390,8 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
                 scenario,
                 "response-lost"
                     | "identity-change"
+                    | "changed-access-user"
+                    | "conflicting-access-users"
                     | "expired-response"
                     | "cancel-during-refresh"
                     | "unauthorized"
@@ -388,7 +406,13 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
         let (state, account) = saved(&backend, &credential).await;
         if matches!(
             scenario,
-            "response-lost" | "identity-change" | "process-loss" | "unauthorized" | "rate-limited"
+            "response-lost"
+                | "identity-change"
+                | "changed-access-user"
+                | "conflicting-access-users"
+                | "process-loss"
+                | "unauthorized"
+                | "rate-limited"
         ) {
             assert!(account.refresh_pending);
             assert_eq!(state.revision.get(), 2);

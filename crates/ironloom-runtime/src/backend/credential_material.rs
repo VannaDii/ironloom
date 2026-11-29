@@ -229,6 +229,7 @@ impl AccountMaterial {
         for (field, expected) in [
             ("chatgpt_account_id", &self.account_id),
             ("chatgpt_user_id", &self.user_id),
+            ("user_id", &self.user_id),
         ] {
             if let Some(actual) = access_auth.get(field)
                 && id(actual)? != *expected
