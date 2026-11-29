@@ -141,14 +141,12 @@ impl FactoryBackend {
         root: &WorkerId,
         summary: &str,
         providers: roles::RoleProviders,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
     ) -> Result<AssignmentProgress, ServiceError> {
         let Some((mut key, mut record)) = self
             .poll_finalization(
                 Box::pin(self.open_finalization(claim, root, summary)),
-                lease,
-                heartbeat,
+                owner,
             )
             .await?
         else {
@@ -165,8 +163,7 @@ impl FactoryBackend {
                     let frozen = self
                         .poll_finalization(
                             Box::pin(self.freeze_assignment_source(claim, root)),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     FinalizationStage::Frozen(frozen.revision)
@@ -175,8 +172,7 @@ impl FactoryBackend {
                     let frozen = self
                         .poll_finalization(
                             Box::pin(self.freeze_assignment_source(claim, root)),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     if frozen.revision != *revision {
@@ -196,8 +192,7 @@ impl FactoryBackend {
                             Box::pin(
                                 self.capture_assignment_validation_content(claim, root, *revision),
                             ),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     FinalizationStage::Captured {
@@ -220,8 +215,7 @@ impl FactoryBackend {
                                 root.clone(),
                                 content,
                             )),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     FinalizationStage::Gated(gates)
@@ -235,8 +229,7 @@ impl FactoryBackend {
                         let reviewer = self
                             .poll_finalization(
                                 Box::pin(self.prepare_assignment_review(claim, root, gates)),
-                                lease,
-                                heartbeat,
+                                owner,
                             )
                             .await?;
                         FinalizationStage::Reviewer(reviewer)
@@ -244,7 +237,7 @@ impl FactoryBackend {
                 }
                 FinalizationStage::Reviewer(target) => {
                     let observed = self
-                        .drive_finalization_review(claim, target, &providers, lease, heartbeat)
+                        .drive_finalization_review(claim, target, &providers, owner)
                         .await?;
                     match observed {
                         ReviewProgress::Waiting => return Ok(AssignmentProgress::WaitingForHuman),
@@ -274,8 +267,7 @@ impl FactoryBackend {
                                         root,
                                         &observed.result,
                                     )),
-                                    lease,
-                                    heartbeat,
+                                    owner,
                                 )
                                 .await?;
                                 AssignmentFinalization::ReadyForIntegration(observed.result)
@@ -288,8 +280,7 @@ impl FactoryBackend {
                     if let AssignmentFinalization::ReadyForIntegration(review) = handoff {
                         self.poll_finalization(
                             Box::pin(self.require_assignment_review_result(claim, root, review)),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     }
@@ -299,21 +290,19 @@ impl FactoryBackend {
                                 Box::pin(
                                     self.prepare_finalization_repair(claim, &record, feedback),
                                 ),
-                                lease,
-                                heartbeat,
+                                owner,
                             )
                             .await?
                     {
                         match self
-                            .drive_finalization_repair(claim, root, &providers, lease, heartbeat)
+                            .drive_finalization_repair(claim, root, &providers, owner)
                             .await?
                         {
                             AssignmentProgress::RoleWorkFinished(summary) => {
                                 let Some((next_key, next_record)) = self
                                     .poll_finalization(
                                         Box::pin(self.open_finalization(claim, root, &summary)),
-                                        lease,
-                                        heartbeat,
+                                        owner,
                                     )
                                     .await?
                                 else {
@@ -336,8 +325,7 @@ impl FactoryBackend {
             record = self
                 .poll_finalization(
                     Box::pin(self.save_finalization(claim, &key, &record, next)),
-                    lease,
-                    heartbeat,
+                    owner,
                 )
                 .await?;
         }
@@ -347,8 +335,7 @@ impl FactoryBackend {
         claim: &DispatchLease,
         root: &WorkerId,
         providers: &roles::RoleProviders,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
     ) -> Result<AssignmentProgress, ServiceError> {
         let mut stack = vec![root.clone()];
         loop {
@@ -366,8 +353,7 @@ impl FactoryBackend {
                             configured: providers.configured,
                         },
                     ),
-                    lease,
-                    heartbeat,
+                    owner,
                 )
                 .await;
             let step = match step {
@@ -405,10 +391,12 @@ impl FactoryBackend {
     async fn poll_finalization<T>(
         &self,
         operation: BoxFuture<'_, Result<T, ServiceError>>,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
     ) -> Result<T, ServiceError> {
-        let maintenance = self.maintain_assignment(lease, heartbeat);
+        let maintenance = async {
+            owner.lost().await;
+            Err::<(), ServiceError>(ServiceError::Conflict)
+        };
         tokio::pin!(operation, maintenance);
         tokio::select! {
             biased;
@@ -425,8 +413,7 @@ impl FactoryBackend {
         claim: &DispatchLease,
         target: &AssignmentReview,
         providers: &roles::RoleProviders,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
     ) -> Result<ReviewProgress, ServiceError> {
         let mut stack = vec![target.worker().clone()];
         loop {
@@ -458,8 +445,7 @@ impl FactoryBackend {
                             configured: providers.configured,
                         },
                     ),
-                    lease,
-                    heartbeat,
+                    owner,
                 )
                 .await;
             let step = match step {

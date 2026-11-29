@@ -59,6 +59,7 @@ mod command_tools;
 mod finalization;
 #[cfg(target_os = "linux")]
 mod owner_control;
+mod owner_lease;
 #[cfg(target_os = "linux")]
 pub use finalization::{AssignmentFinalization, FinalizationFeedback};
 #[cfg(target_os = "linux")]
@@ -140,6 +141,7 @@ pub struct FactoryBackend {
     infrastructure: BackendInfrastructure,
     remote_http: bool,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
+    owner_leases: owner_lease::OwnerLeases,
     local_resources: Option<Arc<LocalResources>>,
     #[cfg(target_os = "linux")]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
@@ -226,6 +228,7 @@ impl FactoryBackend {
             infrastructure,
             remote_http: false,
             reader_shutdown: tokio::sync::watch::channel(false).0,
+            owner_leases: owner_lease::OwnerLeases::default(),
             local_resources: None,
             #[cfg(target_os = "linux")]
             local_engines: std::sync::Weak::new(),
