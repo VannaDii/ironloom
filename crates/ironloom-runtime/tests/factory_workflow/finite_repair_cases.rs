@@ -51,6 +51,7 @@ struct RepairResponse {
     mode: &'static str,
     gate: Arc<SchedulerGate>,
     attempts: AtomicUsize,
+    reviews: AtomicUsize,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -91,10 +92,12 @@ impl ironloom_models::providers::Provider for RepairResponse {
             };
             let root = request.worker_id.as_str().ends_with("-root");
             let call = if request.worker_id.as_str().starts_with("review-") {
+                let changes = self.mode == "repair-review"
+                    && self.reviews.fetch_add(1, Ordering::SeqCst) == 0;
                 PolicyCall {
                     call: "finite-review",
                     name: "workflow",
-                    arguments: json!({"action":"review","decision":"approve","summary":"Repaired source is approved"}),
+                    arguments: json!({"action":"review","decision":if changes {"changes_requested"} else {"approve"},"summary":if changes {"Repair the reviewed source"} else {"Repaired source is approved"}}),
                 }
             } else if root {
                 let delegated = if repaired {
@@ -129,7 +132,7 @@ impl ironloom_models::providers::Provider for RepairResponse {
                     PolicyCall {
                         call: written,
                         name: "files",
-                        arguments: json!({"action":"write","path":"finalized.txt","contents":if repaired && self.mode=="repair-success" {"repaired"} else {"broken"}}),
+                        arguments: json!({"action":"write","path":"finalized.txt","contents":if repaired && matches!(self.mode, "repair-success" | "repair-review") {"repaired"} else {"broken"}}),
                     }
                 } else {
                     PolicyCall {
@@ -198,7 +201,7 @@ async fn case(
             &format!("finite-{mode}-policy"),
             project,
             configuration.revision,
-            json!({"required_gates":[{"gate_id":"source-check","argv":["/bin/sh","-c","test \"$(cat finalized.txt)\" = repaired"],"timeout_ms":"5000"}],"reviewer_role_id":"product-manager","max_repair_rounds":if mode=="repair-none" {Value::Null} else {json!("1")}}),
+            json!({"required_gates":[{"gate_id":"source-check","argv":["/bin/sh","-c",if mode=="repair-review" {"test -f finalized.txt"} else {"test \"$(cat finalized.txt)\" = repaired"}],"timeout_ms":"5000"}],"reviewer_role_id":"product-manager","max_repair_rounds":if mode=="repair-none" {Value::Null} else {json!("1")}}),
         ),
     ))
     .await
@@ -252,6 +255,7 @@ async fn case(
         mode,
         gate: restart.authority.scheduler_gate.clone(),
         attempts: AtomicUsize::new(0),
+        reviews: AtomicUsize::new(0),
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
@@ -335,7 +339,7 @@ async fn case(
         response.release.notify_one();
     }
     let progress = running.await.unwrap().unwrap();
-    let success = mode == "repair-success";
+    let success = matches!(mode, "repair-success" | "repair-review");
     if success {
         assert!(
             matches!(progress,AssignmentProgress::Finalization(result) if matches!(*result,AssignmentFinalization::ReadyForIntegration(_)))
@@ -436,7 +440,13 @@ async fn case(
         }
         assert_eq!(
             response.attempts.load(Ordering::SeqCst),
-            if success { 9 } else { 8 }
+            if mode == "repair-review" {
+                10
+            } else if success {
+                9
+            } else {
+                8
+            }
         );
     }
     let attempts = response.attempts.load(Ordering::SeqCst);
@@ -499,6 +509,7 @@ pub(super) async fn run(
         "repair-none",
         "repair-exhaust",
         "repair-success",
+        "repair-review",
         "repair-obsolete",
         "repair-complete-obsolete",
     ] {
