@@ -1,9 +1,11 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ironloom_config::factory::ProviderEndpoint;
 use ironloom_core::*;
 use ironloom_models::{
     factory::{InferenceRequest, InferenceRequestData},
     providers::{AdapterError, InferenceStream, Provider, http::Credentials},
 };
+use ironloom_observability::factory::BillingMode;
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome, Permission, ResourceKind},
     live::{Authority, AuthorizationError, Relationship},
@@ -186,6 +188,20 @@ struct Fixture {
 }
 impl Fixture {
     async fn case(&mut self, name: &str) -> Case {
+        self.case_with(name, self.credential.clone(), BillingMode::ApiKey)
+            .await
+    }
+    async fn case_with(
+        &mut self,
+        name: &str,
+        credential: CredentialId,
+        billing: BillingMode,
+    ) -> Case {
+        let base = if billing == BillingMode::Account {
+            "https://chatgpt.com/backend-api/codex/"
+        } else {
+            "https://provider.invalid/v1/"
+        };
         let project = ProjectId::new(name).unwrap();
         let repository = self.root.path().join(name).join("repository");
         std::fs::create_dir_all(&repository).unwrap();
@@ -236,8 +252,8 @@ impl Fixture {
         batch.commit(&json!({})).await.unwrap();
         let configured=self.backend.configure(self.session.clone(),serde_json::from_value(json!({
             "command_id":format!("configure-{name}"),"project_id":project,"expected_revision":"1","changes":{
-                "endpoints":[{"provider":"fixture","base":"https://provider.invalid/v1/","dialect":"responses","billing":"api_key","streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
-                "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":if name=="opening-timeout" {"1000"} else {"60000"},"repetition_window":"16"},"credential_id":self.credential,"billing":"api_key","engine":null,"device_bindings":[]}],
+                "endpoints":[{"provider":"fixture","base":base,"dialect":"responses","billing":billing,"streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
+                "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":if name=="opening-timeout" {"1000"} else {"60000"},"repetition_window":"16"},"credential_id":credential,"billing":billing,"engine":null,"device_bindings":[]}],
                 "roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
             }
         })).unwrap()).await.unwrap();
@@ -504,6 +520,91 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
         .unwrap();
     assert!(matches!(result, Err(ServiceError::Unavailable)));
     assert!(!gate.resolved.load(Ordering::SeqCst));
+    // The supported completed-login record is inert fixture material, never a real account.
+    let jwt = |claims: serde_json::Value| {
+        format!(
+            "{}.{}.signature",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        )
+    };
+    let completed_login = json!({"auth_mode":"chatgpt","tokens":{
+        "id_token":jwt(json!({"https://api.openai.com/auth":{
+            "chatgpt_account_id":"selected-account","chatgpt_user_id":"original-user","chatgpt_account_is_fedramp":false}})),
+        "access_token":jwt(json!({"exp":4_000_000_000u64})),
+        "refresh_token":"inert-refresh-never-sent", "oauth_provenance":{"issuer":"https://auth.openai.com","client_id":"supported-client"},
+        "login_owner_id":"original-login-owner","account_id":"selected-account"
+    },"last_refresh":"2026-11-28T12:00:00Z"});
+    let account = backend.credential(session.clone(), serde_json::from_value(json!({
+        "command_id":"create-inference-account","credential_id":null,"expected_revision":"0","operation":"create",
+        "label":"selected-account-material","secret":{"type":"chatgpt_oauth","completed_login":completed_login.to_string(),"inference_consent":true},
+        "grantee":null,"permissions":[],"revoke":false
+    })).unwrap()).await.unwrap().unwrap();
+    assert_eq!(account.material_kind, CredentialMaterialKind::ChatgptOauth);
+    let account_case = fixture
+        .case_with(
+            "account-purpose",
+            account.credential_id.clone(),
+            BillingMode::Account,
+        )
+        .await;
+    let account_callback = fixture.callback(&account_case);
+    let secret = account_callback
+        .resolve(&account_case.request)
+        .await
+        .unwrap();
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    backend.configure(session.clone(), serde_json::from_value(json!({
+        "command_id":"account-is-not-source-token","project_id":account_case.project,
+        "expected_revision":account_case.revision,
+        "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"credential","credential_id":account.credential_id}}]}
+    })).unwrap()).await.unwrap();
+    assert!(
+        backend
+            .source_access(&session, Some(&account_case.project), &id("huggingface"))
+            .await
+            .is_err()
+    );
+    let token = backend.credential(session.clone(),serde_json::from_value(json!({
+        "command_id":"create-purpose-token","credential_id":null,"expected_revision":"0","operation":"create",
+        "label":"purpose-token","secret":{"type":"token","value":"inert-purpose-token"},"grantee":null,"permissions":[],"revoke":false
+    })).unwrap()).await.unwrap().unwrap();
+    let token_case = fixture
+        .case_with(
+            "token-purpose",
+            token.credential_id.clone(),
+            BillingMode::ApiKey,
+        )
+        .await;
+    let token_callback = fixture.callback(&token_case);
+    token_callback.resolve(&token_case.request).await.unwrap();
+    // Both responses were genuinely admitted with their correct purpose. Current replacement
+    // must invalidate their captured authority without fabricating an otherwise inadmissible request.
+    backend.credential(session.clone(),serde_json::from_value(json!({
+        "command_id":"replace-account-with-token","credential_id":account.credential_id,"expected_revision":account.revision,"operation":"replace",
+        "secret":{"type":"token","value":"inert-replacement-token"},"grantee":null,"permissions":[],"revoke":false
+    })).unwrap()).await.unwrap();
+    backend.credential(session.clone(),serde_json::from_value(json!({
+        "command_id":"replace-token-with-account","credential_id":token.credential_id,"expected_revision":token.revision,"operation":"replace",
+        "secret":{"type":"chatgpt_oauth","completed_login":completed_login.to_string(),"inference_consent":true},"grantee":null,"permissions":[],"revoke":false
+    })).unwrap()).await.unwrap();
+    assert!(
+        account_callback
+            .resolve(&account_case.request)
+            .await
+            .is_err()
+    );
+    assert!(token_callback.resolve(&token_case.request).await.is_err());
+    for project in [&account_case.project, &token_case.project] {
+        assert!(
+            !backend
+                .configuration(session.clone(), Some(project.clone()))
+                .await
+                .unwrap()
+                .execution_ready
+        );
+    }
+    let purpose_cases = [account_case, token_case];
     let live = fixture.case("live-grants").await;
     let endpoint_case = fixture.case("changed-endpoint").await;
     let profile_case = fixture.case("changed-profile").await;
@@ -660,6 +761,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
     for case in [live, endpoint_case, profile_case, fence_case]
         .into_iter()
         .chain(controlled_cases)
+        .chain(purpose_cases)
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), case.task)
             .await
