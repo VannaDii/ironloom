@@ -14,6 +14,7 @@ fn config(root: &Path) -> DependencyConfiguration {
         openfga_url: None,
         openfga_token: None,
         openfga_database_url: None,
+        openfga_grant_reader_url: None,
         managed_root: Some(root.join("database")),
         state_root: Some(root.join("private-state")),
         postgres_bin: Some(PathBuf::from(
@@ -93,6 +94,56 @@ async fn owner_and_attachers_preserve_identity_and_stop_only_exclusively_owned_c
     let database = owner.database_url().to_owned();
     let endpoint = owner.openfga_url().unwrap().to_owned();
     initialize_application(&database).await;
+    let store = Store::connect(&database).await.unwrap();
+    let authority = ironloom_runtime::authorization::LiveAuthority::open(
+        store.clone(),
+        ironloom_policy::live::OpenFga::new(
+            endpoint.clone(),
+            owner.openfga_token().map(str::to_owned),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_grant_reader(
+        owner
+            .grant_reader_url()
+            .expect("fresh init provisions metadata-only reader"),
+    )
+    .await
+    .unwrap();
+    let mut grants = authority.subscribe_grant_changes(0).await.unwrap();
+    use ironloom_policy::live::{Authority, Relationship};
+    authority
+        .write(
+            vec![
+                Relationship::new(
+                    "operator:fixture-owner",
+                    "administrator",
+                    "installation:native-fixture-installation",
+                )
+                .unwrap(),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), grants.next())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ironloom_storage::grant_changes::GrantDelivery::Changed(cursor) => {
+                assert_eq!(cursor.sequence, 1);
+                break;
+            }
+            ironloom_storage::grant_changes::GrantDelivery::ResyncRequired(_) => {}
+        }
+    }
+    authority.close_grant_reader().await;
+    drop((grants, authority));
+    store.close().await;
     let attached = DependencyServices::open(&config, DependencyMode::Serve)
         .await
         .unwrap();
@@ -195,6 +246,7 @@ async fn pinned_initializer_uses_only_fresh_selected_schema_and_preserves_applic
     fga_config.database_url = Some(database.clone());
     fga_config.managed_root = None;
     fga_config.openfga_database_url = Some(schema_url(&database, "native_grants"));
+    fga_config.openfga_grant_reader_url = Some(database.clone());
     let fga = match DependencyServices::open(&fga_config, DependencyMode::Initialize).await {
         Ok(fga) => fga,
         Err(error) => {
