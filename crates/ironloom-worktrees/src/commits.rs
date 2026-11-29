@@ -269,6 +269,52 @@ impl Workspace {
             .map_err(|_| CommitError::Uncertain)
     }
 
+    /// Reads the actual existing assignment head without changing source, index or references.
+    /// A caller must separately validate the service-owned assignment binding and current access.
+    pub async fn observed_revision(&self) -> Result<ActorId, CommitError> {
+        let reference = self.commit_reference().await?;
+        let revision = self.git_hash(&["rev-parse", "--verify", "HEAD"]).await?;
+        if self.commit_reference().await? != reference {
+            return Err(CommitError::Changed);
+        }
+        Ok(revision)
+    }
+
+    /// Verifies an immutable previously observed source commit for separately authorized integration.
+    /// Unlike the original live-workspace guard this does not assert current source/index equality,
+    /// revive an expired source claim or authorize result use; the runtime supplies that authority.
+    pub async fn verify_source_commit_object(
+        &self,
+        staged: &StagedCommit,
+        expected: &SourceCommit,
+    ) -> Result<(), CommitError> {
+        validate_original(&staged.original)?;
+        if expected.parent != staged.original.parent
+            || expected.tree != staged.tree
+            || expected.source_digest != staged.original.source_digest
+        {
+            return Err(CommitError::Changed);
+        }
+        let object = self
+            .git_hash(&[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{}^{{commit}}", expected.commit.as_str()),
+            ])
+            .await?;
+        if object != expected.commit {
+            return Err(CommitError::Changed);
+        }
+        let actual = self
+            .commit_git(&["cat-file", "commit", object.as_str()])
+            .await?;
+        if !actual.status.success() || actual.stdout != expected_commit_body(staged).as_bytes() {
+            return Err(CommitError::Changed);
+        }
+        Ok(())
+    }
+
     /// Observes an original staged operation without creating objects, restaging or updating refs.
     /// Only the exact recorded parent/tree/message/author/committer and unchanged source/index/ref
     /// establish its completed result. Anything else retains uncertainty; absence never permits retry.
@@ -522,6 +568,54 @@ mod tests {
         .unwrap();
         (root, workspace)
     }
+    #[tokio::test]
+    async fn immutable_source_object_observation_does_not_claim_current_working_source_authority() {
+        let (_temporary, workspace) = workspace().await;
+        tokio::fs::write(
+            workspace.root().join("approved.txt"),
+            "sealed original change",
+        )
+        .await
+        .unwrap();
+        let digest = workspace.source_digest().await.unwrap();
+        let original = workspace
+            .inspect_commit(
+                &digest,
+                &["approved.txt".into()],
+                "Original reviewed source",
+            )
+            .await
+            .unwrap();
+        let staged = workspace.stage_frozen_commit(&original).await.unwrap();
+        let committed = workspace.commit_frozen(&staged).await.unwrap();
+        assert_eq!(
+            workspace.observed_revision().await.unwrap(),
+            *committed.commit()
+        );
+        tokio::fs::write(
+            workspace.root().join("approved.txt"),
+            "later uncommitted work",
+        )
+        .await
+        .unwrap();
+        let current = workspace.source_digest().await.unwrap();
+        assert!(workspace.observe_frozen_commit(&staged).await.is_err());
+        workspace
+            .verify_source_commit_object(&staged, &committed)
+            .await
+            .unwrap();
+        assert_eq!(workspace.source_digest().await.unwrap(), current);
+        let mut wrong = committed.clone();
+        wrong.source_digest = current;
+        assert_eq!(
+            workspace
+                .verify_source_commit_object(&staged, &wrong)
+                .await
+                .unwrap_err(),
+            CommitError::Changed
+        );
+    }
+
     #[tokio::test]
     async fn configured_submodule_diff_cannot_hide_unrelated_staged_gitlink() {
         let (_temporary, workspace) = workspace().await;
