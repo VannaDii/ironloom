@@ -1,4 +1,9 @@
-use ironloom_core::{ActorId, CommandId, OperatorId};
+use ironloom_core::{
+    ActorId, AssignmentId, CommandId, ConversationId, Counter, CredentialId, DeviceId, HostId,
+    InstallationId, NodeId, OperatorId, ProjectId,
+};
+use ironloom_storage::factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData};
+use ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT;
 use ironloom_storage::postgres::{
     DatabaseError, Operation, Store,
     changes::{Change, ChangeCursor, ChangeDelivery, ChangeInput, ChangeScope},
@@ -36,10 +41,15 @@ async fn batch(store: &Store, operator: &OperatorId) -> Box<ironloom_storage::po
         Operation::Replay(_) => panic!("new command must own write"),
     }
 }
+async fn commit_changes(
+    mut owning: Box<ironloom_storage::postgres::Batch>,
+    changes: &[ChangeInput],
+) -> Result<(), DatabaseError> {
+    owning.append_changes(changes).await?;
+    owning.commit(&json!({})).await
+}
 async fn write(store: &Store, operator: &OperatorId, changes: &[ChangeInput]) {
-    batch(store, operator)
-        .await
-        .commit_with_changes(&json!({}), changes)
+    commit_changes(batch(store, operator).await, changes)
         .await
         .unwrap();
 }
@@ -55,6 +65,159 @@ async fn delivered(
             ChangeDelivery::Change(change) => return change,
             ChangeDelivery::ResyncRequired(_) => {}
         }
+    }
+}
+
+async fn blocked_resource_commit_rechecks_expiry(
+    store: &Store,
+    pool: &sqlx::PgPool,
+    operator: &OperatorId,
+) {
+    let node = NodeId::new("resource-node").unwrap();
+    let project = ProjectId::new("resource-project").unwrap();
+    let conversation = ConversationId::new("resource-conversation").unwrap();
+    store
+        .enroll_node(
+            NodeEnrollment::new(NodeEnrollmentData {
+                installation_id: InstallationId::new("installation").unwrap(),
+                node_id: node.clone(),
+                host_id: HostId::new("fixture-host").unwrap(),
+                approved_by: operator.clone(),
+                public_key: ActorId::new("fixture-key").unwrap(),
+                key_access_ref: CredentialId::new("fixture-key-ref").unwrap(),
+                protocol_revision: Counter::new(1),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut setup = batch(store, operator).await;
+    setup
+        .create_project(&project, "Resources", None)
+        .await
+        .unwrap();
+    setup
+        .create_conversation(&conversation, &project)
+        .await
+        .unwrap();
+    setup
+        .put(
+            "conversation",
+            &ActorId::new(conversation.as_str()).unwrap(),
+            Some(&project),
+            None,
+            None,
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    setup.commit(&json!({})).await.unwrap();
+    let mut initial = store.resource_observation().await.unwrap();
+    initial
+        .save(None, &json!({"admitted":false}))
+        .await
+        .unwrap();
+    initial.commit().await.unwrap();
+    let scope = ChangeScope::ResourcePool(DeviceId::new("canonical-fixture-pool").unwrap());
+    for (name, claim_ms, session_seconds, wait_ms, expected_live) in [
+        ("claim-expired", 500, 30, 550, false),
+        ("session-expired", 30_000, 1, 1100, false),
+        ("still-live", 30_000, 30, 30, true),
+    ] {
+        let assignment = AssignmentId::new(name).unwrap();
+        let session = ActorId::new(format!("session-{name}")).unwrap();
+        store
+            .save_session(
+                &session,
+                operator,
+                name.as_bytes(),
+                b"fixture-csrf",
+                "local",
+                session_seconds,
+            )
+            .await
+            .unwrap();
+        let mut queued = batch(store, operator).await;
+        queued
+            .put(
+                "assignment",
+                &ActorId::new(name).unwrap(),
+                Some(&project),
+                None,
+                None,
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        queued
+            .enqueue_dispatch(&assignment, &project, &node, &json!({}))
+            .await
+            .unwrap();
+        queued.commit(&json!({})).await.unwrap();
+        let claim = store
+            .claim_next(
+                &node,
+                &ActorId::new(format!("instance-{name}")).unwrap(),
+                Duration::from_millis(claim_ms),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.assignment_id, assignment);
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO ironloom.change_heads(scope) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(serde_json::to_string(&scope).unwrap())
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        sqlx::query("SELECT scope FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+            .bind(serde_json::to_string(&scope).unwrap())
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        let mut admission = store
+            .resource_admission(&conversation, &claim)
+            .await
+            .unwrap();
+        assert!(admission.session_active(operator, &session).await.unwrap());
+        admission
+            .save(Some(1), &json!({"admitted":true}))
+            .await
+            .unwrap();
+        let change = input(&scope);
+        let mut commit =
+            tokio::spawn(async move { admission.commit_with_changes(&[change]).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(wait_ms), &mut commit)
+                .await
+                .is_err(),
+            "the real resource commit must remain held at the scope head"
+        );
+        blocker.rollback().await.unwrap();
+        let result = tokio::time::timeout(WAIT, commit).await.unwrap().unwrap();
+        if expected_live {
+            assert!(result.is_ok(), "unexpired resource admission still commits");
+        } else {
+            assert!(
+                matches!(result, Err(DatabaseError::Conflict)),
+                "{name}: scope-head wait must not commit an expired admission: {result:?}"
+            );
+        }
+        let mut observed = store.resource_observation().await.unwrap();
+        assert_eq!(
+            observed.state().await.unwrap().unwrap().body,
+            json!({"admitted":expected_live})
+        );
+        observed.commit().await.unwrap();
+        assert_eq!(
+            store
+                .changes(&cursor(&scope), CHANGE_PAGE_LIMIT)
+                .await
+                .unwrap()
+                .len(),
+            usize::from(expected_live),
+            "denial rolls back both resource state and appended change"
+        );
     }
 }
 
@@ -147,10 +310,7 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
             .is_empty(),
         "uncommitted owner write is invisible"
     );
-    owning
-        .commit_with_changes(&json!({}), &[input(&scope)])
-        .await
-        .unwrap();
+    commit_changes(owning, &[input(&scope)]).await.unwrap();
     assert_eq!(
         delivered(&mut subscribed).await.cursor.sequence,
         1,
@@ -182,8 +342,7 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         .await
         .unwrap();
     assert!(
-        rollback
-            .commit_with_changes(&json!({}), &[input(&rollback_scope)])
+        commit_changes(rollback, &[input(&rollback_scope)])
             .await
             .is_err()
     );
@@ -257,6 +416,8 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
     );
     write(&store, &operator, &[input(&race_scope)]).await;
     assert_eq!(delivered(&mut race).await.cursor.sequence, 1);
+
+    blocked_resource_commit_rechecks_expiry(&store, &pool, &operator).await;
 
     // Establish a waiting receiver, then overflow OUR bounded fanout, not SQLx's buffer.
     let lag_scope = ChangeScope::Download(ActorId::new("lag").unwrap());
@@ -334,8 +495,7 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         ),
         "disconnection must surface while re-LISTEN is impossible"
     );
-    blind_write
-        .commit_with_changes(&json!({}), &[input(&reconnect_scope)])
+    commit_changes(blind_write, &[input(&reconnect_scope)])
         .await
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(

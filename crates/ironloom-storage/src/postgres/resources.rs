@@ -194,11 +194,12 @@ impl ResourceTransaction {
     pub async fn commit(self) -> Result<(), DatabaseError> {
         self.commit_with_changes(&[]).await
     }
-    /// Commits owning state and scoped durable changes together after existing final checks.
+    /// Appends all scoped changes, then rechecks the retained live session/claim before commit.
     pub async fn commit_with_changes(
         mut self,
         changes: &[changes::ChangeInput],
     ) -> Result<(), DatabaseError> {
+        changes::append(&mut self.tx, changes).await?;
         if self.claim.is_some() && self.session.is_none() {
             return Err(DatabaseError::Conflict);
         }
@@ -210,7 +211,6 @@ impl ResourceTransaction {
         if self.claim.is_some() {
             self.require_live().await?;
         }
-        changes::append(&mut self.tx, changes).await?;
         self.tx.commit().await?;
         Ok(())
     }

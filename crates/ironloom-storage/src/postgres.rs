@@ -1143,16 +1143,17 @@ impl Batch {
         .await?;
         Ok(())
     }
-    /// Commits durable state and the replayable command outcome together; no dispatch before this.
-    pub async fn commit(self, receipt: &Value) -> Result<(), DatabaseError> {
-        self.commit_with_changes(receipt, &[]).await
-    }
-    /// Commits owning state and scoped changes atomically after final caller authority checks.
-    pub async fn commit_with_changes(
-        mut self,
-        receipt: &Value,
+    /// Appends the complete scope set once, after owning writes and before final authority checks.
+    /// All scope locks remain held for those checks and the original commit; denial rolls back both.
+    pub async fn append_changes(
+        &mut self,
         changes: &[changes::ChangeInput],
     ) -> Result<(), DatabaseError> {
+        changes::append(&mut self.tx, changes).await
+    }
+    /// Commits durable state and the replayable command outcome together; no dispatch before this.
+    /// Append all changes before final caller-owned authority/session/claim checks, then commit.
+    pub async fn commit(mut self, receipt: &Value) -> Result<(), DatabaseError> {
         sqlx::query(
             "UPDATE ironloom.commands SET receipt=$1 WHERE operator_id=$2 AND command_id=$3",
         )
@@ -1161,7 +1162,6 @@ impl Batch {
         .bind(self.command.as_str())
         .execute(&mut *self.tx)
         .await?;
-        changes::append(&mut self.tx, changes).await?;
         self.tx.commit().await?;
         Ok(())
     }

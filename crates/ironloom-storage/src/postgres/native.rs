@@ -148,16 +148,16 @@ impl NativeTransaction {
             .await?;
         Ok(())
     }
-    /// Commits transport state only after the caller rechecks current enrollment/session authority.
-    pub async fn commit(self) -> Result<(), DatabaseError> {
-        self.commit_with_changes(&[]).await
-    }
-    /// Commits owning state and scoped durable changes together after existing final checks.
-    pub async fn commit_with_changes(
-        mut self,
+    /// Appends the complete scope set once after owning writes, before final caller checks.
+    /// Retain these locks through current authority/session validation and the original commit.
+    pub async fn append_changes(
+        &mut self,
         changes: &[changes::ChangeInput],
     ) -> Result<(), DatabaseError> {
-        changes::append(&mut self.tx, changes).await?;
+        changes::append(&mut self.tx, changes).await
+    }
+    /// Commits transport state only after the caller rechecks current enrollment/session authority.
+    pub async fn commit(self) -> Result<(), DatabaseError> {
         self.tx.commit().await?;
         Ok(())
     }
