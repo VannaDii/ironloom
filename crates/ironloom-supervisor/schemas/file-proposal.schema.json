@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/FileProposalData",
+  "$defs": {
+    "FileProposalData": {
+      "description": "Proposed operation containing no host path, worker identity or approval claims.",
+      "oneOf": [
+        {
+          "description": "Read bounded UTF-8 content from one ordinary workspace file.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "read"
+            },
+            "path": {
+              "description": "Workspace-relative file.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "path"
+          ]
+        },
+        {
+          "description": "Atomically create or replace one UTF-8 file within approved write ownership.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "write"
+            },
+            "contents": {
+              "description": "Complete replacement text.",
+              "type": "string"
+            },
+            "path": {
+              "description": "Workspace-relative file.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "path",
+            "contents"
+          ]
+        },
+        {
+          "description": "Remove one ordinary file within approved write ownership.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "remove"
+            },
+            "path": {
+              "description": "Workspace-relative file.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "path"
+          ]
+        },
+        {
+          "description": "Move one file, independently checking source and destination ownership and grants.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "move"
+            },
+            "from": {
+              "description": "Workspace-relative source.",
+              "type": "string"
+            },
+            "to": {
+              "description": "Workspace-relative destination.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "from",
+            "to"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -47,6 +47,7 @@ mod provider_credentials;
 mod source_access;
 pub use source_access::SourceAccessBinding;
 mod execution;
+mod file_tools;
 mod role_authority;
 mod role_tools;
 mod roles;
