@@ -8,11 +8,14 @@ const REQUEST_WINDOW: Duration = Duration::from_secs(30);
 const ORIGINAL_LEASE: Duration = Duration::from_secs(12);
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const RENEWAL_TIMEOUT: Duration = Duration::from_secs(15);
+const CONFLICT_COMMAND_MS: &str = "3000";
 const OBSERVATION_POLL: Duration = Duration::from_millis(20);
 
 struct SiblingResponse {
     question: bool,
     denied: bool,
+    conflict: bool,
+    first_worker: std::sync::Mutex<Option<WorkerId>>,
     entered: AtomicUsize,
     changed: tokio::sync::Notify,
     first: tokio::sync::Semaphore,
@@ -65,6 +68,12 @@ impl ironloom_models::providers::Provider for SiblingResponse {
                     .messages
                     .iter()
                     .any(|message| message.text.as_deref() == Some("First independent sibling"));
+                if self.conflict && count > 0 {
+                    return policy_calls(request, &[PolicyCall { call: "sibling-complete", name: "workflow", arguments: json!({"action":"complete","summary":"Original command accounted"}) }]).await;
+                }
+                if first {
+                    *self.first_worker.lock().unwrap() = Some(request.worker_id.clone());
+                }
                 self.entered.fetch_add(1, Ordering::SeqCst);
                 self.changed.notify_one();
                 if first {
@@ -72,7 +81,21 @@ impl ironloom_models::providers::Provider for SiblingResponse {
                 } else {
                     self.second.acquire().await.unwrap().forget()
                 }
-                vec![if first && self.question {
+                vec![if self.conflict {
+                    if first {
+                        PolicyCall {
+                            call: "sibling-command",
+                            name: "command",
+                            arguments: json!({"argv":["/bin/sh","-c","printf held; sleep 30"],"timeout_ms":CONFLICT_COMMAND_MS}),
+                        }
+                    } else {
+                        PolicyCall {
+                            call: "sibling-write",
+                            name: "file",
+                            arguments: json!({"action":"write","path":"shared/second.txt","contents":"must not overlap the actual command"}),
+                        }
+                    }
+                } else if first && self.question {
                     PolicyCall {
                         call: "sibling-question",
                         name: "workflow",
@@ -104,16 +127,22 @@ async fn case(
     project: &ProjectId,
     node: &NodeId,
     gate: &Arc<SchedulerGate>,
-    question: bool,
-    denied: bool,
+    mode: &str,
 ) {
-    let mode = if denied {
-        "denied"
-    } else if question {
-        "question"
+    let question = mode == "question";
+    let denied = mode == "denied";
+    let conflict = mode == "conflict";
+    let helper_root = tempfile::tempdir().unwrap();
+    let backend = if conflict {
+        let helper = helper_root.path().join("sibling-command-helper");
+        command_cases::prepare_scripted_helper(&helper).await;
+        backend.clone().with_command_runner(Arc::new(
+            ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
+        ))
     } else {
-        "overlap"
+        backend.clone()
     };
+    let backend = &backend;
     let installation = backend.configuration(session.clone(), None).await.unwrap();
     let mut models = serde_json::to_value(&installation.models).unwrap();
     models[0]["generation_controls"]["max_duration_ms"] =
@@ -151,7 +180,7 @@ async fn case(
         .await
         .unwrap()
         .unwrap();
-    Box::pin(backend.publish_plan(&original,serde_json::from_value(json!({"plan_id":format!("sibling-{mode}-plan"),"revision":"1","project_id":project,"scope":"Run independent authorized siblings","assumptions":[],"tasks":[{"task_id":"first","role_id":"product-manager","brief":"First independent sibling","write_files":[],"write_directories":[],"depends_on":[]},{"task_id":"second","role_id":"product-manager","brief":"Second independent sibling","write_files":[],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Keep actual owned siblings polled through waits"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":[]})).unwrap())).await.unwrap();
+    Box::pin(backend.publish_plan(&original,serde_json::from_value(json!({"plan_id":format!("sibling-{mode}-plan"),"revision":"1","project_id":project,"scope":"Run independent authorized siblings","assumptions":[],"tasks":[{"task_id":"first","role_id":"product-manager","brief":"First independent sibling","write_files":[],"write_directories":if conflict {json!(["shared"])} else {json!([])},"depends_on":[]},{"task_id":"second","role_id":"product-manager","brief":"Second independent sibling","write_files":[],"write_directories":if conflict {json!(["shared"])} else {json!([])},"depends_on":[]}],"acceptance_criteria":["Keep actual owned siblings polled through waits"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":if conflict {json!(["workspace.write","command.execute"])} else {json!([])}})).unwrap())).await.unwrap();
     let snapshot = backend
         .snapshot(
             session.clone(),
@@ -169,6 +198,8 @@ async fn case(
     let response = Arc::new(SiblingResponse {
         question,
         denied,
+        conflict,
+        first_worker: std::sync::Mutex::new(None),
         entered: AtomicUsize::new(0),
         changed: tokio::sync::Notify::new(),
         first: tokio::sync::Semaphore::new(0),
@@ -188,6 +219,60 @@ async fn case(
     })
     .await
     .expect("both real independent provider calls must reach the hold together");
+    let workspace = if conflict {
+        let root = WorkerId::new(format!("{}-root", claim.assignment_id.as_str())).unwrap();
+        let workspace = backend.assignment_workspace(&claim, &root).await.unwrap();
+        tokio::fs::create_dir_all(workspace.root().join("shared"))
+            .await
+            .unwrap();
+        Some(workspace)
+    } else {
+        None
+    };
+    if mode == "control" {
+        let snapshot = backend
+            .snapshot(
+                session.clone(),
+                conversation.session.conversation_id.clone(),
+            )
+            .await
+            .unwrap();
+        Box::pin(backend.command(
+            session.clone(),
+            control(
+                "sibling-control-cancel",
+                project,
+                &claim.assignment_id,
+                snapshot.revision.get(),
+                "cancel",
+            ),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            !owned.is_finished(),
+            "control cannot drop already admitted held sibling requests"
+        );
+        response.first.add_permits(1);
+        response.second.add_permits(1);
+        let result = tokio::time::timeout(OBSERVATION_TIMEOUT, owned)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            ironloom_runtime::backend::AssignmentProgress::Controlled
+        ));
+        assert_eq!(
+            response.entered.load(Ordering::SeqCst),
+            2,
+            "control cannot admit replacement sibling requests"
+        );
+        let current = backend.configuration(session.clone(), None).await.unwrap();
+        Box::pin(backend.configure(session.clone(),serde_json::from_value(json!({"command_id":"sibling-control-restore","project_id":null,"expected_revision":current.revision,"changes":{"models":installation.models}})).unwrap())).await.unwrap();
+        return;
+    }
     if denied {
         tokio::time::timeout(OBSERVATION_TIMEOUT,async {
             loop {
@@ -217,7 +302,58 @@ async fn case(
     } else {
         response.first.add_permits(1);
     }
-    if !question {
+    if conflict {
+        let worker = response.first_worker.lock().unwrap().clone().unwrap();
+        let process = id(&format!("command-{}-sibling-command", worker.as_str()));
+        tokio::time::timeout(OBSERVATION_TIMEOUT, async {
+            loop {
+                if store
+                    .process(&process)
+                    .await
+                    .unwrap()
+                    .is_some_and(|record| {
+                        record.state == ironloom_storage::postgres::processes::ProcessState::Running
+                    })
+                    && store
+                        .events(&conversation.session.conversation_id, 0, 100)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|event| {
+                            event["event"]["kind"] == "stdout"
+                                && event["event"]["tool_call_id"] == "sibling-command"
+                        })
+                {
+                    break;
+                }
+                tokio::time::sleep(OBSERVATION_POLL).await;
+            }
+        })
+        .await
+        .expect("the first sibling must hold actual command path ownership");
+        response.second.add_permits(1);
+        let result = tokio::time::timeout(OBSERVATION_TIMEOUT, owned)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result, Err(ServiceError::Conflict)),
+            "overlapping source admission must retain its existing denial"
+        );
+        assert_eq!(
+            store.process(&process).await.unwrap().unwrap().state,
+            ironloom_storage::postgres::processes::ProcessState::Stopped,
+            "a denied sibling cannot abandon an admitted command"
+        );
+        assert!(
+            !workspace
+                .as_ref()
+                .unwrap()
+                .root()
+                .join("shared/second.txt")
+                .exists()
+        );
+    } else if !question {
         response.second.add_permits(1);
         let progress = tokio::time::timeout(OBSERVATION_TIMEOUT, owned)
             .await
@@ -229,7 +365,7 @@ async fn case(
             ironloom_runtime::backend::AssignmentProgress::RoleWorkFinished(_)
         ));
     } else {
-        let caller = tokio::spawn(async move { owned.await });
+        let caller = tokio::spawn(owned);
         tokio::time::timeout(OBSERVATION_TIMEOUT,async {
             loop {
                 let saved:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.records WHERE kind='role_call' AND assignment_id=$1 AND body->'effect'->>'kind'='question')").bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
@@ -343,10 +479,7 @@ pub(super) async fn run(
     node: &NodeId,
     gate: &Arc<SchedulerGate>,
 ) {
-    for (question, denied) in [(false, false), (true, false), (false, true)] {
-        Box::pin(case(
-            backend, store, session, project, node, gate, question, denied,
-        ))
-        .await;
+    for mode in ["overlap", "question", "denied", "conflict", "control"] {
+        Box::pin(case(backend, store, session, project, node, gate, mode)).await;
     }
 }
