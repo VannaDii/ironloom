@@ -747,20 +747,8 @@ impl FactoryBackend {
                 .require_assignment_integration_result(claim, worker, &result)
                 .await;
         }
-        let mutation = self
-            .store
-            .mutation(&expected.operation)
-            .await
-            .map_err(database)?
-            .ok_or(ServiceError::Conflict)?;
-        if mutation.assignment_id != claim.assignment_id
-            || mutation.fence != claim.fence
-            || mutation.operation.as_str() != MATERIALIZE_OPERATION
-            || mutation.state != ironloom_storage::postgres::mutations::MutationState::Applied
-            || mutation.body != record.materialization_inputs()?
-        {
-            return Err(ServiceError::Conflict);
-        }
+        self.require_integration_materialization_record(&mut batch, claim, worker, expected)
+            .await?;
         let run = integration_run(&mut batch, claim).await?;
         let workspace = self
             .attach_recorded_workspace(&mut batch, &run, &claim.node_id)
