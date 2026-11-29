@@ -278,3 +278,92 @@ async fn pinned_file_metadata_is_sorted_nonsecret_and_never_claims_local_verific
     let source: ModelSource = decode(br#"{"host":"kaggle","publisher":"publisher","revision":"7","repository_url":"https://www.kaggle.com/models/publisher/model/gguf/variation/7","access":"accessible"}"#).unwrap();
     assert!(kaggle.file_metadata(&source).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn exact_revision_metadata_never_substitutes_current_source_provenance() {
+    use ironloom_core::ActorId;
+    let id = |value: &str| ActorId::new(value).unwrap();
+    let metadata = json!({"id":"publisher/model","sha":"requested-commit",
+        "cardData":{"license":"pinned-license"},"siblings":[]});
+    let (base, task) = serve(vec![metadata]).await;
+    let hub = HubHttp::new(Hub::HuggingFace, base.parse().unwrap(), Arc::new(Anonymous)).unwrap();
+    let source = hub
+        .metadata_at(id("huggingface:publisher/model"), id("requested-commit"))
+        .await
+        .unwrap();
+    assert_eq!(source.revision.as_str(), "requested-commit");
+    assert_eq!(source.license.as_ref().unwrap().as_str(), "pinned-license");
+    assert!(
+        task.await.unwrap()[0]
+            .starts_with("GET /api/models/publisher/model/revision/requested-commit ")
+    );
+
+    for mismatch in [
+        json!({"id":"publisher/model","sha":"latest-commit","siblings":[]}),
+        json!({"id":"foreign/model","sha":"requested-commit","siblings":[]}),
+    ] {
+        let (base, task) = serve(vec![mismatch]).await;
+        let hub =
+            HubHttp::new(Hub::HuggingFace, base.parse().unwrap(), Arc::new(Anonymous)).unwrap();
+        assert!(matches!(
+            hub.metadata_at(id("huggingface:publisher/model"), id("requested-commit"))
+                .await,
+            Err(ironloom_models::providers::AdapterError::Unsupported)
+        ));
+        assert_eq!(task.await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn modelscope_revision_metadata_does_not_borrow_current_license() {
+    use ironloom_core::ActorId;
+    let (base, task) = serve(vec![
+        json!({"Files":[{"Path":"weights.gguf","Type":"blob"}]}),
+        json!({}),
+    ])
+    .await;
+    let hub = HubHttp::new(Hub::ModelScope, base.parse().unwrap(), Arc::new(Anonymous)).unwrap();
+    let source = hub
+        .metadata_at(
+            ActorId::new("modelscope:publisher/model").unwrap(),
+            ActorId::new("exact-commit").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(source.revision.as_str(), "exact-commit");
+    assert!(source.license.is_none());
+    let requests = task.await.unwrap();
+    assert!(requests[0].contains("Revision=exact-commit"));
+    assert!(requests[1].starts_with("HEAD "));
+    assert!(requests[1].contains("Revision=exact-commit"));
+    assert!(!requests.iter().any(|request| request.contains("openapi")));
+}
+
+#[tokio::test]
+async fn kaggle_pinned_revision_probe_does_not_export_unverified_archive_files() {
+    use ironloom_core::ActorId;
+    let (base, task) = serve(vec![
+        json!({"files":[{"name":"weights.gguf"}],"nextPageToken":"more"}),
+    ])
+    .await;
+    let hub = HubHttp::new(Hub::Kaggle, base.parse().unwrap(), Arc::new(Anonymous)).unwrap();
+    let source = hub
+        .metadata_at(
+            ActorId::new("kaggle:publisher/model/gguf/variation").unwrap(),
+            ActorId::new("7").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(source.revision.as_str(), "7");
+    assert!(source.license.is_none());
+    assert!(hub.file_metadata(&source).await.unwrap().is_empty());
+    let requests = task.await.unwrap();
+    assert!(
+        requests[0].starts_with("POST /v1/models.ModelApiService/ListModelInstanceVersionFiles ")
+    );
+    let body: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["versionNumber"], 7);
+    assert_eq!(body["framework"], "MODEL_FRAMEWORK_GGUF");
+    assert_eq!(body["pageSize"], 1);
+    assert!(!requests[0].contains("GetModel"));
+}

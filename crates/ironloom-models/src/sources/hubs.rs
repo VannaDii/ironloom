@@ -13,6 +13,7 @@ use std::{sync::Arc, time::Duration};
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MODELSCOPE_PAGE_SIZE: u64 = 50;
 const MODELSCOPE_WINDOW: u64 = 3000;
+const KAGGLE_REVISION_PROBE_PAGE_SIZE: u64 = 1;
 /// Official catalog transports; publishers remain separate provenance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hub {
@@ -540,6 +541,86 @@ impl HubHttp {
             }
         }
     }
+    /// Resolves only the requested immutable source revision, never current repository HEAD.
+    /// Unknown revision-specific license metadata remains absent rather than borrowing HEAD data.
+    pub async fn metadata_at(
+        &self,
+        handle: ActorId,
+        revision: ActorId,
+    ) -> Result<ModelSource, AdapterError> {
+        let repo = self.repo(&handle)?;
+        match self.hub {
+            Hub::HuggingFace => {
+                let mut url = self.url(&format!("api/models/{repo}/revision/"))?;
+                url.path_segments_mut()
+                    .map_err(|_| AdapterError::Unsupported)?
+                    .pop_if_empty()
+                    .push(revision.as_str());
+                let (value, _) = self.json(self.client.get(url)).await?;
+                if value["sha"].as_str() != Some(revision.as_str())
+                    || value["id"].as_str() != Some(repo)
+                {
+                    return Err(AdapterError::Unsupported);
+                }
+                let mut source = (*self.hf_card(&value)?.source).clone();
+                source.access = self.hf_access(&value, repo, revision.as_str()).await?;
+                ModelSource::new(source).map_err(|_| AdapterError::Unavailable)
+            }
+            Hub::ModelScope => {
+                let files = self.ms_files(repo, revision.as_str()).await?;
+                if !files["Files"].is_array() {
+                    return Err(AdapterError::Unavailable);
+                }
+                let access = self
+                    .ms_access(&files, repo, revision.as_str(), SourceAccess::Accessible)
+                    .await?;
+                self.source(
+                    repo,
+                    revision.as_str(),
+                    None,
+                    access,
+                    format!("https://modelscope.cn/models/{repo}"),
+                )
+            }
+            Hub::Kaggle => {
+                let parts = repository(repo, 4)?;
+                let version = revision
+                    .as_str()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|version| *version > 0)
+                    .ok_or(AdapterError::Unsupported)?;
+                if version.to_string() != revision.as_str() {
+                    return Err(AdapterError::Unsupported);
+                }
+                let framework = kaggle_framework(parts[2])?;
+                // Metadata only: the remote archive's file listing is not verified local inventory.
+                let (value, _) = self
+                    .json(
+                        self.client
+                            .post(
+                                self.url(
+                                    "v1/models.ModelApiService/ListModelInstanceVersionFiles",
+                                )?,
+                            )
+                            .json(&json!({"ownerSlug":parts[0],"modelSlug":parts[1],
+                            "framework":framework,"instanceSlug":parts[3],
+                            "versionNumber":version,"pageSize":KAGGLE_REVISION_PROBE_PAGE_SIZE})),
+                    )
+                    .await?;
+                if !value["files"].is_array() {
+                    return Err(AdapterError::Unavailable);
+                }
+                self.source(
+                    repo,
+                    revision.as_str(),
+                    None,
+                    SourceAccess::Accessible,
+                    format!("https://www.kaggle.com/models/{repo}/{}", revision.as_str()),
+                )
+            }
+        }
+    }
     async fn hf_access(
         &self,
         value: &Value,
@@ -985,5 +1066,35 @@ impl FileCatalog for HubHttp {
         request: reqwest::RequestBuilder,
     ) -> BoxFuture<'_, Result<reqwest::RequestBuilder, AdapterError>> {
         self.credentials.authorize(self.hub, request)
+    }
+}
+
+// Official ModelFramework enum names; unknown framework slugs fail before HTTP dispatch.
+fn kaggle_framework(slug: &str) -> Result<&'static str, AdapterError> {
+    match slug.to_ascii_lowercase().as_str() {
+        "tensorflow1" => Ok("MODEL_FRAMEWORK_TENSOR_FLOW_1"),
+        "tensorflow2" => Ok("MODEL_FRAMEWORK_TENSOR_FLOW_2"),
+        "tflite" => Ok("MODEL_FRAMEWORK_TF_LITE"),
+        "tfjs" => Ok("MODEL_FRAMEWORK_TF_JS"),
+        "pytorch" => Ok("MODEL_FRAMEWORK_PY_TORCH"),
+        "jax" => Ok("MODEL_FRAMEWORK_JAX"),
+        "flax" => Ok("MODEL_FRAMEWORK_FLAX"),
+        "pax" => Ok("MODEL_FRAMEWORK_PAX"),
+        "maxtext" => Ok("MODEL_FRAMEWORK_MAX_TEXT"),
+        "gemmacpp" => Ok("MODEL_FRAMEWORK_GEMMA_CPP"),
+        "ggml" => Ok("MODEL_FRAMEWORK_GGML"),
+        "gguf" => Ok("MODEL_FRAMEWORK_GGUF"),
+        "coral" => Ok("MODEL_FRAMEWORK_CORAL"),
+        "scikitlearn" => Ok("MODEL_FRAMEWORK_SCIKIT_LEARN"),
+        "mxnet" => Ok("MODEL_FRAMEWORK_MXNET"),
+        "onnx" => Ok("MODEL_FRAMEWORK_ONNX"),
+        "keras" => Ok("MODEL_FRAMEWORK_KERAS"),
+        "transformers" => Ok("MODEL_FRAMEWORK_TRANSFORMERS"),
+        "api" => Ok("MODEL_FRAMEWORK_API"),
+        "other" => Ok("MODEL_FRAMEWORK_OTHER"),
+        "tensorrtllm" => Ok("MODEL_FRAMEWORK_TENSOR_RT_LLM"),
+        "triton" => Ok("MODEL_FRAMEWORK_TRITON"),
+        "vllm" => Ok("MODEL_FRAMEWORK_VLLM"),
+        _ => Err(AdapterError::Unsupported),
     }
 }
