@@ -47,6 +47,15 @@ pub struct AssignmentGateResults {
     gates: Vec<RequiredGateResult>,
 }
 impl AssignmentGateResults {
+    /// Compares immutable ownership only; current DB liveness and content checks remain separate.
+    pub(super) fn original_claim(&self, claim: &DispatchLease, worker: &WorkerId) -> bool {
+        self.binding.assignment == claim.assignment_id
+            && self.binding.project == claim.project_id
+            && self.binding.node == claim.node_id
+            && self.binding.instance == claim.instance
+            && self.binding.fence == claim.fence
+            && self.binding.worker == *worker
+    }
     /// Exact original inspected content and frozen revision.
     pub fn content(&self) -> SourceValidationContent {
         self.binding.content()

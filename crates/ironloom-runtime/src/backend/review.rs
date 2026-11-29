@@ -522,6 +522,9 @@ impl FactoryBackend {
         run: &AssignmentRun,
         target: &AssignmentReview,
     ) -> Result<Box<Batch>, ServiceError> {
+        if !target.gates.original_claim(claim, &target.root) {
+            return Err(ServiceError::Conflict);
+        }
         let scope = actor(&format!("conversation:{}", run.conversation_id.as_str()))?;
         let mut batch = self
             .workspace_batch(run, &scope, &serde_json::json!({"review":target.key}))
