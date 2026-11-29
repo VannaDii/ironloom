@@ -18,6 +18,21 @@
       "type": "string",
       "minLength": 1
     },
+    "ReviewDecision": {
+      "description": "The configured independent reviewer's explicit decision on one exact inspected target.\nNeither decision grants human plan approval, source writes, GitHub merge or deployment rights.",
+      "oneOf": [
+        {
+          "description": "The exact current content satisfies the approved requirements and configured checks.",
+          "type": "string",
+          "const": "approve"
+        },
+        {
+          "description": "The exact target needs corrections; this does not automatically reopen frozen source.",
+          "type": "string",
+          "const": "changes_requested"
+        }
+      ]
+    },
     "WorkflowActionData": {
       "description": "A role's complete proposed workflow action; the service supplies all authority and correlation.",
       "oneOf": [
@@ -147,6 +162,30 @@
             "brief",
             "write_files",
             "write_directories"
+          ]
+        },
+        {
+          "description": "Record the configured independent reviewer's opinion on its service-bound exact target.\nThe service supplies the target and all authority; this never grants delivery permission.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "review"
+            },
+            "decision": {
+              "description": "Explicit original opinion, separate from role completion prose.",
+              "$ref": "#/$defs/ReviewDecision"
+            },
+            "summary": {
+              "description": "Focused explanation bound to the exact inspected target.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "decision",
+            "summary"
           ]
         },
         {

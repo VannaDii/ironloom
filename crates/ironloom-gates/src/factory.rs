@@ -129,16 +129,25 @@ mod review_tests {
     #[test]
     fn review_decisions_are_explicit_and_do_not_decode_completion_prose() {
         assert_eq!(
-            serde_json::from_str::<ReviewDecision>("\"approve\"").unwrap(),
+            *ironloom_core::validation::decode::<
+                ironloom_core::validation::Validated<ReviewDecision>,
+            >(br#""approve""#)
+            .unwrap(),
             ReviewDecision::Approve
         );
         assert_eq!(
-            serde_json::from_str::<ReviewDecision>("\"changes_requested\"").unwrap(),
+            *ironloom_core::validation::decode::<
+                ironloom_core::validation::Validated<ReviewDecision>,
+            >(br#""changes_requested""#)
+            .unwrap(),
             ReviewDecision::ChangesRequested
         );
         for invalid in ["null", "\"complete\"", "{}", "true"] {
             assert!(
-                serde_json::from_str::<ReviewDecision>(invalid).is_err(),
+                ironloom_core::validation::decode::<
+                    ironloom_core::validation::Validated<ReviewDecision>,
+                >(invalid.as_bytes())
+                .is_err(),
                 "{invalid}"
             );
         }
