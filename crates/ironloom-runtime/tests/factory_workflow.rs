@@ -2807,6 +2807,27 @@ async fn workflow_fixture() {
     })
     .await
     .unwrap();
+    #[cfg(target_os = "linux")]
+    tokio::spawn({
+        let backend = backend.clone();
+        let store = store.clone();
+        let session = alice.session.clone();
+        let project = project.clone();
+        let node = node.clone();
+        let restart = finite_repair_cases::Restart::new(
+            auth.clone(),
+            file_authority.clone(),
+            root.path().into(),
+        );
+        async move {
+            Box::pin(finite_repair_cases::run(
+                &backend, &store, &session, &project, &node, restart,
+            ))
+            .await;
+        }
+    })
+    .await
+    .unwrap();
     // Accepted command replay is independent from later editable model/team configuration.
     tokio::spawn({
         let backend = backend.clone();
@@ -4088,10 +4109,6 @@ async fn approved_task_fixture(
         .unwrap();
     Box::pin(shared_instruction_fixture(
         backend, store, session, project, node,
-    ))
-    .await;
-    Box::pin(finite_repair_cases::run(
-        backend, store, session, project, node, gate,
     ))
     .await;
     Box::pin(finalization_cases::run(

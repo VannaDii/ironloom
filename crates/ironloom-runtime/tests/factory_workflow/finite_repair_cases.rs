@@ -3,9 +3,56 @@ use ironloom_runtime::backend::{AssignmentFinalization, AssignmentProgress, Fina
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Original fixture adapters used to reconstruct the backend against the same durable state.
+pub(super) struct Restart {
+    pub(super) authentication: Arc<AuthenticationBackend>,
+    pub(super) authority: Arc<FileGrantFixture>,
+    pub(super) projects_root: std::path::PathBuf,
+    helper: std::path::PathBuf,
+}
+impl Restart {
+    async fn backend(&self, store: &Store, node: &NodeId) -> FactoryBackend {
+        FactoryBackend::new(
+            store.clone(),
+            self.authentication.clone(),
+            self.authority.clone(),
+            BackendInfrastructure {
+                node_id: node.clone(),
+                providers: BTreeSet::from([id("fixture")]),
+                engines: vec![],
+                devices: vec![],
+                sandbox_available: true,
+                projects_root: self.projects_root.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .with_command_runner(Arc::new(
+            ironloom_workers::sandbox::Runner::new(self.helper.clone(), "/usr/bin/bwrap".into())
+                .unwrap(),
+        ))
+    }
+    /// Captures only existing fixture infrastructure; no identities or records are fabricated.
+    pub(super) fn new(
+        authentication: Arc<AuthenticationBackend>,
+        authority: Arc<FileGrantFixture>,
+        projects_root: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            authentication,
+            authority,
+            projects_root,
+            helper: std::path::PathBuf::new(),
+        }
+    }
+}
+
 struct RepairResponse {
     mode: &'static str,
+    gate: Arc<SchedulerGate>,
     attempts: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 impl ironloom_models::providers::Provider for RepairResponse {
     fn stream(
@@ -27,6 +74,13 @@ impl ironloom_models::providers::Provider for RepairResponse {
                 .filter_map(|text| serde_json::from_str::<Value>(text).ok())
                 .find_map(|context| context.get("repair").cloned());
             let repaired = repair.is_some();
+            if repaired
+                && self.mode == "repair-obsolete"
+                && request.worker_id.as_str().ends_with("-root")
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
             let call_done = |id: &str| {
                 request.messages.iter().any(|message| {
                     message
@@ -89,6 +143,16 @@ impl ironloom_models::providers::Provider for RepairResponse {
                     }
                 }
             };
+            if repaired
+                && root
+                && self.mode == "repair-complete-obsolete"
+                && call.call == "finite-repair-root-complete"
+            {
+                *self.gate.plan.lock().unwrap() = Some((
+                    request.worker_id.clone(),
+                    ToolCallId::new(call.call).unwrap(),
+                ));
+            }
             policy_calls(request, &[call]).await
         })
     }
@@ -106,7 +170,7 @@ async fn case(
     session: &AuthenticatedSession,
     project: &ProjectId,
     node: &NodeId,
-    _gate: &Arc<SchedulerGate>,
+    restart: &Restart,
     mode: &'static str,
 ) {
     let installation = backend.configuration(session.clone(), None).await.unwrap();
@@ -186,22 +250,99 @@ async fn case(
         .unwrap();
     let response = Arc::new(RepairResponse {
         mode,
-
+        gate: restart.authority.scheduler_gate.clone(),
         attempts: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
     });
     let providers = BTreeMap::from([(
         id("fixture"),
         response.clone() as Arc<dyn ironloom_models::providers::Provider>,
     )]);
-    let progress = Arc::new(backend.clone())
-        .start_assignment_finalization(claim.clone(), providers.clone())
+    let mut running =
+        Arc::new(backend.clone()).start_assignment_finalization(claim.clone(), providers.clone());
+    if mode == "repair-complete-obsolete" {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            restart.authority.scheduler_gate.entered.notified(),
+        )
         .await
-        .unwrap()
         .unwrap();
+        running.abort();
+        assert!(matches!(running.await,Err(error) if error.is_cancelled()));
+        let initial = backend
+            .configuration(session.clone(), Some(project.clone()))
+            .await
+            .unwrap();
+        for (label, limit) in [("B", "2"), ("A", "1")] {
+            let current = backend
+                .configuration(session.clone(), Some(project.clone()))
+                .await
+                .unwrap();
+            let mut policy = serde_json::to_value(current.validation.as_ref().unwrap()).unwrap();
+            policy["max_repair_rounds"] = json!(limit);
+            let changed = Box::pin(backend.configure(
+                session.clone(),
+                policy_command(
+                    &format!("finite-{mode}-{label}"),
+                    project,
+                    current.revision,
+                    policy,
+                ),
+            ))
+            .await
+            .unwrap();
+            assert_ne!(changed.validation_revision, initial.validation_revision);
+        }
+        let reconstructed = restart.backend(store, node).await;
+        running =
+            Arc::new(reconstructed).start_assignment_finalization(claim.clone(), providers.clone());
+    }
+    if mode == "repair-obsolete" {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            response.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let initial = backend
+            .configuration(session.clone(), Some(project.clone()))
+            .await
+            .unwrap();
+        for (label, limit) in [("B", "2"), ("A", "1")] {
+            let current = backend
+                .configuration(session.clone(), Some(project.clone()))
+                .await
+                .unwrap();
+            let mut policy = serde_json::to_value(current.validation.as_ref().unwrap()).unwrap();
+            policy["max_repair_rounds"] = json!(limit);
+            let changed = Box::pin(backend.configure(
+                session.clone(),
+                policy_command(
+                    &format!("finite-{mode}-{label}"),
+                    project,
+                    current.revision,
+                    policy,
+                ),
+            ))
+            .await
+            .unwrap();
+            assert_ne!(
+                changed.validation_revision, initial.validation_revision,
+                "restoring values cannot restore an epoch"
+            );
+        }
+        response.release.notify_one();
+    }
+    let progress = running.await.unwrap().unwrap();
     let success = mode == "repair-success";
     if success {
         assert!(
             matches!(progress,AssignmentProgress::Finalization(result) if matches!(*result,AssignmentFinalization::ReadyForIntegration(_)))
+        );
+    } else if matches!(mode, "repair-obsolete" | "repair-complete-obsolete") {
+        assert!(
+            matches!(progress,AssignmentProgress::Finalization(result) if matches!(*result,AssignmentFinalization::NeedsRoleDecision(FinalizationFeedback::ObsoleteCompletion)))
         );
     } else {
         assert!(
@@ -221,6 +362,47 @@ async fn case(
             "None must not admit an automatic repair or replacement request"
         );
         assert_eq!(response.attempts.load(Ordering::SeqCst), 4);
+    } else if matches!(mode, "repair-obsolete" | "repair-complete-obsolete") {
+        let record = &repair.unwrap().1.body;
+        assert_eq!(record["cycle"]["ordinal"], "1");
+        let complete = mode == "repair-complete-obsolete";
+        assert_eq!(
+            record["participants"].as_object().unwrap().len(),
+            if complete { 2 } else { 1 }
+        );
+        assert_eq!(
+            response.attempts.load(Ordering::SeqCst),
+            if complete { 8 } else { 5 }
+        );
+        let root = record["cycle"]["owner"]["root"].as_str().unwrap();
+        let dialog = store.get("role_dialog", &id(root)).await.unwrap().unwrap();
+        assert!(
+            dialog.body["messages"].as_array().unwrap().iter().any(
+                |message| message["tool_result"]["tool_call_id"]
+                    == if complete {
+                        "finite-repair-root-complete"
+                    } else {
+                        "finite-repair-delegate"
+                    }
+                    && message["tool_result"]["status"] == "failed"
+            ),
+            "actual obsolete call must resolve without becoming a new intent target"
+        );
+        let files = store
+            .assignment_records("file_outcome", &claim.assignment_id, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            files.len(),
+            if complete { 2 } else { 1 },
+            "no source effect may run after policy turnover"
+        );
+        let root_outcome = store.get("role_outcome", &id(root)).await.unwrap().unwrap();
+        assert_eq!(
+            root_outcome.revision,
+            record["participants"][root].as_u64().unwrap(),
+            "obsolete Complete must not overwrite the prior outcome"
+        );
     } else {
         let record = &repair.unwrap().1.body;
         assert_eq!(record["cycle"]["ordinal"], "1");
@@ -258,7 +440,8 @@ async fn case(
         );
     }
     let attempts = response.attempts.load(Ordering::SeqCst);
-    let replay = Arc::new(backend.clone())
+    let reconstructed = restart.backend(store, node).await;
+    let replay = Arc::new(reconstructed)
         .start_assignment_finalization(claim.clone(), providers)
         .await
         .unwrap()
@@ -303,15 +486,25 @@ pub(super) async fn run(
     session: &AuthenticatedSession,
     project: &ProjectId,
     node: &NodeId,
-    gate: &Arc<SchedulerGate>,
+    mut restart: Restart,
 ) {
     let temporary = tempfile::tempdir().unwrap();
     let helper = temporary.path().join("finalization-scripted-child");
     command_cases::prepare_scripted_helper(&helper).await;
+    restart.helper = helper.clone();
     let backend = backend.clone().with_command_runner(Arc::new(
         ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
     ));
-    for mode in ["repair-none", "repair-exhaust", "repair-success"] {
-        Box::pin(case(&backend, store, session, project, node, gate, mode)).await;
+    for mode in [
+        "repair-none",
+        "repair-exhaust",
+        "repair-success",
+        "repair-obsolete",
+        "repair-complete-obsolete",
+    ] {
+        Box::pin(case(
+            &backend, store, session, project, node, &restart, mode,
+        ))
+        .await;
     }
 }

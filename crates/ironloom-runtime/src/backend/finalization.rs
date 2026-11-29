@@ -17,7 +17,7 @@ const FINALIZATION_KIND: &str = "assignment_finalization";
     deny_unknown_fields
 )]
 pub enum AssignmentFinalization {
-    /// Actual observations require role/operator judgment; this method does not loop repair.
+    /// Actual observations need a role/operator decision when no current repair allowance remains.
     NeedsRoleDecision(FinalizationFeedback),
     /// Current independently approved content is ready for a separate controlled integration step.
     /// Its review token must be rechecked at later use; it never authorizes publication or delivery.
@@ -317,7 +317,11 @@ impl FactoryBackend {
                                     )
                                     .await?
                                 else {
-                                    return Err(ServiceError::Conflict);
+                                    return Ok(AssignmentProgress::Finalization(Box::new(
+                                        AssignmentFinalization::NeedsRoleDecision(
+                                            FinalizationFeedback::ObsoleteCompletion,
+                                        ),
+                                    )));
                                 };
                                 key = next_key;
                                 record = next_record;
@@ -365,7 +369,18 @@ impl FactoryBackend {
                     lease,
                     heartbeat,
                 )
-                .await?;
+                .await;
+            let step = match step {
+                Ok(step) => step,
+                Err(ServiceError::ApprovalRequired) => {
+                    return Ok(AssignmentProgress::Finalization(Box::new(
+                        AssignmentFinalization::NeedsRoleDecision(
+                            FinalizationFeedback::ObsoleteCompletion,
+                        ),
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
             match step {
                 RoleStep::Waiting => return Ok(AssignmentProgress::WaitingForHuman),
                 RoleStep::Response(response) if response.calls.is_empty() => {
@@ -722,6 +737,7 @@ fn repair_key(assignment: &AssignmentId) -> Result<ActorId, ServiceError> {
     actor(&format!("repair:{}", assignment.as_str()))
 }
 impl RepairContext {
+    /// Whether this is the original coordinating role rather than one selected repair task.
     pub(super) fn is_root(&self) -> bool {
         self.worker == self.cycle.owner.root
     }
@@ -911,9 +927,16 @@ impl FactoryBackend {
         let (mut batch, _) = self
             .finalization_batch(claim, &context.cycle.owner.root)
             .await?;
-        self.require_repair_context(&mut batch, claim, &context)
-            .await?;
-        Ok(Some(Box::new(context)))
+        match self
+            .require_repair_context(&mut batch, claim, &context)
+            .await
+        {
+            Ok(()) => Ok(Some(Box::new(context))),
+            // An obsolete cycle grants no request authority. Its retained Complete remains
+            // historical; the existing finalization boundary separately checks that plan.
+            Err(ServiceError::ApprovalRequired) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
     /// Rechecks the immutable original feedback context without granting stale validation eligibility.
     pub(super) async fn require_repair_context(
@@ -937,8 +960,6 @@ impl FactoryBackend {
         )?;
         self.workspace_authority(claim, &expected.worker, &run)
             .await?;
-        self.require_finalization_plan(batch, &run, &expected.cycle.plan, &expected.cycle.approval)
-            .await?;
         let row = batch
             .get(FINALIZATION_KIND, &repair_key(&claim.assignment_id)?)
             .await
@@ -959,6 +980,8 @@ impl FactoryBackend {
         if outcome.revision != expected.prior_outcome_revision {
             return Err(ServiceError::Conflict);
         }
+        self.require_finalization_plan(batch, &run, &expected.cycle.plan, &expected.cycle.approval)
+            .await?;
         if expected.worker != owner.root
             && self
                 .require_current_assignment_task(batch, claim, &expected.worker)
