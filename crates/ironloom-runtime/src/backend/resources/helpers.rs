@@ -416,7 +416,9 @@ impl FactoryBackend {
         }
         helper.phase = HelperPhase::Stopped;
         let ledger = super::lifecycle::confirmed_stop(
-            &catalog.ledger, &admission.resident_id, &admission.owner,
+            &catalog.ledger,
+            &admission.resident_id,
+            &admission.owner,
         )?;
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;

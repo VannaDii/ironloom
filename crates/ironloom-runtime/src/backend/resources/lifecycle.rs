@@ -258,17 +258,27 @@ pub(super) fn confirmed_stop(
     id: &ironloom_core::ResidentModelId,
     owner: &ResidentOwner,
 ) -> Result<ResourceLedger, ServiceError> {
-    let resident = ledger.residents.iter().find(|resident| &resident.resident_id == id)
+    let resident = ledger
+        .residents
+        .iter()
+        .find(|resident| &resident.resident_id == id)
         .ok_or(ServiceError::Conflict)?;
-    let affected: BTreeSet<_> = ledger.reservations.iter()
+    let affected: BTreeSet<_> = ledger
+        .reservations
+        .iter()
         .filter(|claim| resident.reservations.contains(&claim.reservation_id))
-        .map(|claim| claim.device_id.clone()).collect();
+        .map(|claim| claim.device_id.clone())
+        .collect();
     let ledger = if resident.state == ResidentState::Ready {
-        ledger.uncertain(id, owner).map_err(|_| ServiceError::Conflict)?
+        ledger
+            .uncertain(id, owner)
+            .map_err(|_| ServiceError::Conflict)?
     } else {
         ledger.clone()
     };
-    let stopped = ledger.stopped(id, owner).map_err(|_| ServiceError::Conflict)?;
+    let stopped = ledger
+        .stopped(id, owner)
+        .map_err(|_| ServiceError::Conflict)?;
     let mut next = (*stopped).clone();
     for pool in &mut next.pools {
         if affected.contains(&pool.device_id) {
