@@ -4080,4 +4080,203 @@ async fn approved_task_fixture(
         .await
         .unwrap()
         .unwrap();
+    Box::pin(shared_instruction_fixture(
+        backend, store, session, project, node,
+    ))
+    .await;
+}
+
+struct InstructionResponse(String);
+impl ironloom_models::providers::Provider for InstructionResponse {
+    fn stream(
+        &self,
+        request: ironloom_models::factory::InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        let developer = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
+            .collect::<Vec<_>>();
+        assert_eq!(developer.len(), 1);
+        assert_eq!(developer[0].text.as_deref(), Some(self.0.as_str()));
+        Box::pin(async move {
+            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            for (kind, text) in [
+                ("text_delta", "Shared instructions inspected."),
+                ("completed", ""),
+            ] {
+                sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,
+                    "assignment_id":request.assignment_id,"inference_id":request.inference_id,"usage":null,"tool_call_id":null,
+                    "kind":kind,"text":text,"state":null})).unwrap()).await.unwrap();
+            }
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn shared_instruction_fixture(
+    backend: &FactoryBackend,
+    store: &Store,
+    session: &AuthenticatedSession,
+    project: &ProjectId,
+    node: &NodeId,
+) {
+    use ironloom_runtime::backend::RoleStep;
+    let configuration = backend
+        .configuration(session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    let mut roles = serde_json::to_value(&configuration.roles).unwrap();
+    let mut alias = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["role_id"] == "product-manager")
+        .unwrap()
+        .clone();
+    alias["role_id"] = json!("instruction-alias");
+    roles.as_array_mut().unwrap().push(alias);
+    Box::pin(
+        backend.configure(
+            session.clone(),
+            serde_json::from_value(
+                json!({"command_id":"configure-instruction-alias", "project_id":project,
+        "expected_revision":configuration.revision, "changes":{"roles":roles}}),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let conversation = Box::pin(
+        backend.create_conversation(
+            session.clone(),
+            serde_json::from_value(
+                json!({"command_id":"instruction-alias-conversation", "project_id":project}),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    Box::pin(backend.command(session.clone(), serde_json::from_value(json!({"command_id":"instruction-alias-input", "project_id":project,
+        "expected_revision":"1", "action":{"type":"input", "data":{"conversation_id":conversation.session.conversation_id, "text":"Read with a shared configured instruction template"}}})).unwrap())).await.unwrap();
+    let claim = store
+        .claim_next(
+            node,
+            &id("instruction-alias-instance"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let root = WorkerId::new("instruction-alias-root").unwrap();
+    let step = actual_task_call(backend, &claim, &root, "Delegate read-only inspection", PolicyCall {
+        call:"instruction-alias-delegate", name:"workflow", arguments:json!({"action":"delegate", "role_id":"instruction-alias", "brief":"Inspect using the configured shared template", "write_files":[], "write_directories":[]})
+    }).await;
+    let RoleStep::Delegated(child) = step else {
+        panic!("actual read-only delegation must create the configured alias worker")
+    };
+    let copies = backend
+        .instruction_copies(session.clone(), claim.assignment_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        copies.len(),
+        1,
+        "both configured roles share the actual producer's one template copy"
+    );
+    let original = copies[0].clone();
+    for (index, expected) in [
+        original.content.clone(),
+        "Updated shared instructions at the next actual request".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 1 {
+            let template = backend
+                .instructions(
+                    session.clone(),
+                    serde_json::from_value(json!({"project_id":null,"after":null,"limit":"100"}))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .instructions
+                .iter()
+                .find(|template| template.instruction_id.as_str() == "product-manager")
+                .cloned()
+                .unwrap();
+            Box::pin(backend.instruction(session.clone(), InstructionCommand::new(InstructionCommandData {
+                command_id:CommandId::new("apply-shared-instruction-alias").unwrap(), project_id:None,
+                instruction_id:InstructionId::new("product-manager").unwrap(), expected_revision:template.revision,
+                content:expected.clone(), active_update:ironloom_process_graph::factory::ActiveInstructionUpdate::UpdateSelectedCopies,
+                assignments:vec![claim.assignment_id.clone()]
+            }).unwrap())).await.unwrap();
+            let pending = backend
+                .instruction_copies(session.clone(), claim.assignment_id.clone())
+                .await
+                .unwrap();
+            assert!(pending[0].acknowledged_revision < pending[0].revision);
+        }
+        Arc::new(backend.clone())
+            .start_role_response(
+                claim.clone(),
+                child.clone(),
+                id("instruction-alias"),
+                "Inspect using the configured shared template".into(),
+                BTreeMap::from([(
+                    id("fixture"),
+                    Arc::new(InstructionResponse(expected.clone()))
+                        as Arc<dyn ironloom_models::providers::Provider>,
+                )]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let applied = backend
+            .instruction_copies(session.clone(), claim.assignment_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].content, expected);
+        assert_eq!(applied[0].acknowledged_revision, applied[0].revision);
+    }
+    let snapshot = backend
+        .snapshot(
+            session.clone(),
+            conversation.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    Box::pin(backend.command(
+        session.clone(),
+        control(
+            "cancel-instruction-alias",
+            project,
+            &claim.assignment_id,
+            snapshot.revision.get(),
+            "cancel",
+        ),
+    ))
+    .await
+    .unwrap();
+    backend
+        .reconcile_control_boundary(&claim)
+        .await
+        .unwrap()
+        .unwrap();
 }
