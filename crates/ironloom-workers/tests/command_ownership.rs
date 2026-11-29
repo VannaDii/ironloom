@@ -87,7 +87,14 @@ exit 0"#;
     let (_control, cancel) = watch::channel(false);
     let result = tokio::time::timeout(
         FIXTURE_TIMEOUT,
-        output::monitor(child, original, FIXTURE_TIMEOUT, cancel, sink),
+        output::monitor(
+            child,
+            original.clone(),
+            original,
+            FIXTURE_TIMEOUT,
+            cancel,
+            sink,
+        ),
     )
     .await;
     let held_until_release = !released.exists();
@@ -104,4 +111,147 @@ exit 0"#;
             .is_err(),
         "leader success without descendant pipe EOF must not become a quiescent outcome"
     );
+}
+
+#[tokio::test]
+async fn closed_pipes_and_reaped_outer_do_not_release_a_live_original_descendant() {
+    let directory = tempfile::tempdir().unwrap();
+    let ready = directory.path().join("pid");
+    let gate = directory.path().join("outer-exit");
+    let released = directory.path().join("released");
+    let script = r#"exec 3<&0
+/bin/sh -c 'read -r release <&3; printf released > "$1"' fixture "$3" >/dev/null 2>&1 &
+printf '%s' "$!" > "$1"
+while [ ! -e "$2" ]; do sleep 0.01; done
+exit 0"#;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", script, "fixture"])
+        .args([&ready, &gate, &released])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let original = process::identity(child.id().unwrap()).unwrap();
+    let release = child.stdin.take().unwrap();
+    wait_for_file(&ready).await;
+    let pid = tokio::time::timeout(FIXTURE_TIMEOUT, async {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(&ready).unwrap().parse() {
+                break pid;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the outer helper must publish a complete child PID");
+    let namespace = process::child_identity(pid, &original).unwrap();
+    for invalid in [0, u32::MAX, original.pid, std::process::id()] {
+        assert!(process::child_identity(invalid, &original).is_err());
+    }
+    std::fs::write(&gate, b"exit").unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(process::identity(pid).unwrap(), namespace);
+
+    let (sink, _viewer) = output::channel();
+    let (_control, cancel) = watch::channel(false);
+    let result = tokio::time::timeout(
+        FIXTURE_TIMEOUT,
+        output::monitor(
+            child,
+            original,
+            namespace.clone(),
+            FIXTURE_TIMEOUT,
+            cancel,
+            sink,
+        ),
+    )
+    .await;
+    let still_original = process::identity(pid).unwrap() == namespace;
+    let still_blocked = !released.exists();
+    drop(release);
+    wait_for_file(&released).await;
+    assert!(
+        still_original && still_blocked,
+        "the separately identified descendant remained alive after pipe EOF"
+    );
+    assert!(
+        result
+            .expect("namespace observation must be bounded")
+            .is_err(),
+        "outer exit and both pipe EOFs must not release a live namespace descendant"
+    );
+}
+
+#[tokio::test]
+async fn invalid_or_replaced_namespace_observation_never_signals_a_live_process() {
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let original = process::identity(child.id().unwrap()).unwrap();
+    let mut missing = original.clone();
+    missing.pid = 0;
+    let mut malformed = original.clone();
+    malformed.start = ironloom_core::Counter::new(0);
+    let mut replacement = original.clone();
+    replacement.start = ironloom_core::Counter::new(original.start.get() + 1);
+    for observation in [missing, malformed, replacement] {
+        assert!(
+            process::wait_gone(&observation, POLL_INTERVAL)
+                .await
+                .is_err()
+        );
+        assert_eq!(process::identity(original.pid).unwrap(), original);
+        assert!(child.try_wait().unwrap().is_none());
+    }
+    child.kill().await.unwrap();
+    process::wait_gone(&original, FIXTURE_TIMEOUT)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn closed_pipe_monitor_completes_only_after_identified_surrogate_is_reaped() {
+    let mut namespace_child = Command::new("/bin/sh")
+        .args(["-c", "read -r release"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let release = namespace_child.stdin.take().unwrap();
+    let parent = process::identity(std::process::id()).unwrap();
+    let namespace = process::child_identity(namespace_child.id().unwrap(), &parent).unwrap();
+    let mut outer = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let original = process::identity(outer.id().unwrap()).unwrap();
+    assert!(outer.wait().await.unwrap().success());
+    let (sink, _viewer) = output::channel();
+    let (_control, cancel) = watch::channel(false);
+    let monitor = output::monitor(outer, original, namespace, FIXTURE_TIMEOUT, cancel, sink);
+    tokio::pin!(monitor);
+    assert!(
+        tokio::time::timeout(POLL_INTERVAL, &mut monitor)
+            .await
+            .is_err(),
+        "closed pipes cannot complete while the identified surrogate lives"
+    );
+    drop(release);
+    namespace_child.wait().await.unwrap();
+    let outcome = tokio::time::timeout(FIXTURE_TIMEOUT, monitor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outcome.status.success());
+    assert!(!outcome.cancelled && !outcome.timed_out);
 }
