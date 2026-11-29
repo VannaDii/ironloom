@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/PlanIntegrationData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "AssignmentId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom AssignmentId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "PlanId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom PlanId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "PlanIntegrationData": {
+      "description": "Unchecked construction draft for `PlanIntegration`; validate before use.",
+      "type": "object",
+      "properties": {
+        "source_assignment": {
+          "description": "Existing source assignment in the same project.",
+          "$ref": "#/$defs/AssignmentId"
+        },
+        "source_plan_hash": {
+          "description": "Canonical approved source plan content hash.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "source_plan_id": {
+          "description": "Exact approved source plan identity.",
+          "$ref": "#/$defs/PlanId"
+        },
+        "source_plan_revision": {
+          "description": "Exact approved source plan revision, never a later resnapshot.",
+          "$ref": "#/$defs/Counter"
+        },
+        "source_start_revision": {
+          "description": "Original source worktree starting revision.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Destination plan-local implementor task, resolved to its actual registered worker.",
+          "$ref": "#/$defs/WorkItemId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_assignment",
+        "source_start_revision",
+        "source_plan_id",
+        "source_plan_revision",
+        "source_plan_hash",
+        "task_id"
+      ]
+    },
+    "WorkItemId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom WorkItemId value.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

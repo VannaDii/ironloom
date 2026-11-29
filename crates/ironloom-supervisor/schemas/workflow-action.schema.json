@@ -11,12 +11,38 @@
       "type": "string",
       "minLength": 1
     },
+    "AssignmentId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom AssignmentId value.",
+      "type": "string",
+      "minLength": 1
+    },
     "ModelProfileId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "string",
       "description": "Validated Ironloom ModelProfileId value.",
       "type": "string",
       "minLength": 1
+    },
+    "PlanIntegrationSelectionData": {
+      "description": "Unchecked construction draft for `PlanIntegrationSelection`; validate before use.",
+      "type": "object",
+      "properties": {
+        "source_assignment": {
+          "description": "Existing source assignment, never an arbitrary repository ref or alternate destination.",
+          "$ref": "#/$defs/AssignmentId"
+        },
+        "task_id": {
+          "description": "Plan-local destination implementor task; the service resolves its actual worker.",
+          "$ref": "#/$defs/WorkItemId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_assignment",
+        "task_id"
+      ]
     },
     "PlanTaskData": {
       "description": "Unchecked construction draft for `PlanTask`; validate before use.",
@@ -84,6 +110,10 @@
     "Validated": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
       "$ref": "#/$defs/PlanTaskData"
+    },
+    "Validated2": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanIntegrationSelectionData"
     },
     "WorkItemId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -161,6 +191,13 @@
                 "type": "string"
               }
             },
+            "integration_order": {
+              "description": "Ordered source assignment/task selections; the service binds exact source provenance.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Validated2"
+              }
+            },
             "model_assignments": {
               "description": "Explicit existing configured profiles used by the proposed work.",
               "type": "array",
@@ -185,6 +222,7 @@
             "action",
             "scope",
             "tasks",
+            "integration_order",
             "assumptions",
             "acceptance_criteria",
             "model_assignments",
@@ -288,6 +326,52 @@
             },
             "paths": {
               "description": "Exact ordinary task paths to include, without ignored-file overrides.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "paths",
+            "message"
+          ]
+        },
+        {
+          "description": "Materialize the next approved ordered source in a service-prepared exact-target round.\nDestination, source record and parents are derived by the service, never model arguments.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "integrate_source"
+            },
+            "message": {
+              "description": "Original intended integration message, retained before native effects.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "message"
+          ]
+        },
+        {
+          "description": "Finalize an exact saved materialization after real repair and fresh combined gates/review.\nNo remote publication or source/parent replacement is authorized by this proposal.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "finalize_integration"
+            },
+            "message": {
+              "description": "Original final two-parent commit message.",
+              "type": "string"
+            },
+            "paths": {
+              "description": "Exact approved ordinary paths; ignored files are never force-added.",
               "type": "array",
               "items": {
                 "type": "string"

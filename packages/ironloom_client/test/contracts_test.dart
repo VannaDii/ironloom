@@ -37,6 +37,8 @@ final Map<String, WireModel Function(Object?)> decoders = {
   'device_observation': DeviceResourceObservation.fromJson,
   'plan_revision': PlanRevision.fromJson,
   'plan_task': PlanTask.fromJson,
+  'plan_integration_selection': PlanIntegrationSelection.fromJson,
+  'plan_integration': PlanIntegration.fromJson,
   'review_decision': ReviewDecision.fromJson,
   'gate_spec': GateSpec.fromJson,
   'project_validation': ProjectValidation.fromJson,
@@ -71,6 +73,56 @@ final Map<String, WireModel Function(Object?)> decoders = {
 };
 
 void main() {
+  test('integration constructors retain exact source provenance and immutable order', () {
+    final step = PlanIntegration(
+      sourceAssignment: AssignmentId('source'),
+      sourceStartRevision: ActorId('exact-start'),
+      sourcePlanId: PlanId('source-plan'),
+      sourcePlanRevision: Counter('2'),
+      sourcePlanHash: ActorId('exact-approved-hash'),
+      taskId: WorkItemId('implement'),
+    );
+    expect(PlanIntegration.fromJson(step.toJson()).toJson(), step.toJson());
+    expect(
+      () => PlanIntegration(
+        sourceAssignment: step.sourceAssignment,
+        sourceStartRevision: step.sourceStartRevision,
+        sourcePlanId: step.sourcePlanId,
+        sourcePlanRevision: Counter('0'),
+        sourcePlanHash: step.sourcePlanHash,
+        taskId: step.taskId,
+      ),
+      throwsA(isA<ValidationErrors>()),
+    );
+    final order = [step.toJson()];
+    final plan = PlanRevision.fromJson({
+      'validation': null,
+      'validation_revision': null,
+      'plan_id': 'destination-plan',
+      'revision': '1',
+      'project_id': 'project',
+      'scope': 'Integrate exact approved source',
+      'assumptions': <String>[],
+      'tasks': [
+        {
+          'task_id': 'implement',
+          'role_id': 'configured-role',
+          'brief': 'Integrate only approved source',
+          'write_files': ['src/change.dart'],
+          'write_directories': <String>[],
+          'depends_on': <String>[],
+        },
+      ],
+      'integration_order': order,
+      'acceptance_criteria': ['Fresh combined validation'],
+      'content_hash': 'service-hash',
+      'model_assignments': <String>[],
+      'allowed_permissions': <String>[],
+    });
+    order.clear();
+    expect(plan.integrationOrder.single.toJson(), step.toJson());
+    expect(() => plan.integrationOrder.add(step), throwsUnsupportedError);
+  });
   test('task constructors reject mutable authority replacements and invalid prerequisites', () {
     final files = ['src/change.dart'];
     final task = PlanTask(

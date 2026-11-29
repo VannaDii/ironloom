@@ -282,6 +282,23 @@ impl FactoryBackend {
         self.require_content_record(batch, claim, expected).await
     }
 
+    /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
+    /// retain their complete source-drain requirement and accept no caller-selected exclusion.
+    pub(super) async fn require_integration_commit_content(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &SourceValidationContent,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        batch
+            .require_frozen_integration_commit(claim, expected.freeze_revision, id, inputs)
+            .await
+            .map_err(database)?;
+        self.require_content_record(batch, claim, expected).await
+    }
+
     async fn require_content_record(
         &self,
         batch: &mut Batch,

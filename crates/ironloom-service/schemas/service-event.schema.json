@@ -123,7 +123,7 @@
           "description": "Approval only for the exact visible plan, if approved.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated10"
+              "$ref": "#/$defs/Validated11"
             },
             {
               "type": "null"
@@ -134,7 +134,7 @@
           "description": "Current budget independent of plan approval.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated12"
+              "$ref": "#/$defs/Validated13"
             },
             {
               "type": "null"
@@ -167,7 +167,7 @@
           "description": "Unresolved questions as of the same watermark.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated11"
+            "$ref": "#/$defs/Validated12"
           }
         },
         "plan": {
@@ -419,6 +419,45 @@
       "type": "string",
       "minLength": 1
     },
+    "PlanIntegrationData": {
+      "description": "Unchecked construction draft for `PlanIntegration`; validate before use.",
+      "type": "object",
+      "properties": {
+        "source_assignment": {
+          "description": "Existing source assignment in the same project.",
+          "$ref": "#/$defs/AssignmentId"
+        },
+        "source_plan_hash": {
+          "description": "Canonical approved source plan content hash.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "source_plan_id": {
+          "description": "Exact approved source plan identity.",
+          "$ref": "#/$defs/PlanId"
+        },
+        "source_plan_revision": {
+          "description": "Exact approved source plan revision, never a later resnapshot.",
+          "$ref": "#/$defs/Counter"
+        },
+        "source_start_revision": {
+          "description": "Original source worktree starting revision.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "task_id": {
+          "description": "Destination plan-local implementor task, resolved to its actual registered worker.",
+          "$ref": "#/$defs/WorkItemId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_assignment",
+        "source_start_revision",
+        "source_plan_id",
+        "source_plan_revision",
+        "source_plan_hash",
+        "task_id"
+      ]
+    },
     "PlanRevisionData": {
       "description": "Unchecked construction draft for `PlanRevision`; validate before use.",
       "type": "object",
@@ -447,6 +486,13 @@
         "content_hash": {
           "description": "Canonical hash including model assignments and permissions.",
           "$ref": "#/$defs/ActorId"
+        },
+        "integration_order": {
+          "description": "Explicit cross-assignment integration order; the destination is this plan's actual assignment.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Validated10"
+          }
         },
         "model_assignments": {
           "description": "Human-selected configured role profiles.",
@@ -508,6 +554,7 @@
         "project_id",
         "scope",
         "tasks",
+        "integration_order",
         "assumptions",
         "acceptance_criteria",
         "content_hash",
@@ -904,13 +951,17 @@
     },
     "Validated10": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PlanApprovalData"
+      "$ref": "#/$defs/PlanIntegrationData"
     },
     "Validated11": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PendingQuestionData"
+      "$ref": "#/$defs/PlanApprovalData"
     },
     "Validated12": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PendingQuestionData"
+    },
+    "Validated13": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
       "$ref": "#/$defs/BudgetData"
     },
