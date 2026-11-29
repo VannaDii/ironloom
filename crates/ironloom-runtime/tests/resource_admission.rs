@@ -1,0 +1,621 @@
+//! PostgreSQL-backed local resource scheduling with synthetic metadata and no engine execution.
+use ironloom_core::*;
+use ironloom_models::{
+    devices::native::{DeviceView, NativeAddress},
+    factory::*,
+};
+use ironloom_policy::{
+    factory::{AuthorityCheck, AuthorizationOutcome, Permission},
+    live::{Authority, AuthorizationError, Relationship},
+    resources::identity::{DeviceEvidence, HardwareScope, reconcile},
+};
+use ironloom_runtime::{
+    authentication::AuthenticationBackend,
+    backend::{
+        BackendInfrastructure, EngineRequestBinding, FactoryBackend, LocalResources, PoolPolicy,
+    },
+};
+use ironloom_service::factory::*;
+use ironloom_storage::{
+    factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData},
+    postgres::{Operation, Store},
+    secrets::SecretCipher,
+};
+use serde_json::{Value, json};
+use sqlx::{ConnectOptions, postgres::PgPoolOptions};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Default)]
+struct Grants {
+    deny_human: AtomicBool,
+    deny_worker: AtomicBool,
+}
+impl Authority for Grants {
+    fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
+        Box::pin(async move {
+            if request.permission == Permission::Operate
+                && (if request.worker_id.is_some() {
+                    self.deny_worker.load(Ordering::SeqCst)
+                } else {
+                    self.deny_human.load(Ordering::SeqCst)
+                })
+            {
+                AuthorizationOutcome::Denied
+            } else {
+                AuthorizationOutcome::Allowed
+            }
+        })
+    }
+    fn write(
+        &self,
+        _: Vec<Relationship>,
+        _: Vec<Relationship>,
+    ) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn bootstrap(&self, _: OperatorId) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+fn id(value: &str) -> ActorId {
+    ActorId::new(value).unwrap()
+}
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+fn requirements() -> EngineRequirements {
+    // Explicit trusted scripted-driver demand, not an inferred estimate or HTTP input.
+    decode(
+        json!({"compatibility":"supported","reason":"Explicit synthetic test driver requirements; no backend qualification","target_weight_bytes":"40","draft_weight_bytes":"0","cache_bytes":"10","runtime_overhead_bytes":"10","accelerator_bytes":"0"}),
+    )
+}
+struct Fixture {
+    store: Store,
+    backend: Arc<FactoryBackend>,
+    session: AuthenticatedSession,
+    grants: Arc<Grants>,
+    node: NodeId,
+    root: tempfile::TempDir,
+    profile: Value,
+}
+impl Fixture {
+    async fn case(&self, name: &str, context: &str) -> EngineRequestBinding {
+        let project = ProjectId::new(name).unwrap();
+        let repository = self
+            .root
+            .path()
+            .join("projects")
+            .join(name)
+            .join("repository");
+        std::fs::create_dir_all(&repository).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "test: seed resource fixture",
+            ],
+        ] {
+            assert!(
+                tokio::process::Command::new("/usr/bin/git")
+                    .env_clear()
+                    .args(["-c", "core.hooksPath=/dev/null", "-C"])
+                    .arg(&repository)
+                    .args(args)
+                    .output()
+                    .await
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let command = CommandId::new(format!("project-{name}")).unwrap();
+        let Operation::Write(mut batch) = self
+            .store
+            .begin(
+                &self.session.operator_id,
+                &command,
+                &json!({}),
+                &id(command.as_str()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh project")
+        };
+        batch
+            .create_project(&project, name, Some(&id(self.node.as_str())))
+            .await
+            .unwrap();
+        batch.commit(&json!({})).await.unwrap();
+        let mut profile = self.profile.clone();
+        profile["local_binding"]["options"]["context_tokens"] = json!(context);
+        let configured=self.backend.configure(self.session.clone(),decode(json!({"command_id":format!("configure-{name}"),"project_id":project,"expected_revision":"1","changes":{
+            "models":[profile],"roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"local","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":["gpu"],"instructions_id":"product-manager"}]
+        }}))).await.unwrap();
+        assert!(
+            configured.execution_ready,
+            "{:?}",
+            configured.unmet_prerequisites
+        );
+        let conversation = self
+            .backend
+            .create_conversation(
+                self.session.clone(),
+                decode(json!({"command_id":format!("conversation-{name}"),"project_id":project})),
+            )
+            .await
+            .unwrap();
+        self.backend.command(self.session.clone(),decode(json!({"command_id":format!("input-{name}"),"project_id":project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":conversation.session.conversation_id,"text":"Synthetic resource admission only"}}}))).await.unwrap();
+        let claim = self
+            .store
+            .claim_next(
+                &self.node,
+                &id("shared-service-instance"),
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        self.backend
+            .prepare_role_engine(
+                claim,
+                WorkerId::new(format!("worker-{name}")).unwrap(),
+                id("product-manager"),
+                "Synthetic local role preparation",
+            )
+            .await
+            .unwrap()
+    }
+    async fn save_files(&self, files: &Value) {
+        let revision = self
+            .store
+            .get("inventory_files", &id("inventory"))
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let command = CommandId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+        let Operation::Write(mut batch) = self
+            .store
+            .begin(
+                &self.session.operator_id,
+                &command,
+                &json!({}),
+                &id(command.as_str()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh inventory metadata fixture operation")
+        };
+        batch
+            .put(
+                "inventory_files",
+                &id("inventory"),
+                None,
+                None,
+                Some(revision),
+                files,
+            )
+            .await
+            .unwrap();
+        batch.commit(&json!({})).await.unwrap();
+    }
+    async fn state(&self) -> (u64, Value) {
+        let mut tx = self.store.resource_observation().await.unwrap();
+        let row = tx.state().await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        (row.revision, row.body)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; synthetic metadata only"]
+async fn public_claimed_role_admission_preserves_capacity_and_original_authority() {
+    let options = sqlx::postgres::PgConnectOptions::from_str(
+        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
+    )
+    .unwrap()
+    .disable_statement_logging();
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let database = format!(
+        "ironloom_runtime_resource_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(12)
+        .connect_with(options.database(&database))
+        .await
+        .unwrap();
+    let store = Store::from_pool(pool.clone());
+    let installation = id("installation");
+    store
+        .initialize(&installation, b"fixture-token")
+        .await
+        .unwrap();
+    let grants = Arc::new(Grants::default());
+    let auth = Arc::new(
+        AuthenticationBackend::new(
+            store.clone(),
+            grants.clone(),
+            SecretCipher::new(&[7; 32]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let login = auth
+        .register(
+            decode(json!({"username":"resource-owner","password":"fixture-password-only"})),
+            None,
+            Some("fixture-token"),
+        )
+        .await
+        .unwrap();
+    auth.bootstrap(
+        login.session.clone(),
+        decode(json!({"token":"fixture-token"})),
+    )
+    .await
+    .unwrap();
+    let session = login.session;
+    let node = NodeId::new("node").unwrap();
+    let host = HostId::new("host").unwrap();
+    store
+        .enroll_node(
+            NodeEnrollment::new(NodeEnrollmentData {
+                installation_id: InstallationId::new(installation.as_str()).unwrap(),
+                node_id: node.clone(),
+                host_id: host.clone(),
+                approved_by: session.operator_id.clone(),
+                public_key: id("fixture-public-key"),
+                key_access_ref: CredentialId::new("fixture-key").unwrap(),
+                protocol_revision: Counter::new(1),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let evidence = DeviceEvidence {
+        view_id: DeviceId::new("gpu").unwrap(),
+        host_id: host.clone(),
+        hardware_key: id("nvidia:fixture-uuid"),
+        scope: HardwareScope::Global,
+        parent_id: None,
+    };
+    let canonical = reconcile(&[], &host, &[evidence]).unwrap();
+    let device_id = canonical[0].pool_id.clone();
+    assert_eq!(device_id.as_str(), "gpu");
+    let device: DeviceIdentity = decode(
+        json!({"device_id":device_id,"host_id":host,"hardware_key":"nvidia:fixture-uuid","reconciled":true}),
+    );
+    let capabilities: EngineCapabilities = decode(
+        json!({"engine":{"name":"scripted","version":"pinned","backend":"cuda","configuration_hash":"configured"},"architectures":["fixture"],"formats":["gguf"],"quantizations":["q4"],"streaming":true,"tools":false,"draft_models":"unsupported","context_cache":"unsupported","batching":"unsupported","multi_gpu":"unsupported","accelerators":[],"max_context_tokens":"4096"}),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models");
+    let projects = root.path().join("projects");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::create_dir_all(&projects).unwrap();
+    let mut observed = (*device).clone();
+    observed.reconciled = false;
+    let timestamp = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(2),observation_max_age_ms:Counter::new(120_000)}],Counter::new(120_000)).unwrap();
+    let backend = Arc::new(
+        FactoryBackend::new(
+            store.clone(),
+            auth.clone(),
+            grants.clone(),
+            BackendInfrastructure {
+                node_id: node.clone(),
+                providers: BTreeSet::from([id("scripted")]),
+                engines: vec![capabilities.engine.clone()],
+                devices: vec![device],
+                sandbox_available: true,
+                projects_root: projects,
+            },
+        )
+        .await
+        .unwrap()
+        .with_local_resources(Arc::new(resources)),
+    );
+    backend.configure(session.clone(),decode(json!({"command_id":"global-setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false},"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}}))).await.unwrap();
+    backend.reconcile_resource_catalog(&session).await.unwrap();
+    let inventory = json!({"inventory_id":"inventory","model":{"repository_id":"huggingface:publisher/model","model_id":"model","source":{"publisher":"publisher","host":"huggingface","repository_url":"https://huggingface.co/publisher/model","revision":"revision","checksum":"manifest","access":"accessible"},"architecture":"fixture","format":"gguf","quantization":"q4","weight_bytes":"40","context_tokens":"4096"},"download_id":"download","transfer_complete":true,"verification":"verified","verified_manifest_hash":"manifest","verified_at_ms":"1","storage_available":true});
+    let model: ModelCard = decode(inventory["model"].clone());
+    let installation_root = models.join(ironloom_models::sources::downloads::installation_key(
+        &model.source,
+    ));
+    std::fs::create_dir_all(&installation_root).unwrap();
+    std::fs::write(installation_root.join("weights"), [0u8; 40]).unwrap();
+    let manifest = json!({"inventory_id":"inventory","source":inventory["model"]["source"],"manifest_hash":"manifest","files":[{"path":"weights","bytes":"40","sha256":hex::encode(<sha2::Sha256 as sha2::Digest>::digest([0u8;40])),"checksum_provenance":"computed"}]});
+    let Operation::Write(mut batch) = store
+        .begin(
+            &session.operator_id,
+            &CommandId::new("inventory-fixture").unwrap(),
+            &json!({}),
+            &id("inventory-fixture"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh inventory fixture")
+    };
+    for (kind, body) in [("inventory", &inventory), ("inventory_files", &manifest)] {
+        batch
+            .put(kind, &id("inventory"), None, None, None, body)
+            .await
+            .unwrap();
+    }
+    batch.commit(&json!({})).await.unwrap();
+    let profile = json!({"profile_id":"local","provider":"scripted","model_id":"model","generation_controls":{"max_output_tokens":"128","max_duration_ms":"60000","repetition_window":"16"},"credential_id":null,"billing":"local_estimate","engine":capabilities.engine,"device_bindings":[device_id],"local_binding":{"inventory_id":"inventory","weights":["weights"],"tokenizer":null,"template":null,"options":{"context_tokens":"4096","concurrency":"1","accelerators":[]}}});
+    let fixture = Fixture {
+        store,
+        backend,
+        session,
+        grants,
+        node,
+        root,
+        profile,
+    };
+    let first = fixture.case("first", "4096").await;
+    let second = fixture.case("second", "2048").await;
+    let artifact = fixture.backend.engine_artifact(&first).await.unwrap();
+    assert_eq!(artifact.root, installation_root.canonicalize().unwrap());
+    assert_eq!(artifact.weights, vec![std::path::PathBuf::from("weights")]);
+    assert_eq!(
+        artifact.native_device.as_ref().unwrap().device,
+        first.load.selection.devices[0]
+    );
+    assert_eq!(
+        artifact.requirements.compatibility,
+        Compatibility::Supported
+    );
+    assert_eq!(
+        artifact.requirements.target_weight_bytes,
+        Some(Counter::new(40))
+    );
+    assert_eq!(artifact.requirements.total_bytes(), None);
+    let before = fixture.state().await;
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&first, &artifact.requirements)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, before);
+    for worker in [false, true] {
+        if worker {
+            fixture.grants.deny_worker.store(true, Ordering::SeqCst);
+        } else {
+            fixture.grants.deny_human.store(true, Ordering::SeqCst);
+        }
+        assert!(fixture.backend.engine_artifact(&first).await.is_err());
+        assert!(
+            fixture
+                .backend
+                .reserve_engine(&first, &requirements())
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.state().await, before);
+        fixture.grants.deny_worker.store(false, Ordering::SeqCst);
+        fixture.grants.deny_human.store(false, Ordering::SeqCst);
+    }
+    for corruption in ["manifest", "selected-path", "publisher-only"] {
+        let mut invalid = manifest.clone();
+        match corruption {
+            "manifest" => invalid["manifest_hash"] = json!("foreign-manifest"),
+            "selected-path" => invalid["files"][0]["path"] = json!("unselected-file"),
+            _ => invalid["files"][0]["checksum_provenance"] = json!("publisher"),
+        }
+        fixture.save_files(&invalid).await;
+        assert!(
+            fixture.backend.engine_artifact(&first).await.is_err(),
+            "{corruption}"
+        );
+        assert!(
+            fixture
+                .backend
+                .reserve_engine(&first, &requirements())
+                .await
+                .is_err(),
+            "{corruption}"
+        );
+        assert_eq!(fixture.state().await, before);
+        fixture.save_files(&manifest).await;
+    }
+    for field in ["device_id", "host_id", "hardware_key"] {
+        let mut changed = first.clone();
+        let mut load = serde_json::to_value(&changed.load).unwrap();
+        load["selection"]["devices"][0][field] = json!("foreign-placement");
+        changed.load = decode(load);
+        assert!(
+            fixture.backend.engine_artifact(&changed).await.is_err(),
+            "{field}"
+        );
+        assert!(
+            fixture
+                .backend
+                .reserve_engine(&changed, &requirements())
+                .await
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(fixture.state().await, before);
+    }
+    let mut foreign = first.clone();
+    foreign.claim.fence = Counter::new(first.claim.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&foreign, &requirements())
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, before);
+    let mut changed = first.clone();
+    let mut load = (*changed.load).clone();
+    let mut selection = (*load.selection).clone();
+    selection.checkpoint_hash = Some(id("foreign-manifest"));
+    load.selection = ModelSelection::new(selection).unwrap();
+    changed.load = EngineLoadRequest::new(load).unwrap();
+    assert!(fixture.backend.engine_artifact(&changed).await.is_err());
+    assert_eq!(fixture.state().await, before);
+    let configured = fixture.case("configuration-change", "4096").await;
+    let mut changed_profile = fixture.profile.clone();
+    changed_profile["local_binding"]["weights"] = json!(["other-weights"]);
+    fixture.backend.configure(fixture.session.clone(),decode(json!({"command_id":"change-bound-files","project_id":configured.claim.project_id,"expected_revision":"2","changes":{"models":[changed_profile]}}))).await.unwrap();
+    assert!(fixture.backend.engine_artifact(&configured).await.is_err());
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&configured, &requirements())
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, before);
+    let third = fixture.case("fitting-third", "1024").await;
+    assert_ne!(first.load.options, second.load.options);
+    let demand = requirements();
+    let (a, b) = tokio::join!(
+        fixture.backend.reserve_engine(&first, &demand),
+        fixture.backend.reserve_engine(&second, &demand)
+    );
+    assert_eq!(
+        usize::from(a.is_ok()) + usize::from(b.is_ok()),
+        1,
+        "two distinct 60-byte requests cannot share one 110-byte pool"
+    );
+    let (winner, admission) = if let Ok(admission) = a {
+        (&first, admission)
+    } else {
+        (&second, b.unwrap())
+    };
+    assert_eq!(admission.reservations.len(), 1);
+    assert_eq!(admission.reservations[0].bytes, Counter::new(60));
+    assert_eq!(
+        fixture
+            .backend
+            .engine_load(winner, &winner.load, &admission.reservations)
+            .await
+            .unwrap(),
+        admission.resident_id
+    );
+    // A second real assignment on this same service instance selects the exact
+    // same resident key, but cannot consume the original in-progress load.
+    let context = if winner.claim.assignment_id == first.claim.assignment_id {
+        "4096"
+    } else {
+        "2048"
+    };
+    let other_assignment = fixture
+        .case("same-selection-other-assignment", context)
+        .await;
+    assert_ne!(
+        other_assignment.claim.assignment_id,
+        winner.claim.assignment_id
+    );
+    assert_ne!(other_assignment.worker_id, winner.worker_id);
+    assert_eq!(other_assignment.claim.instance, winner.claim.instance);
+    assert_eq!(other_assignment.claim.node_id, winner.claim.node_id);
+    assert_eq!(other_assignment.load, winner.load);
+    let loading = fixture.state().await;
+    assert!(
+        fixture
+            .backend
+            .engine_load(
+                &other_assignment,
+                &other_assignment.load,
+                &admission.reservations
+            )
+            .await
+            .is_err(),
+        "another assignment must not consume the original Loading reservations"
+    );
+    assert_eq!(fixture.state().await, loading);
+    assert_eq!(
+        fixture
+            .backend
+            .engine_load(winner, &winner.load, &admission.reservations)
+            .await
+            .unwrap(),
+        admission.resident_id,
+        "the original Loading owner remains authorized"
+    );
+    let mut fitting = (*requirements()).clone();
+    fitting.cache_bytes = Some(Counter::new(5));
+    fitting.runtime_overhead_bytes = Some(Counter::new(5));
+    let fitting = EngineRequirements::new(fitting).unwrap();
+    let third_admission = fixture
+        .backend
+        .reserve_engine(&third, &fitting)
+        .await
+        .unwrap();
+    assert_eq!(third_admission.reservations[0].bytes, Counter::new(50));
+    assert_ne!(third_admission.resident_id, admission.resident_id);
+    let admitted = fixture.state().await;
+    let mut forged = admission.reservations.clone();
+    let mut claim = (*forged[0]).clone();
+    claim.bytes = Counter::new(1);
+    forged[0] = ironloom_policy::factory::ResourceReservation::new(claim).unwrap();
+    assert!(
+        fixture
+            .backend
+            .engine_load(winner, &winner.load, &forged)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, admitted);
+    fixture
+        .store
+        .revoke_session(&fixture.session.session_id, &fixture.session.operator_id)
+        .await
+        .unwrap();
+    assert!(fixture.backend.engine_artifact(winner).await.is_err());
+    assert!(
+        fixture
+            .backend
+            .engine_load(winner, &winner.load, &admission.reservations)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, admitted);
+    drop(fixture);
+    drop(auth);
+    pool.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}

@@ -51,7 +51,9 @@ pub use source_access::SourceAccessBinding;
 mod command_tools;
 mod execution;
 mod file_tools;
+mod resources;
 mod role_authority;
+pub use resources::{EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy};
 mod role_tools;
 mod roles;
 mod scheduler;
@@ -84,6 +86,7 @@ pub struct FactoryBackend {
     installation: ActorId,
     infrastructure: BackendInfrastructure,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
+    local_resources: Option<Arc<LocalResources>>,
     #[cfg(target_os = "linux")]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
 }
@@ -115,6 +118,7 @@ impl FactoryBackend {
             installation,
             infrastructure,
             reader_shutdown: tokio::sync::watch::channel(false).0,
+            local_resources: None,
             #[cfg(target_os = "linux")]
             command_runner: None,
         })
