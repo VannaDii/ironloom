@@ -273,6 +273,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_storage::factory::StoredCommand>(
             "crates/ironloom-storage/schemas/stored-command.schema.json",
         )?,
+        schema::<ironloom_policy::resources::ledger::ResourceLedger>(
+            "crates/ironloom-policy/schemas/resource-ledger.schema.json",
+        )?,
         schema::<ironloom_policy::factory::ResourceReservation>(
             "crates/ironloom-policy/schemas/resource-reservation.schema.json",
         )?,
