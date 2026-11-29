@@ -268,6 +268,12 @@ pub(super) fn original_resident<'a>(
     admission: &EngineLoadAdmission,
     node: &NodeId,
 ) -> Result<&'a ResidentRecord, ServiceError> {
+    let load = catalog
+        .loads
+        .iter()
+        .find(|load| load.resident_id == admission.resident_id)
+        .ok_or(ServiceError::Conflict)?;
+    super::ownership::require_current(&load.process_owner)?;
     catalog
         .ledger
         .residents

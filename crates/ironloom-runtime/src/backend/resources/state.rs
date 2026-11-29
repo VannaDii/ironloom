@@ -46,6 +46,8 @@ pub(super) struct LoadRecord {
     pub role_id: ActorId,
     /// Original assignment claim generation, separate from the residency generation.
     pub dispatch_fence: Counter,
+    /// Original service process and exact kernel observation domain, captured before load effects.
+    pub process_owner: ProcessOwner,
     /// Original private helper lifecycle, retained even if its caller loses authorization.
     pub helper: Option<HelperProcess>,
     /// Once-only physical dispatch identities, retained after completion and stopped residency.
@@ -75,6 +77,28 @@ pub(super) struct HelperIdentity {
     pub pid: Counter,
     /// Kernel start ticks within that boot.
     pub start: Counter,
+}
+/// Exact original process view; a different container's `/proc` cannot establish absence.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProcessDomain {
+    /// Original kernel boot, distinct from configured service-node identity.
+    pub boot: ActorId,
+    /// Original PID namespace device and inode, observed through the same mounted proc view.
+    pub pid_namespace_device: u64,
+    /// Original PID namespace inode.
+    pub pid_namespace_inode: u64,
+    /// Original namespace-init start ticks, fencing namespace inode reuse.
+    pub init_start: Counter,
+}
+/// Original service process; caller instance identifiers cannot substitute for this observation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProcessOwner {
+    /// Original service PID, boot and start ticks.
+    pub identity: HelperIdentity,
+    /// Original namespace and proc observation scope.
+    pub domain: ProcessDomain,
 }
 /// Protected current helper record; this is not an operator or transport view.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -110,6 +134,12 @@ impl Validate for ResourceCatalogData {
         for load in &self.loads {
             if !ids.insert(&load.resident_id)
                 || load.dispatch_fence.get() == 0
+                || load.process_owner.identity.pid.get() == 0
+                || load.process_owner.identity.pid.get() > i32::MAX as u64
+                || load.process_owner.identity.start.get() == 0
+                || load.process_owner.identity.boot != load.process_owner.domain.boot
+                || load.process_owner.domain.pid_namespace_inode == 0
+                || load.process_owner.domain.init_start.get() == 0
                 || load.weights.is_empty()
                 || load.weights.iter().collect::<BTreeSet<_>>().len() != load.weights.len()
             {
@@ -163,11 +193,13 @@ impl Validate for ResourceCatalogData {
                     return Err(invalid_catalog());
                 }
                 let identities = std::iter::once(&helper.parent).chain(helper.child.iter());
-                if identities.clone().any(|identity| {
-                    identity.pid.get() == 0
-                        || identity.pid.get() > i32::MAX as u64
-                        || identity.start.get() == 0
-                }) || !helper.executable.is_absolute()
+                if helper.parent != load.process_owner.identity
+                    || identities.clone().any(|identity| {
+                        identity.pid.get() == 0
+                            || identity.pid.get() > i32::MAX as u64
+                            || identity.start.get() == 0
+                    })
+                    || !helper.executable.is_absolute()
                     || !helper.credential_file.is_absolute()
                     || helper.sha256.as_str().len() != 64
                     || !helper

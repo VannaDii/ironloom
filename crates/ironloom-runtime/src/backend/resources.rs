@@ -5,6 +5,7 @@ mod callbacks;
 #[cfg(target_os = "linux")]
 mod helpers;
 mod lifecycle;
+mod ownership;
 mod state;
 mod templates;
 pub use authority::EngineLoadAdmission;
