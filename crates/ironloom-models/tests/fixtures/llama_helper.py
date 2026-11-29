@@ -55,6 +55,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         first = {'choices': [{'delta': {'content': 'scripted'}, 'finish_reason': None}]}
         self.wfile.write(('data: ' + json.dumps(first) + '\n\n').encode())
         self.wfile.flush()
+        while pathlib.Path('hold-completion').exists():
+            time.sleep(0.01)
         if body['messages'][-1]['content'] == 'wait':
             time.sleep(120)
         final = {'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 2, 'completion_tokens': 1}}
