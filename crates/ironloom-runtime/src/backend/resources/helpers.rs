@@ -12,6 +12,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HASH_BUFFER_BYTES: usize = 8192;
+const OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Explicit trusted driver and service-guard executable selection, never obtained from a browser.
 #[derive(Clone)]
@@ -181,8 +182,8 @@ impl FactoryBackend {
             .env_clear()
             .current_dir(&artifact.root)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         for (key, value) in environment {
             if let Some(value) = value {
@@ -225,7 +226,29 @@ impl FactoryBackend {
             } else {
                 false
             };
-            if stopped {
+            let drained = if stopped {
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                // A timed-out waiter must not discard the admitted original pipe drains.
+                let drain = tokio::spawn(async move {
+                    let mut stdout = stdout.ok_or(ServiceError::Unavailable)?;
+                    let mut stderr = stderr.ok_or(ServiceError::Unavailable)?;
+                    let mut out_sink = tokio::io::sink();
+                    let mut err_sink = tokio::io::sink();
+                    tokio::try_join!(
+                        tokio::io::copy(&mut stdout, &mut out_sink),
+                        tokio::io::copy(&mut stderr, &mut err_sink),
+                    )
+                    .map_err(|_| ServiceError::Unavailable)?;
+                    Ok::<_, ServiceError>(())
+                });
+                tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, drain)
+                    .await
+                    .is_ok_and(|result| matches!(result, Ok(Ok(()))))
+            } else {
+                false
+            };
+            if drained {
                 let _ = self.engine_helper_stopped(admission, &id).await;
             } else {
                 let _ = self.engine_uncertain(admission).await;

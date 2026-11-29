@@ -6,6 +6,7 @@ import json
 import pathlib
 import time
 import os
+import sys
 parser = argparse.ArgumentParser()
 parser.add_argument('--port', type=int)
 parser.add_argument('--api-key-file')
@@ -14,7 +15,24 @@ key = pathlib.Path(args.api_key_file).read_text()
 pathlib.Path('helper.pid').write_text(str(os.getpid()))
 while pathlib.Path('hold-startup').exists():
     time.sleep(0.01)
-assert all(flag in flags for flag in ['--offline', '--no-warmup', '--jinja'])
+mode_file = pathlib.Path('startup-mode')
+mode = mode_file.read_text() if mode_file.exists() else 'ready'
+ready = {"type": "log", "level": "info", "msg": "srv  server_run_i: model loaded\n"}
+if mode == 'exit':
+    sys.exit(0)
+if mode == 'stdout-eof':
+    os.close(1)
+    time.sleep(120)
+if mode == 'malformed':
+    print('{broken', flush=True)
+    sys.exit(0)
+if mode == 'oversized':
+    print('x' * (16 * 1024 + 1), flush=True)
+    time.sleep(120)
+if mode == 'early':
+    print(json.dumps(ready), flush=True)
+    time.sleep(120)
+assert all(flag in flags for flag in ['--offline', '--no-warmup', '--jinja', '--log-jsonl'])
 device = flags[flags.index('--device')+1]
 if device == 'none':
     assert flags[flags.index('--n-gpu-layers')+1] == '0'
@@ -47,7 +65,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = False
     def do_GET(self):
         authorized = self.authorized()
-        self.send_response(200 if authorized else 403)
+        if authorized and self.path == '/v1/models':
+            with pathlib.Path('metadata-requests').open('a') as requests:
+                requests.write('models\n')
+        self.send_response(503 if mode == 'fail-confirmation' and self.path == '/v1/models' else (200 if authorized else 403))
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
         if authorized and self.path == '/props':
@@ -79,6 +100,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer.allow_reuse_address = True
 server = http.server.HTTPServer(('127.0.0.1', args.port), Handler)
 server.timeout = 0.02
+pathlib.Path('listener-ready').touch()
+if mode != 'no-hint':
+    print(json.dumps(ready), flush=True)
+    if mode == 'duplicate':
+        print(json.dumps(ready), flush=True)
 while not pathlib.Path('close-listener').exists():
     server.handle_request()
 server.server_close()
