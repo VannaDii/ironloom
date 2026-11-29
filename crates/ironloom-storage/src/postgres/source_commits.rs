@@ -2,6 +2,24 @@
 use super::{dispatch::DispatchLease, validation::SourceFreeze, *};
 
 const SOURCE_COMMIT_OPERATION: &str = "source.commit";
+const INTEGRATION_COMMIT_OPERATION: &str = "source.integration.commit";
+
+/// The two fixed metadata operations; callers cannot supply an arbitrary excluded journal kind.
+#[derive(Clone, Copy)]
+pub(super) enum FixedGitCommit {
+    /// Existing single-parent reviewed source commit.
+    Source,
+    /// Exact two-parent reviewed ordered integration commit.
+    Integration,
+}
+impl FixedGitCommit {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Source => SOURCE_COMMIT_OPERATION,
+            Self::Integration => INTEGRATION_COMMIT_OPERATION,
+        }
+    }
+}
 
 fn body(revision: u64, inputs: &Value) -> Result<Value, DatabaseError> {
     if revision == 0 || !inputs.is_object() {
@@ -26,12 +44,25 @@ impl Batch {
         id: &ActorId,
         inputs: &Value,
     ) -> Result<bool, DatabaseError> {
+        self.prepare_fixed_git_commit(FixedGitCommit::Source, claim, freeze_revision, id, inputs)
+            .await
+    }
+
+    /// Shared implementation for only the two typed fixed Git metadata operations.
+    pub(super) async fn prepare_fixed_git_commit(
+        &mut self,
+        kind: FixedGitCommit,
+        claim: &DispatchLease,
+        freeze_revision: u64,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<bool, DatabaseError> {
         self.require_dispatch(claim).await?;
         let expected = body(freeze_revision, inputs)?;
         let existing = sqlx::query("SELECT assignment_id,fence,operation,state,body FROM ironloom.external_mutations WHERE mutation_id=$1 FOR UPDATE")
             .bind(id.as_str()).fetch_optional(&mut *self.tx).await?;
         if let Some(existing) = existing {
-            matches_original(&existing, claim, &expected)?;
+            matches_original(&existing, kind, claim, &expected)?;
             match existing.get::<String, _>("state").as_str() {
                 "pending" => {
                     self.require_source_frozen_for_commit(claim, freeze_revision, id)
@@ -50,7 +81,7 @@ impl Batch {
         sqlx::query("INSERT INTO ironloom.external_mutations(mutation_id,assignment_id,fence,operation,state,body) VALUES($1,$2,$3,$4,'pending',$5)")
             .bind(id.as_str()).bind(claim.assignment_id.as_str())
             .bind(i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?)
-            .bind(SOURCE_COMMIT_OPERATION).bind(expected).execute(&mut *self.tx).await?;
+            .bind(kind.operation()).bind(expected).execute(&mut *self.tx).await?;
         Ok(true)
     }
     /// Locks and verifies only the exact original metadata journal for native observation.
@@ -63,11 +94,24 @@ impl Batch {
         id: &ActorId,
         inputs: &Value,
     ) -> Result<(), DatabaseError> {
+        self.require_fixed_git_observer(FixedGitCommit::Source, claim, freeze_revision, id, inputs)
+            .await
+    }
+
+    /// Shared implementation for only the two typed fixed Git metadata operations.
+    pub(super) async fn require_fixed_git_observer(
+        &mut self,
+        kind: FixedGitCommit,
+        claim: &DispatchLease,
+        freeze_revision: u64,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), DatabaseError> {
         self.require_mutation_observer(claim).await?;
         let expected = body(freeze_revision, inputs)?;
         let original = sqlx::query("SELECT assignment_id,fence,operation,state,body FROM ironloom.external_mutations WHERE mutation_id=$1 FOR UPDATE")
             .bind(id.as_str()).fetch_optional(&mut *self.tx).await?.ok_or(DatabaseError::Conflict)?;
-        matches_original(&original, claim, &expected)?;
+        matches_original(&original, kind, claim, &expected)?;
         if !matches!(
             original.get::<String, _>("state").as_str(),
             "pending" | "uncertain" | "applied"
@@ -87,11 +131,24 @@ impl Batch {
         id: &ActorId,
         inputs: &Value,
     ) -> Result<SourceFreeze, DatabaseError> {
+        self.require_frozen_git_commit(FixedGitCommit::Source, claim, freeze_revision, id, inputs)
+            .await
+    }
+
+    /// Shared implementation for only the two typed fixed Git metadata operations.
+    pub(super) async fn require_frozen_git_commit(
+        &mut self,
+        kind: FixedGitCommit,
+        claim: &DispatchLease,
+        freeze_revision: u64,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<SourceFreeze, DatabaseError> {
         self.require_dispatch(claim).await?;
         let expected = body(freeze_revision, inputs)?;
         let original = sqlx::query("SELECT assignment_id,fence,operation,state,body FROM ironloom.external_mutations WHERE mutation_id=$1 FOR UPDATE")
             .bind(id.as_str()).fetch_optional(&mut *self.tx).await?.ok_or(DatabaseError::Conflict)?;
-        matches_original(&original, claim, &expected)?;
+        matches_original(&original, kind, claim, &expected)?;
         if original.get::<String, _>("state") != "pending" {
             return Err(DatabaseError::Conflict);
         }
@@ -101,13 +158,14 @@ impl Batch {
 }
 fn matches_original(
     original: &sqlx::postgres::PgRow,
+    kind: FixedGitCommit,
     claim: &DispatchLease,
     expected: &Value,
 ) -> Result<(), DatabaseError> {
     if original.get::<String, _>("assignment_id") != claim.assignment_id.as_str()
         || original.get::<i64, _>("fence")
             != i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?
-        || original.get::<String, _>("operation") != SOURCE_COMMIT_OPERATION
+        || original.get::<String, _>("operation") != kind.operation()
         || original.get::<Value, _>("body") != *expected
     {
         return Err(DatabaseError::Conflict);

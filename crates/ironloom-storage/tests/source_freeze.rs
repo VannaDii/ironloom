@@ -455,6 +455,150 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
     );
     physical_result.commit(&json!({})).await.unwrap();
 
+    let integration_id = id("fixed-integration-commit");
+    let integration_inputs = json!({"parents":["original-destination","approved-source"],"tree":"combined-reviewed-tree"});
+    let mut integration = batch(&store, &operator, "prepare-integration-commit").await;
+    assert!(
+        matches!(
+            integration
+                .prepare_integration_commit(&claim, frozen.revision, &commit_id, &commit_inputs)
+                .await,
+            Err(DatabaseError::Conflict)
+        ),
+        "a single-parent source operation cannot become a two-parent integration"
+    );
+    assert!(
+        integration
+            .prepare_integration_commit(
+                &claim,
+                frozen.revision,
+                &integration_id,
+                &integration_inputs
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !integration
+            .prepare_integration_commit(
+                &claim,
+                frozen.revision,
+                &integration_id,
+                &integration_inputs
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        integration
+            .require_frozen_integration_commit(
+                &claim,
+                frozen.revision,
+                &integration_id,
+                &integration_inputs
+            )
+            .await
+            .unwrap()
+            .drained
+    );
+    assert!(matches!(
+        integration
+            .require_frozen_source_commit(
+                &claim,
+                frozen.revision,
+                &integration_id,
+                &integration_inputs
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        integration
+            .require_source_commit_observer(
+                &claim,
+                frozen.revision,
+                &integration_id,
+                &integration_inputs
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        integration
+            .require_source_frozen(&claim, frozen.revision)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        integration.resume_source(&claim, frozen.revision).await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        integration
+            .prepare_mutation(
+                &claim,
+                &id("integration-cannot-edit-source"),
+                &id("source-write"),
+                &json!({})
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    integration
+        .observe_mutation(&claim, &integration_id, MutationState::Uncertain)
+        .await
+        .unwrap();
+    assert!(matches!(
+        integration
+            .require_frozen_integration_commit(
+                &claim,
+                frozen.revision,
+                &integration_id,
+                &integration_inputs
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    integration
+        .require_integration_commit_observer(
+            &claim,
+            frozen.revision,
+            &integration_id,
+            &integration_inputs,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        integration
+            .prepare_integration_commit(
+                &claim,
+                frozen.revision,
+                &integration_id,
+                &integration_inputs
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    integration
+        .observe_mutation(&claim, &integration_id, MutationState::Applied)
+        .await
+        .unwrap();
+    assert!(
+        integration
+            .require_source_frozen(&claim, frozen.revision)
+            .await
+            .unwrap()
+            .drained
+    );
+    integration.commit(&json!({})).await.unwrap();
+    assert!(
+        store
+            .mutation(&id("integration-cannot-edit-source"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     let mut outputs = batch(&store, &operator, "artifact-output").await;
     let output = id("artifact-process");
     outputs
