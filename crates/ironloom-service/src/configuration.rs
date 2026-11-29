@@ -18,7 +18,12 @@ pub fn effective_snapshot(
     devices: Vec<DeviceIdentity>,
     facts: &ReadinessFacts<'_>,
 ) -> Result<ConfigurationSnapshot, ValidationErrors> {
-    let validation = changes.and_then(|change| change.validation.clone());
+    let validation = changes
+        .and_then(|change| change.validation.clone())
+        .or_else(|| {
+            base.filter(|base| project.is_some() && base.project_id == project)
+                .and_then(|base| base.validation.clone())
+        });
     let setup = changes
         .and_then(|change| change.setup.clone())
         .or_else(|| base.and_then(|base| base.setup.clone()));
@@ -172,6 +177,35 @@ mod tests {
         .unwrap();
         assert_eq!(configured.validation, policy.validation);
         assert_eq!(configured.validation_revision, Some(Counter::new(3)));
+        let recomposed = effective_snapshot(
+            configured.project_id.clone(),
+            Counter::new(5),
+            configured.validation_revision,
+            Some(&configured),
+            None,
+            vec![],
+            &facts,
+        )
+        .unwrap();
+        assert_eq!(recomposed.validation, configured.validation);
+        assert_eq!(
+            recomposed.validation_revision,
+            configured.validation_revision
+        );
+        for project in [None, Some(ProjectId::new("other").unwrap())] {
+            let other = effective_snapshot(
+                project,
+                Counter::new(5),
+                None,
+                Some(&configured),
+                None,
+                vec![],
+                &facts,
+            )
+            .unwrap();
+            assert!(other.validation.is_none());
+            assert!(other.validation_revision.is_none());
+        }
         for (revision, epoch) in [(4, None), (4, Some(0)), (4, Some(5))] {
             assert!(
                 effective_snapshot(
