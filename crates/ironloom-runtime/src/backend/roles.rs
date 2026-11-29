@@ -24,6 +24,8 @@ pub(super) struct RoleDecisionContext {
     pub(super) approval: Option<ironloom_process_graph::factory::PlanApproval>,
     #[cfg(target_os = "linux")]
     pub(super) commit_round: Option<Box<AssignmentDecisionRound>>,
+    #[cfg(target_os = "linux")]
+    pub(super) repair: Option<Box<finalization::RepairContext>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,11 +188,22 @@ impl FactoryBackend {
             }
             #[cfg(target_os = "linux")]
             if needs_provider {
+                let repair = match &dialog.request_context {
+                    Some(context) => context.repair.clone(),
+                    None => self.assignment_repair_context(&claim, &worker).await?,
+                };
+                if let Some(repair) = &repair {
+                    let (mut batch, _) = self.finalization_batch(&claim, &worker).await?;
+                    self.require_repair_context(&mut batch, &claim, repair)
+                        .await?;
+                }
                 let original = match &dialog.request_context {
                     Some(context) => context.commit_round.as_deref().cloned(),
                     None => self.assignment_commit_round(&claim, &worker).await?,
                 };
-                if let Some(round) = original {
+                if repair.is_none()
+                    && let Some(round) = original
+                {
                     self.require_assignment_commit_round(&claim, &round).await?;
                 }
             }
@@ -656,10 +669,17 @@ impl FactoryBackend {
         let original_approval = snapshot.approval.clone();
         let integration_sources = Box::pin(self.plan_sources(run, &dialog.worker_id)).await?;
         #[cfg(target_os = "linux")]
-        let commit_round = self
-            .assignment_commit_round(claim, &dialog.worker_id)
-            .await?
-            .map(Box::new);
+        let repair = self
+            .assignment_repair_context(claim, &dialog.worker_id)
+            .await?;
+        #[cfg(target_os = "linux")]
+        let commit_round = if repair.is_some() {
+            None
+        } else {
+            self.assignment_commit_round(claim, &dialog.worker_id)
+                .await?
+                .map(Box::new)
+        };
         #[cfg(target_os = "linux")]
         if let Some(round) = &commit_round {
             self.require_assignment_commit_round(claim, round).await?;
@@ -668,6 +688,9 @@ impl FactoryBackend {
         #[cfg(target_os = "linux")]
         let context = {
             let mut context = context;
+            if let Some(repair) = &repair {
+                context["repair"] = value(repair)?;
+            }
             if let Some(round) = &commit_round {
                 context["commit_round"] = value(round)?;
             }
@@ -743,6 +766,8 @@ impl FactoryBackend {
             approval: original_approval,
             #[cfg(target_os = "linux")]
             commit_round,
+            #[cfg(target_os = "linux")]
+            repair,
         });
         Ok((request, context))
     }
@@ -780,6 +805,8 @@ mod decision_context_tests {
             approval: None,
             #[cfg(target_os = "linux")]
             commit_round: None,
+            #[cfg(target_os = "linux")]
+            repair: None,
         }
     }
     fn call(id: &str) -> ToolInvocation {

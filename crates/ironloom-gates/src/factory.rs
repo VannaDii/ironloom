@@ -80,6 +80,8 @@ ProjectValidation, ProjectValidationData {
     required_gates: Vec<GateSpec>,
     /// Exact existing enabled reviewer role; effective configuration checks role membership.
     reviewer_role_id: ActorId,
+    /// Explicit finite automatic repair budget; absent disables automatic repair.
+    max_repair_rounds: Option<Counter>,
 } |value| {
     let ids=value.required_gates.iter().map(|gate|&gate.gate_id).collect::<std::collections::BTreeSet<_>>();
     if ids.len()!=value.required_gates.len() {
@@ -98,6 +100,13 @@ mod project_validation_tests {
         assert!(decode(br#"{"required_gates":[]}"#).is_err());
         assert!(decode(br#"{"required_gates":[{"gate_id":"tests","argv":["check"],"timeout_ms":"1"},{"gate_id":"tests","argv":["other"],"timeout_ms":"1"}],"reviewer_role_id":"custom-review"}"#).is_err());
         let value = decode(br#"{"required_gates":[],"reviewer_role_id":"custom-review"}"#).unwrap();
+        assert!(value.max_repair_rounds.is_none());
+        let explicit = decode(
+            br#"{"required_gates":[],"reviewer_role_id":"custom-review","max_repair_rounds":"2"}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.max_repair_rounds, Some(Counter::new(2)));
+        assert!(decode(br#"{"required_gates":[],"reviewer_role_id":"custom-review","max_repair_rounds":2}"#).is_err());
         assert!(value.required_gates.is_empty());
         assert_eq!(value.reviewer_role_id.as_str(), "custom-review");
         assert!(ProjectValidation::new((*value).clone()).is_ok());

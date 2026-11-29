@@ -546,6 +546,12 @@ impl FactoryBackend {
         worker: &WorkerId,
         outcome_revision: u64,
     ) -> Result<bool, ServiceError> {
+        if self
+            .finite_repair_active(batch, claim, worker, outcome_revision)
+            .await?
+        {
+            return Ok(true);
+        }
         let Some(saved) = batch
             .get(ROUND_KIND, &actor(worker.as_str())?)
             .await
