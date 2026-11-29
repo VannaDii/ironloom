@@ -86,6 +86,7 @@ struct Inner {
     process_id: ironloom_core::ActorId,
     facts: Mutex<Facts>,
     providers: OnceLock<RequestProviders>,
+    output: super::llama_output::Output,
     _key_file: tempfile::NamedTempFile,
     _executable_pins: Vec<std::fs::File>,
 }
@@ -185,8 +186,8 @@ impl Driver for LlamaDriver {
                 .env_clear()
                 .current_dir(&root)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .arg("--model")
                 .arg(weight)
@@ -206,6 +207,7 @@ impl Driver for LlamaDriver {
                     "--fit",
                     "off",
                     "--offline",
+                    "--log-jsonl",
                     "--no-warmup",
                     "--cache-ram",
                     "0",
@@ -230,7 +232,7 @@ impl Driver for LlamaDriver {
                 .map_err(|_| AdapterError::Unavailable)?;
             let provider_id = request.selection.provider.clone();
             let capabilities = self.capabilities.clone();
-            let owned = self
+            let mut owned = self
                 .authority
                 .spawn_helper(
                     request,
@@ -252,6 +254,10 @@ impl Driver for LlamaDriver {
                 })
                 .build()
                 .map_err(|_| AdapterError::Unavailable)?;
+            let (output, hint) = super::llama_output::Output::start(
+                owned.child.stdout.take().ok_or(AdapterError::Unavailable)?,
+                owned.child.stderr.take().ok_or(AdapterError::Unavailable)?,
+            );
             let inner = Arc::new(Inner {
                 authority: self.authority.clone(),
                 process_id: owned.process_id,
@@ -262,6 +268,7 @@ impl Driver for LlamaDriver {
                     stopped: false,
                 }),
                 providers: OnceLock::new(),
+                output,
                 _key_file: key_file,
                 _executable_pins: owned.executable_pins,
             });
@@ -271,50 +278,25 @@ impl Driver for LlamaDriver {
             tokio::spawn(async move {
                 let startup_result = async {
                     tokio::time::timeout(STARTUP_TIMEOUT, async {
-                        loop {
-                            if startup
-                                .facts
-                                .lock()
-                                .await
-                                .child
-                                .try_wait()
-                                .map_err(|_| AdapterError::Unavailable)?
-                                .is_some()
-                            {
-                                return Err(AdapterError::Unavailable);
-                            }
-                            if client
-                                .get(base.join("models").map_err(|_| AdapterError::Unavailable)?)
-                                .bearer_auth(&key)
-                                .timeout(METADATA_REQUEST_TIMEOUT)
-                                .send()
-                                .await
-                                .is_ok_and(|response| response.status().is_success())
-                            {
-                                let props = helper_properties(&client, &base, &key).await;
-                                if startup
-                                    .facts
-                                    .lock()
-                                    .await
-                                    .child
-                                    .try_wait()
-                                    .map_err(|_| AdapterError::Unavailable)?
-                                    .is_some()
-                                {
-                                    return Err(AdapterError::Unavailable);
-                                }
-                                return request_providers(
-                                    (&client, &base),
-                                    &key,
-                                    &provider_id,
-                                    &capabilities,
-                                    &artifact,
-                                    &sources,
-                                    props.as_ref(),
-                                );
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        // Wait for original output or actual child exit, never a status timer.
+                        tokio::select! {
+                            result = hint => result.map_err(|_| AdapterError::Unavailable)??,
+                            _ = async { startup.facts.lock().await.child.wait().await } => return Err(AdapterError::Unavailable),
                         }
+                        let response = client
+                            .get(base.join("models").map_err(|_| AdapterError::Unavailable)?)
+                            .bearer_auth(&key)
+                            .timeout(METADATA_REQUEST_TIMEOUT)
+                            .send().await.map_err(|_| AdapterError::Unavailable)?;
+                        if !response.status().is_success() { return Err(AdapterError::Unavailable); }
+                        let props = helper_properties(&client, &base, &key).await;
+                        if startup.facts.lock().await.child.try_wait().map_err(|_| AdapterError::Unavailable)?.is_some() {
+                            return Err(AdapterError::Unavailable);
+                        }
+                        request_providers(
+                            (&client, &base), &key, &provider_id, &capabilities,
+                            &artifact, &sources, props.as_ref(),
+                        )
                     })
                     .await
                     .map_err(|_| AdapterError::Unavailable)
@@ -516,6 +498,9 @@ async fn stop(inner: Arc<Inner>) -> Result<(), AdapterError> {
                 .map_err(|_| AdapterError::Interrupted)?
                 .map_err(|_| AdapterError::Unavailable)?;
         }
+        tokio::time::timeout(STOP_TIMEOUT, inner.output.wait())
+            .await
+            .map_err(|_| AdapterError::Interrupted)??;
         inner
             .authority
             .helper_stopped(inner.process_id.clone())
@@ -631,7 +616,7 @@ impl Kernel for LlamaKernel {
                 .try_wait()
                 .map_err(|_| AdapterError::Unavailable)?
                 .is_some();
-            if exited && !facts.stopped {
+            if exited && !facts.stopped && self.0.output.drained() {
                 self.0
                     .authority
                     .helper_stopped(self.0.process_id.clone())
