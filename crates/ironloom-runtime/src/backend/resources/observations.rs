@@ -143,3 +143,57 @@ fn same_address(left: &NativeAddress, right: &NativeAddress) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironloom_core::HostId;
+    use ironloom_models::factory::{DeviceIdentityData, DeviceResourceObservationData};
+
+    fn view(id: &str) -> DeviceView {
+        DeviceView {
+            identity: ironloom_models::factory::DeviceIdentity::new(DeviceIdentityData {
+                device_id: DeviceId::new(id).unwrap(),
+                host_id: HostId::new("physical-host").unwrap(),
+                parent_id: None,
+                hardware_key: ActorId::new("nvidia:original").unwrap(),
+                reconciled: false,
+            }).unwrap(),
+            address: NativeAddress::Cuda { uuid: "original".into() },
+            resources: DeviceResourceObservation::new(DeviceResourceObservationData {
+                device_id: DeviceId::new(id).unwrap(),
+                total_bytes: Some(Counter::new(100)),
+                used_bytes: Some(Counter::new(20)),
+                external_used_bytes: None,
+                observed_at_ms: Counter::new(1),
+            }).unwrap(),
+        }
+    }
+    #[test]
+    fn pressure_alias_must_match_the_configured_physical_device_and_native_address() {
+        let original = view("configured-view");
+        let expected = BoundDevice {
+            placement: NativePlacement { device: original.identity, address: original.address },
+            observation: original.resources,
+            scope: HardwareScope::Global,
+        };
+        assert!(same_placement(&view("native-alias"), &expected));
+        for field in ["host", "hardware", "parent", "resource", "address"] {
+            let mut foreign = view("native-alias");
+            let mut identity = (*foreign.identity).clone();
+            match field {
+                "host" => identity.host_id = HostId::new("foreign-host").unwrap(),
+                "hardware" => identity.hardware_key = ActorId::new("nvidia:foreign").unwrap(),
+                "parent" => identity.parent_id = Some(DeviceId::new("parent").unwrap()),
+                "resource" => {
+                    let mut pressure = (*foreign.resources).clone();
+                    pressure.device_id = DeviceId::new("foreign-view").unwrap();
+                    foreign.resources = DeviceResourceObservation::new(pressure).unwrap();
+                }
+                _ => foreign.address = NativeAddress::Cuda { uuid: "foreign".into() },
+            }
+            foreign.identity = ironloom_models::factory::DeviceIdentity::new(identity).unwrap();
+            assert!(!same_placement(&foreign, &expected), "{field}");
+        }
+    }
+}
