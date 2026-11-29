@@ -1,4 +1,4 @@
-//! Request-scoped provider credential callbacks; native control accounts never grant inference.
+//! Request-scoped provider credential callbacks with explicit material and billing selection.
 use ironloom_config::factory::ProviderEndpoint;
 use ironloom_models::{factory::InferenceRequest, providers::AdapterError};
 use ironloom_observability::factory::BillingMode;
@@ -7,8 +7,8 @@ fn validate_binding(
     endpoint: &ProviderEndpoint,
     request: &InferenceRequest,
 ) -> Result<(), AdapterError> {
-    if endpoint.billing != BillingMode::ApiKey
-        || request.selection.billing != BillingMode::ApiKey
+    if !matches!(endpoint.billing, BillingMode::ApiKey | BillingMode::Account)
+        || request.selection.billing != endpoint.billing
         || request.selection.engine.is_some()
         || request.selection.provider != endpoint.provider
     {
@@ -31,7 +31,7 @@ fn same_request(
 
 mod binding;
 
-/// Request-scoped API-key resolver bound to the original admitted response.
+/// Request-scoped resolver bound to the original admitted response and explicit billing.
 pub use binding::ProviderCredentials;
 
 #[cfg(test)]

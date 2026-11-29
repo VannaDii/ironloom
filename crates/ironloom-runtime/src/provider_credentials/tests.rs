@@ -62,7 +62,7 @@ fn only_explicit_matching_api_key_reference_is_supported_without_fallback() {
     );
 }
 #[test]
-fn account_and_local_selections_never_reinterpret_control_material_as_api_keys() {
+fn account_requires_exact_billing_endpoint_and_local_never_borrows_remote_credentials() {
     let request = request();
     let endpoint = endpoint();
     let mut account_endpoint = serde_json::to_value(&endpoint).unwrap();
@@ -78,10 +78,20 @@ fn account_and_local_selections_never_reinterpret_control_material_as_api_keys()
         ..(*request).clone()
     })
     .unwrap();
+    validate_binding(&account_endpoint, &account).unwrap();
     assert_eq!(
-        validate_binding(&account_endpoint, &account),
+        validate_binding(&account_endpoint, &request),
         Err(AdapterError::Unsupported)
     );
+    for (field, value) in [
+        ("base", json!("https://api.openai.com/v1/")),
+        ("dialect", json!("chat_completions")),
+        ("streaming", json!(false)),
+    ] {
+        let mut invalid = serde_json::to_value(&account_endpoint).unwrap();
+        invalid[field] = value;
+        assert!(serde_json::from_value::<ProviderEndpoint>(invalid).is_err());
+    }
     assert_eq!(
         validate_binding(&endpoint, &account),
         Err(AdapterError::Unsupported)

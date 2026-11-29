@@ -79,30 +79,66 @@ impl FactoryBackend {
             request.controls.max_duration_ms.get(),
         ));
         tokio::pin!(deadline);
-        let opening = provider.stream(request.clone());
-        tokio::pin!(opening);
-        let mut stream = loop {
-            tokio::select! {
-                result = &mut opening => match result {
-                    Ok(stream) => break stream,
-                    Err(_) => {
-                        self.response_observation(claim, run, request, ResponseObservation { index:0, state:InferenceState::Uncertain, event:None, message:None, usage:None }).await?;
-                        return Err(ServiceError::Unavailable);
-                    }
-                },
-                _ = heartbeat.tick() => {
-                    lease = self.store.renew_claim(&lease, RESPONSE_LEASE).await.map_err(database)?;
+        // Poll opening and maintenance concurrently, including while renewal waits for an
+        // opening credential guard. Drop both scoped futures before recording cancellation:
+        // that releases the opening guard's conversation/dispatch locks first.
+        let opened = {
+            let opening = provider.stream(request.clone());
+            let maintenance = async {
+                loop {
+                    heartbeat.tick().await;
+                    lease = self
+                        .store
+                        .renew_claim(&lease, RESPONSE_LEASE)
+                        .await
+                        .map_err(database)?;
                     if self.response_cancel_requested(run).await? {
-                        self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
+                        return Ok::<(), ServiceError>(());
                     }
-                },
-                _ = &mut deadline => {
-                    self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                    self.response_observation(claim, run, request, ResponseObservation { index:0, state:InferenceState::Uncertain, event:None, message:None, usage:None }).await?;
-                    return Err(ServiceError::Unavailable);
                 }
+            };
+            tokio::pin!(opening, maintenance);
+            tokio::select! {
+                result = &mut opening => result.map(Some).map_err(|_|ServiceError::Unavailable),
+                result = &mut maintenance => result.map(|()|None),
+                _ = &mut deadline => Ok(None),
+            }
+        };
+        let mut stream = match opened {
+            Ok(Some(stream)) => stream,
+            Ok(None) => {
+                self.record_response_cancel(claim, run, request).await?;
+                let _ = provider.cancel(request.inference_id.clone()).await;
+                self.response_observation(
+                    claim,
+                    run,
+                    request,
+                    ResponseObservation {
+                        index: 0,
+                        state: InferenceState::Uncertain,
+                        event: None,
+                        message: None,
+                        usage: None,
+                    },
+                )
+                .await?;
+                return Err(ServiceError::Unavailable);
+            }
+            Err(error) => {
+                self.response_observation(
+                    claim,
+                    run,
+                    request,
+                    ResponseObservation {
+                        index: 0,
+                        state: InferenceState::Uncertain,
+                        event: None,
+                        message: None,
+                        usage: None,
+                    },
+                )
+                .await?;
+                return Err(error);
             }
         };
         let mut index = 0u64;
