@@ -2746,7 +2746,17 @@ async fn workflow_fixture() {
     .await
     .unwrap();
     // Accepted command replay is independent from later editable model/team configuration.
-    backend.configure(alice.session.clone(),serde_json::from_value(json!({"command_id":"disable-team","project_id":null,"expected_revision":"4","changes":{"roles":[],"models":[]}})).unwrap()).await.unwrap();
+    tokio::spawn({
+        let backend = backend.clone();
+        let session = alice.session.clone();
+        async move {
+            // Keep required role/profile validity while changing the later model selection.
+            let current = backend.configuration(session.clone(), None).await.unwrap();
+            let mut models = serde_json::to_value(&current.models).unwrap();
+            models[0]["model_id"] = json!("later-explicit-model");
+            Box::pin(backend.configure(session, serde_json::from_value(json!({"command_id":"change-team-model","project_id":null,"expected_revision":"4","changes":{"models":models}})).unwrap())).await.unwrap();
+        }
+    }).await.unwrap();
     let replay = backend
         .command(alice.session.clone(), command)
         .await

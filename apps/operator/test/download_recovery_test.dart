@@ -28,7 +28,7 @@ void main() {
       final client = IronloomClient(
         ServerConnection(Uri.parse('https://downloads.fixture/')),
         MockClient((request) async {
-          if (request.url.path.endsWith('/search'))
+          if (request.url.path.endsWith('/search')) {
             return http.Response(
               jsonEncode({
                 'models': [model],
@@ -36,11 +36,13 @@ void main() {
               }),
               200,
             );
-          if (request.url.path.endsWith('/inventory'))
+          }
+          if (request.url.path.endsWith('/inventory')) {
             return http.Response(
               jsonEncode({'models': [], 'next_after': null}),
               200,
             );
+          }
           sent = jsonDecode(request.body) as Map<String, dynamic>;
           return http.Response(
             jsonEncode({
