@@ -195,16 +195,57 @@ impl OwnedEngine {
             return Err(AdapterError::Unavailable);
         }
         let facade = self.provider(binding).await?;
-        facade
-            .engine
-            .unload(self.admission.resident_id.clone())
-            .await?;
-        self.backend
-            .engine_unloaded(&self.admission)
-            .await
-            .map_err(|_| AdapterError::Unavailable)?;
-        let _ = self.stopped.send_replace(true);
-        Ok(())
+        self.stop_engine(facade.binding.clone(), false).await
+    }
+
+    /// Relinquishes only these original idle weights under the central service's eviction fence.
+    /// It grants no inference permission and does not depend on the loading worker staying alive.
+    /// Loading, expired, active or uncertain residency cannot be evicted by this operation.
+    pub async fn evict(self: &Arc<Self>) -> Result<(), AdapterError> {
+        let loaded = self
+            .load
+            .get()
+            .is_some_and(|result| matches!(&*result.borrow(), Some(Ok(_))));
+        if !loaded {
+            return Err(AdapterError::Interrupted);
+        }
+        self.stop_engine(self.binding.clone(), true).await
+    }
+
+    async fn stop_engine(
+        self: &Arc<Self>,
+        binding: EngineRequestBinding,
+        eviction: bool,
+    ) -> Result<(), AdapterError> {
+        let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let authority = EngineCallbacks::new(self.backend.clone(), binding, self.admission.clone())
+            .with_stop_admission(admitted.clone());
+        let authority = if eviction {
+            authority.for_eviction()
+        } else {
+            authority
+        };
+        let engine = Arc::new(self.engine.with_authority(Arc::new(authority)));
+        let owner = self.clone();
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let stopped = match engine.unload(owner.admission.resident_id.clone()).await {
+                Ok(()) => owner
+                    .backend
+                    .engine_unloaded(&owner.admission)
+                    .await
+                    .map_err(|_| AdapterError::Unavailable),
+                Err(error) => Err(error),
+            };
+            if stopped.is_ok() {
+                let _ = owner.stopped.send_replace(true);
+            } else if admitted.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = owner.backend.engine_uncertain(&owner.admission).await;
+            }
+            // A disappearing eviction/unload caller cannot cancel an admitted physical stop.
+            let _ = sender.send(stopped);
+        });
+        receiver.await.map_err(|_| AdapterError::Unavailable)?
     }
 }
 

@@ -14,6 +14,8 @@ pub struct EngineCallbacks {
     binding: EngineRequestBinding,
     admission: EngineLoadAdmission,
     inference_admission: Option<Arc<InferenceAdmission>>,
+    eviction: bool,
+    stop_admission: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(target_os = "linux")]
     helper: Option<EngineHelperPolicy>,
 }
@@ -29,9 +31,24 @@ impl EngineCallbacks {
             binding,
             admission,
             inference_admission: None,
+            eviction: false,
+            stop_admission: None,
             #[cfg(target_os = "linux")]
             helper: None,
         }
+    }
+    /// Records successful stop admission before calling the original kernel's stop operation.
+    pub(crate) fn with_stop_admission(
+        mut self,
+        admitted: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.stop_admission = Some(admitted);
+        self
+    }
+    /// Restricts this facade to relinquishing an idle original physical residency.
+    pub(crate) fn for_eviction(mut self) -> Self {
+        self.eviction = true;
+        self
     }
     /// Tracks only successful admission of this exact opening before kernel side effects.
     pub(crate) fn with_inference_admission(mut self, admission: Arc<InferenceAdmission>) -> Self {
@@ -45,7 +62,7 @@ impl EngineCallbacks {
         self
     }
     fn request(&self, request: &EngineLoadRequest) -> Result<(), AdapterError> {
-        if request != &self.binding.load {
+        if self.eviction || request != &self.binding.load {
             return Err(AdapterError::Interrupted);
         }
         Ok(())
@@ -106,7 +123,7 @@ impl EngineAuthority for EngineCallbacks {
         resident: &'a Residency,
     ) -> BoxFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
-            if resident.resident_id != self.admission.resident_id {
+            if self.eviction || resident.resident_id != self.admission.resident_id {
                 return Err(AdapterError::Interrupted);
             }
             if let Some(admission) = &self.inference_admission
@@ -136,11 +153,21 @@ impl EngineAuthority for EngineCallbacks {
             if resident.resident_id != self.admission.resident_id {
                 return Err(AdapterError::Interrupted);
             }
-            self.backend
-                .engine_unload(&self.binding, resident)
-                .await
-                .map(|_| ())
-                .map_err(adapter)
+            if self.eviction {
+                self.backend
+                    .engine_evict(&self.admission, resident)
+                    .await
+                    .map_err(adapter)?;
+            } else {
+                self.backend
+                    .engine_unload(&self.binding, resident)
+                    .await
+                    .map_err(adapter)?;
+            }
+            if let Some(admitted) = &self.stop_admission {
+                admitted.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
         })
     }
     fn spawn_helper<'a>(
@@ -182,6 +209,9 @@ impl EngineAuthority for EngineCallbacks {
         remote: std::net::SocketAddr,
     ) -> BoxFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
+            if self.eviction {
+                return Err(AdapterError::Interrupted);
+            }
             #[cfg(target_os = "linux")]
             {
                 self.backend
@@ -217,6 +247,9 @@ impl EngineAuthority for EngineCallbacks {
         engine: EngineIdentity,
     ) -> BoxFuture<'_, Result<Vec<DeviceResourceObservation>, AdapterError>> {
         Box::pin(async move {
+            if self.eviction {
+                return Err(AdapterError::Interrupted);
+            }
             self.backend
                 .engine_resources(&self.binding, &engine)
                 .await

@@ -987,7 +987,11 @@ pub(super) fn allocation(
     })
 }
 
-fn original_reservations(original: &EngineLoadAdmission, current: &EngineLoadAdmission) -> bool {
+/// Accepts only the same original immutable reservation scope and a stored deadline advance.
+pub(super) fn original_reservations(
+    original: &EngineLoadAdmission,
+    current: &EngineLoadAdmission,
+) -> bool {
     original.resident_id == current.resident_id
         && original.owner.node_id == current.owner.node_id
         && original.owner.instance == current.owner.instance
