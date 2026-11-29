@@ -16,7 +16,7 @@ hyper-util = { version = "=0.1.20", features = ["client-legacy"] }
 tower-layer = "=0.3.3"
 tower-service = "=0.3.3"
 time = { version = "=0.3.55", features = ["parsing"] }
-mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs.git", rev = "21da642fdd2210c30ca4028e1eabdd28e9c602fd", default-features = false, features = ["ring"] }
+mistralrs = { version = "=0.10.0", git = "https://github.com/EricLBuehler/mistral.rs.git", rev = "21da642fdd2210c30ca4028e1eabdd28e9c602fd", default-features = false, features = ["ring"] }
 tar = "=0.4.46"
 flate2 = "=1.1.11"
 ironloom-service = { path = "crates/ironloom-service", version = "0.1.0" }
