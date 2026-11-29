@@ -67,6 +67,14 @@ pub enum WorkflowActionData {
         /// Focused explanation bound to the exact inspected target.
         summary: String,
     },
+    /// Commit explicit approved source paths in a service-prepared exact-content decision round.
+    /// The service supplies the original target and authority; this never permits publication.
+    CommitSource {
+        /// Exact ordinary task paths to include, without ignored-file overrides.
+        paths: Vec<String>,
+        /// Original commit message, retained before native Git effects.
+        message: String,
+    },
     /// Report this role task's outcome; this alone never proves assignment gates or delivery.
     Complete {
         /// Focused outcome passed back to the assigning role.
@@ -84,7 +92,7 @@ pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
     schema["type"] = serde_json::Value::String("object".into());
     ToolDefinition::new(ToolDefinitionData {
         name: ActorId::new(WORKFLOW_TOOL).expect("static tool name"),
-        description: "Ask material questions, propose an exact plan, delegate approved task IDs with exact configured roles and ownership (or read-only planning roles before approval), record an independent exact-target review, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
+        description: "Ask material questions, propose an exact plan, delegate approved task IDs with exact configured roles and ownership (or read-only planning roles before approval), record an independent exact-target review, commit explicit approved paths only in a service-prepared commit round, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
         input_schema: schema,
     })
 }
@@ -171,6 +179,27 @@ impl Validate for WorkflowActionData {
                 }
             }
             WorkflowActionData::DelegateTask { .. } => {}
+            WorkflowActionData::CommitSource { paths, message } => {
+                required("message", message)?;
+                if message.contains('\0') {
+                    return Err(ValidationErrors::field("message", "invalid_commit_message"));
+                }
+                if paths.is_empty()
+                    || paths
+                        .iter()
+                        .any(|path| !ironloom_worktrees::files::ordinary_path(path))
+                    || paths
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        != paths.len()
+                {
+                    return Err(ValidationErrors::field(
+                        "paths",
+                        "unique_relative_paths_required",
+                    ));
+                }
+            }
             WorkflowActionData::Complete { summary }
             | WorkflowActionData::Review { summary, .. } => required("summary", summary)?,
         }
@@ -191,6 +220,35 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn source_commit_is_strict_data_without_authority_or_path_overrides() {
+        let valid = serde_json::json!({"action":"commit_source", "paths":["src/change.rs"], "message":"fix: apply reviewed change"});
+        let proposal = action(&call(valid.clone())).unwrap();
+        assert!(WorkflowAction::new((*proposal).clone()).is_ok());
+        for (field, value) in [
+            ("paths", serde_json::json!([])),
+            ("paths", serde_json::json!(["../outside"])),
+            ("paths", serde_json::json!([".ironloom/private"])),
+            (
+                "paths",
+                serde_json::json!(["src/change.rs", "src/change.rs"]),
+            ),
+            ("message", serde_json::json!(" ")),
+            ("message", serde_json::json!("message\u{0000}suffix")),
+            ("worker_id", serde_json::json!("invented")),
+            ("round", serde_json::json!("invented")),
+            ("force", serde_json::json!(true)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(action(&call(invalid.clone())).is_err(), "{field}");
+            assert!(
+                serde_json::from_value::<WorkflowAction>(invalid).is_err(),
+                "{field}"
+            );
+        }
+    }
+
     #[test]
     fn task_constructor_direct_serde_and_nested_plan_decode_share_strict_scope_checks() {
         use ironloom_process_graph::factory::PlanTask;
