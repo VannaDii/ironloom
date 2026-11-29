@@ -13,11 +13,43 @@ impl FactoryBackend {
         session: &AuthenticatedSession,
         devices: &NativeDevices,
     ) -> Result<(), ServiceError> {
+        self.refresh_resource_capture(Some(session), devices).await
+    }
+
+    /// Uses only the service-installed metadata observer; no worker receives configuration Manage.
+    /// The immutable local view binding and exact catalog revision fence publication independently
+    /// of the role's current use authority, which reservation and inference recheck separately.
+    pub(crate) async fn refresh_service_resource_catalog(
+        &self,
+        devices: &NativeDevices,
+    ) -> Result<(), ServiceError> {
+        self.refresh_resource_capture(None, devices).await
+    }
+
+    async fn refresh_resource_capture(
+        &self,
+        session: Option<&AuthenticatedSession>,
+        devices: &NativeDevices,
+    ) -> Result<(), ServiceError> {
         let local = self
             .local_resources
             .as_ref()
             .ok_or(ServiceError::Unavailable)?;
-        let mut transaction = self.resource_management(session).await?;
+        let enrollment = self
+            .store
+            .node_enrollment(&self.infrastructure.node_id)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        if enrollment.installation_id.as_str() != self.installation.as_str()
+            || local
+                .devices
+                .iter()
+                .any(|view| view.placement.device.host_id != enrollment.host_id)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let mut transaction = self.refresh_transaction(session).await?;
         let (captured, _) = resource_state(&mut transaction).await?;
         if captured.is_none() {
             return Err(ServiceError::Unavailable);
@@ -41,18 +73,20 @@ impl FactoryBackend {
                 return Err(ServiceError::Conflict);
             }
         }
-        let mut transaction = self.resource_management(session).await?;
+        let mut transaction = self.refresh_transaction(session).await?;
         let (revision, catalog) = resource_state(&mut transaction).await?;
         if revision != captured {
             return Err(ServiceError::Conflict);
         }
-        let enrollment = self
+        let current = self
             .store
             .node_enrollment(&self.infrastructure.node_id)
             .await
             .map_err(database)?
             .ok_or_else(forbidden)?;
-        if enrollment.installation_id.as_str() != self.installation.as_str()
+        if current.installation_id != enrollment.installation_id
+            || current.host_id != enrollment.host_id
+            || current.node_id != enrollment.node_id
             || observed
                 .iter()
                 .any(|view| view.identity.host_id != enrollment.host_id)
@@ -114,6 +148,16 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         transaction.commit().await.map_err(database)
+    }
+
+    async fn refresh_transaction(
+        &self,
+        session: Option<&AuthenticatedSession>,
+    ) -> Result<ResourceTransaction, ServiceError> {
+        match session {
+            Some(session) => self.resource_management(session).await,
+            None => self.store.resource_observation().await.map_err(database),
+        }
     }
 }
 fn same_placement(view: &DeviceView, expected: &BoundDevice) -> bool {

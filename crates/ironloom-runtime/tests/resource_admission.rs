@@ -37,10 +37,14 @@ use std::{
 struct Grants {
     deny_human: AtomicBool,
     deny_worker: AtomicBool,
+    deny_manage: AtomicBool,
 }
 impl Authority for Grants {
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
+            if request.permission == Permission::Manage && self.deny_manage.load(Ordering::SeqCst) {
+                return AuthorizationOutcome::Denied;
+            }
             if request.permission == Permission::Operate
                 && (if request.worker_id.is_some() {
                     self.deny_worker.load(Ordering::SeqCst)
@@ -1294,7 +1298,45 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
         driver: driver.clone(),
         complete: true,
     });
-    let owners = Arc::new(LocalEngineOwners::new(vec![installation.clone()]).unwrap());
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.release.add_permits(1);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        binding.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    fixture.grants.deny_manage.store(true, Ordering::SeqCst);
+    assert!(
+        fixture
+            .backend
+            .refresh_resource_catalog(&fixture.session, &observer)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, baseline);
+    let unobserved = LocalEngineOwners::new(vec![installation.clone()]).unwrap();
+    assert!(
+        unobserved
+            .prepare_role(
+                fixture.backend.clone(),
+                binding.claim.clone(),
+                binding.worker_id.clone(),
+                binding.role_id.clone(),
+                BRIEF
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.state().await,
+        baseline,
+        "a constructor snapshot cannot authorize a fresh fit"
+    );
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![installation.clone()])
+            .unwrap()
+            .with_observer(observer),
+    );
     fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
     driver.release.add_permits(1);
     let first = owners
@@ -1324,7 +1366,9 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
         "Ready metadata cannot recreate a missing physical handle"
     );
     assert_eq!(fixture.state().await, ready);
+    fixture.grants.deny_manage.store(false, Ordering::SeqCst);
     let second = fixture.case("physical-second", CONTEXT).await;
+    fixture.grants.deny_manage.store(true, Ordering::SeqCst);
     let task = fixture
         .backend
         .clone()
@@ -1340,6 +1384,11 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
         driver.entered.available_permits(),
         1,
         "the configured role must reuse one physical load"
+    );
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        1,
+        "Ready reuse must not depend on another pressure capture"
     );
     let request = driver.kernel.requests.lock().unwrap()[0].clone();
     assert_eq!(request.assignment_id, second.claim.assignment_id);
@@ -1382,6 +1431,120 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
     drop(driver);
     database.cleanup(fixture).await;
 }
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; service observation and kernels are scripted"]
+async fn service_capture_spanning_original_stop_cannot_restore_pressure_or_admit() {
+    use ironloom_models::devices::native::{NativeDevices, Probe};
+    use ironloom_runtime::local_engines::LocalEngineOwners;
+    const WAIT: Duration = Duration::from_secs(5);
+    const BRIEF: &str = "Synthetic local role preparation";
+    let (fixture, database) = fresh_fixture(60_000).await;
+    let original = fixture.case("service-first", "4096").await;
+    let driver = scripted_driver(&original);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let observer = Arc::new(NativeDevices::new(
+        original.load.selection.devices[0].host_id.clone(),
+        Probe::Nvidia,
+        reader.clone(),
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+            driver: driver.clone(),
+            complete: true,
+        })])
+        .unwrap()
+        .with_observer(observer),
+    );
+    reader.release.add_permits(1);
+    driver.release.add_permits(1);
+    let first = owners
+        .prepare_role(
+            fixture.backend.clone(),
+            original.claim.clone(),
+            original.worker_id.clone(),
+            original.role_id.clone(),
+            BRIEF,
+        )
+        .await
+        .unwrap();
+    reader.entered.acquire().await.unwrap().forget();
+    let next = fixture.case("service-next", "2048").await;
+    fixture.grants.deny_manage.store(true, Ordering::SeqCst);
+    let capture = {
+        let owners = owners.clone();
+        let backend = fixture.backend.clone();
+        let next = next.clone();
+        tokio::spawn(async move {
+            owners
+                .prepare_role(backend, next.claim, next.worker_id, next.role_id, BRIEF)
+                .await
+        })
+    };
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    let stopped = fixture.state().await;
+    assert!(
+        stopped.1["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stopped.1["ledger"]["pools"][0]["used_bytes"].is_null());
+    reader.release.add_permits(1);
+    assert!(
+        tokio::time::timeout(WAIT, capture)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        fixture.state().await,
+        stopped,
+        "invalidation during capture must reject without restoring observations or reserving bytes"
+    );
+    assert_eq!(driver.entered.available_permits(), 1);
+    reader.release.add_permits(1);
+    driver.release.add_permits(1);
+    let second = owners
+        .prepare_role(
+            fixture.backend.clone(),
+            next.claim.clone(),
+            next.worker_id.clone(),
+            next.role_id.clone(),
+            BRIEF,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(driver.entered.available_permits(), 2);
+    assert_eq!(
+        fixture.state().await.1["ledger"]["pools"][0]["used_bytes"],
+        json!("0")
+    );
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    drop(second);
+    drop(first);
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
+
 fn owned_fixture_engine(
     fixture: &Fixture,
     binding: &EngineRequestBinding,
