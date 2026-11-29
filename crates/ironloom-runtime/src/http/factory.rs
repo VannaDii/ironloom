@@ -46,7 +46,11 @@ impl FactoryTransport {
 /// Builds currently implemented routes relative to the configured deployment base.
 pub fn router(state: FactoryTransport) -> Router {
     Router::new()
-        .route("/api/v1/projects", get(projects))
+        .route("/api/v1/projects", get(projects).post(create_project))
+        .route(
+            "/api/v1/projects/{project}/self-grant",
+            axum::routing::post(self_grant_project),
+        )
         .route("/api/v1/models/files", get(model_files))
         .route("/api/v1/models/search", axum::routing::post(source_search))
         .route("/api/v1/models/downloads", axum::routing::post(download))
@@ -199,6 +203,41 @@ async fn projects(
     state
         .backend
         .projects(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn create_project(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<ProjectSummary>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .create_project(session, body(&headers, &bytes)?)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn self_grant_project(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(project): Path<ProjectId>,
+    bytes: Bytes,
+) -> Result<Json<ProjectSummary>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .self_grant_project(session, project, body(&headers, &bytes)?)
         .await
         .map(Json)
         .map_err(HttpError)
