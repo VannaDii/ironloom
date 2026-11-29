@@ -298,3 +298,15 @@ CREATE TABLE ironloom.context_changes (
     delivered_at timestamptz,
     UNIQUE (record_kind, record_id, revision)
 );
+
+-- Internal non-conversation changes. Scope-head locks serialize commit order; no global cursor.
+CREATE TABLE ironloom.change_heads (
+    scope text COLLATE "C" PRIMARY KEY,
+    sequence numeric(20,0) NOT NULL DEFAULT 0 CHECK (sequence BETWEEN 0 AND 18446744073709551615)
+);
+CREATE TABLE ironloom.state_changes (
+    scope text COLLATE "C" NOT NULL REFERENCES ironloom.change_heads,
+    sequence numeric(20,0) NOT NULL CHECK (sequence BETWEEN 1 AND 18446744073709551615),
+    change jsonb NOT NULL CHECK (jsonb_typeof(change) = 'object'),
+    PRIMARY KEY (scope, sequence)
+);
