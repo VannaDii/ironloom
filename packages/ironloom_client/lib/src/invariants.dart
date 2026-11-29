@@ -942,7 +942,8 @@ void _command(List<String> argv, Counter timeoutMs) {
 void _planTasks(List<PlanTask> tasks) {
   final remaining = <String, PlanTask>{};
   for (final task in tasks) {
-    if (remaining.containsKey(task.taskId.value)) _fail('tasks', 'duplicate_task');
+    if (remaining.containsKey(task.taskId.value))
+      _fail('tasks', 'duplicate_task');
     remaining[task.taskId.value] = task;
   }
   for (final task in tasks) {
@@ -952,7 +953,9 @@ void _planTasks(List<PlanTask> tasks) {
   while (remaining.isNotEmpty) {
     String? ready;
     for (final entry in remaining.entries) {
-      if (entry.value.dependsOn.every((id) => !remaining.containsKey(id.value))) {
+      if (entry.value.dependsOn.every(
+        (id) => !remaining.containsKey(id.value),
+      )) {
         ready = entry.key;
         break;
       }

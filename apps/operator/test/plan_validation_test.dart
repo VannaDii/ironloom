@@ -58,12 +58,22 @@ void main() {
                   'project_id': 'p',
                   'scope': 'Exact work',
                   'tasks': [
-                    {'task_id':'implement', 'role_id':'custom-implementor',
-                     'brief':'Change only the approved file',
-                     'write_files':['src/change.dart'], 'write_directories':[], 'depends_on':[]},
-                    {'task_id':'test', 'role_id':'custom-tester',
-                     'brief':'Check the completed implementation',
-                     'write_files':[], 'write_directories':['test'], 'depends_on':['implement']},
+                    {
+                      'task_id': 'implement',
+                      'role_id': 'custom-implementor',
+                      'brief': 'Change only the approved file',
+                      'write_files': ['src/change.dart'],
+                      'write_directories': [],
+                      'depends_on': [],
+                    },
+                    {
+                      'task_id': 'test',
+                      'role_id': 'custom-tester',
+                      'brief': 'Check the completed implementation',
+                      'write_files': [],
+                      'write_directories': ['test'],
+                      'depends_on': ['implement'],
+                    },
                   ],
                   'assumptions': [],
                   'acceptance_criteria': ['Current requirements'],
@@ -110,7 +120,10 @@ void main() {
         ),
       );
       await settleHttp(tester);
-      expect(find.text('Task implement · role custom-implementor'), findsOneWidget);
+      expect(
+        find.text('Task implement · role custom-implementor'),
+        findsOneWidget,
+      );
       expect(find.text('Task test · role custom-tester'), findsOneWidget);
       expect(find.text('Change only the approved file'), findsOneWidget);
       expect(find.text('Writable files: ["src/change.dart"]'), findsOneWidget);

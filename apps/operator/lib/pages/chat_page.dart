@@ -618,11 +618,19 @@ class _ChatPageState extends State<ChatPage> {
                         if (state.plan!.tasks.isEmpty)
                           const Text('No implementation tasks are proposed.'),
                         for (final task in state.plan!.tasks) ...[
-                          Text('Task ${task.taskId.value} · role ${task.roleId.value}'),
+                          Text(
+                            'Task ${task.taskId.value} · role ${task.roleId.value}',
+                          ),
                           Text(task.brief),
-                          Text('Writable files: ${jsonEncode(task.writeFiles)}'),
-                          Text('Writable directories: ${jsonEncode(task.writeDirectories)}'),
-                          Text('Depends on: ${jsonEncode(task.dependsOn.map((id) => id.value).toList())}'),
+                          Text(
+                            'Writable files: ${jsonEncode(task.writeFiles)}',
+                          ),
+                          Text(
+                            'Writable directories: ${jsonEncode(task.writeDirectories)}',
+                          ),
+                          Text(
+                            'Depends on: ${jsonEncode(task.dependsOn.map((id) => id.value).toList())}',
+                          ),
                         ],
                         if (state.plan!.assumptions.isNotEmpty)
                           Text(
