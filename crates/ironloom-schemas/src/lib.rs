@@ -8,7 +8,6 @@ use ironloom_config::RuntimeConfig;
 use ironloom_core::{
     ActorId, ArtifactId, BranchName, CorrelationId, RepositorySlug, RunId, ThreadId, WorkItemId,
 };
-use ironloom_discord::DiscordCommand;
 use ironloom_gates::{GateResult, GateStatus};
 use ironloom_github::{
     CheckRunConclusion, CheckRunProjection, CheckRunStatus, PullRequestProjection,
@@ -439,7 +438,6 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
             "crates/ironloom-artifacts/schemas/artifact-envelope.schema.json",
         )?,
         schema::<RuntimeConfig>("crates/ironloom-config/schemas/runtime-config.schema.json")?,
-        schema::<DiscordCommand>("crates/ironloom-discord/schemas/discord-command.schema.json")?,
         schema::<GateStatus>("crates/ironloom-gates/schemas/gate-status.schema.json")?,
         schema::<GateResult>("crates/ironloom-gates/schemas/gate-result.schema.json")?,
         schema::<RepositoryProjection>(
