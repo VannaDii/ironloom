@@ -698,6 +698,36 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
             Err(DatabaseError::Conflict)
         ));
     }
+    use ironloom_storage::postgres::processes::ProcessState;
+    let owned_process = ActorId::new("owned-blocked-command").unwrap();
+    let boot = ActorId::new("original-kernel-boot").unwrap();
+    let launch = json!({"tool_call_id":"original-call","argv":["/bin/true"]});
+    for (name, fresh) in [("process-intent", true), ("process-intent-replay", false)] {
+        let Operation::Write(mut batch) = store
+            .begin(
+                &alice,
+                &CommandId::new(name).unwrap(),
+                &json!({"fixture":name}),
+                &scope,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh process observation")
+        };
+        assert_eq!(
+            batch
+                .prepare_process(&claim, &owned_process, &worker, &boot, &launch)
+                .await
+                .unwrap(),
+            fresh
+        );
+        (*batch).commit(&json!({"prepared":fresh})).await.unwrap();
+    }
+    let pending = store.process(&owned_process).await.unwrap().unwrap();
+    assert_eq!(pending.state, ProcessState::Prepared);
+    assert!(pending.pid.is_none());
+    assert_eq!(pending.launch, launch);
     sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1").bind(assignment.as_str()).execute(&pool).await.unwrap();
     assert!(matches!(
         store.renew_claim(&claim, lease_duration).await,
@@ -713,6 +743,101 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         .unwrap(),
         1,
         "lease expiry never releases path ownership"
+    );
+    // A child may exist when the lease expires before its PID observation commits.
+    // Persisting that original identity is legal, while releasing its command remains fenced.
+    let Operation::Write(mut observed) = store
+        .begin(
+            &alice,
+            &CommandId::new("expired-process-identity").unwrap(),
+            &json!({"fixture":"observed"}),
+            &scope,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh observation")
+    };
+    observed
+        .process_started(
+            &claim,
+            &owned_process,
+            4242,
+            ironloom_core::Counter::new(9876),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        observed.require_dispatch(&claim).await,
+        Err(DatabaseError::Conflict)
+    ));
+    (*observed).commit(&json!({"observed":true})).await.unwrap();
+    let saved = store.process(&owned_process).await.unwrap().unwrap();
+    assert_eq!(saved.pid, Some(4242));
+    assert_eq!(saved.start.unwrap().get(), 9876);
+    assert_eq!(saved.boot, boot);
+    assert_eq!(saved.instance, claim.instance);
+    let Operation::Write(mut stopped) = store
+        .begin(
+            &alice,
+            &CommandId::new("expired-process-stop").unwrap(),
+            &json!({"fixture":"stopped"}),
+            &scope,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh stop")
+    };
+    assert!(matches!(
+        stopped
+            .observe_process(&forged, &owned_process, ProcessState::Stopped)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        stopped
+            .observe_process(&claim, &owned_process, ProcessState::NotStarted)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    stopped
+        .observe_process(&claim, &owned_process, ProcessState::Uncertain)
+        .await
+        .unwrap();
+    stopped
+        .observe_process(&claim, &owned_process, ProcessState::Stopped)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stopped
+            .observe_process(&claim, &owned_process, ProcessState::Running)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    assert!(matches!(
+        stopped
+            .prepare_process(
+                &claim,
+                &ActorId::new("stale-new-process").unwrap(),
+                &worker,
+                &boot,
+                &launch
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    (*stopped).commit(&json!({"stopped":true})).await.unwrap();
+    assert_eq!(
+        store.process(&owned_process).await.unwrap().unwrap().state,
+        ProcessState::Stopped
+    );
+    assert!(
+        store
+            .process(&ActorId::new("stale-new-process").unwrap())
+            .await
+            .unwrap()
+            .is_none()
     );
     sqlx::query("UPDATE ironloom.processes SET state='stopped' WHERE process_id IN ('path-process-a','path-process-b')").execute(&pool).await.unwrap();
     for id in ["path-process-a", "path-process-b"] {
