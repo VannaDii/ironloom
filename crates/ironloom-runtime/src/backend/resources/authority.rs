@@ -135,6 +135,16 @@ impl FactoryBackend {
         let weights = context.binding.weights.iter().map(PathBuf::from).collect();
         let tokenizer = context.binding.tokenizer.as_ref().map(PathBuf::from);
         let template = context.binding.template.as_ref().map(PathBuf::from);
+        let selected_files = context
+            .files
+            .iter()
+            .filter(|file| {
+                context.binding.weights.contains(&file.path)
+                    || context.binding.tokenizer.as_ref() == Some(&file.path)
+                    || context.binding.template.as_ref() == Some(&file.path)
+            })
+            .cloned()
+            .collect();
         let placement = context.placement;
         context.transaction.commit().await.map_err(database)?;
         let canonical = tokio::fs::canonicalize(&root)
@@ -165,6 +175,7 @@ impl FactoryBackend {
             root: canonical,
             native_device: Some(placement),
             weights,
+            selected_files,
             tokenizer,
             template,
             requirements,

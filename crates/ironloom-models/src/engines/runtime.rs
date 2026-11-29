@@ -31,6 +31,10 @@ pub struct Artifact {
     pub native_device: Option<NativePlacement>,
     /// Exact existing local weight files, relative to root.
     pub weights: Vec<PathBuf>,
+    /// Exact selected verified inventory records from the same admitted artifact snapshot.
+    /// These preserve installation-relative paths, measured sizes and digest provenance;
+    /// they are not a new discovery result or permission to select different files.
+    pub selected_files: Vec<ModelFileMetadata>,
     /// Existing explicitly selected tokenizer, when the format does not embed it.
     pub tokenizer: Option<PathBuf>,
     /// Existing explicitly selected template, when not embedded in the weights/configuration.
