@@ -465,6 +465,13 @@ impl FactoryBackend {
                     .await?;
                 }
                 Effect::Task { context, .. } => {
+                    self.require_worker(
+                        &run.operator_id,
+                        &dialog.worker_id,
+                        &run.assignment_id,
+                        &run.project_id,
+                    )
+                    .await?;
                     let Some(context) = context else {
                         self.role_tool_result_value(&claim, &run, &mut dialog, &call,
                             ToolResult::new(ToolResultData { tool_call_id: call.tool_call_id.clone(), status: ToolResultStatus::Failed, content: "Task prerequisites have not actually completed; dispatch an approved prerequisite first.".into() }).map_err(ServiceError::Validation)?,None).await?;
@@ -911,8 +918,8 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         let Operation::Write(mut batch) = operation else {
-            if task.is_some() {
-                self.require_task_request(claim, original, &paths.worker_id)
+            if let Some(expected) = task {
+                self.require_task_registration_retry(claim, original, expected)
                     .await?;
             }
             return Ok(());
