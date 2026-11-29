@@ -1714,3 +1714,6 @@ pub mod server;
 
 /// Durable factory application orchestration over shared contracts and trusted adapter bindings.
 pub mod backend;
+
+/// Durable native transport and shared-service callback composition.
+pub mod native;
