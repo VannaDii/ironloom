@@ -149,6 +149,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_config::factory::SourceAccountBinding>(
             "crates/ironloom-config/schemas/source-account-binding.schema.json",
         )?,
+        schema::<ironloom_gates::factory::GateSpec>(
+            "crates/ironloom-gates/schemas/gate-spec.schema.json",
+        )?,
+        schema::<ironloom_gates::factory::ProjectValidation>(
+            "crates/ironloom-gates/schemas/project-validation.schema.json",
+        )?,
         schema::<ironloom_service::factory::ConfigurationChange>(
             "crates/ironloom-service/schemas/configuration-change.schema.json",
         )?,

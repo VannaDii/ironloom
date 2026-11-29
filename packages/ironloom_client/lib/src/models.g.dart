@@ -1853,6 +1853,38 @@ final class DownloadLimits implements WireModel {
   };
 }
 
+final class ProjectValidation implements WireModel {
+  factory ProjectValidation({
+    required List<GateSpec> requiredGates,
+    required ActorId reviewerRoleId,
+  }) => ProjectValidation.fromJson({
+    'required_gates': _json(requiredGates),
+    'reviewer_role_id': _json(reviewerRoleId),
+  });
+  ProjectValidation._(this.requiredGates, this.reviewerRoleId);
+  factory ProjectValidation.fromJson(Object? json) {
+    final r = _Reader(json, ["required_gates", "reviewer_role_id"]);
+    final value = ProjectValidation._(
+      r.read('required_gates', (v) => _list(v, GateSpec.fromJson)),
+      r.read('reviewer_role_id', ActorId.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final List<GateSpec> requiredGates;
+  final ActorId reviewerRoleId;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'required_gates': _json(requiredGates),
+    'reviewer_role_id': _json(reviewerRoleId),
+  };
+}
+
 final class ValidationContent implements WireModel {
   factory ValidationContent({
     required AssignmentId assignmentId,
@@ -1903,6 +1935,43 @@ final class ValidationContent implements WireModel {
     'source_digest': _json(sourceDigest),
     'mutation_fence': _json(mutationFence),
     'mutations_drained': _json(mutationsDrained),
+  };
+}
+
+final class GateSpec implements WireModel {
+  factory GateSpec({
+    required ActorId gateId,
+    required List<String> argv,
+    required Counter timeoutMs,
+  }) => GateSpec.fromJson({
+    'gate_id': _json(gateId),
+    'argv': _json(argv),
+    'timeout_ms': _json(timeoutMs),
+  });
+  GateSpec._(this.gateId, this.argv, this.timeoutMs);
+  factory GateSpec.fromJson(Object? json) {
+    final r = _Reader(json, ["gate_id", "argv", "timeout_ms"]);
+    final value = GateSpec._(
+      r.read('gate_id', ActorId.fromJson),
+      r.read('argv', (v) => _list(v, _string)),
+      r.read('timeout_ms', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final ActorId gateId;
+  final List<String> argv;
+  final Counter timeoutMs;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'gate_id': _json(gateId),
+    'argv': _json(argv),
+    'timeout_ms': _json(timeoutMs),
   };
 }
 
@@ -5061,6 +5130,7 @@ final class HistoryPage implements WireModel {
 
 final class ConfigurationChange implements WireModel {
   factory ConfigurationChange({
+    ProjectValidation? validation,
     FactorySetup? setup,
     List<RoleConfiguration>? roles,
     List<ModelProfileConfiguration>? models,
@@ -5068,6 +5138,7 @@ final class ConfigurationChange implements WireModel {
     List<ProviderEndpoint>? endpoints,
     List<SourceAccountBinding>? sourceAccounts,
   }) => ConfigurationChange.fromJson({
+    'validation': _json(validation),
     'setup': _json(setup),
     'roles': _json(roles),
     'models': _json(models),
@@ -5076,6 +5147,7 @@ final class ConfigurationChange implements WireModel {
     'source_accounts': _json(sourceAccounts),
   });
   ConfigurationChange._(
+    this.validation,
     this.setup,
     this.roles,
     this.models,
@@ -5085,6 +5157,7 @@ final class ConfigurationChange implements WireModel {
   );
   factory ConfigurationChange.fromJson(Object? json) {
     final r = _Reader(json, [
+      "validation",
       "setup",
       "roles",
       "models",
@@ -5093,6 +5166,7 @@ final class ConfigurationChange implements WireModel {
       "source_accounts",
     ]);
     final value = ConfigurationChange._(
+      r.optional('validation', ProjectValidation.fromJson),
       r.optional('setup', FactorySetup.fromJson),
       r.optional('roles', (v) => _list(v, RoleConfiguration.fromJson)),
       r.optional('models', (v) => _list(v, ModelProfileConfiguration.fromJson)),
@@ -5109,6 +5183,7 @@ final class ConfigurationChange implements WireModel {
     value.validate();
     return value;
   }
+  final ProjectValidation? validation;
   final FactorySetup? setup;
   final List<RoleConfiguration>? roles;
   final List<ModelProfileConfiguration>? models;
@@ -5122,6 +5197,7 @@ final class ConfigurationChange implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'validation': _json(validation),
     'setup': _json(setup),
     'roles': _json(roles),
     'models': _json(models),
@@ -5186,6 +5262,7 @@ final class ConfigurationCommand implements WireModel {
 
 final class ConfigurationSnapshot implements WireModel {
   factory ConfigurationSnapshot({
+    ProjectValidation? validation,
     ProjectId? projectId,
     required Counter revision,
     FactorySetup? setup,
@@ -5198,6 +5275,7 @@ final class ConfigurationSnapshot implements WireModel {
     required bool executionReady,
     required List<ActorId> unmetPrerequisites,
   }) => ConfigurationSnapshot.fromJson({
+    'validation': _json(validation),
     'project_id': _json(projectId),
     'revision': _json(revision),
     'setup': _json(setup),
@@ -5211,6 +5289,7 @@ final class ConfigurationSnapshot implements WireModel {
     'unmet_prerequisites': _json(unmetPrerequisites),
   });
   ConfigurationSnapshot._(
+    this.validation,
     this.projectId,
     this.revision,
     this.setup,
@@ -5225,6 +5304,7 @@ final class ConfigurationSnapshot implements WireModel {
   );
   factory ConfigurationSnapshot.fromJson(Object? json) {
     final r = _Reader(json, [
+      "validation",
       "project_id",
       "revision",
       "setup",
@@ -5238,6 +5318,7 @@ final class ConfigurationSnapshot implements WireModel {
       "unmet_prerequisites",
     ]);
     final value = ConfigurationSnapshot._(
+      r.optional('validation', ProjectValidation.fromJson),
       r.optional('project_id', ProjectId.fromJson),
       r.read('revision', Counter.fromJson),
       r.optional('setup', FactorySetup.fromJson),
@@ -5253,6 +5334,7 @@ final class ConfigurationSnapshot implements WireModel {
     value.validate();
     return value;
   }
+  final ProjectValidation? validation;
   final ProjectId? projectId;
   final Counter revision;
   final FactorySetup? setup;
@@ -5272,6 +5354,7 @@ final class ConfigurationSnapshot implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'validation': _json(validation),
     'project_id': _json(projectId),
     'revision': _json(revision),
     'setup': _json(setup),
