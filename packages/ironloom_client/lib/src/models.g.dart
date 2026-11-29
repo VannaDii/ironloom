@@ -1963,22 +1963,34 @@ final class ProjectValidation implements WireModel {
   factory ProjectValidation({
     required List<GateSpec> requiredGates,
     required ActorId reviewerRoleId,
+    Counter? maxRepairRounds,
   }) => ProjectValidation.fromJson({
     'required_gates': _json(requiredGates),
     'reviewer_role_id': _json(reviewerRoleId),
+    'max_repair_rounds': _json(maxRepairRounds),
   });
-  ProjectValidation._(this.requiredGates, this.reviewerRoleId);
+  ProjectValidation._(
+    this.requiredGates,
+    this.reviewerRoleId,
+    this.maxRepairRounds,
+  );
   factory ProjectValidation.fromJson(Object? json) {
-    final r = _Reader(json, ["required_gates", "reviewer_role_id"]);
+    final r = _Reader(json, [
+      "required_gates",
+      "reviewer_role_id",
+      "max_repair_rounds",
+    ]);
     final value = ProjectValidation._(
       r.read('required_gates', (v) => _list(v, GateSpec.fromJson)),
       r.read('reviewer_role_id', ActorId.fromJson),
+      r.optional('max_repair_rounds', Counter.fromJson),
     );
     value.validate();
     return value;
   }
   final List<GateSpec> requiredGates;
   final ActorId reviewerRoleId;
+  final Counter? maxRepairRounds;
   @override
   void validate() {
     _validateModel(this);
@@ -1988,6 +2000,7 @@ final class ProjectValidation implements WireModel {
   Map<String, Object?> toJson() => {
     'required_gates': _json(requiredGates),
     'reviewer_role_id': _json(reviewerRoleId),
+    'max_repair_rounds': _json(maxRepairRounds),
   };
 }
 

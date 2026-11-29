@@ -385,9 +385,18 @@ impl FactoryBackend {
                     .ok_or(ServiceError::Unavailable)?
                     .to_owned();
                 #[cfg(target_os = "linux")]
-                if self
-                    .commit_round_continues(&claim, &worker, record.revision)
+                if roles::pending_role_calls(&dialog).iter().any(|call| {
+                    dialog
+                        .call_contexts
+                        .get(&call.tool_call_id)
+                        .is_some_and(|context| context.repair.is_some())
+                }) || self
+                    .assignment_repair_context(&claim, &worker)
                     .await?
+                    .is_some()
+                    || self
+                        .commit_round_continues(&claim, &worker, record.revision)
+                        .await?
                 {
                     // The retained outcome remains history; only the explicit same-worker round continues.
                 } else {
@@ -705,6 +714,14 @@ impl FactoryBackend {
                     {
                         return Err(ServiceError::Conflict);
                     }
+                    #[cfg(target_os = "linux")]
+                    if self
+                        .assignment_repair_context(&claim, &context.worker)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(RoleStep::Delegated(context.worker.clone()));
+                    }
                     self.role_tool_result(
                         &claim,
                         &run,
@@ -847,7 +864,16 @@ impl FactoryBackend {
                         (remaining == 1).then_some(summary),
                     )
                     .await?;
-                    if remaining == 1 {
+                    if remaining == 1
+                        && dialog
+                            .messages
+                            .last()
+                            .and_then(|message| message.tool_result.as_ref())
+                            .is_some_and(|result| {
+                                result.tool_call_id == call.tool_call_id
+                                    && result.status == ToolResultStatus::Succeeded
+                            })
+                    {
                         return Ok(RoleStep::Completed(summary.clone()));
                     }
                 }
@@ -1393,6 +1419,34 @@ impl FactoryBackend {
                 batch.lock_configuration().await.map_err(database)?;
                 batch.require_dispatch(claim).await.map_err(database)?;
                 self.role_authority(claim, run).await?;
+                #[cfg(target_os = "linux")]
+                if let Some(repair) = dialog
+                    .call_contexts
+                    .get(&call.tool_call_id)
+                    .and_then(|context| context.repair.as_deref())
+                {
+                    match self.require_repair_context(&mut batch, claim, repair).await {
+                        Ok(()) => {}
+                        Err(ServiceError::ApprovalRequired | ServiceError::Conflict) => {
+                            intent.effect=Effect::Denied("The original repair feedback is obsolete; a new current decision is required.".into());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    if matches!(intent.effect, Effect::Task { .. }) && !repair.is_root() {
+                        intent.effect = Effect::Denied(
+                            "The original coordinating role selects approved repair tasks.".into(),
+                        );
+                    }
+                    if !matches!(
+                        intent.effect,
+                        Effect::Task { .. }
+                            | Effect::Question(_)
+                            | Effect::Complete(_)
+                            | Effect::Denied(_)
+                    ) {
+                        intent.effect=Effect::Denied("This repair decision uses the existing approved tasks; changing the plan requires an operator decision.".into());
+                    }
+                }
                 if let Effect::Task { task_id, context } = &mut intent.effect {
                     let original = dialog
                         .call_contexts
@@ -1686,6 +1740,8 @@ impl FactoryBackend {
         integration_rejection: bool,
     ) -> Result<(), ServiceError> {
         let (result, summary) = outcome;
+        #[cfg(target_os = "linux")]
+        let mut summary = summary;
         if result.tool_call_id != call.tool_call_id {
             return Err(ServiceError::Conflict);
         }
@@ -1696,6 +1752,8 @@ impl FactoryBackend {
             tool_result: Some(result),
         })
         .map_err(ServiceError::Validation)?;
+        #[cfg(target_os = "linux")]
+        let mut message = message;
         let command = CommandId::new(format!(
             "role-result-{}-{}",
             dialog.worker_id.as_str(),
@@ -1725,6 +1783,56 @@ impl FactoryBackend {
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, run).await?;
+        #[cfg(target_os = "linux")]
+        if let Some(explanation) = summary
+            && let Some(repair) = dialog
+                .call_contexts
+                .get(&call.tool_call_id)
+                .and_then(|context| context.repair.as_deref())
+        {
+            // Complete has no native phase. Only the exact unresolved original metadata intent
+            // may become Failed here, under the same conversation/configuration/dispatch locks.
+            let saved = batch
+                .get(
+                    ROLE_CALL,
+                    &actor(&format!(
+                        "{}:{}",
+                        dialog.worker_id.as_str(),
+                        call.tool_call_id.as_str()
+                    ))?,
+                )
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?;
+            let intent: CallIntent = read(saved.body)?;
+            let current: RoleDialog = read(
+                batch
+                    .get("role_dialog", &actor(dialog.worker_id.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Conflict)?
+                    .body,
+            )?;
+            if intent.worker != dialog.worker_id
+                || intent.assignment != run.assignment_id
+                || intent.invocation != *call
+                || !matches!(&intent.effect,Effect::Complete(original) if original==explanation)
+                || current.revision != dialog.revision
+                || !roles::pending_role_calls(&current)
+                    .iter()
+                    .any(|pending| pending == call)
+            {
+                return Err(ServiceError::Conflict);
+            }
+            match self.require_repair_context(&mut batch, claim, repair).await {
+                Ok(()) => {}
+                Err(ServiceError::ApprovalRequired) => {
+                    summary = None;
+                    message=InferenceMessage::new(InferenceMessageData {role:MessageRole::Tool,text:None,tool_calls:vec![],tool_result:Some(ToolResult::new(ToolResultData {tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,content:"The original repair completion belongs to an obsolete policy; no new outcome was recorded.".into()}).map_err(ServiceError::Validation)?)}).map_err(ServiceError::Validation)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         #[cfg(target_os = "linux")]
         if integration_rejection {
             self.require_integration_rejection(&mut batch, claim, run, dialog, call)
@@ -1804,13 +1912,21 @@ impl FactoryBackend {
                 .map_err(database)?;
             #[cfg(target_os = "linux")]
             if let Some(previous) = &previous {
-                let round = dialog
+                let context = dialog
                     .call_contexts
                     .get(&call.tool_call_id)
-                    .and_then(|context| context.commit_round.as_deref())
                     .ok_or(ServiceError::Conflict)?;
-                self.require_decision_round_identity(&mut batch, claim, round)
-                    .await?;
+                if let Some(repair) = &context.repair {
+                    self.require_repair_completion(&mut batch, claim, repair)
+                        .await?;
+                } else {
+                    let round = context
+                        .commit_round
+                        .as_deref()
+                        .ok_or(ServiceError::Conflict)?;
+                    self.require_decision_round_identity(&mut batch, claim, round)
+                        .await?;
+                }
                 if previous.project.as_ref() != Some(&run.project_id)
                     || previous.assignment.as_ref() != Some(&run.assignment_id)
                 {
