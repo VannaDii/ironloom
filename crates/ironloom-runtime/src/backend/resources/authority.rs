@@ -221,6 +221,27 @@ impl FactoryBackend {
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
     ) -> Result<EngineLoadAdmission, ServiceError> {
+        self.reserve_engine_with(binding, requirements, true)
+            .await?
+            .ok_or(ServiceError::Unavailable)
+    }
+
+    /// Resolves only an already Ready original allocation; it never tests fit or reserves bytes.
+    /// Existing weights do not need a new pressure observation merely to check current reuse.
+    pub(crate) async fn reuse_ready_engine(
+        &self,
+        binding: &EngineRequestBinding,
+        requirements: &EngineRequirements,
+    ) -> Result<Option<EngineLoadAdmission>, ServiceError> {
+        self.reserve_engine_with(binding, requirements, false).await
+    }
+
+    async fn reserve_engine_with(
+        &self,
+        binding: &EngineRequestBinding,
+        requirements: &EngineRequirements,
+        create: bool,
+    ) -> Result<Option<EngineLoadAdmission>, ServiceError> {
         let mut context = self.checked_engine_context(binding).await?;
         if requirements.compatibility != Compatibility::Supported {
             return Err(ServiceError::Unavailable);
@@ -303,7 +324,11 @@ impl FactoryBackend {
             super::ownership::require_current(&load.process_owner)?;
             let result = allocation(&context.catalog.ledger, existing)?;
             context.transaction.commit().await.map_err(database)?;
-            return Ok(result);
+            return Ok(Some(result));
+        }
+        if !create {
+            context.transaction.commit().await.map_err(database)?;
+            return Ok(None);
         }
         let selected = &context.load.selection.devices[0];
         let pool_id = selected
@@ -365,7 +390,7 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         context.transaction.commit().await.map_err(database)?;
-        Ok(result)
+        Ok(Some(result))
     }
     /// Rechecks the exact service-issued reservation set and returns its original resident identity.
     /// This does not allocate, launch, silently reuse an uncertain owner, or extend an expired lease.
