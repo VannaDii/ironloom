@@ -112,9 +112,9 @@ impl Runner {
         }
         Ok(Self { helper, bwrap })
     }
-    /// Starts the containment helper with bounded configuration. The caller owns durable process
-    /// identity, output draining, cancellation and reconciliation; spawn alone does not prove startup.
-    pub async fn spawn(&self, launch: Launch) -> Result<tokio::process::Child, SandboxError> {
+    /// Starts only a blocked containment helper. The owning runtime must persist its kernel
+    /// identity and recheck its live dispatch fence before releasing the launch request.
+    pub async fn prepare(&self, launch: Launch) -> Result<PendingLaunch, SandboxError> {
         launch.validate()?;
         let bytes = serde_json::to_vec(&Request {
             parent_pid: std::process::id(),
@@ -125,20 +125,51 @@ impl Runner {
         if bytes.len() > MAX_REQUEST_BYTES {
             return Err(SandboxError);
         }
-        let mut child = tokio::process::Command::new(&self.helper)
+        let mut command = tokio::process::Command::new(&self.helper);
+        command
             .arg("sandbox-child")
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        command.process_group(0);
+        let child = command.spawn().map_err(|_| SandboxError)?;
+        Ok(PendingLaunch { child, bytes })
+    }
+    /// Starts containment immediately for a caller already owning its launch boundary.
+    /// Durable command gateways use prepare/release so PID identity precedes command execution.
+    pub async fn spawn(&self, launch: Launch) -> Result<tokio::process::Child, SandboxError> {
+        let mut pending = self.prepare(launch).await?;
+        pending.release().await?;
+        Ok(pending.child)
+    }
+}
+/// Newly created helper blocked on its bounded input, before any command can execute.
+/// Dropping it retains Tokio's kill-on-drop protection for this exact child.
+pub struct PendingLaunch {
+    child: tokio::process::Child,
+    bytes: Vec<u8>,
+}
+impl PendingLaunch {
+    /// Original newly spawned child handle, used for PID identity and confirmed-stop monitoring.
+    pub fn child(&mut self) -> &mut tokio::process::Child {
+        &mut self.child
+    }
+    /// Releases the exact validated request after durable identity and current dispatch admission.
+    pub async fn release(&mut self) -> Result<(), SandboxError> {
+        let mut input = self.child.stdin.take().ok_or(SandboxError)?;
+        input
+            .write_all(&self.bytes)
+            .await
             .map_err(|_| SandboxError)?;
-        let mut input = child.stdin.take().ok_or(SandboxError)?;
-        input.write_all(&bytes).await.map_err(|_| SandboxError)?;
         input.shutdown().await.map_err(|_| SandboxError)?;
-        drop(input);
-        Ok(child)
+        self.bytes.clear();
+        Ok(())
+    }
+    /// Transfers the original handle to its owned continuous output/cancellation monitor.
+    pub fn into_child(self) -> tokio::process::Child {
+        self.child
     }
 }
 fn root(path: &Path) -> Result<OwnedFd, SandboxError> {
