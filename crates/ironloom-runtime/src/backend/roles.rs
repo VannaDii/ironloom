@@ -32,7 +32,7 @@ pub(super) struct RoleDialog {
     pub(super) revision: Counter,
     pub(super) messages: Vec<InferenceMessage>,
     pub(super) request: Option<InferenceRequest>,
-    pub(super) request_context: Option<RoleDecisionContext>,
+    pub(super) request_context: Option<Box<RoleDecisionContext>>,
     pub(super) call_contexts: BTreeMap<ToolCallId, RoleDecisionContext>,
     pub(super) last_item: Option<ItemId>,
 }
@@ -78,7 +78,7 @@ fn bind_call_contexts(
 ) -> Result<(), ServiceError> {
     let context = dialog
         .request_context
-        .as_ref()
+        .as_deref()
         .filter(|context| &context.inference == inference)
         .ok_or(ServiceError::Unavailable)?;
     if calls.iter().any(|call| {
@@ -492,7 +492,7 @@ impl FactoryBackend {
         claim: &DispatchLease,
         run: &AssignmentRun,
         dialog: &RoleDialog,
-    ) -> Result<(InferenceRequest, RoleDecisionContext), ServiceError> {
+    ) -> Result<(InferenceRequest, Box<RoleDecisionContext>), ServiceError> {
         let (configured, profile) = ironloom_supervisor::workflow::configured_role(
             &run.roles,
             &run.models,
@@ -693,11 +693,11 @@ impl FactoryBackend {
             ],
         })
         .map_err(ServiceError::Validation)?;
-        let context = RoleDecisionContext {
+        let context = Box::new(RoleDecisionContext {
             inference: request.inference_id.clone(),
             plan: original_plan,
             approval: original_approval,
-        };
+        });
         Ok((request, context))
     }
 }
@@ -754,7 +754,7 @@ mod decision_context_tests {
             ),
             Err(ServiceError::Unavailable)
         ));
-        dialog.request_context = Some(context("foreign"));
+        dialog.request_context = Some(Box::new(context("foreign")));
         assert!(matches!(
             bind_call_contexts(&mut dialog, &original.inference, &[call]),
             Err(ServiceError::Unavailable)
@@ -765,7 +765,7 @@ mod decision_context_tests {
     fn another_response_cannot_retarget_a_call_or_partially_bind_its_batch() {
         let mut dialog = dialog();
         let original = context("original");
-        dialog.request_context = Some(original.clone());
+        dialog.request_context = Some(Box::new(original.clone()));
         let call = call("call");
         bind_call_contexts(
             &mut dialog,
@@ -774,7 +774,7 @@ mod decision_context_tests {
         )
         .unwrap();
         let next = context("next");
-        dialog.request_context = Some(next.clone());
+        dialog.request_context = Some(Box::new(next.clone()));
         assert!(matches!(
             bind_call_contexts(
                 &mut dialog,
