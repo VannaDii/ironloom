@@ -16,6 +16,27 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+struct UnavailableProjectSource {
+    requests: std::sync::Mutex<Vec<ironloom_github::GitHubHttpRequest>>,
+}
+impl ironloom_github::GitHubTransport for UnavailableProjectSource {
+    fn send(
+        &self,
+        request: ironloom_github::GitHubHttpRequest,
+    ) -> ironloom_github::GitHubHttpResponse {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/repos/owner/repository");
+        let private = request
+            .headers
+            .iter()
+            .any(|(name, _)| name == "Authorization");
+        self.requests.lock().unwrap().push(request);
+        ironloom_github::GitHubHttpResponse {
+            status: if private { 401 } else { 404 },
+            body: "{\"message\":\"Not Found\"}".to_owned(),
+        }
+    }
+}
 struct ProjectGrantFixture {
     inner: Arc<LiveAuthority>,
     fail_next: std::sync::atomic::AtomicBool,
@@ -130,6 +151,9 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         )
         .await
         .unwrap();
+    let source = Arc::new(UnavailableProjectSource {
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
     let backend = FactoryBackend::new(
         store.clone(),
         auth.clone(),
@@ -144,7 +168,8 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_project_github(source.clone());
     let visible = ProjectId::new("visible").unwrap();
     let other = ProjectId::new("other-visible").unwrap();
     // Over one storage page of newer private projects must not exhaust the authorized page early.
@@ -340,7 +365,7 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         401
     );
     local_creation_http_cases(
-        (&backend, &authority, &store, &installation),
+        (&backend, &authority, &store, &installation, &source),
         root.path(),
         (&alice, &bob),
         &endpoint,
@@ -363,6 +388,7 @@ fn local_creation_http_cases<'a>(
         &'a ProjectGrantFixture,
         &'a Store,
         &'a ActorId,
+        &'a UnavailableProjectSource,
     ),
     root: &'a std::path::Path,
     accounts: (
@@ -373,7 +399,7 @@ fn local_creation_http_cases<'a>(
     client: &'a reqwest::Client,
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
-        let (backend, authority, store, installation) = service;
+        let (backend, authority, store, installation, source) = service;
         let (admin, creator) = accounts;
         let request = json!({"command_id":"actual-create-local","name":"Actual creator-owned HTTP project","repository":null,"source_credential_id":null});
         let post = |path: &str, account: &ironloom_runtime::authentication::SessionGrant| {
@@ -686,6 +712,68 @@ fn local_creation_http_cases<'a>(
             .unwrap()
             .unwrap();
         assert_eq!(admitted.body["phase"], "started");
+        let identity: ironloom_storage::postgres::project_native::ProjectNativeIdentity =
+            serde_json::from_value(admitted.body["identity"].clone()).unwrap();
+        let claim: ironloom_storage::postgres::project_native::ProjectNativeClaim =
+            serde_json::from_value(admitted.body["claim"].clone()).unwrap();
+        let held = match store
+            .begin(
+                &creator.session.operator_id,
+                &CommandId::new("hold-original-native-scope").unwrap(),
+                &json!({"fixture":"original native Git scope"}),
+                &id(&format!("project-git:{}", partial.project.as_str())),
+            )
+            .await
+            .unwrap()
+        {
+            Operation::Write(batch) => batch,
+            _ => panic!("fresh fixture lock"),
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.renew_project_native_claim(
+                &identity,
+                &claim,
+                std::time::Duration::from_secs(120),
+            ),
+        )
+        .await
+        .expect("renewal must not wait for the I/O project advisory lock")
+        .unwrap();
+        let renewed = store.project_native_state(&identity).await.unwrap();
+        assert_eq!(renewed.claim.as_ref().unwrap().attempt, claim.attempt);
+        assert_eq!(renewed.claim.as_ref().unwrap().fence, claim.fence);
+        assert!(renewed.claim.as_ref().unwrap().expires_at_ms > claim.expires_at_ms);
+        let mut foreign = claim.clone();
+        foreign.attempt = id("foreign-native-attempt");
+        assert!(
+            store
+                .renew_project_native_claim(
+                    &identity,
+                    &foreign,
+                    std::time::Duration::from_secs(120)
+                )
+                .await
+                .is_err()
+        );
+        drop(held);
+        store
+            .renew_project_native_claim(&identity, &claim, std::time::Duration::from_millis(200))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            store
+                .renew_project_native_claim(&identity, &claim, std::time::Duration::from_secs(60))
+                .await
+                .is_err(),
+            "expired Started claims cannot be resurrected or initialize replacements"
+        );
+        let admitted = store
+            .get("project_native", &id(partial.project.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!retained.join("repository").exists());
         assert_eq!(
             post(endpoint, creator)
@@ -741,6 +829,54 @@ fn local_creation_http_cases<'a>(
                 .unwrap()
                 .status(),
             403
+        );
+        let secret = backend.credential(admin.session.clone(), serde_json::from_value(json!({"command_id":"project-source-token","credential_id":null,"expected_revision":"0","operation":"create","label":"project-source","secret":{"type":"token","value":"private-project-fixture-token"},"grantee":null,"permissions":[],"revoke":false})).unwrap()).await.unwrap().unwrap();
+        let shared = backend.credential(admin.session.clone(), serde_json::from_value(json!({"command_id":"project-source-share","credential_id":secret.credential_id,"expected_revision":secret.revision,"operation":"share","label":null,"secret":null,"grantee":creator.session.operator_id,"permissions":["use_credential"],"revoke":false})).unwrap()).await.unwrap().unwrap();
+        let mut private = remote.clone();
+        private["command_id"] = json!("explicit-private-source");
+        private["source_credential_id"] = json!(secret.credential_id);
+        let before = source.requests.lock().unwrap().len();
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&private)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        {
+            let requests = source.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                before + 1,
+                "failed explicit private auth never retries anonymously"
+            );
+            assert!(
+                requests
+                    .last()
+                    .unwrap()
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "Authorization"
+                        && value == "Bearer private-project-fixture-token")
+            );
+        }
+        backend.credential(admin.session.clone(), serde_json::from_value(json!({"command_id":"project-source-revoke","credential_id":secret.credential_id,"expected_revision":shared.revision,"operation":"share","label":null,"secret":null,"grantee":creator.session.operator_id,"permissions":["use_credential"],"revoke":true})).unwrap()).await.unwrap();
+        private["command_id"] = json!("revoked-private-source");
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&private)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            source.requests.lock().unwrap().len(),
+            before + 1,
+            "revoked credential must not reach the source transport"
         );
         assert_eq!(
             backend

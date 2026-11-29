@@ -5,11 +5,12 @@ use ironloom_policy::live::Relationship;
 use ironloom_storage::postgres::projects::ProjectMetadata;
 use ironloom_storage::postgres::{
     changes::{Change, ChangeInput, ChangeScope},
-    project_native::{ProjectNativeIdentity, ProjectNativePhase},
+    project_native::ProjectNativeIdentity,
 };
 use std::time::Duration;
 
 const PROJECT_NATIVE_LEASE: Duration = Duration::from_secs(60);
+const PROJECT_NATIVE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) const ACCESS_KIND: &str = "project_access";
 const CREATION_KIND: &str = "project_creation";
@@ -35,6 +36,7 @@ struct ProjectCreation {
     node: NodeId,
     request: CreateProject,
     native: ironloom_worktrees::projects::ProjectRepository,
+    source_credential_revision: Option<Counter>,
 }
 
 impl ProjectCreation {
@@ -245,8 +247,9 @@ async fn project_directory_available(root: &std::path::Path, project: &ProjectId
 
 impl FactoryBackend {
     /// Creates one creator-owned local repository through the existing durable command identity.
-    /// Caller loss does not abandon native initialization. Replays only observe that original
-    /// repository; partial or missing native state is never replaced. No initial commit is made.
+    /// Caller loss does not abandon the original native operation. Positively NeverStarted replay
+    /// may initialize; Started/Observed replay only observes and never replaces missing or partial
+    /// state. Local creation invents no initial commit or author.
     pub async fn create_project(
         self: Arc<Self>,
         session: AuthenticatedSession,
@@ -269,22 +272,7 @@ impl FactoryBackend {
             Permission::Operate,
         )
         .await?;
-        // Existing-source materialization is a distinct unfinished adapter boundary. Do not
-        // create an empty repository and claim that it is the requested GitHub checkout.
-        if request.repository.is_some() || request.source_credential_id.is_some() {
-            if let Some(credential) = &request.source_credential_id {
-                self.require(
-                    &session.operator_id,
-                    Resource::new(ResourceData {
-                        kind: ResourceKind::Credential,
-                        id: actor(credential.as_str())?,
-                        project_id: None,
-                    })
-                    .map_err(ServiceError::Validation)?,
-                    Permission::UseCredential,
-                )
-                .await?;
-            }
+        if request.repository.is_none() && request.source_credential_id.is_some() {
             return Err(ServiceError::Unavailable);
         }
         let project = ProjectId::new(format!("project-{}", uuid::Uuid::new_v4().simple()))
@@ -337,13 +325,64 @@ impl FactoryBackend {
                 {
                     return Err(ServiceError::Unavailable);
                 }
-                let native = ironloom_worktrees::projects::ProjectRepository::prepare(
-                    &self.infrastructure.projects_root,
-                    project.clone(),
-                    actor(&format!("project-create-{}", uuid::Uuid::new_v4().simple()))?,
-                )
-                .await
-                .map_err(|_| ServiceError::Unavailable)?;
+                let operation =
+                    actor(&format!("project-create-{}", uuid::Uuid::new_v4().simple()))?;
+                let (native, source_credential_revision) = if let Some(repository) =
+                    &request.repository
+                {
+                    let (revision, token) = if let Some(credential) = &request.source_credential_id
+                    {
+                        let (revision, secret) = self
+                            .credential_material(&session.operator_id, credential)
+                            .await?;
+                        (
+                            Some(revision),
+                            Some(String::from_utf8(secret).map_err(|_| ServiceError::Unavailable)?),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let transport = self.project_github.clone();
+                    let repository = repository.clone();
+                    let source = tokio::task::spawn_blocking(move || {
+                        let transport = transport.unwrap_or_else(|| {
+                            Arc::new(ironloom_github::GitHubHttpTransport::public_api())
+                        });
+                        let client = if let Some(token) = token {
+                            ironloom_github::GitHubApiClient::new(token, transport)
+                        } else {
+                            ironloom_github::GitHubApiClient::anonymous(transport)
+                        };
+                        client.read_import_source(&repository)
+                    })
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)?
+                    .map_err(|_| ServiceError::Unavailable)?;
+                    let native = ironloom_worktrees::projects::ProjectRepository::prepare_import(
+                        &self.infrastructure.projects_root,
+                        project.clone(),
+                        operation,
+                        ironloom_worktrees::projects::ProjectSource {
+                            repository: source.repository,
+                            branch: source.branch,
+                            commit: source.commit,
+                        },
+                    )
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)?;
+                    (native, revision)
+                } else {
+                    (
+                        ironloom_worktrees::projects::ProjectRepository::prepare(
+                            &self.infrastructure.projects_root,
+                            project.clone(),
+                            operation,
+                        )
+                        .await
+                        .map_err(|_| ServiceError::Unavailable)?,
+                        None,
+                    )
+                };
                 if !batch
                     .session_active(&session.session_id)
                     .await
@@ -363,6 +402,7 @@ impl FactoryBackend {
                     node: self.infrastructure.node_id.clone(),
                     request: request.clone(),
                     native,
+                    source_credential_revision,
                 };
                 batch
                     .create_project(
@@ -403,7 +443,7 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
-                batch.audit(Some(&project), "project.created", &serde_json::json!({"project_id":project,"owner":session.operator_id,"node":self.infrastructure.node_id,"repository":null})).await.map_err(database)?;
+                batch.audit(Some(&project), "project.created", &serde_json::json!({"project_id":project,"owner":session.operator_id,"node":self.infrastructure.node_id,"repository":request.repository})).await.map_err(database)?;
                 batch
                     .append_changes(&[original.change()])
                     .await
@@ -501,28 +541,13 @@ impl FactoryBackend {
                 true
             }
         };
-        // Started was durably admitted before this call. Failure, expiry and an absent path
-        // never permit another initialize; the owning detached create future retains this work.
-        if initialize {
-            original
-                .native
-                .initialize()
-                .await
-                .map_err(|_| ServiceError::Unavailable)?;
-        }
-        original
-            .native
-            .observe()
-            .await
-            .map_err(|_| ServiceError::Unavailable)?;
+        // Started is durably admitted. The original project Git scope is reacquired below
+        // and held across every native effect and its observation transaction.
         let state = self
             .store
             .project_native_state(&identity)
             .await
             .map_err(database)?;
-        if state.phase == ProjectNativePhase::Observed {
-            return Ok(());
-        }
         let claim = state.claim.ok_or(ServiceError::Unavailable)?;
         let observed_command =
             CommandId::new(format!("project-observed-{}", original.project.as_str()))
@@ -538,13 +563,82 @@ impl FactoryBackend {
             .await
             .map_err(database)?
         {
-            Operation::Replay(_) => Ok(()),
+            Operation::Replay(_) => original
+                .native
+                .observe()
+                .await
+                .map_err(|_| ServiceError::Unavailable),
             Operation::Write(mut batch) => {
+                let mut renewal_error = None;
+                if initialize {
+                    if !batch
+                        .session_active(&session.session_id)
+                        .await
+                        .map_err(database)?
+                    {
+                        return Err(forbidden());
+                    }
+                    self.require(
+                        &session.operator_id,
+                        self.resource(None).await?,
+                        Permission::Operate,
+                    )
+                    .await?;
+                    let token = if let Some(credential) = &original.request.source_credential_id {
+                        let (revision, secret) = self
+                            .credential_material(&session.operator_id, credential)
+                            .await?;
+                        if original.source_credential_revision != Some(revision) {
+                            return Err(ServiceError::Conflict);
+                        }
+                        Some(
+                            ironloom_worktrees::projects::ProjectToken::new(secret)
+                                .map_err(|_| ServiceError::Unavailable)?,
+                        )
+                    } else {
+                        if original.source_credential_revision.is_some() {
+                            return Err(ServiceError::Conflict);
+                        }
+                        None
+                    };
+                    batch
+                        .require_project_native_claim(&identity, &claim)
+                        .await
+                        .map_err(database)?;
+                    let native = original.native.initialize_with_token(token.as_ref());
+                    tokio::pin!(native);
+                    let renewal = tokio::time::sleep(PROJECT_NATIVE_RENEW_INTERVAL);
+                    tokio::pin!(renewal);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut native => { result.map_err(|_| ServiceError::Unavailable)?; break; }
+                            _ = &mut renewal, if renewal_error.is_none() => {
+                                match self.store.renew_project_native_claim(&identity, &claim, PROJECT_NATIVE_LEASE).await {
+                                    Ok(()) => renewal.as_mut().reset(tokio::time::Instant::now() + PROJECT_NATIVE_RENEW_INTERVAL),
+                                    Err(error) => renewal_error = Some(database(error)),
+                                }
+                                // Renewal loss never drops/replaces the admitted native future.
+                            }
+                        }
+                    }
+                    if renewal_error.is_none()
+                        && let Err(error) =
+                            batch.require_project_native_claim(&identity, &claim).await
+                    {
+                        renewal_error = Some(database(error));
+                    }
+                }
+                original
+                    .native
+                    .observe()
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)?;
                 batch
                     .observe_project_native(&identity, &claim)
                     .await
                     .map_err(database)?;
-                batch.audit(Some(&original.project), "project.repository_initialized", &serde_json::json!({"project_id":original.project,"node":original.node,"has_initial_commit":false})).await.map_err(database)?;
+                batch.audit(Some(&original.project), "project.repository_initialized", &serde_json::json!({"project_id":original.project,"node":original.node,"imported":original.request.repository.is_some()})).await.map_err(database)?;
                 batch
                     .append_changes(&[original.change()])
                     .await
@@ -553,7 +647,11 @@ impl FactoryBackend {
                 (*batch)
                     .commit(&serde_json::json!({"project_id":original.project,"initialized":true}))
                     .await
-                    .map_err(database)
+                    .map_err(database)?;
+                if let Some(error) = renewal_error {
+                    return Err(error);
+                }
+                Ok(())
             }
         }
     }

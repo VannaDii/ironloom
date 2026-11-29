@@ -70,7 +70,69 @@ fn decode(
     }
     Ok(state)
 }
+fn same_owner(stored: Option<&ProjectNativeClaim>, original: &ProjectNativeClaim) -> bool {
+    stored
+        .is_some_and(|stored| stored.attempt == original.attempt && stored.fence == original.fence)
+}
+async fn database_time(tx: &mut Transaction<'_, Postgres>) -> Result<u64, DatabaseError> {
+    let now: String =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::text")
+            .fetch_one(&mut **tx)
+            .await?;
+    now.parse().map_err(|_| DatabaseError::Corrupt)
+}
+async fn locked_record(
+    tx: &mut Transaction<'_, Postgres>,
+    identity: &ProjectNativeIdentity,
+) -> Result<Record, DatabaseError> {
+    let row = sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2 FOR UPDATE")
+        .bind(KIND).bind(identity.project.as_str()).fetch_optional(&mut **tx).await?.ok_or(DatabaseError::NotFound)?;
+    record(row)
+}
 impl Store {
+    /// Renews only the live original admitted owner by row, independently of the I/O project lock.
+    /// Event-head waits precede the final old-deadline check; expiry is never resurrected.
+    pub async fn renew_project_native_claim(
+        &self,
+        identity: &ProjectNativeIdentity,
+        original: &ProjectNativeClaim,
+        duration: Duration,
+    ) -> Result<(), DatabaseError> {
+        let ttl = u64::try_from(duration.as_millis()).map_err(|_| DatabaseError::Conflict)?;
+        if ttl == 0 || ttl > MAX_LEASE_MS {
+            return Err(DatabaseError::Conflict);
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut state = decode(locked_record(&mut tx, identity).await?, identity)?;
+        if state.phase != ProjectNativePhase::Started || !same_owner(state.claim.as_ref(), original)
+        {
+            return Err(DatabaseError::Conflict);
+        }
+        let claim = state.claim.as_mut().ok_or(DatabaseError::Corrupt)?;
+        let previous_deadline = claim.expires_at_ms.get();
+        let now = database_time(&mut tx).await?;
+        if now >= previous_deadline {
+            return Err(DatabaseError::Conflict);
+        }
+        let renewed_deadline = now.checked_add(ttl).ok_or(DatabaseError::Conflict)?;
+        claim.expires_at_ms = Counter::new(renewed_deadline);
+        sqlx::query("UPDATE ironloom.records SET body=$1,revision=revision+1,updated_at=clock_timestamp() WHERE kind=$2 AND record_id=$3")
+            .bind(serde_json::to_value(&state).map_err(|_| DatabaseError::Corrupt)?).bind(KIND).bind(identity.project.as_str()).execute(&mut *tx).await?;
+        changes::append(
+            &mut tx,
+            &[changes::ChangeInput {
+                scope: changes::ChangeScope::Project(identity.project.clone()),
+                change: changes::Change::StateChanged {},
+            }],
+        )
+        .await?;
+        let committed_at = database_time(&mut tx).await?;
+        if committed_at >= previous_deadline || committed_at >= renewed_deadline {
+            return Err(DatabaseError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     /// Reads only the exact original operation; absence is not permission to create or retry.
     pub async fn project_native_state(
         &self,
@@ -159,8 +221,14 @@ impl Batch {
             identity,
         )?;
         if state.phase != ProjectNativePhase::Started
-            || state.claim.as_ref() != Some(claim)
-            || self.database_time_ms().await? >= claim.expires_at_ms.get()
+            || !same_owner(state.claim.as_ref(), claim)
+            || self.database_time_ms().await?
+                >= state
+                    .claim
+                    .as_ref()
+                    .ok_or(DatabaseError::Corrupt)?
+                    .expires_at_ms
+                    .get()
         {
             return Err(DatabaseError::Conflict);
         }
@@ -173,10 +241,10 @@ impl Batch {
         claim: &ProjectNativeClaim,
     ) -> Result<(), DatabaseError> {
         let id = key(identity)?;
-        let record = self.get(KIND, &id).await?.ok_or(DatabaseError::NotFound)?;
+        let record = locked_record(&mut self.tx, identity).await?;
         let revision = record.revision;
         let mut state = decode(record, identity)?;
-        if state.phase != ProjectNativePhase::Started || state.claim.as_ref() != Some(claim) {
+        if state.phase != ProjectNativePhase::Started || !same_owner(state.claim.as_ref(), claim) {
             return Err(DatabaseError::Conflict);
         }
         state.phase = ProjectNativePhase::Observed;
