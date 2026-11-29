@@ -65,6 +65,8 @@ mod roles;
 mod scheduler;
 pub use role_tools::RoleStep;
 pub use scheduler::AssignmentProgress;
+#[path = "backend/validation.rs"]
+mod source_validation;
 mod workflow;
 mod workspaces;
 /// Trusted current execution bindings supplied by runtime/adapter composition, never browser claims.

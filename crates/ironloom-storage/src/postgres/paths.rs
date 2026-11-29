@@ -3,6 +3,8 @@ use super::{dispatch::DispatchLease, *};
 use ironloom_core::WorkerId;
 use ironloom_worktrees::files::ordinary_path;
 
+const MAX_PATHS: usize = 4096;
+
 /// Independent filesystem namespace within an assignment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PathArea {
@@ -75,11 +77,13 @@ impl Batch {
         operation: &PathOperation,
         paths: &[PathAccess],
     ) -> Result<(), DatabaseError> {
-        const MAX_PATHS: usize = 4096;
         if paths.is_empty() || paths.len() > MAX_PATHS {
             return Err(DatabaseError::Conflict);
         }
         self.require_dispatch(claim).await?;
+        if paths.iter().any(|path| path.area == PathArea::Workspace) {
+            self.require_source_mutable(claim).await?;
+        }
         self.path_activity(claim, operation, false).await?;
         let (kind, id) = operation.parts();
         let rows=sqlx::query("SELECT area,relative_path,subtree,operation_kind,operation_id,worker_id,fence FROM ironloom.file_owners WHERE assignment_id=$1")
@@ -123,6 +127,38 @@ impl Batch {
         for path in paths {
             sqlx::query("INSERT INTO ironloom.file_owners(assignment_id,area,relative_path,subtree,worker_id,operation_kind,operation_id,fence) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
                 .bind(claim.assignment_id.as_str()).bind(path.area.name()).bind(&path.path).bind(path.subtree).bind(worker.as_str()).bind(kind).bind(id).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).execute(&mut *self.tx).await?;
+        }
+        Ok(())
+    }
+    /// Checks bounded read paths without creating mutation or write ownership records.
+    /// Hold this transaction through the read: the current dispatch lock serializes source
+    /// admission, while existing unresolved writers continue to exclude overlapping reads.
+    /// Frozen source remains readable; missing authority and overlapping ownership deny.
+    pub async fn require_read_paths(
+        &mut self,
+        claim: &DispatchLease,
+        paths: &[PathAccess],
+    ) -> Result<(), DatabaseError> {
+        if paths.is_empty() || paths.len() > MAX_PATHS {
+            return Err(DatabaseError::Conflict);
+        }
+        self.require_dispatch(claim).await?;
+        let rows = sqlx::query(
+            "SELECT area,relative_path,subtree FROM ironloom.file_owners WHERE assignment_id=$1",
+        )
+        .bind(claim.assignment_id.as_str())
+        .fetch_all(&mut *self.tx)
+        .await?;
+        for row in rows {
+            let area = match row.get::<String, _>("area").as_str() {
+                "workspace" => PathArea::Workspace,
+                "artifacts" => PathArea::Artifacts,
+                _ => return Err(DatabaseError::Corrupt),
+            };
+            let held = PathAccess::new(area, row.get("relative_path"), row.get("subtree"))?;
+            if paths.iter().any(|path| path.overlaps(&held)) {
+                return Err(DatabaseError::Conflict);
+            }
         }
         Ok(())
     }
