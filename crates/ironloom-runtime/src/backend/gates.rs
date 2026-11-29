@@ -1,0 +1,689 @@
+//! Required gates on exact frozen source, with durable original process ownership and bounded drains.
+use super::*;
+use assignments::{AssignmentRun, stored_run};
+use ironloom_gates::{GateResult, GateStatus, factory::GateSpec};
+use ironloom_process_graph::factory::{PlanApproval, PlanRevision};
+use ironloom_storage::postgres::{
+    dispatch::DispatchLease,
+    paths::{PathAccess, PathArea, PathOperation},
+    processes::ProcessState,
+};
+use ironloom_workers::{output, process, sandbox::Launch};
+use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+use tokio::sync::watch;
+
+const GATE_KIND: &str = "gate_execution";
+const CONTROL_INTERVAL: Duration = Duration::from_secs(1);
+const LEASE_INTERVAL: Duration = Duration::from_secs(10);
+const GATE_LEASE: Duration = Duration::from_secs(30);
+const NO_EXIT_CODE: i32 = -1;
+
+/// One exact configured required check and its confirmed, bounded observed result.
+/// A result alone grants no review, source write, integration or delivery permission.
+#[derive(Clone, Debug)]
+pub struct RequiredGateResult {
+    spec: GateSpec,
+    result: GateResult,
+}
+impl RequiredGateResult {
+    /// Original owner-configured command, never replaced by a model proposal.
+    pub fn spec(&self) -> &GateSpec {
+        &self.spec
+    }
+    /// Confirmed original process result, eligible only while the enclosing binding remains current.
+    pub fn result(&self) -> &GateResult {
+        &self.result
+    }
+}
+/// Required gate results bound to one original claim, worker, exact plan and frozen content.
+/// Consumers must recheck this token at each later validation boundary; it is not a reviewer verdict.
+#[derive(Clone, Debug)]
+pub struct AssignmentGateResults {
+    binding: GateBinding,
+    gates: Vec<RequiredGateResult>,
+}
+impl AssignmentGateResults {
+    /// Exact original inspected content and frozen revision.
+    pub fn content(&self) -> SourceValidationContent {
+        self.binding.content()
+    }
+    /// Exact approved plan, including its material policy epoch.
+    pub fn plan(&self) -> &PlanRevision {
+        &self.binding.plan
+    }
+    /// Confirmed results in the explicit configured required-check order.
+    pub fn gates(&self) -> &[RequiredGateResult] {
+        &self.gates
+    }
+    /// Reports only whether all explicitly required gates passed. This never supplies missing policy,
+    /// reviewer approval, integration order, publication, merge or delivery permission.
+    pub fn passed(&self) -> bool {
+        self.gates
+            .iter()
+            .all(|gate| gate.result.status == GateStatus::Passed)
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateBinding {
+    assignment: AssignmentId,
+    project: ProjectId,
+    node: NodeId,
+    instance: ActorId,
+    fence: Counter,
+    worker: WorkerId,
+    content: ironloom_gates::factory::ValidationContent,
+    freeze_revision: u64,
+    plan: PlanRevision,
+    approval: PlanApproval,
+}
+impl GateBinding {
+    fn content(&self) -> SourceValidationContent {
+        SourceValidationContent {
+            content: self.content.clone(),
+            freeze_revision: self.freeze_revision,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateRecord {
+    binding: GateBinding,
+    spec: GateSpec,
+    outcome: Option<GateObservation>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateObservation {
+    result: GateResult,
+    cancelled: bool,
+    timed_out: bool,
+    stdout_bytes: Counter,
+    stderr_bytes: Counter,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+impl FactoryBackend {
+    /// Runs only the current approved plan's exact configured required checks on frozen source.
+    /// The owned task continues physical monitoring and observation after caller loss. Repeated starts
+    /// for the same binding observe saved completion or conflict with the original; they never relaunch.
+    /// Source is read-only and only the explicit managed gate-output area is writable. No uncontained
+    /// executor, inferred command, fake tool invocation or review/delivery authority is introduced.
+    pub async fn run_assignment_gates(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        content: SourceValidationContent,
+    ) -> Result<AssignmentGateResults, ServiceError> {
+        tokio::spawn(async move { self.run_required_gates(claim, worker, content).await })
+            .await
+            .map_err(|_| ServiceError::Unavailable)?
+    }
+    /// Rechecks current original authority, exact plan/policy and content plus every saved confirmed
+    /// process result before a later consumer uses this token. Historical results remain observations.
+    pub async fn require_assignment_gate_results(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        expected: &AssignmentGateResults,
+    ) -> Result<(), ServiceError> {
+        self.require_gate_binding(claim, worker, &expected.binding)
+            .await?;
+        let required = &expected
+            .binding
+            .plan
+            .validation
+            .as_ref()
+            .ok_or(ServiceError::ApprovalRequired)?
+            .required_gates;
+        if expected.gates.len() != required.len() {
+            return Err(ServiceError::Conflict);
+        }
+        for (gate, spec) in expected.gates.iter().zip(required) {
+            if &gate.spec != spec {
+                return Err(ServiceError::Conflict);
+            }
+            let key = gate_key(&expected.binding, spec)?;
+            let saved = self
+                .store
+                .get(GATE_KIND, &key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?;
+            let record = gate_record(saved, &expected.binding, spec)?;
+            if record
+                .outcome
+                .as_ref()
+                .is_none_or(|outcome| outcome.result != gate.result)
+            {
+                return Err(ServiceError::Conflict);
+            }
+            let process = self
+                .store
+                .process(&key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?;
+            if !process.state.terminal()
+                || process.assignment != expected.binding.assignment
+                || process.worker != expected.binding.worker
+                || process.node != expected.binding.node
+                || process.instance != expected.binding.instance
+                || process.fence != expected.binding.fence
+                || gate.result.status == GateStatus::Passed
+                    && process.state != ProcessState::Stopped
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
+        self.require_gate_binding(claim, worker, &expected.binding)
+            .await
+    }
+    async fn run_required_gates(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        content: SourceValidationContent,
+    ) -> Result<AssignmentGateResults, ServiceError> {
+        self.require_assignment_validation_content(&claim, &worker, &content)
+            .await?;
+        let (batch, binding, _) = self.gate_batch(&claim, &worker, &content, None).await?;
+        drop(batch);
+        let specs = binding
+            .plan
+            .validation
+            .as_ref()
+            .ok_or(ServiceError::ApprovalRequired)?
+            .required_gates
+            .clone();
+        let mut gates = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let result = self
+                .clone()
+                .run_required_gate(&claim, &binding, &spec)
+                .await?;
+            gates.push(RequiredGateResult { spec, result });
+        }
+        let results = AssignmentGateResults { binding, gates };
+        self.require_assignment_gate_results(&claim, &worker, &results)
+            .await?;
+        Ok(results)
+    }
+    async fn require_gate_binding(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        binding: &GateBinding,
+    ) -> Result<(), ServiceError> {
+        let content = binding.content();
+        self.require_assignment_validation_content(claim, worker, &content)
+            .await?;
+        let (batch, _, _) = self
+            .gate_batch(claim, worker, &content, Some(binding))
+            .await?;
+        drop(batch);
+        Ok(())
+    }
+    async fn gate_batch(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        content: &SourceValidationContent,
+        expected: Option<&GateBinding>,
+    ) -> Result<(Box<Batch>, GateBinding, AssignmentRun), ServiceError> {
+        if content.content.assignment_id != claim.assignment_id
+            || content.content.mutation_fence != claim.fence
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let id = actor(claim.assignment_id.as_str())?;
+        let run = stored_run(
+            self.store
+                .get("assignment", &id)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        let mut batch = self.gate_observation_batch(&run).await?;
+        batch.lock_configuration().await.map_err(database)?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        let run = stored_run(
+            batch
+                .get("assignment", &id)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        self.workspace_authority(claim, worker, &run).await?;
+        let snapshot = conversations::stored_snapshot(
+            batch
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        if snapshot.active_assignment_id.as_ref() != Some(&claim.assignment_id)
+            || snapshot.session.active_turn_id.as_ref() != Some(&run.turn_id)
+            || !snapshot.pending_questions.is_empty()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let plan = snapshot
+            .plan
+            .clone()
+            .ok_or(ServiceError::ApprovalRequired)?;
+        let approval = snapshot
+            .approval
+            .clone()
+            .ok_or(ServiceError::ApprovalRequired)?;
+        self.require_current_plan_validation(&mut batch, &plan)
+            .await?;
+        ironloom_supervisor::workflow::approve(
+            &plan,
+            &approval,
+            &approval.approved_by,
+            &run.project_id,
+        )
+        .map_err(ServiceError::Validation)?;
+        self.require(
+            &approval.approved_by,
+            Resource::new(ResourceData {
+                kind: ResourceKind::Project,
+                id: actor(run.project_id.as_str())?,
+                project_id: Some(run.project_id.clone()),
+            })
+            .map_err(ServiceError::Validation)?,
+            Permission::Approve,
+        )
+        .await?;
+        let binding = GateBinding {
+            assignment: claim.assignment_id.clone(),
+            project: claim.project_id.clone(),
+            node: claim.node_id.clone(),
+            instance: claim.instance.clone(),
+            fence: claim.fence,
+            worker: worker.clone(),
+            content: content.content.clone(),
+            freeze_revision: content.freeze_revision,
+            plan,
+            approval,
+        };
+        if expected.is_some_and(|expected| expected != &binding) {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_validation_record(&mut batch, claim, content)
+            .await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active(&run.origin_session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        Ok((batch, binding, run))
+    }
+    async fn gate_observation_batch(
+        &self,
+        run: &AssignmentRun,
+    ) -> Result<Box<Batch>, ServiceError> {
+        let command = CommandId::new(format!("gate-observation-{}", uuid::Uuid::new_v4()))
+            .map_err(|_| ServiceError::Unavailable)?;
+        match self
+            .store
+            .begin(
+                &run.operator_id,
+                &command,
+                &serde_json::json!({"assignment":run.assignment_id}),
+                &actor(&format!("conversation:{}", run.conversation_id.as_str()))?,
+            )
+            .await
+            .map_err(database)?
+        {
+            Operation::Write(batch) => Ok(batch),
+            Operation::Replay(_) => Err(ServiceError::Unavailable),
+        }
+    }
+    async fn run_required_gate(
+        self: Arc<Self>,
+        claim: &DispatchLease,
+        binding: &GateBinding,
+        spec: &GateSpec,
+    ) -> Result<GateResult, ServiceError> {
+        self.require_gate_binding(claim, &binding.worker, binding)
+            .await?;
+        let runner = self
+            .command_runner
+            .as_ref()
+            .ok_or(ServiceError::Unavailable)?;
+        let workspace = self.assignment_workspace(claim, &binding.worker).await?;
+        let key = gate_key(binding, spec)?;
+        let paths = WorkerPaths::new(WorkerPathsData {
+            assignment_id: claim.assignment_id.clone(),
+            worker_id: binding.worker.clone(),
+            write_files: vec![],
+            write_directories: vec![],
+            artifact_area: format!("validation/{}", key.as_str()),
+        })
+        .map_err(ServiceError::Validation)?;
+        let artifacts = ironloom_storage::command_artifacts::CommandArtifacts::open(
+            &self.infrastructure.projects_root,
+            &claim.project_id,
+            &claim.assignment_id,
+            &paths,
+        )
+        .map_err(|_| ServiceError::Unavailable)?;
+        let launch = Launch::new(
+            workspace.root().into(),
+            artifacts.root().into(),
+            paths.clone(),
+            spec.argv.clone(),
+        )
+        .map_err(|_| ServiceError::Unavailable)?;
+        let body = value(&launch)?;
+        let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
+        let (mut batch, _, run) = self
+            .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
+            .await?;
+        if let Some(saved) = batch.get(GATE_KIND, &key).await.map_err(database)? {
+            let record = gate_record(saved, binding, spec)?;
+            return record
+                .outcome
+                .map(|outcome| outcome.result)
+                .ok_or(ServiceError::Conflict);
+        }
+        if !batch
+            .prepare_process(claim, &key, &binding.worker, &boot, &body)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch
+            .acquire_paths(
+                claim,
+                &binding.worker,
+                &PathOperation::Process(key.clone()),
+                &[
+                    PathAccess::new(PathArea::Artifacts, paths.artifact_area.clone(), true)
+                        .map_err(database)?,
+                ],
+            )
+            .await
+            .map_err(database)?;
+        let record = GateRecord {
+            binding: binding.clone(),
+            spec: spec.clone(),
+            outcome: None,
+        };
+        batch
+            .put(
+                GATE_KIND,
+                &key,
+                Some(&claim.project_id),
+                Some(&actor(claim.assignment_id.as_str())?),
+                None,
+                &value(&record)?,
+            )
+            .await
+            .map_err(database)?;
+        (*batch).commit(&body).await.map_err(database)?;
+        let mut pending = match runner.prepare(launch).await {
+            Ok(pending) => pending,
+            Err(_) => {
+                self.observe_gate(
+                    claim,
+                    &run,
+                    &key,
+                    ProcessState::NotStarted,
+                    Some(unavailable_gate()),
+                )
+                .await?;
+                return Err(ServiceError::Unavailable);
+            }
+        };
+        let identity = match owned_process::original_identity(&mut pending, &boot) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None)
+                    .await?;
+                return Err(error);
+            }
+        };
+        let mut batch = self.gate_observation_batch(&run).await?;
+        batch
+            .process_started(claim, &key, identity.pid, identity.start)
+            .await
+            .map_err(database)?;
+        (*batch).commit(&body).await.map_err(database)?;
+        let namespace = match owned_process::stage_namespace(&mut pending, &identity).await {
+            Ok(namespace) => namespace,
+            Err(error) => {
+                let _ = process::stop(pending.child(), &identity).await;
+                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None)
+                    .await?;
+                let _ = self.store.uncertain_claim(claim).await;
+                return Err(error);
+            }
+        };
+        let mut batch = self.gate_observation_batch(&run).await?;
+        batch
+            .process_namespace(claim, &key, namespace.pid, namespace.start)
+            .await
+            .map_err(database)?;
+        (*batch).commit(&body).await.map_err(database)?;
+        let release = async {
+            self.require_gate_binding(claim, &binding.worker, binding)
+                .await?;
+            let (batch, _, _) = self
+                .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
+                .await?;
+            let result = owned_process::release_payload(&mut pending).await;
+            drop(batch);
+            result
+        }
+        .await;
+        if let Err(error) = release {
+            let stopped = owned_process::stop_namespace(&mut pending, &identity, &namespace).await;
+            self.observe_gate(
+                claim,
+                &run,
+                &key,
+                if stopped {
+                    ProcessState::Stopped
+                } else {
+                    ProcessState::Uncertain
+                },
+                stopped.then(unavailable_gate),
+            )
+            .await?;
+            if !stopped {
+                let _ = self.store.uncertain_claim(claim).await;
+            }
+            return Err(error);
+        }
+        let (sink, chunks) = output::channel();
+        drop(chunks);
+        let (cancel, cancelled) = watch::channel(false);
+        let (done, completed) = watch::channel(false);
+        let monitor = tokio::spawn(output::monitor(
+            pending.into_child(),
+            identity,
+            namespace,
+            Duration::from_millis(spec.timeout_ms.get()),
+            cancelled,
+            sink,
+        ));
+        let maintain = tokio::spawn(self.clone().maintain_gate(
+            claim.clone(),
+            binding.clone(),
+            run.clone(),
+            key.clone(),
+            cancel,
+            completed,
+        ));
+        let observed = monitor.await;
+        done.send_replace(true);
+        let _ = maintain.await;
+        let outcome = match observed {
+            Ok(Ok(outcome)) => outcome,
+            _ => {
+                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None)
+                    .await?;
+                let _ = self.store.uncertain_claim(claim).await;
+                return Err(ServiceError::Unavailable);
+            }
+        };
+        let observation = GateObservation {
+            result: GateResult {
+                status: if outcome.status.success() && !outcome.cancelled && !outcome.timed_out {
+                    GateStatus::Passed
+                } else {
+                    GateStatus::Failed
+                },
+                exit_code: outcome.status.code().unwrap_or(NO_EXIT_CODE),
+                stdout: outcome.stdout.text,
+                stderr: outcome.stderr.text,
+            },
+            cancelled: outcome.cancelled,
+            timed_out: outcome.timed_out,
+            stdout_bytes: Counter::new(outcome.stdout.bytes),
+            stderr_bytes: Counter::new(outcome.stderr.bytes),
+            stdout_truncated: outcome.stdout.truncated,
+            stderr_truncated: outcome.stderr.truncated,
+        };
+        let result = observation.result.clone();
+        self.observe_gate(claim, &run, &key, ProcessState::Stopped, Some(observation))
+            .await?;
+        self.require_gate_binding(claim, &binding.worker, binding)
+            .await?;
+        Ok(result)
+    }
+    async fn observe_gate(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        key: &ActorId,
+        state: ProcessState,
+        outcome: Option<GateObservation>,
+    ) -> Result<(), ServiceError> {
+        let mut batch = self.gate_observation_batch(run).await?;
+        batch
+            .observe_process(claim, key, state)
+            .await
+            .map_err(database)?;
+        if state.terminal() {
+            let saved = batch
+                .get(GATE_KIND, key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?;
+            let mut record: GateRecord =
+                serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+            if record.binding.assignment != claim.assignment_id
+                || record.binding.fence != claim.fence
+                || record.binding.instance != claim.instance
+                || record.outcome.is_some()
+            {
+                return Err(ServiceError::Conflict);
+            }
+            record.outcome = outcome;
+            batch
+                .put(
+                    GATE_KIND,
+                    key,
+                    Some(&claim.project_id),
+                    Some(&actor(claim.assignment_id.as_str())?),
+                    Some(saved.revision),
+                    &value(&record)?,
+                )
+                .await
+                .map_err(database)?;
+            batch
+                .release_paths(claim, &PathOperation::Process(key.clone()))
+                .await
+                .map_err(database)?;
+        }
+        (*batch)
+            .commit(&serde_json::json!({"process":key,"state":state.name()}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    async fn maintain_gate(
+        self: Arc<Self>,
+        mut claim: DispatchLease,
+        binding: GateBinding,
+        run: AssignmentRun,
+        key: ActorId,
+        cancel: watch::Sender<bool>,
+        mut done: watch::Receiver<bool>,
+    ) {
+        let mut interval = tokio::time::interval(CONTROL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut renewed = tokio::time::Instant::now();
+        loop {
+            tokio::select! {_=done.changed()=>return,_=interval.tick()=>{}}
+            let check = async {
+                self.require_gate_binding(&claim, &binding.worker, &binding)
+                    .await?;
+                if renewed.elapsed() >= LEASE_INTERVAL {
+                    claim = self
+                        .store
+                        .renew_claim(&claim, GATE_LEASE)
+                        .await
+                        .map_err(database)?;
+                    renewed = tokio::time::Instant::now();
+                }
+                Ok::<(), ServiceError>(())
+            };
+            let checked = tokio::select! {_=done.changed()=>return,result=check=>result};
+            if checked.is_err() {
+                cancel.send_replace(true);
+                tokio::select! {_=done.changed()=>{},_=self.observe_gate(&claim,&run,&key,ProcessState::CancellationRequested,None)=>{}}
+                return;
+            }
+        }
+    }
+}
+fn gate_key(binding: &GateBinding, spec: &GateSpec) -> Result<ActorId, ServiceError> {
+    actor(&format!(
+        "gate-{}",
+        hex::encode(Sha256::digest(
+            value(&(binding, spec))?.to_string().as_bytes()
+        ))
+    ))
+}
+fn gate_record(
+    saved: ironloom_storage::postgres::Record,
+    binding: &GateBinding,
+    spec: &GateSpec,
+) -> Result<GateRecord, ServiceError> {
+    if saved.project.as_ref() != Some(&binding.project)
+        || saved.assignment.as_ref().map(AssignmentId::as_str) != Some(binding.assignment.as_str())
+    {
+        return Err(ServiceError::Unavailable);
+    }
+    let record: GateRecord =
+        serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+    if &record.binding != binding || &record.spec != spec {
+        return Err(ServiceError::Conflict);
+    }
+    Ok(record)
+}
+fn unavailable_gate() -> GateObservation {
+    GateObservation {
+        result: GateResult::failed(NO_EXIT_CODE, "gate launch unavailable"),
+        cancelled: false,
+        timed_out: false,
+        stdout_bytes: Counter::new(0),
+        stderr_bytes: Counter::new(0),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
