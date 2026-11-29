@@ -53,6 +53,7 @@ mod scheduler;
 pub use role_tools::RoleStep;
 pub use scheduler::AssignmentProgress;
 mod workflow;
+mod workspaces;
 /// Trusted current execution bindings supplied by runtime/adapter composition, never browser claims.
 #[derive(Clone)]
 pub struct BackendInfrastructure {

@@ -41,3 +41,6 @@ pub mod factory;
 
 /// Pure filesystem tool scope decisions.
 pub mod files;
+
+/// Assignment Git worktree creation and safe reattachment under runtime mutation ownership.
+pub mod lifecycle;
