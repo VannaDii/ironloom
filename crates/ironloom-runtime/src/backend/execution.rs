@@ -518,7 +518,8 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
-        if copy.acknowledged_revision != copy.revision {
+        let acknowledged = copy.acknowledged_revision != copy.revision;
+        if acknowledged {
             let mut applied = (*copy).clone();
             applied.acknowledged_revision = applied.revision;
             let applied = ironloom_process_graph::factory::InstructionCopy::new(applied)
@@ -613,7 +614,17 @@ impl FactoryBackend {
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {
-                dispatch: None,
+                dispatch: acknowledged.then(|| commands::DispatchCommit {
+                    changes: vec![ironloom_storage::postgres::changes::ChangeInput {
+                        scope: ironloom_storage::postgres::changes::ChangeScope::Assignment(
+                            run.assignment_id.clone(),
+                        ),
+                        change: ironloom_storage::postgres::changes::Change::StateChanged {},
+                    }],
+                    session: Some(original.origin_session.clone()),
+                    claim: Some(claim.clone()),
+                    released: None,
+                }),
                 command_id: command,
                 project_id: run.project_id.clone(),
                 human_interaction: false,

@@ -20,61 +20,76 @@ class AssignmentInstructions extends StatefulWidget {
 class _AssignmentInstructionsState extends State<AssignmentInstructions> {
   List<InstructionCopy> copies = [];
   String? error;
-  bool watching = false;
-  int? loadingEpoch;
+  StreamSubscription<InstructionCopiesProjection>? subscription;
+  Counter? watermark;
   int epoch = 0;
-  Timer? timer;
-  @override
-  void initState() {
-    super.initState();
-    timer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (watching) unawaited(load());
-    });
-  }
-
+  bool watching = false;
   @override
   void didUpdateWidget(covariant AssignmentInstructions old) {
     super.didUpdateWidget(old);
-    if (old.assignment.value != widget.assignment.value) {
+    if (old.assignment.value != widget.assignment.value ||
+        old.client != widget.client) {
       ++epoch;
       copies = [];
       error = null;
       watching = false;
+      watermark = null;
+      unawaited(subscription?.cancel());
+      subscription = null;
     }
   }
 
   @override
   void dispose() {
-    timer?.cancel();
+    ++epoch;
+    unawaited(subscription?.cancel());
     super.dispose();
   }
 
   Future<void> load() async {
-    final generation = epoch;
-    if (loadingEpoch == generation) return;
-    loadingEpoch = generation;
-    try {
-      final value = await widget.client.instructionCopies(widget.assignment);
-      if (mounted && generation == epoch) {
-        setState(() {
-          copies = value;
-          error = null;
-          watching = true;
-        });
-      }
-    } on Object catch (failure) {
-      if (mounted && generation == epoch) {
-        setState(() {
-          error = displayError(failure);
-          if (failure is ApiFailure && [401, 403].contains(failure.status)) {
-            copies = [];
-            watching = false;
-          }
-        });
-      }
-    } finally {
-      if (loadingEpoch == generation) loadingEpoch = null;
-    }
+    final generation = ++epoch;
+    unawaited(subscription?.cancel());
+    subscription = null;
+    if (!mounted || generation != epoch) return;
+    setState(() {
+      error = null;
+      watching = true;
+    });
+    subscription = widget.client
+        .instructionCopyUpdates(widget.assignment, after: watermark)
+        .listen(
+          (value) {
+            if (!mounted || generation != epoch) return;
+            setState(() {
+              copies = value.copies;
+              watermark = value.watermark;
+              error = null;
+            });
+          },
+          onError: (Object failure) {
+            if (!mounted || generation != epoch) return;
+            setState(() {
+              error = displayError(failure);
+              watching = false;
+              if (failure is ApiFailure &&
+                  [401, 403].contains(failure.status)) {
+                copies = [];
+                watermark = null;
+              }
+              if (failure is ApiFailure && failure.requiresResync) {
+                watermark = null;
+              }
+            });
+          },
+          onDone: () {
+            if (!mounted || generation != epoch || !watching) return;
+            setState(() {
+              watching = false;
+              error ??= 'Updates disconnected. Reconnect to continue.';
+            });
+          },
+          cancelOnError: true,
+        );
   }
 
   @override
@@ -86,7 +101,9 @@ class _AssignmentInstructionsState extends State<AssignmentInstructions> {
       ),
       AsyncAction(
         key: ValueKey(widget.assignment.value),
-        label: 'Read active instruction copies',
+        label: watermark == null
+            ? 'Read active instruction copies'
+            : 'Reconnect instruction updates',
         action: load,
       ),
       if (error != null) Notice(error!, error: true),

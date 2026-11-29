@@ -28,16 +28,49 @@ class _ModelsPageState extends State<ModelsPage> {
   List<ModelCard> models = [];
   ActorId? after;
   final downloads = <String, DownloadProgress>{};
-  Timer? timer;
-  bool polling = false;
+  final subscriptions = <String, StreamSubscription<DownloadProjection>>{};
+  final watermarks = <String, Counter>{};
+  final downloadTokens = <String, Object>{};
+  final downloadErrors = <String, String>{};
+  int downloadEpoch = 0;
   final controlling = <String>{};
   int searchGeneration = 0;
   @override
   void initState() {
     super.initState();
     query.addListener(invalidateSearch);
-    project.addListener(invalidateSearch);
-    timer = Timer.periodic(const Duration(seconds: 2), (_) => poll());
+    project.addListener(invalidateProject);
+  }
+
+  void clearDownloadViews() {
+    ++downloadEpoch;
+    for (final subscription in subscriptions.values) {
+      unawaited(subscription.cancel());
+    }
+    subscriptions.clear();
+    watermarks.clear();
+    downloadTokens.clear();
+    downloadErrors.clear();
+    downloads.clear();
+  }
+
+  void invalidateProject() {
+    clearDownloadViews();
+    invalidateSearch();
+  }
+
+  @override
+  void didUpdateWidget(covariant ModelsPage old) {
+    super.didUpdateWidget(old);
+    if (old.client != widget.client ||
+        old.configurationRevision?.toJson() !=
+            widget.configurationRevision?.toJson()) {
+      clearDownloadViews();
+      ++searchGeneration;
+      models = [];
+      after = null;
+      error = null;
+    }
   }
 
   void invalidateSearch() {
@@ -52,7 +85,7 @@ class _ModelsPageState extends State<ModelsPage> {
 
   @override
   void dispose() {
-    timer?.cancel();
+    clearDownloadViews();
     query.dispose();
     project.dispose();
     downloadId.dispose();
@@ -102,35 +135,59 @@ class _ModelsPageState extends State<ModelsPage> {
         operation: DownloadOperation.start,
       ),
     );
-    if (mounted) setState(() => downloads[value.downloadId.value] = value);
+    if (mounted) {
+      setState(() => downloads[value.downloadId.value] = value);
+      watchDownload(value.downloadId);
+    }
   }
 
-  Future<void> poll() async {
-    if (polling) return;
-    polling = true;
-    try {
-      for (final entry in downloads.entries.toList()) {
-        if (!mounted ||
-            entry.value.terminated ||
-            controlling.contains(entry.key)) {
-          continue;
-        }
-        try {
-          final value = await widget.client.downloadProgress(
-            entry.value.downloadId,
-          );
-          if (mounted &&
-              !controlling.contains(entry.key) &&
-              identical(downloads[entry.key], entry.value)) {
-            setState(() => downloads[entry.key] = value);
-          }
-        } on Object catch (e) {
-          if (mounted) setState(() => error = displayError(e));
-        }
-      }
-    } finally {
-      polling = false;
-    }
+  void watchDownload(ActorId id) {
+    final key = id.value;
+    final epoch = downloadEpoch;
+    final token = Object();
+    downloadTokens[key] = token;
+    unawaited(subscriptions.remove(key)?.cancel());
+    downloadErrors.remove(key);
+    bool current() =>
+        mounted &&
+        downloadEpoch == epoch &&
+        identical(downloadTokens[key], token);
+    subscriptions[key] = widget.client
+        .downloadUpdates(id, after: watermarks[key])
+        .listen(
+          (value) {
+            if (!current()) return;
+            setState(() {
+              downloads[key] = value.progress;
+              watermarks[key] = value.watermark;
+              downloadErrors.remove(key);
+            });
+          },
+          onError: (Object failure) {
+            if (!current()) return;
+            setState(() {
+              error = displayError(failure);
+              downloadErrors[key] = displayError(failure);
+              if (failure is ApiFailure && failure.requiresResync) {
+                watermarks.remove(key);
+              }
+              if (failure is ApiFailure &&
+                  [401, 403].contains(failure.status)) {
+                downloads.remove(key);
+                watermarks.remove(key);
+                downloadTokens.remove(key);
+              }
+            });
+          },
+          onDone: () {
+            if (!current()) return;
+            setState(() {
+              downloadErrors[key] ??=
+                  'Updates disconnected. Reconnect to continue.';
+            });
+          },
+          cancelOnError: true,
+        );
   }
 
   Future<void> control(
@@ -151,7 +208,7 @@ class _ModelsPageState extends State<ModelsPage> {
           operation: operation,
         ),
       );
-      if (mounted) setState(() => downloads[value.downloadId.value] = updated);
+      if (mounted) watchDownload(updated.downloadId);
     } finally {
       controlling.remove(id);
     }
@@ -240,8 +297,7 @@ class _ModelsPageState extends State<ModelsPage> {
         client: widget.client,
         project: selectedProject,
         onRecover: (id) async {
-          final value = await widget.client.downloadProgress(id);
-          if (mounted) setState(() => downloads[id.value] = value);
+          watchDownload(id);
         },
       ),
       if (error != null) Notice(error!, error: true),
@@ -315,12 +371,7 @@ class _ModelsPageState extends State<ModelsPage> {
           AsyncAction(
             label: 'Read saved progress',
             action: () async {
-              final value = await widget.client.downloadProgress(
-                ActorId(downloadId.text.trim()),
-              );
-              if (mounted) {
-                setState(() => downloads[value.downloadId.value] = value);
-              }
+              watchDownload(ActorId(downloadId.text.trim()));
             },
           ),
         ],
@@ -329,6 +380,13 @@ class _ModelsPageState extends State<ModelsPage> {
         Section(
           'Download ${download.downloadId.value}',
           children: [
+            if (downloadErrors[download.downloadId.value] case final failure?)
+              Notice(failure, error: true),
+            if (downloadErrors.containsKey(download.downloadId.value))
+              TextButton(
+                onPressed: () => watchDownload(download.downloadId),
+                child: const Text('Reconnect download updates'),
+              ),
             Text(
               '${download.receivedBytes} / ${download.totalBytes?.toJson() ?? 'unknown'} bytes\nPinned revision: ${download.source.revision.value}\n${download.terminated
                   ? 'Transfer termination confirmed'

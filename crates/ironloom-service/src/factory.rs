@@ -1988,3 +1988,29 @@ InstructionCommand, InstructionCommandData {
     Ok(())
 }
 }
+
+ironloom_core::contract! {
+/// Current authorized download state paired with its exact durable aggregate watermark.
+DownloadProjection, DownloadProjectionData {
+    /// Current progress; this is a coalesced snapshot, never an old event payload.
+    progress: ironloom_models::factory::DownloadProgress,
+    /// Exact download-scope sequence observed in the same database statement.
+    watermark: Counter,
+} |value| { let _ = value; Ok(()) }
+}
+ironloom_core::contract! {
+/// Current authorized copied instructions paired with their exact durable assignment watermark.
+InstructionCopiesProjection, InstructionCopiesProjectionData {
+    /// Exact route scope, including when the current copy list is empty.
+    assignment_id: AssignmentId,
+    /// Complete current copied instructions, ordered by stored identity.
+    copies: Vec<ironloom_process_graph::factory::InstructionCopy>,
+    /// Exact assignment-scope sequence observed with this current list.
+    watermark: Counter,
+} |value| {
+    if value.copies.iter().any(|copy| copy.assignment_id != value.assignment_id) {
+        return Err(ValidationErrors::field("copies", "assignment_mismatch"));
+    }
+    Ok(())
+}
+}
