@@ -1,9 +1,16 @@
 //! Current canonical resource catalog and claimed-role local execution authority.
 use super::*;
 mod authority;
+mod callbacks;
+#[cfg(target_os = "linux")]
+mod helpers;
+mod lifecycle;
 mod state;
 mod templates;
 pub use authority::EngineLoadAdmission;
+pub use callbacks::EngineCallbacks;
+#[cfg(target_os = "linux")]
+pub use helpers::EngineHelperPolicy;
 use ironloom_core::validation::ValidationErrors;
 use ironloom_models::{
     devices::native::{DeviceView, NativeAddress},

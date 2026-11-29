@@ -46,6 +46,58 @@ pub(super) struct LoadRecord {
     pub role_id: ActorId,
     /// Original assignment claim generation, separate from the residency generation.
     pub dispatch_fence: Counter,
+    /// Original private helper lifecycle, retained even if its caller loses authorization.
+    pub helper: Option<HelperProcess>,
+    /// Once-only physical dispatch identities, retained after completion and stopped residency.
+    /// Removing an active-use protection never permits the same invocation to execute again.
+    pub dispatched_inferences: Vec<InferenceId>,
+}
+/// Durable private helper execution phase; uncertainty never proves a process stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum HelperPhase {
+    /// Exact launch intent committed before spawn.
+    Intent,
+    /// Original kernel identity committed before explicit release.
+    Running,
+    /// Original identity or termination outcome is not confirmed.
+    Uncertain,
+    /// Original child is reaped and its matching kernel identity is gone.
+    Stopped,
+}
+/// Original kernel identity, independent from service-node identity or PID reuse.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HelperIdentity {
+    /// Original kernel boot identity.
+    pub boot: ActorId,
+    /// Original process ID.
+    pub pid: Counter,
+    /// Kernel start ticks within that boot.
+    pub start: Counter,
+}
+/// Protected current helper record; this is not an operator or transport view.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HelperProcess {
+    /// Immutable helper identity bound by the central residency ledger.
+    pub id: ActorId,
+    /// Actual original service process which owns the child.
+    pub parent: HelperIdentity,
+    /// Original child identity, absent only before confirmed spawn observation.
+    pub child: Option<HelperIdentity>,
+    /// Exact descriptor-bound executable path selected by infrastructure.
+    pub executable: PathBuf,
+    /// Exact pinned executable content digest.
+    pub sha256: ActorId,
+    /// Exact nonsecret launch/configuration fingerprint; never replayed as a command.
+    pub launch_hash: ActorId,
+    /// Original private loopback endpoint, never resolved from browser input.
+    pub endpoint: String,
+    /// Original owned private credential file; no raw material is stored here.
+    pub credential_file: PathBuf,
+    /// Current observed lifecycle phase.
+    pub phase: HelperPhase,
 }
 impl Validate for ResourceCatalogData {
     fn validate(&self) -> Result<(), ValidationErrors> {
@@ -54,11 +106,19 @@ impl Validate for ResourceCatalogData {
             return Err(invalid_catalog());
         }
         let mut ids = BTreeSet::new();
+        let mut dispatched = BTreeSet::new();
         for load in &self.loads {
             if !ids.insert(&load.resident_id)
                 || load.dispatch_fence.get() == 0
                 || load.weights.is_empty()
                 || load.weights.iter().collect::<BTreeSet<_>>().len() != load.weights.len()
+            {
+                return Err(invalid_catalog());
+            }
+            if load
+                .dispatched_inferences
+                .iter()
+                .any(|id| !dispatched.insert(id))
             {
                 return Err(invalid_catalog());
             }
@@ -78,6 +138,70 @@ impl Validate for ResourceCatalogData {
                 .ok_or_else(invalid_catalog)?;
             if resident.key != load.key()? {
                 return Err(invalid_catalog());
+            }
+            if resident
+                .active
+                .iter()
+                .any(|id| !load.dispatched_inferences.contains(id))
+            {
+                return Err(invalid_catalog());
+            }
+            if resident.helper_id.as_ref() != load.helper.as_ref().map(|helper| &helper.id) {
+                return Err(invalid_catalog());
+            }
+            if let Some(helper) = &load.helper {
+                if (helper.phase == HelperPhase::Stopped)
+                    != (resident.state
+                        == ironloom_policy::resources::ledger::ResidentState::Stopped)
+                    || helper.phase == HelperPhase::Intent
+                        && resident.state
+                            == ironloom_policy::resources::ledger::ResidentState::Ready
+                    || helper.phase == HelperPhase::Uncertain
+                        && resident.state
+                            != ironloom_policy::resources::ledger::ResidentState::Uncertain
+                {
+                    return Err(invalid_catalog());
+                }
+                let identities = std::iter::once(&helper.parent).chain(helper.child.iter());
+                if identities.clone().any(|identity| {
+                    identity.pid.get() == 0
+                        || identity.pid.get() > i32::MAX as u64
+                        || identity.start.get() == 0
+                }) || !helper.executable.is_absolute()
+                    || !helper.credential_file.is_absolute()
+                    || helper.sha256.as_str().len() != 64
+                    || !helper
+                        .sha256
+                        .as_str()
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())
+                    || helper.launch_hash.as_str().len() != 64
+                    || !helper
+                        .launch_hash
+                        .as_str()
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())
+                    || helper.phase == HelperPhase::Running && helper.child.is_none()
+                    || helper.phase == HelperPhase::Intent && helper.child.is_some()
+                    || helper.child.as_ref().is_some_and(|child| {
+                        child.boot != helper.parent.boot
+                            || child.pid == helper.parent.pid
+                            || child.start < helper.parent.start
+                    })
+                {
+                    return Err(invalid_catalog());
+                }
+                let endpoint = url::Url::parse(&helper.endpoint).map_err(|_| invalid_catalog())?;
+                if endpoint.scheme() != "http"
+                    || endpoint.host_str() != Some("127.0.0.1")
+                    || endpoint.port().is_none()
+                    || !endpoint.username().is_empty()
+                    || endpoint.password().is_some()
+                    || endpoint.query().is_some()
+                    || endpoint.fragment().is_some()
+                {
+                    return Err(invalid_catalog());
+                }
             }
         }
         Ok(())

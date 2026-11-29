@@ -302,6 +302,20 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
+        // Resolve local provenance under its existing short authority transaction before opening
+        // the command transaction. Opening later rechecks the captured current binding again.
+        let local_selection = if request.selection.engine.is_some() {
+            let binding = Box::pin(self.bind_engine_request(
+                original.origin_session.clone(),
+                claim.clone(),
+                request.worker_id.clone(),
+                role.clone(),
+            ))
+            .await?;
+            Some(binding.load)
+        } else {
+            None
+        };
         let command = CommandId::new(format!(
             "inference-{}-prepare",
             request.inference_id.as_str()
@@ -395,11 +409,19 @@ impl FactoryBackend {
             || request.selection.reasoning_effort != configured.reasoning_effort
             || request.controls != profile.generation_controls
             || !self.infrastructure.providers.contains(&profile.provider)
-            || profile.engine.is_some()
-            || request.selection.revision.is_some()
-            || request.selection.quantization.is_some()
-            || request.selection.checkpoint_hash.is_some()
-            || !request.selection.devices.is_empty()
+            || match &local_selection {
+                Some(local) => {
+                    request.selection != local.selection
+                        || request.engine_options.as_ref() != Some(&local.options)
+                }
+                None => {
+                    request.selection.revision.is_some()
+                        || request.selection.quantization.is_some()
+                        || request.selection.checkpoint_hash.is_some()
+                        || !request.selection.devices.is_empty()
+                        || request.engine_options.is_some()
+                }
+            }
         {
             return Err(ServiceError::Conflict);
         }

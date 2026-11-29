@@ -233,6 +233,8 @@ impl FactoryBackend {
             worker_id: binding.worker_id.clone(),
             role_id: binding.role_id.clone(),
             dispatch_fence: binding.claim.fence,
+            helper: None,
+            dispatched_inferences: Vec::new(),
         };
         let key = origin.key().map_err(ServiceError::Validation)?;
         if let Some(existing) = context
@@ -385,6 +387,231 @@ impl FactoryBackend {
         }
         context.transaction.commit().await.map_err(database)?;
         Ok(expected.resident_id)
+    }
+    /// Protects one exact persisted local inference before any kernel request is dispatched.
+    /// Current caller authority is independent from the resident's original loading assignment.
+    pub async fn engine_inference(
+        &self,
+        binding: &EngineRequestBinding,
+        request: &ironloom_models::factory::InferenceRequest,
+        residency: &ironloom_models::factory::Residency,
+    ) -> Result<EngineLoadAdmission, ServiceError> {
+        if request.assignment_id != binding.claim.assignment_id
+            || request.worker_id != binding.worker_id
+            || request.selection != binding.load.selection
+            || request.engine_options.as_ref() != Some(&binding.load.options)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let mut context = self.checked_engine_context(binding).await?;
+        if context
+            .catalog
+            .loads
+            .iter()
+            .any(|load| load.dispatched_inferences.contains(&request.inference_id))
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let original = context
+            .transaction
+            .inference_record(&request.inference_id)
+            .await
+            .map_err(database)?;
+        if original.request != value(request)?
+            || original.worker != binding.worker_id
+            || original.node != binding.claim.node_id
+            || original.instance != binding.claim.instance
+            || original.fence != binding.claim.fence
+            || original.state != ironloom_storage::postgres::requests::InferenceState::Running
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let load = context
+            .catalog
+            .loads
+            .iter()
+            .find(|load| load.resident_id == residency.resident_id)
+            .ok_or(ServiceError::Conflict)?;
+        let key = LoadRecord::selection_key(
+            &binding.load,
+            &context.binding.inventory_id,
+            &context.binding.weights,
+            &context.binding.tokenizer,
+            &context.binding.template,
+        )
+        .map_err(ServiceError::Validation)?;
+        let resident = context
+            .catalog
+            .ledger
+            .residents
+            .iter()
+            .find(|resident| {
+                resident.resident_id == residency.resident_id
+                    && resident.key == key
+                    && resident.owner.node_id == binding.claim.node_id
+                    && resident.owner.instance == binding.claim.instance
+            })
+            .ok_or(ServiceError::Conflict)?;
+        if load.key().map_err(ServiceError::Validation)? != key
+            || residency.draft != binding.load.options.draft
+            || residency.selection.model_id != binding.load.selection.model_id
+            || residency.selection.revision != binding.load.selection.revision
+            || residency.selection.checkpoint_hash != binding.load.selection.checkpoint_hash
+            || residency.selection.quantization != binding.load.selection.quantization
+            || residency.selection.engine != binding.load.selection.engine
+            || residency.selection.devices != binding.load.selection.devices
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let admission = allocation(&context.catalog.ledger, resident)?;
+        let reserved = admission
+            .reservations
+            .iter()
+            .try_fold(0_u64, |sum, claim| sum.checked_add(claim.bytes.get()))
+            .ok_or(ServiceError::Unavailable)?;
+        if residency.reserved_bytes.get() != reserved {
+            return Err(ServiceError::Conflict);
+        }
+        let now = Counter::new(
+            context
+                .transaction
+                .database_time_ms()
+                .await
+                .map_err(database)?,
+        );
+        let ledger = context
+            .catalog
+            .ledger
+            .begin_inference(
+                &admission.resident_id,
+                &admission.owner,
+                request.inference_id.clone(),
+                now,
+            )
+            .map_err(|_| ServiceError::Conflict)?;
+        let mut loads = context.catalog.loads.clone();
+        loads
+            .iter_mut()
+            .find(|load| load.resident_id == admission.resident_id)
+            .ok_or(ServiceError::Conflict)?
+            .dispatched_inferences
+            .push(request.inference_id.clone());
+        let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
+            .map_err(ServiceError::Validation)?;
+        context
+            .transaction
+            .save(context.previous, &value(&catalog)?)
+            .await
+            .map_err(database)?;
+        context.transaction.commit().await.map_err(database)?;
+        Ok(admission)
+    }
+    /// Admits an idle unload without releasing reservations before actual engine/helper stop.
+    /// A repeated attempt may continue the same Unloading resident; it never adopts another owner.
+    pub async fn engine_unload(
+        &self,
+        binding: &EngineRequestBinding,
+        residency: &ironloom_models::factory::Residency,
+    ) -> Result<EngineLoadAdmission, ServiceError> {
+        let mut context = self.checked_engine_context(binding).await?;
+        let key = LoadRecord::selection_key(
+            &binding.load,
+            &context.binding.inventory_id,
+            &context.binding.weights,
+            &context.binding.tokenizer,
+            &context.binding.template,
+        )
+        .map_err(ServiceError::Validation)?;
+        let resident = context
+            .catalog
+            .ledger
+            .residents
+            .iter()
+            .find(|resident| {
+                resident.resident_id == residency.resident_id
+                    && resident.key == key
+                    && resident.owner.node_id == binding.claim.node_id
+                    && resident.owner.instance == binding.claim.instance
+            })
+            .ok_or(ServiceError::Conflict)?;
+        let now = Counter::new(
+            context
+                .transaction
+                .database_time_ms()
+                .await
+                .map_err(database)?,
+        );
+        if residency.active_requests.get() != 0
+            || !resident.active.is_empty()
+            || resident.owner.expires_at_ms <= now
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let admission = allocation(&context.catalog.ledger, resident)?;
+        if resident.state == ResidentState::Unloading {
+            context.transaction.commit().await.map_err(database)?;
+            return Ok(admission);
+        }
+        let ledger = context
+            .catalog
+            .ledger
+            .unloading(&admission.resident_id, &admission.owner, now)
+            .map_err(|_| ServiceError::Conflict)?;
+        let catalog = ResourceCatalog::new(ResourceCatalogData {
+            ledger,
+            loads: context.catalog.loads.clone(),
+        })
+        .map_err(ServiceError::Validation)?;
+        context
+            .transaction
+            .save(context.previous, &value(&catalog)?)
+            .await
+            .map_err(database)?;
+        context.transaction.commit().await.map_err(database)?;
+        Ok(admission)
+    }
+
+    /// Returns only selected canonical pools from the cached authorized catalog, without probes.
+    pub async fn engine_resources(
+        &self,
+        binding: &EngineRequestBinding,
+        engine: &EngineIdentity,
+    ) -> Result<Vec<DeviceResourceObservation>, ServiceError> {
+        if binding.load.selection.engine.as_ref() != Some(engine) {
+            return Err(ServiceError::Conflict);
+        }
+        let context = self.checked_engine_context(binding).await?;
+        let selected: BTreeSet<_> = binding
+            .load
+            .selection
+            .devices
+            .iter()
+            .map(|device| device.parent_id.as_ref().unwrap_or(&device.device_id))
+            .collect();
+        let observations = context
+            .catalog
+            .ledger
+            .pools
+            .iter()
+            .filter(|pool| selected.contains(&pool.device_id))
+            .map(|pool| {
+                ironloom_models::factory::DeviceResourceObservation::new(
+                    ironloom_models::factory::DeviceResourceObservationData {
+                        device_id: pool.device_id.clone(),
+                        total_bytes: pool.total_bytes,
+                        used_bytes: pool.used_bytes,
+                        external_used_bytes: pool.external_used_bytes,
+                        observed_at_ms: pool.observed_at_ms,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ServiceError::Validation)?;
+        if observations.len() != selected.len() {
+            return Err(ServiceError::Unavailable);
+        }
+        context.transaction.commit().await.map_err(database)?;
+        Ok(observations)
     }
     async fn checked_engine_context(
         &self,
@@ -678,7 +905,8 @@ impl FactoryBackend {
     }
 }
 
-fn allocation(
+/// Returns the exact currently retained claims for one original residency owner.
+pub(super) fn allocation(
     ledger: &ResourceLedger,
     resident: &ironloom_policy::resources::ledger::ResidentRecord,
 ) -> Result<EngineLoadAdmission, ServiceError> {

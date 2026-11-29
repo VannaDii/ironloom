@@ -53,7 +53,11 @@ mod execution;
 mod file_tools;
 mod resources;
 mod role_authority;
-pub use resources::{EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy};
+#[cfg(target_os = "linux")]
+pub use resources::EngineHelperPolicy;
+pub use resources::{
+    EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy,
+};
 mod role_tools;
 mod roles;
 mod scheduler;

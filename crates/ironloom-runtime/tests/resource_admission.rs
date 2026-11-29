@@ -86,6 +86,101 @@ struct Fixture {
     root: tempfile::TempDir,
     profile: Value,
 }
+async fn catalog_state(store: &Store) -> (u64, Value) {
+    let mut tx = store.resource_observation().await.unwrap();
+    let row = tx.state().await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    (row.revision, row.body)
+}
+struct LocalRequest {
+    store: Store,
+    requests: Arc<std::sync::Mutex<Vec<InferenceId>>>,
+    backend: Arc<FactoryBackend>,
+    binding: EngineRequestBinding,
+    resident: Residency,
+}
+impl ironloom_models::providers::Provider for LocalRequest {
+    fn stream(
+        &self,
+        request: InferenceRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            ironloom_models::providers::InferenceStream,
+            ironloom_models::providers::AdapterError,
+        >,
+    > {
+        Box::pin(async move {
+            let admission = self
+                .backend
+                .engine_inference(&self.binding, &request, &self.resident)
+                .await
+                .map_err(|_| ironloom_models::providers::AdapterError::Unavailable)?;
+            assert!(
+                self.backend
+                    .engine_inference(&self.binding, &request, &self.resident)
+                    .await
+                    .is_err(),
+                "a persisted active request cannot dispatch twice"
+            );
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request.inference_id.clone());
+            self.backend
+                .engine_inference_completed(&admission, &request.inference_id)
+                .await
+                .unwrap();
+            // No completion response event has reached the durable role runner yet.
+            // Its inference row is still Running, but this exact kernel request is finished.
+            let completed = catalog_state(&self.store).await;
+            assert!(
+                self.backend
+                    .engine_inference(&self.binding, &request, &self.resident)
+                    .await
+                    .is_err(),
+                "a physically completed inference cannot be admitted again before response delivery"
+            );
+            assert_eq!(catalog_state(&self.store).await, completed);
+            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            for (kind, text) in [
+                (
+                    ironloom_workers::factory::StreamKind::TextDelta,
+                    "Scripted local response",
+                ),
+                (ironloom_workers::factory::StreamKind::Completed, ""),
+            ] {
+                sender
+                    .send(
+                        ironloom_workers::factory::WorkerEvent::new(
+                            ironloom_workers::factory::WorkerEventData {
+                                worker_id: request.worker_id.clone(),
+                                turn_id: request.turn_id.clone(),
+                                item_id: request.item_id.clone(),
+                                usage: None,
+                                assignment_id: request.assignment_id.clone(),
+                                inference_id: Some(request.inference_id.clone()),
+                                tool_call_id: None,
+                                kind,
+                                text: text.into(),
+                                state: None,
+                            },
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(receiver)
+        })
+    }
+    fn cancel(
+        &self,
+        _: InferenceId,
+    ) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl Fixture {
     async fn case(&self, name: &str, context: &str) -> EngineRequestBinding {
         let project = ProjectId::new(name).unwrap();
@@ -216,10 +311,7 @@ impl Fixture {
         batch.commit(&json!({})).await.unwrap();
     }
     async fn state(&self) -> (u64, Value) {
-        let mut tx = self.store.resource_observation().await.unwrap();
-        let row = tx.state().await.unwrap().unwrap();
-        tx.commit().await.unwrap();
-        (row.revision, row.body)
+        catalog_state(&self.store).await
     }
 }
 
@@ -572,6 +664,101 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         admission.resident_id,
         "the original Loading owner remains authorized"
     );
+    #[cfg(target_os = "linux")]
+    let (mut owned_helper, _key_file) = {
+        use ironloom_models::engines::runtime::{EngineAuthority, HelperLaunch};
+        use ironloom_runtime::backend::{EngineCallbacks, EngineHelperPolicy};
+        use std::os::unix::fs::MetadataExt;
+        let key = tempfile::NamedTempFile::new().unwrap();
+        let executable = std::path::PathBuf::from("/bin/sleep");
+        let digest: [u8; 32] =
+            <sha2::Sha256 as sha2::Digest>::digest(std::fs::read(&executable).unwrap()).into();
+        let policy = EngineHelperPolicy::new(
+            winner.load.selection.engine.clone().unwrap(),
+            executable.clone(),
+            digest,
+            env!("CARGO_BIN_EXE_ironloom").into(),
+        )
+        .unwrap();
+        let callbacks =
+            EngineCallbacks::new(fixture.backend.clone(), winner.clone(), admission.clone())
+                .with_helper(policy);
+        assert_eq!(
+            callbacks.artifact(&winner.load).await.unwrap().root,
+            artifact.root
+        );
+        assert_eq!(
+            callbacks
+                .resources(winner.load.selection.engine.clone().unwrap())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            callbacks
+                .load(&winner.load, &admission.reservations)
+                .await
+                .unwrap(),
+            admission.resident_id
+        );
+        let mut changed_request = (*winner.load).clone();
+        changed_request.options = other_assignment.load.options.clone();
+        let mut selection = (*changed_request.selection).clone();
+        selection.model_id = id("foreign-model");
+        changed_request.selection =
+            ironloom_models::factory::ModelSelection::new(selection).unwrap();
+        let changed_request = EngineLoadRequest::new(changed_request).unwrap();
+        assert!(callbacks.artifact(&changed_request).await.is_err());
+        let expected_executable = std::fs::metadata(&executable).unwrap();
+        let mut command = tokio::process::Command::new(executable);
+        command.arg("60").env_clear().current_dir(&artifact.root);
+        let mut helper = callbacks
+            .spawn_helper(
+                &winner.load,
+                admission.resident_id.clone(),
+                HelperLaunch {
+                    command,
+                    endpoint: url::Url::parse("http://127.0.0.1:32123/v1/").unwrap(),
+                    credential_file: key.path().to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                assert!(
+                    helper.child.try_wait().unwrap().is_none(),
+                    "owned helper must actually execute the pinned fixture binary"
+                );
+                if let Ok(actual) =
+                    std::fs::metadata(format!("/proc/{}/exe", helper.child.id().unwrap()))
+                    && actual.dev() == expected_executable.dev()
+                    && actual.ino() == expected_executable.ino()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("original pinned helper reached exec");
+        let saved = fixture.state().await;
+        let load = saved.1["loads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|load| load["resident_id"] == json!(admission.resident_id))
+            .unwrap();
+        assert_eq!(load["helper"]["id"], json!(helper.process_id));
+        assert_eq!(load["helper"]["phase"], "running");
+        assert_eq!(
+            load["helper"]["child"]["pid"],
+            helper.child.id().unwrap().to_string()
+        );
+        assert_eq!(helper.executable_pins.len(), 2);
+        (helper, key)
+    };
     let mut fitting = (*requirements()).clone();
     fitting.cache_bytes = Some(Counter::new(5));
     fitting.runtime_overhead_bytes = Some(Counter::new(5));
@@ -583,6 +770,89 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
         .unwrap();
     assert_eq!(third_admission.reservations[0].bytes, Counter::new(50));
     assert_ne!(third_admission.resident_id, admission.resident_id);
+    let local_resident: Residency = decode(json!({
+        "resident_id":third_admission.resident_id,"selection":third.load.selection,
+        "draft":third.load.options.draft,"observed_cache_bytes":null,"active_requests":"0",
+        "last_used_at_ms":"1","reserved_bytes":"50"
+    }));
+    fixture
+        .backend
+        .engine_loaded(&third_admission, &local_resident)
+        .await
+        .unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(vec![]));
+    let provider: Arc<dyn ironloom_models::providers::Provider> = Arc::new(LocalRequest {
+        store: fixture.store.clone(),
+        requests: requests.clone(),
+        backend: fixture.backend.clone(),
+        binding: third.clone(),
+        resident: local_resident,
+    });
+    // Two public role responses must prepare distinct real inference identities;
+    // fencing a completed ID must not become a blanket ban on subsequent work.
+    for _ in 0..2 {
+        let response = fixture
+            .backend
+            .clone()
+            .start_role_response(
+                third.claim.clone(),
+                third.worker_id.clone(),
+                third.role_id.clone(),
+                "Synthetic local role preparation".into(),
+                BTreeMap::from([(id("scripted"), provider.clone())]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.text.as_deref(), Some("Scripted local response"));
+    }
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0], requests[1]);
+    }
+    let used = fixture.state().await;
+    let used_resident = used.1["ledger"]["residents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resident| resident["resident_id"] == json!(third_admission.resident_id))
+        .unwrap();
+    assert_eq!(used_resident["active"], json!([]));
+    assert!(
+        used_resident["last_used_at_ms"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 1
+    );
+    {
+        use ironloom_models::engines::runtime::EngineAuthority;
+        use ironloom_runtime::backend::EngineCallbacks;
+        let callbacks = EngineCallbacks::new(
+            fixture.backend.clone(),
+            third.clone(),
+            third_admission.clone(),
+        );
+        let observed: Residency = decode(json!({
+            "resident_id":third_admission.resident_id,"selection":third.load.selection,
+            "draft":third.load.options.draft,"observed_cache_bytes":null,"active_requests":"0",
+            "last_used_at_ms":"1","reserved_bytes":"50"
+        }));
+        callbacks.unload(&observed).await.unwrap();
+        let unloading = fixture.state().await;
+        assert_eq!(
+            unloading.1["ledger"]["reservations"],
+            used.1["ledger"]["reservations"]
+        );
+        callbacks.unload(&observed).await.unwrap();
+        assert_eq!(
+            fixture.state().await,
+            unloading,
+            "unload retry retains original claims until confirmed stop"
+        );
+    }
     let admitted = fixture.state().await;
     let mut forged = admission.reservations.clone();
     let mut claim = (*forged[0]).clone();
@@ -610,6 +880,125 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             .is_err()
     );
     assert_eq!(fixture.state().await, admitted);
+    // Physical completion is durable even after the original human session is revoked.
+    // Recording those facts never grants that caller permission to use the loaded model.
+    let observed: Residency = decode(json!({
+        "resident_id":admission.resident_id,
+        "selection":winner.load.selection,
+        "draft":winner.load.options.draft,
+        "observed_cache_bytes":null,
+        "active_requests":"0",
+        "last_used_at_ms":"1",
+        "reserved_bytes":"60"
+    }));
+    let mut foreign_owner = admission.clone();
+    foreign_owner.owner.fence = Counter::new(admission.owner.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .engine_loaded(&foreign_owner, &observed)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, admitted);
+    fixture
+        .backend
+        .engine_loaded(&admission, &observed)
+        .await
+        .unwrap();
+    let loaded = fixture.state().await;
+    let resident = loaded.1["ledger"]["residents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resident| resident["resident_id"] == json!(admission.resident_id))
+        .unwrap();
+    assert_eq!(resident["state"], "ready");
+    assert_eq!(
+        loaded.1["ledger"]["reservations"],
+        admitted.1["ledger"]["reservations"]
+    );
+    fixture
+        .backend
+        .engine_loaded(&admission, &observed)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.state().await,
+        loaded,
+        "confirmed load replay is idempotent"
+    );
+    let renewed = fixture
+        .backend
+        .renew_engine_residency(&admission)
+        .await
+        .unwrap();
+    assert_eq!(renewed.resident_id, admission.resident_id);
+    assert_eq!(renewed.owner.fence, admission.owner.fence);
+    assert!(renewed.owner.expires_at_ms > admission.owner.expires_at_ms);
+    assert!(
+        fixture
+            .backend
+            .engine_load(winner, &winner.load, &renewed.reservations)
+            .await
+            .is_err()
+    );
+    fixture.backend.engine_uncertain(&renewed).await.unwrap();
+    let uncertain = fixture.state().await;
+    assert_eq!(
+        uncertain.1["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        fixture
+            .backend
+            .renew_engine_residency(&renewed)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.state().await,
+        uncertain,
+        "uncertainty cannot reclaim or renew ownership"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        owned_helper.child.start_kill().unwrap();
+        owned_helper.child.wait().await.unwrap();
+        fixture
+            .backend
+            .engine_helper_stopped(&renewed, &owned_helper.process_id)
+            .await
+            .unwrap();
+        let stopped = fixture.state().await;
+        let resident = stopped.1["ledger"]["residents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|resident| resident["resident_id"] == json!(admission.resident_id))
+            .unwrap();
+        assert_eq!(resident["state"], "stopped");
+        assert_eq!(
+            stopped.1["ledger"]["reservations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        fixture
+            .backend
+            .engine_helper_stopped(&renewed, &owned_helper.process_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.state().await,
+            stopped,
+            "confirmed original helper stop is idempotent"
+        );
+    }
     drop(fixture);
     drop(auth);
     pool.close().await;
