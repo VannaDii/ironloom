@@ -130,15 +130,10 @@ impl OwnedEngine {
         self: &Arc<Self>,
         binding: EngineRequestBinding,
     ) -> Result<Arc<OwnedEngineProvider>, AdapterError> {
+        // A foreign or revoked facade must not start someone else's still-pending load.
+        self.current_binding(&binding).await?;
         self.physical_load().await?;
-        let resident = self
-            .backend
-            .engine_load_owned(&binding, &self.admission)
-            .await
-            .map_err(|_| AdapterError::Interrupted)?;
-        if resident != self.admission.resident_id {
-            return Err(AdapterError::Interrupted);
-        }
+        self.current_binding(&binding).await?;
         let authority = Arc::new(EngineCallbacks::new(
             self.backend.clone(),
             binding,
@@ -149,6 +144,17 @@ impl OwnedEngine {
             engine: Arc::new(self.engine.with_authority(authority)),
             requests: Arc::default(),
         }))
+    }
+    async fn current_binding(&self, binding: &EngineRequestBinding) -> Result<(), AdapterError> {
+        let resident = self
+            .backend
+            .engine_load_owned(binding, &self.admission)
+            .await
+            .map_err(|_| AdapterError::Interrupted)?;
+        if resident != self.admission.resident_id {
+            return Err(AdapterError::Interrupted);
+        }
+        Ok(())
     }
     async fn completed(
         &self,

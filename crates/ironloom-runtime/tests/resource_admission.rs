@@ -1259,6 +1259,16 @@ async fn owned_load_renews_after_caller_loss_and_preserves_ready_before_delivery
         .await
         .unwrap();
     let (owner, driver) = owned_fixture_engine(&fixture, &binding, &admission);
+    let before_denial = fixture.state().await;
+    fixture.grants.deny_worker.store(true, Ordering::SeqCst);
+    assert!(owner.provider(binding.clone()).await.is_err());
+    assert_eq!(driver.entered.available_permits(), 0);
+    assert_eq!(
+        fixture.state().await,
+        before_denial,
+        "a revoked facade cannot start or poison a pending original load"
+    );
+    fixture.grants.deny_worker.store(false, Ordering::SeqCst);
     let caller = owner.clone();
     let task = tokio::spawn(async move { caller.load().await });
     tokio::time::timeout(Duration::from_secs(3), driver.entered.acquire())
