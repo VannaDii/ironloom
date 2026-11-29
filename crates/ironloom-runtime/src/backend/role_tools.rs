@@ -855,11 +855,27 @@ impl FactoryBackend {
                 model_assignments,
                 allowed_permissions,
                 tasks,
+                integration_order,
             } => {
+                let original = dialog
+                    .call_contexts
+                    .get(&call.tool_call_id)
+                    .ok_or(ServiceError::Conflict)?;
+                let binding = self
+                    .bind_plan_sources(
+                        run,
+                        &dialog.worker_id,
+                        &original.integration_sources,
+                        integration_order,
+                    )
+                    .await;
+                match binding {
+                    Ok(integration_order) => {
                 let mut draft = PlanRevisionData {
                     validation: None,
                     validation_revision: None,
                     tasks,
+                    integration_order,
                     plan_id: match &snapshot.plan {
                         Some(plan) => plan.plan_id.clone(),
                         None => PlanId::new(uuid::Uuid::new_v4().to_string())
@@ -886,6 +902,10 @@ impl FactoryBackend {
                 )
                 .map_err(ServiceError::Validation)?;
                 Effect::Plan(PlanRevision::new(draft).map_err(ServiceError::Validation)?)
+                    },
+                    Err(ServiceError::Conflict | ServiceError::ApprovalRequired) => Effect::Denied("The selected integration source is no longer the exact source visible to this original response; request a new planning decision.".into()),
+                    Err(error) => return Err(error),
+                }
             }
             WorkflowAction::Delegate {
                 role_id,

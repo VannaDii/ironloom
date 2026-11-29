@@ -378,6 +378,7 @@ mod tests {
         let task: PlanTask = serde_json::from_value(serde_json::json!({"task_id":"implement","role_id":"builder","brief":"Exact task","write_files":["src/change.rs"],"write_directories":[],"depends_on":[]})).unwrap();
         let mut draft = ironloom_process_graph::factory::PlanRevisionData {
             tasks: vec![task.clone()],
+            integration_order: vec![],
             validation: None,
             validation_revision: None,
             plan_id: PlanId::new("plan").unwrap(),

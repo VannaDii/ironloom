@@ -443,6 +443,26 @@ impl FactoryBackend {
             )
             .await?;
         }
+        if let Some(saved) = batch
+            .get("role_dialog", &actor(request.worker_id.as_str())?)
+            .await
+            .map_err(database)?
+        {
+            let dialog: roles::RoleDialog =
+                serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+            if let Some(original) = dialog
+                .request_context
+                .as_ref()
+                .filter(|context| context.inference == request.inference_id)
+            {
+                self.require_plan_source_snapshot(
+                    &run,
+                    &request.worker_id,
+                    &original.integration_sources,
+                )
+                .await?;
+            }
+        }
         #[cfg(target_os = "linux")]
         if self
             .assignment_commit_round(claim, &request.worker_id)

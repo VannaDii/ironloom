@@ -9,7 +9,9 @@ use ironloom_worktrees::{
 
 /// Durable original assignment-workspace provenance, shared only by sibling orchestration.
 pub(super) const WORKSPACE_KIND: &str = "assignment_workspace";
-const CREATE_WORKSPACE: &str = "workspace.create";
+/// Fixed workspace-creation journal operation required before source provenance is offered.
+pub(super) const CREATE_WORKSPACE: &str = "workspace.create";
+
 impl FactoryBackend {
     /// Creates or reattaches the one shared assignment worktree under current node/human/worker grants.
     /// The exact base and pending mutation commit before Git I/O. Recovery only attaches existing work.
