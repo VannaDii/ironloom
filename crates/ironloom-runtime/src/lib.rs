@@ -151,6 +151,8 @@ pub mod downloads;
 /// Request-scoped trusted provider credential resolution.
 pub mod provider_credentials;
 
+/// Service-owned source command and original transfer-handle composition.
+pub mod source_downloads;
 /// Trusted fresh model source transfer composition.
 pub mod source_transfers;
 

@@ -48,6 +48,7 @@ mod projects;
 mod provider_credentials;
 mod remote_providers;
 mod source_access;
+mod source_queries;
 pub use source_access::SourceAccessBinding;
 #[cfg(target_os = "linux")]
 mod command_tools;

@@ -96,6 +96,7 @@ class _ModelsPageState extends State<ModelsPage> {
       DownloadCommand(
         commandId: CommandId(const Uuid().v4()),
         projectId: selectedProject,
+        host: model.source.host,
         repositoryId: model.repositoryId,
         revision: model.source.revision,
         operation: DownloadOperation.start,
@@ -143,6 +144,7 @@ class _ModelsPageState extends State<ModelsPage> {
         DownloadCommand(
           commandId: CommandId(const Uuid().v4()),
           projectId: selectedProject,
+          host: value.source.host,
           repositoryId: value.repositoryId,
           revision: value.source.revision,
           downloadId: value.downloadId,

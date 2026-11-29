@@ -197,8 +197,20 @@ async fn serve_selected(
         .with_remote_http(),
     );
     let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
-    // Validate now; the source constructor receives these exact bounds at adapter composition.
-    crate::configured_download_limits().map_err(|_| StartupError)?;
+    let limits = crate::configured_download_limits().map_err(|_| StartupError)?;
+    let downloads = Arc::new(
+        crate::source_downloads::SourceDownloads::new(
+            store.clone(),
+            backend.clone(),
+            node.roots.models.clone().into(),
+            ironloom_models::sources::downloads::DownloadLimits {
+                per_file_bytes: limits.per_file_bytes.get(),
+                transfer_bytes: limits.per_transfer_bytes.get(),
+            },
+            Arc::new(crate::source_downloads::OfficialSourceCatalogs),
+        )
+        .map_err(|_| StartupError)?,
+    );
     let app = axum::Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .merge(crate::http::readiness_router(authority));
@@ -208,7 +220,8 @@ async fn serve_selected(
         .trim_end_matches('/')
         .to_owned();
     let routes = router(transport.clone()).merge(crate::http::factory::router(
-        crate::http::factory::FactoryTransport::new(backend.clone(), transport),
+        crate::http::factory::FactoryTransport::new(backend.clone(), transport)
+            .with_downloads(downloads),
     ));
     let routes =
         match ironloom_config::infrastructure::operator_assets_root(&std::env::vars().collect())

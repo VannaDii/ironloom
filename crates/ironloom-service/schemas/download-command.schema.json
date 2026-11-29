@@ -37,6 +37,10 @@
             }
           ]
         },
+        "host": {
+          "description": "Explicit selected source host; identical repository IDs across hosts are distinct.",
+          "$ref": "#/$defs/ActorId"
+        },
         "operation": {
           "description": "Explicit download action.",
           "$ref": "#/$defs/DownloadOperation"
@@ -64,6 +68,7 @@
       "additionalProperties": false,
       "required": [
         "command_id",
+        "host",
         "repository_id",
         "revision",
         "operation"

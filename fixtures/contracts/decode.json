@@ -3264,6 +3264,7 @@
       "input": {
         "command_id": "download-1",
         "project_id": null,
+        "host": "huggingface",
         "repository_id": "repo-1",
         "revision": "exact-revision",
         "download_id": null,
@@ -3273,10 +3274,29 @@
     },
     {
       "contract": "download_command",
+      "name": "download-needs-explicit-host",
+      "input": {
+        "command_id": "download-1",
+        "project_id": null,
+        "repository_id": "repo-1",
+        "revision": "exact-revision",
+        "download_id": null,
+        "operation": "start"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "download_command",
       "name": "resume-needs-download-id",
       "input": {
         "command_id": "download-1",
         "project_id": null,
+        "host": "huggingface",
         "repository_id": "repo-1",
         "revision": "exact-revision",
         "download_id": null,

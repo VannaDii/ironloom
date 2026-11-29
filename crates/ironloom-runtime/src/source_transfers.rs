@@ -63,6 +63,46 @@ impl SourceTransfer {
             .map_err(adapter)
     }
 
+    /// Returns committed pending progress once the original adapter has registered its owned
+    /// writer. The completion handle observes that same writer and never cancels it on drop.
+    pub(crate) async fn start_fresh_owned(
+        self: &Arc<Self>,
+        model: ModelCard,
+    ) -> Result<
+        (
+            DownloadProgress,
+            tokio::task::JoinHandle<Result<DownloadProgress, ServiceError>>,
+        ),
+        ServiceError,
+    > {
+        let state = self
+            .backend
+            .admit_download(&self.session, self.attempt.clone(), model)
+            .await?;
+        let progress = state.progress.clone();
+        let initial = progress.clone();
+        let owner = self.clone();
+        let (started, registered) = tokio::sync::oneshot::channel();
+        let completion = tokio::spawn(async move {
+            let transfer = owner.files.transfer(initial);
+            tokio::pin!(transfer);
+            let mut started = Some(started);
+            // FileDownloads registers and owns its writer on the first poll, before awaiting
+            // completion. Cancellation must see that registration before Start exposes the ID.
+            std::future::poll_fn(|cx| {
+                let result = transfer.as_mut().poll(cx);
+                if let Some(started) = started.take() {
+                    let _ = started.send(());
+                }
+                result
+            })
+            .await
+            .map_err(adapter)
+        });
+        registered.await.map_err(|_| ServiceError::Unavailable)?;
+        Ok((progress, completion))
+    }
+
     /// Persists cancellation through this attempt's observer and waits for the same owned writer.
     /// A nonterminated result means quiescence remains uncertain, never permission to replace it.
     pub async fn cancel(&self) -> Result<DownloadProgress, ServiceError> {

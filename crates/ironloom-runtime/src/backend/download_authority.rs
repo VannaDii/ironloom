@@ -16,6 +16,83 @@ const INVENTORY_KIND: &str = "inventory";
 const INVENTORY_FILES_KIND: &str = "inventory_files";
 
 impl FactoryBackend {
+    /// Returns the enrolled original writer node selected by trusted service composition.
+    pub(crate) fn download_node(&self) -> NodeId {
+        self.infrastructure.node_id.clone()
+    }
+
+    /// Checks current human management and exact configured source before command admission.
+    pub(crate) async fn authorize_download_command(
+        &self,
+        session: &AuthenticatedSession,
+        command: &DownloadCommand,
+    ) -> Result<(), ServiceError> {
+        self.authenticated(session).await?;
+        self.require(
+            &session.operator_id,
+            self.resource(command.project_id.as_ref()).await?,
+            Permission::Manage,
+        )
+        .await?;
+        self.source_access(session, command.project_id.as_ref(), &command.host)
+            .await?;
+        Ok(())
+    }
+
+    /// Reads present durable progress without resubmitting work or selecting a replacement writer.
+    pub async fn download_status(
+        &self,
+        session: AuthenticatedSession,
+        download: ActorId,
+    ) -> Result<DownloadProgress, ServiceError> {
+        self.authenticated(&session).await?;
+        let mut tx = self
+            .store
+            .download_state(&session.operator_id, &download)
+            .await
+            .map_err(database)?;
+        let row = tx
+            .get(DOWNLOAD_KIND, &download)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let state: DownloadState = read(row.body)?;
+        if row.assignment.is_some()
+            || row.project != state.attempt.project
+            || state.attempt.download_id != download
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        self.validate_download(&mut tx, &session, &state.attempt)
+            .await?;
+        Ok(state.progress.clone())
+    }
+
+    /// Checks that command replay/control refers to the exact original scope and pinned source.
+    pub(crate) async fn download_command_status(
+        &self,
+        session: &AuthenticatedSession,
+        command: &DownloadCommand,
+        download: &ActorId,
+    ) -> Result<DownloadProgress, ServiceError> {
+        let row = self
+            .store
+            .get(DOWNLOAD_KIND, download)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let state: DownloadState = read(row.body)?;
+        if state.attempt.project != command.project_id
+            || state.attempt.repository_id != command.repository_id
+            || state.attempt.source.host != command.host
+            || state.attempt.source.revision != command.revision
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.download_status(session.clone(), download.clone())
+            .await
+    }
+
     /// Rechecks the original current session, owning node, management grant and exact source binding.
     /// The caller retains this transaction until its immutable attempt comparison and mutation commit.
     pub async fn validate_download(
