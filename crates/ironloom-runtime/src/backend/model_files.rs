@@ -17,7 +17,7 @@ pub(super) struct InventoryFiles {
     pub(super) source: ModelSource,
     /// Owning writer manifest identity, also persisted on inventory.
     pub(super) manifest_hash: ActorId,
-    /// Individually verified model-root-relative installation paths.
+    /// Individually verified paths relative to this installation artifact root.
     pub(super) files: Vec<ModelFileMetadata>,
 }
 impl FactoryBackend {
