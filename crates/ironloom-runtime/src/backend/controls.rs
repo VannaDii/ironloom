@@ -262,7 +262,9 @@ impl FactoryBackend {
                     }
                 }
                 ControlAction::Resume => {
-                    if run.state != ExecutionState::Paused && !run.pause_requested {
+                    let resource_wait = run.state == ExecutionState::WaitingForResources;
+                    if run.state != ExecutionState::Paused && !run.pause_requested && !resource_wait
+                    {
                         return Err(ServiceError::Conflict);
                     }
                     if !snapshot.pending_questions.is_empty()
@@ -276,12 +278,21 @@ impl FactoryBackend {
                     {
                         return Err(ServiceError::ApprovalRequired);
                     }
-                    batch
+                    if resource_wait {
+                        #[cfg(target_os = "linux")]
+                        self.require_resource_resume(&mut batch, &run).await?;
+                        #[cfg(not(target_os = "linux"))]
+                        return Err(ServiceError::Unavailable);
+                    }
+                    let quiescent = batch
                         .set_dispatch_control(&assignment, &command.project_id, false, false)
                         .await
                         .map_err(database)?;
+                    if resource_wait && !quiescent {
+                        return Err(ServiceError::Conflict);
+                    }
                     run.pause_requested = false;
-                    if run.state == ExecutionState::Paused {
+                    if run.state == ExecutionState::Paused || resource_wait {
                         run.state = ExecutionState::Queued;
                     }
                 }

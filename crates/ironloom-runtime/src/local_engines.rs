@@ -1,6 +1,6 @@
 //! Physical engine composition over existing central reservations and original owned lifetimes.
 use crate::{
-    backend::{EngineCallbacks, EngineHelperPolicy, FactoryBackend},
+    backend::{EngineCallbacks, EngineHelperPolicy, EngineReservation, FactoryBackend},
     engine_lifetimes::{OwnedEngine, OwnedEngineProvider},
 };
 use ironloom_core::{ActorId, DeviceId, ResidentModelId, WorkerId};
@@ -9,11 +9,37 @@ use ironloom_models::{
     factory::{EngineCapabilities, EngineRequirements},
     providers::AdapterError,
 };
+use ironloom_policy::resources::AdmissionFailure;
 use ironloom_service::factory::ServiceError;
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
+/// The only resource shortages eligible for a durable unadmitted-role wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResourceWaitReason {
+    Memory,
+    Concurrency,
+}
+impl ResourceWaitReason {
+    /// Safe durable explanation; it carries no inferred model or replacement placement.
+    pub(crate) fn explanation(self) -> &'static str {
+        match self {
+            Self::Memory => {
+                "Selected pool memory remains unavailable; active, uncertain or unreachable original owners are protected."
+            }
+            Self::Concurrency => {
+                "Selected pool concurrency is occupied; idle weight eviction cannot provide request capacity."
+            }
+        }
+    }
+}
+/// Physical preparation result before any inference identity is admitted.
+pub(crate) enum LocalPreparation {
+    Ready(Arc<OwnedEngineProvider>),
+    Waiting(ResourceWaitReason),
+}
 /// Trusted installed driver constructor. Neither construction nor requirements may load weights,
 /// initialize a backend or infer defaults. Fixture implementations use explicit scripted demand.
 pub trait LocalEngineInstallation: Send + Sync {
@@ -147,6 +173,25 @@ impl LocalEngineOwners {
         role: ActorId,
         brief: &str,
     ) -> Result<Arc<OwnedEngineProvider>, ServiceError> {
+        match self
+            .prepare_role_state(backend, claim, worker, role, brief)
+            .await?
+        {
+            LocalPreparation::Ready(provider) => Ok(provider),
+            LocalPreparation::Waiting(_) => Err(ServiceError::Conflict),
+        }
+    }
+
+    /// Tries only bounded original-owner reclamation for central memory shortage; other
+    /// refusals preserve their own typed meaning and never authorize a replacement load.
+    pub(crate) async fn prepare_role_state(
+        &self,
+        backend: Arc<FactoryBackend>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        role: ActorId,
+        brief: &str,
+    ) -> Result<LocalPreparation, ServiceError> {
         let binding = backend
             .prepare_role_engine(claim, worker, role, brief)
             .await?;
@@ -165,7 +210,67 @@ impl LocalEngineOwners {
             None => {
                 let observer = self.observer.as_ref().ok_or(ServiceError::Unavailable)?;
                 backend.refresh_service_resource_catalog(observer).await?;
-                backend.reserve_engine(&binding, &requirements).await?
+                let mut attempt = backend
+                    .reserve_engine_capacity(&binding, &requirements)
+                    .await?;
+                if matches!(
+                    attempt,
+                    EngineReservation::Capacity(AdmissionFailure::Memory)
+                ) {
+                    let constrained: Vec<_> = binding
+                        .load
+                        .selection
+                        .devices
+                        .iter()
+                        .map(|device| {
+                            device
+                                .parent_id
+                                .as_ref()
+                                .unwrap_or(&device.device_id)
+                                .clone()
+                        })
+                        .collect();
+                    // Snapshot the existing central order once. Every original victim is tried
+                    // at most once; a racing active/uncertain owner stays protected.
+                    let candidates = backend.engine_eviction_order(&constrained).await?;
+                    for candidate in candidates {
+                        let owner = self
+                            .residents
+                            .lock()
+                            .await
+                            .get(&candidate.resident_id)
+                            .cloned();
+                        let Some(owner) = owner else { continue };
+                        if owner.evict().await.is_err() {
+                            continue;
+                        }
+                        self.residents.lock().await.remove(&candidate.resident_id);
+                        backend.refresh_service_resource_catalog(observer).await?;
+                        attempt = backend
+                            .reserve_engine_capacity(&binding, &requirements)
+                            .await?;
+                        if !matches!(
+                            attempt,
+                            EngineReservation::Capacity(AdmissionFailure::Memory)
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                match attempt {
+                    EngineReservation::Admitted(admission) => admission,
+                    EngineReservation::Capacity(AdmissionFailure::Memory) => {
+                        return Ok(LocalPreparation::Waiting(ResourceWaitReason::Memory));
+                    }
+                    EngineReservation::Capacity(AdmissionFailure::Concurrency) => {
+                        return Ok(LocalPreparation::Waiting(ResourceWaitReason::Concurrency));
+                    }
+                    EngineReservation::Capacity(AdmissionFailure::Unknown)
+                    | EngineReservation::Missing => return Err(ServiceError::Unavailable),
+                    EngineReservation::Capacity(AdmissionFailure::Invalid) => {
+                        return Err(ServiceError::Conflict);
+                    }
+                }
             }
         };
         let owner = {
@@ -201,6 +306,7 @@ impl LocalEngineOwners {
         owner
             .provider(binding)
             .await
+            .map(LocalPreparation::Ready)
             .map_err(|_| ServiceError::Unavailable)
     }
 }

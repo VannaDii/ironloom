@@ -11,6 +11,7 @@ mod ownership;
 mod state;
 mod templates;
 pub use authority::EngineLoadAdmission;
+pub(crate) use authority::EngineReservation;
 pub use callbacks::EngineCallbacks;
 pub(crate) use callbacks::InferenceAdmission;
 #[cfg(target_os = "linux")]
