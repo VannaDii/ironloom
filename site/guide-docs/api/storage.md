@@ -1,31 +1,7 @@
 # Storage API
 
-Only `ironloom-storage` reads or writes `.ironloom/` paths directly.
+Only `ironloom-storage` accesses `.ironloom/` paths. Domain artifacts retain checksum, work-item and correlation identities and are indexed by work item; no thread identity or binding index is created. PostgreSQL owns current service records, sessions, command replay, history and fences. Private credential encryption and managed dependency storage remain separate from writable project/model roots. Removing the retired setup reader does not delete existing files.
 
-## Artifact Storage
+Discord control, thread bindings, the local setup form and static app generation are retired. There is no `/setup` route or encrypted setup-file fallback. The service rejects missing required infrastructure settings.
 
-Artifacts are persisted under the runtime state root and indexed by Discord thread and work item. Writes use a temporary file followed by an atomic rename.
-
-## Thread Bindings
-
-Thread bindings are persisted under the `.ironloom` index tree. Runtime command intake resolves a Discord thread to exactly one work item before policy, process graph routing, or worker dispatch can run. Missing, invalid, or ambiguous bindings fail closed.
-
-## Encrypted Setup Storage
-
-Local setup configuration is stored at:
-
-```text
-${IRONLOOM_STATE_ROOT}/setup/config.enc.json
-```
-
-The file stores:
-
-- encrypted JSON setup payload
-- random nonce
-- setup storage version
-
-The plaintext setup values are not written to disk. Unix writes use owner-only file permissions.
-
-## Key Requirement
-
-`IRONLOOM_CONFIG_KEY` must be base64-encoded 32-byte key material. A recreated pod with the same PVC must receive the same key to decrypt saved setup.
+Complete command execution, resource admission, final gates and delivery remain in progress. Scripted checks do not qualify native platforms or real inference.

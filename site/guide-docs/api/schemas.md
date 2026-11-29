@@ -19,9 +19,8 @@ cargo run -p ironloom-schemas
 ## Runtime Config Schemas
 
 - `crates/ironloom-config/schemas/runtime-config.schema.json`
-- `crates/ironloom-config/schemas/stored-setup-config.schema.json`
 
-These describe resolved runtime configuration and encrypted setup payload shape.
+The runtime-config schema describes only explicit GitHub/SonarCloud probe settings. Retired setup, Discord and thread-bound supervisor schemas are removed. Current artifacts have no thread field; retired input shapes are rejected without conversion.
 
 ## Factory contract candidate
 

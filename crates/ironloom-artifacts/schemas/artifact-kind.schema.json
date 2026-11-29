@@ -14,11 +14,6 @@
       "const": "supervisor_decision"
     },
     {
-      "description": "Operator-facing Discord interaction result.",
-      "type": "string",
-      "const": "discord_interaction"
-    },
-    {
       "description": "Auditable policy decision.",
       "type": "string",
       "const": "policy_decision"

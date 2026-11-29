@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use ironloom_core::{ArtifactId, CorrelationId, IronloomResult, ThreadId, WorkItemId};
+use ironloom_core::{ArtifactId, CorrelationId, IronloomError, IronloomResult, WorkItemId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,24 +17,55 @@ pub enum ArtifactKind {
     GateResult,
     /// Supervisor routing and validation decision.
     SupervisorDecision,
-    /// Operator-facing Discord interaction result.
-    DiscordInteraction,
     /// Auditable policy decision.
     PolicyDecision,
 }
 
-/// Temporary foundation runtime artifact, retired when the factory runtime replaces this path.
-/// This is not a compatibility reader or a supported prior-release format.
+/// Checksummed domain artifact indexed by its work item and correlation identity.
 #[derive(Clone, Debug, JsonSchema, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, try_from = "ArtifactEnvelopeData")]
 pub struct ArtifactEnvelope {
     id: ArtifactId,
     version: u16,
     kind: ArtifactKind,
     work_item_id: WorkItemId,
-    thread_id: ThreadId,
     correlation_id: CorrelationId,
     checksum: String,
     payload: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ArtifactEnvelope")]
+struct ArtifactEnvelopeData {
+    id: ArtifactId,
+    version: u16,
+    kind: ArtifactKind,
+    work_item_id: WorkItemId,
+    correlation_id: CorrelationId,
+    checksum: String,
+    payload: Value,
+}
+impl TryFrom<ArtifactEnvelopeData> for ArtifactEnvelope {
+    type Error = IronloomError;
+    fn try_from(value: ArtifactEnvelopeData) -> Result<Self, Self::Error> {
+        let current = Self::new(
+            value.kind,
+            value.work_item_id,
+            value.correlation_id,
+            value.payload,
+        )?;
+        if value.version != current.version
+            || value.id != current.id
+            || value.checksum != current.checksum
+        {
+            return Err(IronloomError::InvalidDomainValue {
+                field: "artifact",
+                reason: "integrity_mismatch",
+            });
+        }
+        Ok(current)
+    }
 }
 
 impl ArtifactEnvelope {
@@ -42,19 +73,16 @@ impl ArtifactEnvelope {
     pub fn new(
         kind: ArtifactKind,
         work_item_id: WorkItemId,
-        thread_id: ThreadId,
         correlation_id: CorrelationId,
         payload: Value,
     ) -> IronloomResult<Self> {
-        let checksum =
-            checksum_payload(&kind, &work_item_id, &thread_id, &correlation_id, &payload);
+        let checksum = checksum_payload(&kind, &work_item_id, &correlation_id, &payload);
         let id = ArtifactId::new(format!("artifact-{}", &checksum[..16]))?;
         Ok(Self {
             id,
             version: ARTIFACT_ENVELOPE_VERSION,
             kind,
             work_item_id,
-            thread_id,
             correlation_id,
             checksum,
             payload,
@@ -71,12 +99,6 @@ impl ArtifactEnvelope {
     #[must_use]
     pub fn work_item_id(&self) -> &WorkItemId {
         &self.work_item_id
-    }
-
-    /// Returns the artifact thread identifier.
-    #[must_use]
-    pub fn thread_id(&self) -> &ThreadId {
-        &self.thread_id
     }
 
     /// Returns the artifact kind.
@@ -101,7 +123,6 @@ impl ArtifactEnvelope {
 fn checksum_payload(
     kind: &ArtifactKind,
     work_item_id: &WorkItemId,
-    thread_id: &ThreadId,
     correlation_id: &CorrelationId,
     payload: &Value,
 ) -> String {
@@ -109,7 +130,6 @@ fn checksum_payload(
         "version": ARTIFACT_ENVELOPE_VERSION,
         "kind": kind,
         "work_item_id": work_item_id,
-        "thread_id": thread_id,
         "correlation_id": correlation_id,
         "payload": payload,
     });

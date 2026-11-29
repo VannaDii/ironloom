@@ -4,24 +4,21 @@ use std::fs;
 use std::path::Path;
 
 use ironloom_artifacts::{ArtifactEnvelope, ArtifactKind};
-use ironloom_config::{RuntimeConfig, StoredSetupConfig};
+use ironloom_config::RuntimeConfig;
 use ironloom_core::{
     ActorId, ArtifactId, BranchName, CorrelationId, RepositorySlug, RunId, ThreadId, WorkItemId,
 };
-use ironloom_discord::DiscordCommand;
 use ironloom_gates::{GateResult, GateStatus};
 use ironloom_github::{
     CheckRunConclusion, CheckRunProjection, CheckRunStatus, PullRequestProjection,
     RepositoryProjection,
 };
 use ironloom_observability::AuditRecord;
-use ironloom_policy::{ActionKind, PolicyContext, PolicyDecision};
 use ironloom_process_graph::{ProcessGraph, ProcessNode, RetryPolicy, Transition};
 use ironloom_queue::{QueueItem, QueueState};
 use ironloom_sonarcloud::{
     QualityGateStatus, SonarCloudConfig, SonarCloudIssue, SonarCloudIssueSeverity,
 };
-use ironloom_supervisor::{SupervisorDecision, SupervisorInput};
 use ironloom_workers::{WorkerRequest, WorkerResponse};
 use ironloom_worktrees::WorktreeRequest;
 use schemars::{JsonSchema, schema_for};
@@ -439,10 +436,6 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
             "crates/ironloom-artifacts/schemas/artifact-envelope.schema.json",
         )?,
         schema::<RuntimeConfig>("crates/ironloom-config/schemas/runtime-config.schema.json")?,
-        schema::<StoredSetupConfig>(
-            "crates/ironloom-config/schemas/stored-setup-config.schema.json",
-        )?,
-        schema::<DiscordCommand>("crates/ironloom-discord/schemas/discord-command.schema.json")?,
         schema::<GateStatus>("crates/ironloom-gates/schemas/gate-status.schema.json")?,
         schema::<GateResult>("crates/ironloom-gates/schemas/gate-result.schema.json")?,
         schema::<RepositoryProjection>(
@@ -459,9 +452,6 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
             "crates/ironloom-github/schemas/check-run-projection.schema.json",
         )?,
         schema::<AuditRecord>("crates/ironloom-observability/schemas/audit-record.schema.json")?,
-        schema::<ActionKind>("crates/ironloom-policy/schemas/action-kind.schema.json")?,
-        schema::<PolicyContext>("crates/ironloom-policy/schemas/policy-context.schema.json")?,
-        schema::<PolicyDecision>("crates/ironloom-policy/schemas/policy-decision.schema.json")?,
         schema::<ProcessNode>("crates/ironloom-process-graph/schemas/process-node.schema.json")?,
         schema::<RetryPolicy>("crates/ironloom-process-graph/schemas/retry-policy.schema.json")?,
         schema::<Transition>("crates/ironloom-process-graph/schemas/transition.schema.json")?,
@@ -482,12 +472,6 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         )?,
         schema::<SonarCloudIssue>(
             "crates/ironloom-sonarcloud/schemas/sonar-cloud-issue.schema.json",
-        )?,
-        schema::<SupervisorInput>(
-            "crates/ironloom-supervisor/schemas/supervisor-input.schema.json",
-        )?,
-        schema::<SupervisorDecision>(
-            "crates/ironloom-supervisor/schemas/supervisor-decision.schema.json",
         )?,
         schema::<WorkerRequest>("crates/ironloom-workers/schemas/worker-request.schema.json")?,
         schema::<WorkerResponse>("crates/ironloom-workers/schemas/worker-response.schema.json")?,

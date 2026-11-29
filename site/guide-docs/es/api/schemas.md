@@ -19,9 +19,8 @@ cargo run -p ironloom-schemas
 ## Esquemas de configuración de runtime
 
 - `crates/ironloom-config/schemas/runtime-config.schema.json`
-- `crates/ironloom-config/schemas/stored-setup-config.schema.json`
 
-Estos describen la configuración de runtime resuelta y la forma del payload de setup cifrado.
+El esquema runtime-config describe solo la consulta explícita GitHub/SonarCloud. Se eliminan los esquemas retirados de configuración, Discord y supervisor ligado a hilos. Los artefactos actuales no tienen campo de hilo; los formatos retirados se rechazan sin conversión.
 
 ## Contratos candidatos de la fábrica
 

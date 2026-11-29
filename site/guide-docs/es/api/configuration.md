@@ -1,38 +1,8 @@
 # API de configuración
 
-La configuración de runtime se resuelve dando prioridad a los valores del entorno sobre los valores de configuración cifrados.
+El arranque usa la configuración explícita de infraestructura descrita abajo. `RuntimeConfig` solo configura la consulta explícita GitHub/SonarCloud: `IRONLOOM_GITHUB_TOKEN`, `IRONLOOM_SONARCLOUD_TOKEN`, `IRONLOOM_SONARCLOUD_ORGANIZATION` e `IRONLOOM_SONARCLOUD_PROJECT_KEY`. Las cuatro deben tener contenido; no son requisitos globales de proveedores ni del arranque.
 
-## Entorno de configuración
-
-| Variable | Requerida | Descripción |
-| --- | --- | --- |
-| `IRONLOOM_CONFIG_KEY` | Sí | Material de clave de 32 bytes codificado en Base64. Se requiere antes de mostrar entradas de configuración. |
-| `IRONLOOM_INSTALLER_TOKEN` | Sí | Token generado por el operador y requerido para enviar cambios de configuración. |
-| `IRONLOOM_STATE_ROOT` | Sí | Raíz de estado para datos `.ironloom` y almacenamiento de configuración cifrada. |
-
-## Entorno de runtime
-
-| Variable | Requerida para readiness | Descripción |
-| --- | --- | --- |
-| `IRONLOOM_PUBLIC_URL` | Sí | URL pública del runtime. |
-| `IRONLOOM_DISCORD_APPLICATION_ID` | Sí | ID de aplicación de Discord usado para la autorización del servidor. |
-| `IRONLOOM_DISCORD_TOKEN` | Sí | Token de Discord o referencia de secreto. |
-| `IRONLOOM_DISCORD_PUBLIC_KEY` | Sí | Clave pública de Discord o referencia de secreto. |
-| `IRONLOOM_GITHUB_TOKEN` | Sí | Token de GitHub o referencia de secreto. |
-| `IRONLOOM_SONARCLOUD_TOKEN` | Sí | Token de SonarCloud o referencia de secreto. |
-| `IRONLOOM_SONARCLOUD_ORGANIZATION` | Sí | Organización de SonarCloud. |
-| `IRONLOOM_SONARCLOUD_PROJECT_KEY` | Sí | Clave de proyecto de SonarCloud. |
-| `IRONLOOM_OPENAI_API_KEY` | Se requiere un método de OpenAI | Clave API de OpenAI. |
-| `IRONLOOM_OPENAI_OAUTH_SESSION` | Se requiere un método de OpenAI | Referencia de sesión OAuth de OpenAI. |
-
-## Orden de resolución
-
-1. Variables de entorno.
-2. Archivo de configuración cifrado en `${IRONLOOM_STATE_ROOT}/setup/config.enc.json`.
-3. Error de campo de runtime faltante.
-
-Los valores requeridos vacíos fallan de forma cerrada.
-
+Se retiran el control de Discord, los enlaces de hilos, el formulario local y la generación de aplicaciones estáticas. No existe la ruta `/setup` ni una alternativa mediante archivo de configuración cifrado. Faltas de infraestructura obligatoria impiden el arranque.
 
 La imagen compila el cliente Flutter web fijado y lo sirve desde `/usr/share/ironloom/operator`. `runtime.operatorAssetsRoot` establece `IRONLOOM_OPERATOR_ASSETS_ROOT`; omita esta variable para ofrecer solo la API. El directorio absoluto y el índice deben existir y ser legibles; el inicio no los crea. La navegación respeta `runtime.publicUrl`, su prefijo y ambas formas de la raíz con o sin barra final. GET/HEAD admiten MIME y rangos de bytes sin caché; archivos ausentes y rutas API desconocidas devuelven 404. La navegación SPA devuelve el índice. La contención canónica rechaza escapes por rutas o enlaces simbólicos. El servicio funciona sin root, capacidades añadidas ni escritura en la raíz; esto no valida espacios de nombres de comandos, GPU, Mac ni inscripción real del relay nativo.
 

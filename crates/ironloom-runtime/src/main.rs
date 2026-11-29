@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
-use ed25519_dalek::{Signer, SigningKey};
 use ironloom_core::RepositorySlug;
 use ironloom_github::{CheckRunConclusion, CheckRunStatus, GitHubHttpTransport};
 use ironloom_sonarcloud::{QualityGateStatus, SonarCloudHttpTransport, SonarCloudIssueSeverity};
 
-const ED25519_SEED_BYTES: usize = 32;
 const IRONLOOM_GITHUB_PULL_REQUEST_NUMBER_ENV: &str = "IRONLOOM_GITHUB_PULL_REQUEST_NUMBER";
 const IRONLOOM_GITHUB_CHECK_REF_ENV: &str = "IRONLOOM_GITHUB_CHECK_REF";
 
@@ -49,45 +47,6 @@ fn main() {
             if let Err(error) = result {
                 eprintln!("{error}");
                 std::process::exit(1);
-            }
-        }
-        Some("proof") => {
-            let project_dir = args
-                .next()
-                .unwrap_or_else(|| "/var/lib/ironloom/worktrees/ironloom-proof-app".to_owned());
-            let runtime_root = std::env::current_dir().unwrap_or_else(|_| ".".into());
-            match ironloom_runtime::run_complete_software_proof(&runtime_root, &project_dir) {
-                Ok(output) => {
-                    println!("Ironloom proof project created");
-                    println!("project_dir={}", output.project_dir.display());
-                    println!("index_path={}", output.index_path.display());
-                    println!("manifest_path={}", output.manifest_path.display());
-                    println!("selected_process_node={}", output.selected_process_node);
-                    println!("artifact_count={}", output.persisted_artifact_ids.len());
-                }
-                Err(error) => {
-                    eprintln!("failed to create proof project: {error}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("sign-discord-fixture") => {
-            let seed = args.next();
-            let timestamp = args.next();
-            let body = args.next();
-            match (seed, timestamp, body) {
-                (Some(seed), Some(timestamp), Some(body)) => {
-                    if let Err(error) = sign_discord_fixture(&seed, &timestamp, &body) {
-                        eprintln!("failed to sign Discord fixture: {error}");
-                        std::process::exit(1);
-                    }
-                }
-                _ => {
-                    eprintln!(
-                        "usage: ironloom sign-discord-fixture <32-byte-seed-hex> <timestamp> <body>"
-                    );
-                    std::process::exit(2);
-                }
             }
         }
         Some("external-probe") => {
@@ -240,23 +199,4 @@ fn sonarcloud_issue_severity(severity: &SonarCloudIssueSeverity) -> &'static str
         SonarCloudIssueSeverity::Info => "info",
         SonarCloudIssueSeverity::Unknown => "unknown",
     }
-}
-
-fn sign_discord_fixture(seed_hex: &str, timestamp: &str, body: &str) -> Result<(), String> {
-    let seed = decode_seed(seed_hex)?;
-    let signing_key = SigningKey::from_bytes(&seed);
-    let signature = signing_key.sign(format!("{timestamp}{body}").as_bytes());
-    println!(
-        "public_key={}",
-        hex::encode(signing_key.verifying_key().to_bytes())
-    );
-    println!("signature={}", hex::encode(signature.to_bytes()));
-    Ok(())
-}
-
-fn decode_seed(seed_hex: &str) -> Result<[u8; ED25519_SEED_BYTES], String> {
-    let decoded = hex::decode(seed_hex).map_err(|error| error.to_string())?;
-    decoded
-        .try_into()
-        .map_err(|_| "seed must decode to exactly 32 bytes".to_owned())
 }

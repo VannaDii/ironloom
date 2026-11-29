@@ -1,31 +1,7 @@
 # Storage API
 
-केवल `ironloom-storage` सीधे `.ironloom/` paths पढ़ या लिख सकता है।
+केवल `ironloom-storage` `.ironloom/` पथों को पढ़ता या लिखता है। आर्टिफ़ैक्ट में चेकसम, कार्य और सहसंबंध पहचान रहती है तथा कार्य के अनुसार इंडेक्स बनता है; थ्रेड पहचान या बाइंडिंग इंडेक्स नहीं बनता। PostgreSQL वर्तमान रिकॉर्ड, सत्र, कमांड रीप्ले, इतिहास और फ़ेंस रखता है। निजी एन्क्रिप्शन और प्रबंधित निर्भरताएँ लिखने योग्य प्रोजेक्ट/मॉडल रूट से अलग रहती हैं। पुराने रीडर को हटाने से मौजूदा फ़ाइलें नहीं मिटतीं।
 
-## Artifact Storage
+Discord नियंत्रण, थ्रेड बाइंडिंग, स्थानीय सेटअप फ़ॉर्म और स्थिर ऐप जनरेशन हटा दिए गए हैं। `/setup` रूट या एन्क्रिप्टेड सेटअप फ़ाइल का फ़ॉलबैक नहीं है। आवश्यक अवसंरचना कॉन्फ़िगरेशन के बिना सेवा शुरू नहीं होती।
 
-Artifacts runtime state root के अंतर्गत persist होते हैं और Discord thread तथा work item से indexed होते हैं। Writes temporary file का उपयोग करते हैं और फिर atomic rename करते हैं।
-
-## Thread Bindings
-
-Thread bindings `.ironloom` index tree के अंतर्गत persist होते हैं। Runtime command intake policy, process graph routing या worker dispatch चलाने से पहले Discord thread को exactly one work item में resolve करता है। Missing, invalid या ambiguous bindings fail closed करते हैं।
-
-## Encrypted Setup Storage
-
-Local setup configuration यहां stored होती है:
-
-```text
-${IRONLOOM_STATE_ROOT}/setup/config.enc.json
-```
-
-File में ये चीजें stored रहती हैं:
-
-- encrypted JSON setup payload
-- random nonce
-- setup storage version
-
-Plaintext setup values disk पर नहीं लिखे जाते। Unix writes owner-only file permissions का उपयोग करते हैं।
-
-## Key Requirement
-
-`IRONLOOM_CONFIG_KEY` base64-encoded 32-byte key material होना चाहिए। Same PVC के साथ recreated pod को saved setup decrypt करने के लिए same key मिलनी चाहिए।
+पूर्ण कमांड निष्पादन, संसाधन प्रवेश, अंतिम जाँच और डिलीवरी अभी अधूरे हैं। स्क्रिप्टेड परीक्षण नेटिव प्लेटफ़ॉर्म या वास्तविक इन्फ़रेंस की योग्यता सिद्ध नहीं करते।

@@ -1,38 +1,8 @@
 # Configuration API
 
-Runtime configuration resolves with environment values taking precedence over encrypted setup values.
+Service startup uses the explicit infrastructure configuration described below. `RuntimeConfig` now serves only the explicit GitHub/SonarCloud probe: `IRONLOOM_GITHUB_TOKEN`, `IRONLOOM_SONARCLOUD_TOKEN`, `IRONLOOM_SONARCLOUD_ORGANIZATION`, and `IRONLOOM_SONARCLOUD_PROJECT_KEY`. All four must be nonempty; these are not global provider or startup requirements.
 
-## Setup Environment
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `IRONLOOM_CONFIG_KEY` | Yes | Base64-encoded 32-byte key material. Required before setup inputs are shown. |
-| `IRONLOOM_INSTALLER_TOKEN` | Yes | Operator-generated token required to submit setup changes. |
-| `IRONLOOM_STATE_ROOT` | Yes | State root for `.ironloom` data and encrypted setup storage. |
-
-## Runtime Environment
-
-| Variable | Required For Readiness | Description |
-| --- | --- | --- |
-| `IRONLOOM_PUBLIC_URL` | Yes | Public runtime URL. |
-| `IRONLOOM_DISCORD_APPLICATION_ID` | Yes | Discord application ID used for server authorization. |
-| `IRONLOOM_DISCORD_TOKEN` | Yes | Discord token or secret reference. |
-| `IRONLOOM_DISCORD_PUBLIC_KEY` | Yes | Discord public key or secret reference. |
-| `IRONLOOM_GITHUB_TOKEN` | Yes | GitHub token or secret reference. |
-| `IRONLOOM_SONARCLOUD_TOKEN` | Yes | SonarCloud token or secret reference. |
-| `IRONLOOM_SONARCLOUD_ORGANIZATION` | Yes | SonarCloud organization. |
-| `IRONLOOM_SONARCLOUD_PROJECT_KEY` | Yes | SonarCloud project key. |
-| `IRONLOOM_OPENAI_API_KEY` | One OpenAI method required | OpenAI API key. |
-| `IRONLOOM_OPENAI_OAUTH_SESSION` | One OpenAI method required | OpenAI OAuth session reference. |
-
-## Resolution Order
-
-1. Environment variables.
-2. Encrypted setup file at `${IRONLOOM_STATE_ROOT}/setup/config.enc.json`.
-3. Missing runtime field error.
-
-Empty required values fail closed.
-
+Discord control, thread bindings, the local setup form and static app generation are retired. There is no `/setup` route or encrypted setup-file fallback. The service rejects missing required infrastructure settings.
 
 The image builds the pinned Flutter web client and serves it from `/usr/share/ironloom/operator`. `runtime.operatorAssetsRoot` supplies `IRONLOOM_OPERATOR_ASSETS_ROOT`; omit the environment setting for an API-only service. The configured absolute directory and index must already exist and be readable; startup never creates them. Operator navigation uses `runtime.publicUrl`, including a deployment prefix and either root slash form. Asset GET/HEAD requests support MIME types and byte ranges without caching; missing files and unknown API routes return 404. SPA navigation returns the index. Canonical containment rejects traversal and symlink escapes. The runtime runs without root, added capabilities or a writable root filesystem; this does not qualify command namespaces, GPU execution, Mac behavior or real native relay enrollment.
 
