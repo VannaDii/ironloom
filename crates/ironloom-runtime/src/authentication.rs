@@ -112,6 +112,20 @@ impl AuthenticationBackend {
             )
             .map_err(database_auth)
     }
+    /// Opens protected provider/source material only for its persisted immutable owner and resource.
+    pub(crate) fn open_credential(
+        &self,
+        owner: &OperatorId,
+        id: &ironloom_core::CredentialId,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, AuthenticationError> {
+        self.cipher
+            .open(
+                &format!("credential:{}:{}", owner.as_str(), id.as_str()),
+                ciphertext,
+            )
+            .map_err(database_auth)
+    }
     /// Protects native control material under one immutable human/node/login-generation context.
     pub(crate) fn seal_native(
         &self,
