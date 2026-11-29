@@ -29,6 +29,7 @@ struct Body {
 }
 impl Batch {
     /// Stops new source admission immediately, even while old mutations are still draining.
+    /// A newer reconciled live claim may establish a new frozen revision only after source drain.
     /// The caller separately establishes current human/worker and plan authority.
     pub async fn freeze_source(
         &mut self,
@@ -37,7 +38,20 @@ impl Batch {
         self.require_dispatch(claim).await?;
         let previous = self.source_freeze_record(claim).await?;
         let revision = if let Some((revision, body)) = &previous {
-            if body.frozen {
+            if body.fence != claim.fence {
+                // A real reconciled/reclaimed assignment gets a new frozen token, never old results
+                // or automatically reopened writes. The dispatch row already proves this claim.
+                if body.fence >= claim.fence
+                    || !self
+                        .source_freeze_status(claim, *revision, true)
+                        .await?
+                        .drained
+                {
+                    return Err(DatabaseError::Conflict);
+                }
+                self.write_source_freeze(claim, Some(*revision), true)
+                    .await?
+            } else if body.frozen {
                 *revision
             } else {
                 self.write_source_freeze(claim, Some(*revision), true)
@@ -57,7 +71,7 @@ impl Batch {
         if self
             .source_freeze_record(claim)
             .await?
-            .is_some_and(|(_, body)| body.frozen)
+            .is_some_and(|(_, body)| body.frozen || body.fence != claim.fence)
         {
             return Err(DatabaseError::Conflict);
         }
@@ -74,7 +88,7 @@ impl Batch {
         let Some((revision, body)) = self.source_freeze_record(claim).await? else {
             return Err(DatabaseError::Conflict);
         };
-        if revision != expected || !body.frozen {
+        if revision != expected || !body.frozen || body.fence != claim.fence {
             return Err(DatabaseError::Conflict);
         }
         let status = self.source_freeze_status(claim, revision, true).await?;
@@ -107,7 +121,6 @@ impl Batch {
         let body: Body = serde_json::from_value(record.body).map_err(|_| DatabaseError::Corrupt)?;
         if record.project.as_ref() != Some(&claim.project_id)
             || record.assignment.as_ref() != Some(&claim.assignment_id)
-            || body.fence != claim.fence
         {
             return Err(DatabaseError::Conflict);
         }
