@@ -137,6 +137,7 @@ impl Validate for ResourceCatalogData {
                 || load.process_owner.identity.pid.get() == 0
                 || load.process_owner.identity.pid.get() > i32::MAX as u64
                 || load.process_owner.identity.start.get() == 0
+                || load.process_owner.identity.start < load.process_owner.domain.init_start
                 || load.process_owner.identity.boot != load.process_owner.domain.boot
                 || load.process_owner.domain.pid_namespace_inode == 0
                 || load.process_owner.domain.init_start.get() == 0
