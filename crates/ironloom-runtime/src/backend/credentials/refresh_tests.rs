@@ -11,10 +11,25 @@ use tokio::{
     net::TcpListener,
 };
 
-struct Grants;
+#[derive(Default)]
+struct Grants {
+    hold_next_use: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 impl Authority for Grants {
-    fn check(&self, _: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
-        Box::pin(async { AuthorizationOutcome::Allowed })
+    fn check(&self, check: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
+        Box::pin(async move {
+            if check.permission == Permission::UseCredential
+                && self
+                    .hold_next_use
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            AuthorizationOutcome::Allowed
+        })
     }
     fn write(
         &self,
@@ -91,7 +106,7 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
         .initialize(&installation, b"fixture-bootstrap")
         .await
         .unwrap();
-    let grants = Arc::new(Grants);
+    let grants = Arc::new(Grants::default());
     let authentication = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -140,7 +155,7 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
     let backend = FactoryBackend::new(
         store.clone(),
         authentication,
-        grants,
+        grants.clone(),
         BackendInfrastructure {
             node_id: node.clone(),
             providers: BTreeSet::new(),
@@ -162,6 +177,7 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
         "conflicting-access-users",
         "expired-response",
         "omitted-fields",
+        "lease-expires-after-refresh-grant",
         "cancel-during-refresh",
         "unauthorized",
         "rate-limited",
@@ -354,6 +370,15 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
         let (intent, pending) = saved(&backend, &credential).await;
         assert_eq!(intent.revision.get(), 2);
         assert!(pending.refresh_pending, "intent committed before send");
+        if scenario == "lease-expires-after-refresh-grant" {
+            store
+                .renew_claim(&claim, Duration::from_secs(1))
+                .await
+                .unwrap();
+            grants
+                .hold_next_use
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if matches!(scenario, "caller-deadline" | "caller-loss") {
             // Deadline/caller loss drops only the wait, never its already owned rotation task.
             if scenario == "caller-deadline" {
@@ -385,8 +410,32 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
             release_tx.send(()).unwrap();
         } else {
             release_tx.send(()).unwrap();
+            if scenario == "lease-expires-after-refresh-grant" {
+                tokio::time::timeout(Duration::from_secs(5), grants.reached.notified())
+                    .await
+                    .unwrap();
+                // The rotated observation is durable before the delayed final grant returns.
+                assert_eq!(saved(&backend, &credential).await.0.revision.get(), 3);
+                let pool = sqlx::PgPool::connect(
+                    &std::env::var("IRONLOOM_ACCOUNT_REFRESH_TEST_DATABASE_URL").unwrap(),
+                )
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let expired: bool = sqlx::query_scalar("SELECT lease_expires_at <= clock_timestamp() FROM ironloom.dispatch WHERE assignment_id=$1")
+                            .bind(assignment.as_str()).fetch_one(&pool).await.unwrap();
+                        if expired { break; }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                pool.close().await;
+                grants.release.notify_one();
+            }
             let result = job.await.unwrap();
-            if matches!(
+            if scenario == "lease-expires-after-refresh-grant" {
+                assert!(matches!(result, Err(ServiceError::Conflict)));
+            } else if matches!(
                 scenario,
                 "response-lost"
                     | "identity-change"
