@@ -20,3 +20,6 @@ pub mod workspace_tools;
 
 /// Validated proposals for owned contained command execution.
 pub mod commands;
+
+/// Pure exact local-model requests from configured bindings and verified service facts.
+pub mod local_models;
