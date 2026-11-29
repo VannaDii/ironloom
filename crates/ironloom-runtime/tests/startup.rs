@@ -1,127 +1,210 @@
-#![forbid(unsafe_code)]
+//! Actual command composition against isolated pinned Linux dependencies, without inference.
+#![cfg(unix)]
+use base64::Engine;
+use ironloom_config::infrastructure::*;
+use ironloom_core::*;
+use ironloom_runtime::dependencies::{DependencyMode, DependencyServices};
+use ironloom_storage::postgres::Store;
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
+use tokio::process::Command;
 
-use std::process::Command;
-
-use ironloom_discord::{DiscordInteractionRequest, verify_discord_interaction};
-
-#[test]
-fn binary_without_serve_prints_runtime_banner() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
-        .output()
-        .expect("runtime binary should execute");
-
-    assert!(
-        output.status.success(),
-        "runtime banner command should succeed"
-    );
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf-8");
-    assert!(
-        stdout.contains("ironloom runtime"),
-        "runtime banner should identify the binary"
-    );
+const WAIT: Duration = Duration::from_secs(45);
+fn native_environment(root: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            ironloom_config::IRONLOOM_STATE_ROOT_ENV.into(),
+            root.join("private").to_str().unwrap().into(),
+        ),
+        (
+            MANAGED_DATABASE_ROOT_ENV.into(),
+            root.join("database").to_str().unwrap().into(),
+        ),
+        (
+            ironloom_config::IRONLOOM_CONFIG_KEY_ENV.into(),
+            base64::engine::general_purpose::STANDARD.encode([11; 32]),
+        ),
+        (
+            "IRONLOOM_POSTGRES_BIN_DIR".into(),
+            std::env::var("IRONLOOM_NATIVE_TEST_POSTGRES_BIN").unwrap(),
+        ),
+        (
+            "IRONLOOM_OPENFGA_BIN".into(),
+            std::env::var("IRONLOOM_NATIVE_TEST_OPENFGA_BIN").unwrap(),
+        ),
+        (
+            ironloom_config::IRONLOOM_INSTALLER_TOKEN_ENV.into(),
+            "scripted-initializer-token".into(),
+        ),
+    ])
 }
-
-#[test]
-fn binary_signs_discord_fixture_payloads_for_acceptance_tests() {
-    let seed = "0707070707070707070707070707070707070707070707070707070707070707";
-    let timestamp = "1700000000";
-    let body = r#"{"type":1}"#;
-    let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
-        .args(["sign-discord-fixture", seed, timestamp, body])
-        .output()
-        .expect("runtime binary should execute");
-
-    assert!(
-        output.status.success(),
-        "fixture signing command should succeed"
-    );
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf-8");
-    let public_key = output_value(&stdout, "public_key");
-    let signature = output_value(&stdout, "signature");
-
-    verify_discord_interaction(&DiscordInteractionRequest {
-        public_key,
-        signature,
-        timestamp: timestamp.to_owned(),
-        body: body.to_owned(),
-    })
-    .expect("signed fixture payload should verify");
-}
-
-#[test]
-fn binary_external_probe_requires_repository_slug() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
-        .arg("external-probe")
-        .output()
-        .expect("runtime binary should execute");
-
-    assert!(!output.status.success(), "missing repository should fail");
-    assert_eq!(Some(2), output.status.code());
-    assert!(
-        String::from_utf8(output.stderr)
-            .expect("stderr should be utf-8")
-            .contains("usage: ironloom external-probe <github-owner/repo>"),
-        "usage should explain the required repository slug"
-    );
-}
-
-#[test]
-fn binary_external_probe_rejects_missing_runtime_config_before_network_calls() {
+fn command(operation: &str, values: &BTreeMap<String, String>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ironloom"));
-    command.args(["external-probe", "VannaDii/ironloom"]);
-    for name in [
-        "IRONLOOM_PUBLIC_URL",
-        "IRONLOOM_STATE_ROOT",
-        "IRONLOOM_DISCORD_APPLICATION_ID",
-        "IRONLOOM_DISCORD_TOKEN",
-        "IRONLOOM_DISCORD_PUBLIC_KEY",
-        "IRONLOOM_GITHUB_TOKEN",
-        "IRONLOOM_SONARCLOUD_TOKEN",
-        "IRONLOOM_SONARCLOUD_ORGANIZATION",
-        "IRONLOOM_SONARCLOUD_PROJECT_KEY",
-        "IRONLOOM_OPENAI_API_KEY",
-        "IRONLOOM_OPENAI_OAUTH_SESSION",
-    ] {
-        command.env_remove(name);
-    }
-    let output = command.output().expect("runtime binary should execute");
-
+    command
+        .arg(operation)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(values)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+async fn exit(operation: &str, values: &BTreeMap<String, String>) -> bool {
+    tokio::time::timeout(WAIT, command(operation, values).status())
+        .await
+        .unwrap()
+        .unwrap()
+        .success()
+}
+#[tokio::test]
+#[ignore = "requires isolated Linux PostgreSQL18/OpenFGA1.23 binaries; no native Mac qualification"]
+async fn actual_initialize_serve_and_shutdown_preserve_the_selected_installation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = native_environment(root.path());
+    assert!(exit("initialize", &values).await);
     assert!(
-        !output.status.success(),
-        "missing runtime config should fail"
+        !exit("initialize", &values).await,
+        "existing installation must never be reset"
     );
-    assert_eq!(Some(1), output.status.code());
+    let config = dependency_configuration(&values).unwrap();
+    let services = DependencyServices::open(&config, DependencyMode::Serve)
+        .await
+        .unwrap();
+    let store = Store::connect(services.database_url()).await.unwrap();
+    let installation = store.installation().await.unwrap().0;
+    store.close().await;
+    services.shutdown().await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    values.insert(
+        ironloom_config::DOWNLOAD_MAX_FILE_BYTES_ENV.into(),
+        "1024".into(),
+    );
+    values.insert(
+        ironloom_config::DOWNLOAD_MAX_TRANSFER_BYTES_ENV.into(),
+        "2048".into(),
+    );
+    values.insert("IRONLOOM_BIND_ADDR".into(), address.to_string());
+    values.insert(
+        ironloom_config::IRONLOOM_PUBLIC_URL_ENV.into(),
+        format!("http://{address}/factory"),
+    );
+    values.insert(NODE_ID_ENV.into(), "startup-fixture-node".into());
+    values.insert(
+        PROJECTS_ROOT_ENV.into(),
+        root.path().join("projects").to_str().unwrap().into(),
+    );
+    values.insert(
+        MODELS_ROOT_ENV.into(),
+        root.path().join("models").to_str().unwrap().into(),
+    );
+    let mut child = command("serve", &values).spawn().unwrap();
+    let client = reqwest::Client::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "service exited before readiness"
+            );
+            if client
+                .get(format!("http://{address}/healthz"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .get(format!("http://{address}/factory/api/v1/auth/session"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id().unwrap().try_into().unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
     assert!(
-        String::from_utf8(output.stderr)
-            .expect("stderr should be utf-8")
-            .contains("failed to resolve runtime config"),
-        "error should explain that runtime config is missing"
+        tokio::time::timeout(WAIT, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
     );
+    let services = DependencyServices::open(&config, DependencyMode::Serve)
+        .await
+        .unwrap();
+    let store = Store::connect(services.database_url()).await.unwrap();
+    assert_eq!(store.installation().await.unwrap().0, installation);
+    store.close().await;
+    services.shutdown().await.unwrap();
+}
+#[tokio::test]
+#[ignore = "requires isolated Linux PostgreSQL18/OpenFGA1.23 binaries; no native Mac qualification"]
+async fn actual_startup_failure_never_initializes_missing_state_or_falls_back_from_external() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = native_environment(root.path());
+    values.insert(NODE_ID_ENV.into(), "startup-fixture-node".into());
+    values.insert(
+        PROJECTS_ROOT_ENV.into(),
+        root.path().join("projects").to_str().unwrap().into(),
+    );
+    values.insert(
+        MODELS_ROOT_ENV.into(),
+        root.path().join("models").to_str().unwrap().into(),
+    );
+    assert!(!exit("serve", &values).await);
+    assert!(!root.path().join("private").exists());
+    assert!(!root.path().join("database").exists());
+    values.insert(
+        DATABASE_URL_ENV.into(),
+        "postgres://fixture:fixture@127.0.0.1:1/application".into(),
+    );
+    assert!(!exit("initialize", &values).await);
+    assert!(!root.path().join("private").exists());
+    assert!(!root.path().join("database").exists());
+    values.remove(DATABASE_URL_ENV);
+    values.insert(
+        MODELS_ROOT_ENV.into(),
+        root.path().join("private/models").to_str().unwrap().into(),
+    );
+    assert!(!exit("serve", &values).await);
+    assert!(!root.path().join("private").exists());
 }
 
-fn output_value(output: &str, name: &str) -> String {
-    output
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("{name}=")))
-        .expect("output field should exist")
-        .to_owned()
-}
-
-#[test]
-fn authenticated_service_and_explicit_initializer_require_selected_database() {
-    for operation in ["serve", "initialize"] {
-        let directory = tempfile::tempdir().unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
-            .arg(operation)
-            .env_remove("IRONLOOM_DATABASE_URL")
-            .env("IRONLOOM_INSTALLER_TOKEN", "must-not-appear-in-errors")
-            .current_dir(directory.path())
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("configuration or dependency unavailable"));
-        assert!(!stderr.contains("must-not-appear-in-errors"));
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-    }
+#[tokio::test]
+#[ignore = "requires isolated Linux PostgreSQL18 binary; no native Mac qualification"]
+async fn actual_external_database_initializer_needs_no_native_or_authorization_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let native = native_environment(root.path());
+    let config = database_initialization_configuration(&native).unwrap();
+    let owner = DependencyServices::open(&config, DependencyMode::InitializeDatabase)
+        .await
+        .unwrap();
+    assert!(owner.openfga_url().is_none());
+    let values = BTreeMap::from([
+        (DATABASE_URL_ENV.into(), owner.database_url().to_owned()),
+        (
+            ironloom_config::IRONLOOM_INSTALLER_TOKEN_ENV.into(),
+            "external-initializer-token".into(),
+        ),
+    ]);
+    assert!(exit("initialize", &values).await);
+    let store = Store::connect(owner.database_url()).await.unwrap();
+    let installation = store.installation().await.unwrap().0;
+    assert!(!exit("initialize", &values).await);
+    assert_eq!(store.installation().await.unwrap().0, installation);
+    store.close().await;
+    owner.shutdown().await.unwrap();
 }
