@@ -32,8 +32,9 @@ impl FactoryBackend {
                     .await
             }
             CommandAction::Input(request) => {
-                self.input_command(session, command.clone(), request.clone())
-                    .await
+                // Input retains the original role/session/configuration snapshot while projecting
+                // grants. Keep that composed future off callers' nested command stacks.
+                Box::pin(self.input_command(session, command.clone(), request.clone())).await
             }
             CommandAction::Budget(request) => {
                 self.budget_command(session, command.clone(), request.clone())
