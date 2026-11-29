@@ -871,13 +871,22 @@ impl FactoryBackend {
                         return Err(ServiceError::Conflict);
                     }
                     let target = round.integration_target().ok_or(ServiceError::Conflict)?;
-                    let result = Box::pin(self.clone().materialize_assignment_integration(
-                        claim.clone(),
-                        dialog.worker_id.clone(),
-                        target.clone(),
-                        message,
-                    ))
-                    .await?;
+                    let result =
+                        match Box::pin(self.clone().materialize_assignment_integration_effect(
+                            claim.clone(),
+                            dialog.worker_id.clone(),
+                            target.clone(),
+                            message,
+                        ))
+                        .await?
+                        {
+                            integration_order::IntegrationEffect::Applied(result) => result,
+                            integration_order::IntegrationEffect::Rejected => {
+                                self.reject_original_integration(&claim, &run, &mut dialog, &call)
+                                    .await?;
+                                return Ok(RoleStep::Progress);
+                            }
+                        };
                     Box::pin(self.require_assignment_integration_materialization(
                         &claim,
                         &dialog.worker_id,
@@ -902,15 +911,24 @@ impl FactoryBackend {
                     let materialized = round
                         .integration_materialization()
                         .ok_or(ServiceError::Conflict)?;
-                    let result = Box::pin(self.clone().finalize_assignment_integration(
-                        claim.clone(),
-                        dialog.worker_id.clone(),
-                        materialized.clone(),
-                        round.review().clone(),
-                        paths,
-                        message,
-                    ))
-                    .await?;
+                    let result =
+                        match Box::pin(self.clone().finalize_assignment_integration_effect(
+                            claim.clone(),
+                            dialog.worker_id.clone(),
+                            materialized.clone(),
+                            round.review().clone(),
+                            paths,
+                            message,
+                        ))
+                        .await?
+                        {
+                            integration_order::IntegrationEffect::Applied(result) => result,
+                            integration_order::IntegrationEffect::Rejected => {
+                                self.reject_original_integration(&claim, &run, &mut dialog, &call)
+                                    .await?;
+                                return Ok(RoleStep::Progress);
+                            }
+                        };
                     Box::pin(self.require_assignment_integration_result(
                         &claim,
                         &dialog.worker_id,
@@ -925,6 +943,19 @@ impl FactoryBackend {
                 .await?;
             Ok(RoleStep::Progress)
         })
+    }
+    #[cfg(target_os = "linux")]
+    async fn reject_original_integration(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &mut RoleDialog,
+        call: &ToolInvocation,
+    ) -> Result<(), ServiceError> {
+        self.role_tool_result_value(claim,run,dialog,call,ToolResult::new(ToolResultData {
+            tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,
+            content:"The original integration target became obsolete before admission; prepare a new explicitly reviewed decision.".into(),
+        }).map_err(ServiceError::Validation)?,None).await
     }
     /// Requires the exact actual original Review call and its immutable service-bound target.
     /// Historical target capture never grants current review eligibility or retargets this call.
