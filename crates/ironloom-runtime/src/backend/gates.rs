@@ -183,7 +183,7 @@ impl FactoryBackend {
     }
     async fn run_required_gates(
         self: Arc<Self>,
-        claim: DispatchLease,
+        mut claim: DispatchLease,
         worker: WorkerId,
         content: SourceValidationContent,
     ) -> Result<AssignmentGateResults, ServiceError> {
@@ -199,7 +199,17 @@ impl FactoryBackend {
             .required_gates
             .clone();
         let mut gates = Vec::with_capacity(specs.len());
-        for spec in specs {
+        for (index, spec) in specs.into_iter().enumerate() {
+            if index > 0 {
+                // A sequence of checks shorter than the per-process renewal interval still owns
+                // one continuous claim. Renew at each boundary only after the current binding check.
+                self.require_gate_binding(&claim, &worker, &binding).await?;
+                claim = self
+                    .store
+                    .renew_claim(&claim, GATE_LEASE)
+                    .await
+                    .map_err(database)?;
+            }
             let result = self
                 .clone()
                 .run_required_gate(&claim, &binding, &spec)

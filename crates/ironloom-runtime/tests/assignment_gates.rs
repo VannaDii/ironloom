@@ -297,12 +297,24 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
         }
     }
     async fn case(&self, name: &str, script: &str, timeout: u64, lease: Duration) -> Case {
+        self.case_with_gates(name, &[script], timeout, lease).await
+    }
+    async fn case_with_gates(
+        &self,
+        name: &str,
+        scripts: &[&str],
+        timeout: u64,
+        lease: Duration,
+    ) -> Case {
+        let required_gates: Vec<_> = scripts.iter().enumerate().map(|(index, script)| {
+            json!({"gate_id":format!("required-{index}"),"argv":["/bin/sh","-c",script],"timeout_ms":timeout.to_string()})
+        }).collect();
         let current = self
             .backend
             .configuration(self.session.clone(), Some(self.project.clone()))
             .await
             .unwrap();
-        self.backend.configure(self.session.clone(),decode(json!({"command_id":format!("policy-{name}"),"project_id":self.project,"expected_revision":current.revision,"changes":{"validation":{"reviewer_role_id":"product-manager","required_gates":[{"gate_id":"required","argv":["/bin/sh","-c",script],"timeout_ms":timeout.to_string()}]}}}))).await.unwrap();
+        self.backend.configure(self.session.clone(),decode(json!({"command_id":format!("policy-{name}"),"project_id":self.project,"expected_revision":current.revision,"changes":{"validation":{"reviewer_role_id":"product-manager","required_gates":required_gates}}}))).await.unwrap();
         let conversation = self
             .backend
             .create_conversation(
@@ -760,4 +772,56 @@ async fn exercise() {
     // The scripted background sleeper performs no further work; let it exit before fixture cleanup.
     tokio::time::sleep(Duration::from_millis(1200)).await;
     fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted processes only"]
+async fn individually_short_required_gates_renew_the_same_claim_across_the_set() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let case = Box::pin(fixture.case_with_gates(
+        "aggregate-renewal",
+        &["sleep 7; printf first", "sleep 7; printf second"],
+        15_000,
+        Duration::from_secs(12),
+    ))
+    .await;
+    let results = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(
+            case.claim.clone(),
+            case.worker.clone(),
+            case.content.clone(),
+        )
+        .await;
+    // Clean the disposable database even when running the unchanged regression against old code.
+    let checked = async {
+        let results = results
+            .expect("the gate set must renew its original claim without an external renewer");
+        assert!(results.passed());
+        assert_eq!(results.gates().len(), 2);
+        assert_eq!(results.gates()[0].result().stdout, "first");
+        assert_eq!(results.gates()[1].result().stdout, "second");
+        assert_eq!(fixture.launches(), 2);
+        let now: String =
+            sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::text")
+                .fetch_one(&fixture.admin)
+                .await
+                .unwrap();
+        assert!(
+            now.parse::<u64>().unwrap() > case.claim.expires_at_ms.get(),
+            "aggregate execution must actually pass the original caller deadline"
+        );
+        fixture
+            .backend
+            .require_assignment_gate_results(&case.claim, &case.worker, &results)
+            .await
+            .unwrap();
+    };
+    use futures_util::FutureExt;
+    let checked = std::panic::AssertUnwindSafe(checked).catch_unwind().await;
+    fixture.close().await;
+    if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
+    }
 }
