@@ -2506,6 +2506,8 @@ async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_com
         // Later dirty source is not a replacement for the exact immutable committed source object.
         fixture.backend.resume_assignment_source(&source.claim, &source.worker, source.content.freeze_revision).await.unwrap();
         std::fs::write(&source.source, "later source work is not selected or copied").unwrap();
+        fixture.store.uncertain_claim(&source.claim).await.unwrap();
+        assert!(fixture.store.uncertain_claims(&fixture.node, None).await.unwrap().iter().any(|claim| claim.assignment_id == source.claim.assignment_id));
         fixture.backend.require_assignment_integration_target(&destination.claim, &implementor, &target).await.unwrap();
         let materialized = fixture.backend.clone().materialize_assignment_integration(destination.claim.clone(), implementor.clone(), target.clone(), "Merge the exact approved recorded source".into()).await.unwrap();
         assert!(materialized.conflicts().is_empty());
@@ -2527,6 +2529,36 @@ async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_com
         fixture.backend.require_assignment_integration_result(&destination.claim, &implementor, &result).await.unwrap();
         assert_eq!(fixture.backend.clone().finalize_assignment_integration(destination.claim.clone(), implementor.clone(), materialized, combined, vec!["inspected.txt".into()], "Merge independently reviewed combined content".into()).await.unwrap(), result);
         assert_eq!(fixture.store.assignment_records("assignment_integration", &destination.claim.assignment_id, None, 10).await.unwrap().len(), 1);
+        fixture.close().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual unrecorded Git HEAD drift, no engine"]
+async fn ordered_integration_rejects_source_head_drift_without_retarget_or_destination_effect() {
+    tokio::spawn(async {
+        let fixture = Fixture::open().await;
+        let (source, worker, review) = Box::pin(prepared_commit_case(&fixture, "drifting-source")).await;
+        let committed = fixture.backend.clone().commit_assignment_source(source.claim.clone(), worker, review.clone(), vec!["inspected.txt".into()], "feat: exact recorded source".into()).await.unwrap();
+        let binding = fixture.store.get("assignment_workspace", &id(source.claim.assignment_id.as_str())).await.unwrap().unwrap();
+        let binding: ironloom_worktrees::factory::AssignmentWorkspace = serde_json::from_value(binding.body).unwrap();
+        let plan = review.target().plan();
+        let order = decode(json!({"source_assignment":source.claim.assignment_id,"source_start_revision":binding.base_revision,
+            "source_plan_id":plan.plan_id,"source_plan_revision":plan.revision,"source_plan_hash":plan.content_hash,"task_id":"local-commit"}));
+        let (destination, implementor, review) = Box::pin(prepared_commit_case_with_order(&fixture, "drift-destination", vec![order], true)).await;
+        let target = fixture.backend.prepare_assignment_integration_target(&destination.claim, &implementor, &review).await.unwrap();
+        let before = commit_git(destination.source.parent().unwrap(), &["rev-parse","HEAD"]).await;
+        let index = commit_git(destination.source.parent().unwrap(), &["ls-files","--stage","-z"]).await;
+        // An external unrecorded source ref edit changes HEAD without changing inspected bytes.
+        commit_git(source.source.parent().unwrap(), &["-c","commit.gpgsign=false","commit","--no-gpg-sign","--allow-empty","-m","test: external unrecorded source head"]).await;
+        assert_ne!(String::from_utf8(commit_git(source.source.parent().unwrap(), &["rev-parse","HEAD"]).await).unwrap().trim(), committed.commit().commit().as_str());
+        assert!(fixture.backend.require_assignment_integration_target(&destination.claim, &implementor, &target).await.is_err());
+        assert!(fixture.backend.prepare_assignment_integration_target(&destination.claim, &implementor, &review).await.is_err());
+        assert!(fixture.backend.clone().materialize_assignment_integration(destination.claim.clone(), implementor, target, "Never retarget original source".into()).await.is_err());
+        assert_eq!(commit_git(destination.source.parent().unwrap(), &["rev-parse","HEAD"]).await, before);
+        assert_eq!(commit_git(destination.source.parent().unwrap(), &["ls-files","--stage","-z"]).await, index);
+        assert!(!destination.source.exists());
+        assert!(fixture.store.assignment_records("assignment_integration", &destination.claim.assignment_id, None, 10).await.unwrap().is_empty());
         fixture.close().await;
     }).await.unwrap();
 }
