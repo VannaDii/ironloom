@@ -3244,6 +3244,7 @@ dependencies = [
  "ironloom-artifacts",
  "ironloom-config",
  "ironloom-core",
+ "ironloom-gates",
  "ironloom-github",
  "ironloom-models",
  "ironloom-native",
@@ -3395,9 +3396,12 @@ dependencies = [
 name = "ironloom-worktrees"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "ironloom-core",
+ "nix 0.32.0",
  "schemars 1.2.1",
  "serde",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
