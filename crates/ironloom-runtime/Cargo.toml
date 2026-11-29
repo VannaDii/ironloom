@@ -50,6 +50,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
 ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }
 tempfile.workspace = true

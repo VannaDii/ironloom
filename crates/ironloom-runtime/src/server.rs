@@ -5,16 +5,15 @@ use crate::{
     backend::{BackendInfrastructure, FactoryBackend},
     http::auth::{AuthTransport, router},
 };
-use ironloom_core::ActorId;
+use ironloom_core::{
+    ActorId, DATABASE_URL_ENV as DATABASE_ENV, OPENFGA_TOKEN_ENV, OPENFGA_URL_ENV as OPENFGA_ENV,
+};
 use ironloom_policy::live::OpenFga;
 use ironloom_service::factory::SecretInput;
 use ironloom_storage::{postgres::Store, secrets::SecretCipher};
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
 
-const DATABASE_ENV: &str = "IRONLOOM_DATABASE_URL";
-const OPENFGA_ENV: &str = "IRONLOOM_OPENFGA_URL";
-const OPENFGA_TOKEN_ENV: &str = "IRONLOOM_OPENFGA_TOKEN";
 const OIDC_ENV: &str = "IRONLOOM_OIDC_CONNECTIONS";
 /// Redacted configuration/dependency failure. Never print connection strings, keys or issuer responses.
 #[derive(Debug, thiserror::Error)]

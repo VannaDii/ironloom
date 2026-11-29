@@ -35,3 +35,5 @@
 
 
 镜像构建固定版本的 Flutter 网页客户端，并从 `/usr/share/ironloom/operator` 提供文件。`runtime.operatorAssetsRoot` 设置 `IRONLOOM_OPERATOR_ASSETS_ROOT`；省略该环境变量即可仅提供 API。配置的绝对目录和索引必须已存在且可读；启动不会创建它们。导航遵循 `runtime.publicUrl` 及部署前缀，支持根路径末尾有无斜杠两种形式。GET/HEAD 支持 MIME 类型和字节范围且不缓存；缺失文件和未知 API 路径返回 404。SPA 导航返回索引。规范路径包含检查拒绝目录穿越和符号链接逃逸。服务无需 root、额外能力或可写根文件系统；这不代表命令命名空间、GPU、Mac 或真实原生 relay 注册已通过验证。
+
+依赖配置解析器区分明确的外部 URL 与托管选择；显式空 URL 无效，且不会回退到本地服务。托管选择要求绝对路径 `IRONLOOM_STATE_ROOT` 和加密密钥；托管 PostgreSQL 还要求 `IRONLOOM_MANAGED_DATABASE_ROOT`。托管 OpenFGA 配合外部 PostgreSQL 时，必须提供独立的 `IRONLOOM_OPENFGA_DATABASE_URL`。可选的绝对路径 `IRONLOOM_POSTGRES_BIN_DIR` 和 `IRONLOOM_OPENFGA_BIN` 用于选择已安装程序，不会下载二进制文件。完全外部的首次初始化不要求本地目录、密钥或节点身份。原生生命周期组合仍在单独实现。

@@ -121,3 +121,302 @@ mod tests {
         );
     }
 }
+
+/// Explicit selected dependency endpoints and trusted native process locations.
+/// Secrets have no Debug implementation; parsing performs no I/O or service discovery.
+pub struct DependencyConfiguration {
+    /// A configured URL selects external PostgreSQL exclusively; failure never selects local storage.
+    pub database_url: Option<String>,
+    /// A configured URL selects external OpenFGA exclusively.
+    pub openfga_url: Option<String>,
+    /// Optional selected external OpenFGA service authentication, never inference authority.
+    pub openfga_token: Option<String>,
+    /// Separate owned OpenFGA database when its process is managed against external PostgreSQL.
+    pub openfga_database_url: Option<String>,
+    /// Explicit PostgreSQL persistence root, required only for a managed PostgreSQL service.
+    pub managed_root: Option<PathBuf>,
+    /// Existing private service-state location, required if either dependency is managed.
+    pub state_root: Option<PathBuf>,
+    /// Optional absolute directory containing postgres/initdb/pg_ctl; absence uses trusted PATH.
+    pub postgres_bin: Option<PathBuf>,
+    /// Trusted OpenFGA executable; absent override uses the installed `openfga` PATH command.
+    pub openfga_bin: PathBuf,
+    /// Existing installation encryption key; managed state requires it, external initialization does not.
+    pub config_key: Option<[u8; 32]>,
+}
+
+/// Parses dependency selection without opening storage, starting processes or initializing schemas.
+/// Explicit empty endpoints fail rather than selecting a managed replacement. Fully external fresh
+/// initialization introduces no node identity, local-state, executable or encryption-key requirement.
+pub fn dependency_configuration(
+    values: &BTreeMap<String, String>,
+) -> Result<DependencyConfiguration, ValidationErrors> {
+    selected_dependencies(values, true)
+}
+/// Selects only the database for explicit fresh initialization, preserving external initializer inputs.
+/// Missing OpenFGA configuration never selects a managed service in this database-only operation.
+pub fn database_initialization_configuration(
+    values: &BTreeMap<String, String>,
+) -> Result<DependencyConfiguration, ValidationErrors> {
+    selected_dependencies(values, false)
+}
+fn selected_dependencies(
+    values: &BTreeMap<String, String>,
+    include_openfga: bool,
+) -> Result<DependencyConfiguration, ValidationErrors> {
+    use base64::Engine;
+    use ironloom_core::{
+        DATABASE_URL_ENV as DATABASE, OPENFGA_TOKEN_ENV as OPENFGA_TOKEN,
+        OPENFGA_URL_ENV as OPENFGA,
+    };
+    const OPENFGA_DATABASE: &str = "IRONLOOM_OPENFGA_DATABASE_URL";
+    const POSTGRES_BIN: &str = "IRONLOOM_POSTGRES_BIN_DIR";
+    const OPENFGA_BIN: &str = "IRONLOOM_OPENFGA_BIN";
+    let optional = |name: &str| -> Result<Option<String>, ValidationErrors> {
+        values
+            .get(name)
+            .map(|value| {
+                if value.trim().is_empty() {
+                    Err(ValidationErrors::field(name, "nonblank_value_required"))
+                } else {
+                    Ok(value.clone())
+                }
+            })
+            .transpose()
+    };
+    let absolute = |name: &str| -> Result<Option<PathBuf>, ValidationErrors> {
+        optional(name)?
+            .map(|value| {
+                if !Path::new(&value).is_absolute() {
+                    Err(ValidationErrors::field(name, "absolute_path_required"))
+                } else {
+                    Ok(PathBuf::from(value))
+                }
+            })
+            .transpose()
+    };
+    let endpoint = |name: &str,
+                    schemes: &[&str],
+                    host_required: bool|
+     -> Result<Option<String>, ValidationErrors> {
+        optional(name)?
+            .map(|value| {
+                let parsed = url::Url::parse(&value)
+                    .map_err(|_| ValidationErrors::field(name, "invalid_endpoint"))?;
+                if !schemes.contains(&parsed.scheme())
+                    || host_required && parsed.host_str().is_none()
+                {
+                    return Err(ValidationErrors::field(name, "invalid_endpoint"));
+                }
+                Ok(value)
+            })
+            .transpose()
+    };
+    let database_url = endpoint(DATABASE, &["postgres", "postgresql"], false)?;
+    let openfga_url = if include_openfga {
+        endpoint(OPENFGA, &["http", "https"], true)?
+    } else {
+        None
+    };
+    let openfga_database_url = if include_openfga {
+        endpoint(OPENFGA_DATABASE, &["postgres", "postgresql"], false)?
+    } else {
+        None
+    };
+    let managed = database_url.is_none() || include_openfga && openfga_url.is_none();
+    if !include_openfga && database_url.is_some() {
+        return Ok(DependencyConfiguration {
+            database_url,
+            openfga_url: None,
+            openfga_token: None,
+            openfga_database_url: None,
+            managed_root: None,
+            state_root: None,
+            postgres_bin: None,
+            openfga_bin: PathBuf::from("openfga"),
+            config_key: None,
+        });
+    }
+    let managed_root = absolute(MANAGED_DATABASE_ROOT_ENV)?;
+    let state_root = absolute(crate::IRONLOOM_STATE_ROOT_ENV)?;
+    let postgres_bin = absolute(POSTGRES_BIN)?;
+    let openfga_bin = absolute(OPENFGA_BIN)?.unwrap_or_else(|| PathBuf::from("openfga"));
+    let config_key = optional(crate::IRONLOOM_CONFIG_KEY_ENV)?
+        .map(|encoded| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    ValidationErrors::field(
+                        crate::IRONLOOM_CONFIG_KEY_ENV,
+                        "base64_32_byte_key_required",
+                    )
+                })
+        })
+        .transpose()?;
+    if database_url.is_none() && managed_root.is_none() {
+        return Err(ValidationErrors::field(
+            MANAGED_DATABASE_ROOT_ENV,
+            "managed_database_root_required",
+        ));
+    }
+    if managed && state_root.is_none() {
+        return Err(ValidationErrors::field(
+            crate::IRONLOOM_STATE_ROOT_ENV,
+            "managed_state_root_required",
+        ));
+    }
+    if managed && config_key.is_none() {
+        return Err(ValidationErrors::field(
+            crate::IRONLOOM_CONFIG_KEY_ENV,
+            "managed_state_key_required",
+        ));
+    }
+    if include_openfga
+        && openfga_url.is_none()
+        && database_url.is_some()
+        && openfga_database_url.is_none()
+    {
+        return Err(ValidationErrors::field(
+            OPENFGA_DATABASE,
+            "separate_openfga_database_required",
+        ));
+    }
+    Ok(DependencyConfiguration {
+        database_url,
+        openfga_url,
+        openfga_token: if include_openfga {
+            optional(OPENFGA_TOKEN)?
+        } else {
+            None
+        },
+        openfga_database_url,
+        managed_root,
+        state_root,
+        postgres_bin,
+        openfga_bin,
+        config_key,
+    })
+}
+
+#[cfg(test)]
+mod dependency_tests {
+    use super::*;
+    use base64::Engine;
+    fn managed() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                MANAGED_DATABASE_ROOT_ENV.into(),
+                "/private/ironloom/database".into(),
+            ),
+            (
+                crate::IRONLOOM_STATE_ROOT_ENV.into(),
+                "/private/ironloom/.ironloom".into(),
+            ),
+            (
+                crate::IRONLOOM_CONFIG_KEY_ENV.into(),
+                base64::engine::general_purpose::STANDARD.encode([7; 32]),
+            ),
+        ])
+    }
+    #[test]
+    fn external_initialization_does_not_require_managed_paths_key_binaries_or_node() {
+        let values = BTreeMap::from([
+            (
+                "IRONLOOM_DATABASE_URL".into(),
+                "postgresql://selected/ironloom".into(),
+            ),
+            (
+                "IRONLOOM_OPENFGA_URL".into(),
+                "https://selected-fga.example".into(),
+            ),
+        ]);
+        let selected = dependency_configuration(&values).unwrap();
+        assert_eq!(
+            selected.database_url.as_deref(),
+            Some("postgresql://selected/ironloom")
+        );
+        assert!(selected.state_root.is_none());
+        assert!(selected.managed_root.is_none());
+        assert!(selected.config_key.is_none());
+    }
+    #[test]
+    fn existing_chart_database_initializer_does_not_select_missing_openfga_or_read_unused_keys() {
+        let values = BTreeMap::from([
+            (
+                "IRONLOOM_DATABASE_URL".into(),
+                "postgresql://selected/ironloom".into(),
+            ),
+            (
+                crate::IRONLOOM_INSTALLER_TOKEN_ENV.into(),
+                "fresh-only-token".into(),
+            ),
+            (
+                crate::IRONLOOM_CONFIG_KEY_ENV.into(),
+                "unused-invalid-key".into(),
+            ),
+        ]);
+        let selected = database_initialization_configuration(&values).unwrap();
+        assert_eq!(
+            selected.database_url.as_deref(),
+            Some("postgresql://selected/ironloom")
+        );
+        assert!(selected.openfga_url.is_none());
+        assert!(selected.state_root.is_none());
+        assert!(selected.config_key.is_none());
+        assert!(dependency_configuration(&values).is_err());
+    }
+    #[test]
+    fn missing_endpoint_selects_only_explicit_managed_state_and_never_reuses_ironloom_database() {
+        let values = managed();
+        let selected = dependency_configuration(&values).unwrap();
+        assert!(selected.database_url.is_none());
+        assert!(selected.openfga_url.is_none());
+        assert_eq!(selected.openfga_bin, PathBuf::from("openfga"));
+        for missing in [
+            MANAGED_DATABASE_ROOT_ENV,
+            crate::IRONLOOM_STATE_ROOT_ENV,
+            crate::IRONLOOM_CONFIG_KEY_ENV,
+        ] {
+            let mut changed = values.clone();
+            changed.remove(missing);
+            assert!(dependency_configuration(&changed).is_err(), "{missing}");
+        }
+        let mut external_pg = values;
+        external_pg.insert(
+            "IRONLOOM_DATABASE_URL".into(),
+            "postgresql://selected/ironloom".into(),
+        );
+        assert_eq!(
+            dependency_configuration(&external_pg).err().unwrap().fields[0].code,
+            "separate_openfga_database_required"
+        );
+        external_pg.insert(
+            "IRONLOOM_OPENFGA_DATABASE_URL".into(),
+            "postgresql://fga-role/authorization".into(),
+        );
+        assert!(dependency_configuration(&external_pg).is_ok());
+    }
+    #[test]
+    fn blank_endpoints_relative_binary_overrides_and_invalid_keys_never_fall_back() {
+        for (name, value) in [
+            ("IRONLOOM_DATABASE_URL", " "),
+            ("IRONLOOM_OPENFGA_URL", ""),
+            ("IRONLOOM_DATABASE_URL", "not-a-postgres-url"),
+            ("IRONLOOM_DATABASE_URL", "https://wrong-database.example"),
+            ("IRONLOOM_OPENFGA_URL", "not-an-http-url"),
+            (
+                "IRONLOOM_OPENFGA_DATABASE_URL",
+                "https://wrong-database.example",
+            ),
+            ("IRONLOOM_POSTGRES_BIN_DIR", "relative/bin"),
+            ("IRONLOOM_OPENFGA_BIN", "openfga"),
+            (crate::IRONLOOM_CONFIG_KEY_ENV, "not-a-key"),
+        ] {
+            let mut values = managed();
+            values.insert(name.into(), value.into());
+            assert!(dependency_configuration(&values).is_err(), "{name}");
+        }
+    }
+}
