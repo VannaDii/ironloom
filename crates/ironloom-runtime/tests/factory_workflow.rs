@@ -76,6 +76,12 @@ struct SchedulerGate {
     worker: std::sync::Mutex<Option<WorkerId>>,
     plan: std::sync::Mutex<Option<(WorkerId, ToolCallId)>>,
     task_registration: std::sync::Mutex<Option<AssignmentId>>,
+    sibling_registration: std::sync::Mutex<Option<AssignmentId>>,
+    sibling_held: tokio::sync::Notify,
+    sibling_resume: tokio::sync::Semaphore,
+    sibling_progressed: std::sync::atomic::AtomicBool,
+    sibling_progress: tokio::sync::Notify,
+    sibling_finish: tokio::sync::Semaphore,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -91,6 +97,12 @@ impl SchedulerGate {
                 worker: std::sync::Mutex::new(None),
                 plan: std::sync::Mutex::new(None),
                 task_registration: std::sync::Mutex::new(None),
+                sibling_registration: std::sync::Mutex::new(None),
+                sibling_held: tokio::sync::Notify::new(),
+                sibling_resume: tokio::sync::Semaphore::new(0),
+                sibling_progressed: std::sync::atomic::AtomicBool::new(false),
+                sibling_progress: tokio::sync::Notify::new(),
+                sibling_finish: tokio::sync::Semaphore::new(0),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
             })
@@ -123,6 +135,27 @@ impl Authority for FileGrantFixture {
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
         Box::pin(async move {
             use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            let sibling_assignment = self
+                .scheduler_gate
+                .sibling_registration
+                .lock()
+                .unwrap()
+                .clone();
+            if request.worker_id.is_none() && request.resource.kind==ResourceKind::Assignment
+                && let Some(assignment)=sibling_assignment
+                && request.resource.id.as_str()==assignment.as_str()
+                && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ironloom.records task JOIN ironloom.records scope ON scope.kind='role_scope' AND scope.record_id=task.record_id LEFT JOIN ironloom.records worker ON worker.kind='role_worker' AND worker.record_id=task.record_id WHERE task.kind='plan_task_worker' AND task.assignment_id=$1 AND task.body->'task'->>'task_id'='third' AND worker.record_id IS NULL)")
+                    .bind(assignment.as_str()).fetch_one(&self.scheduler_gate.pool).await.unwrap()
+                && self.scheduler_gate.sibling_registration.lock().unwrap().take().is_some()
+            {
+                // This genuine newly scoped child is checked before role_dialog opens its
+                // registration transaction; the hold owns no dispatch/database lock.
+                self.scheduler_gate.sibling_held.notify_one();
+                self.scheduler_gate.sibling_resume.acquire().await.unwrap().forget();
+                self.scheduler_gate.sibling_progressed.store(true,std::sync::atomic::Ordering::SeqCst);
+                self.scheduler_gate.sibling_progress.notify_one();
+                self.scheduler_gate.sibling_finish.acquire().await.unwrap().forget();
+            }
             let task_assignment = self
                 .scheduler_gate
                 .task_registration

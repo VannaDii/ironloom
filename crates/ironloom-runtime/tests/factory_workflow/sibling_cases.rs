@@ -16,11 +16,9 @@ struct SiblingResponse {
     denied: bool,
     observation: bool,
     entered: AtomicUsize,
-    progressed: AtomicUsize,
     changed: tokio::sync::Notify,
     first: tokio::sync::Semaphore,
     second: tokio::sync::Semaphore,
-    progressed_release: tokio::sync::Semaphore,
 }
 impl ironloom_models::providers::Provider for SiblingResponse {
     fn stream(
@@ -69,6 +67,15 @@ impl ironloom_models::providers::Provider for SiblingResponse {
                     .messages
                     .iter()
                     .any(|message| message.text.as_deref() == Some("First independent sibling"));
+                if self.observation
+                    && request
+                        .messages
+                        .iter()
+                        .any(|message| message.text.as_deref() == Some("Third independent sibling"))
+                {
+                    self.entered.fetch_add(1, Ordering::SeqCst);
+                    return policy_calls(request,&[PolicyCall {call:"sibling-third-complete",name:"workflow",arguments:json!({"action":"complete","summary":"Original registration completed"})}]).await;
+                }
                 if self.observation && count > 0 {
                     return policy_calls(request,&[PolicyCall {call:"sibling-observation-complete",name:"workflow",arguments:json!({"action":"complete","summary":"Original denied child call observed"})}]).await;
                 }
@@ -79,14 +86,13 @@ impl ironloom_models::providers::Provider for SiblingResponse {
                 } else {
                     self.second.acquire().await.unwrap().forget()
                 }
-                self.progressed.fetch_add(1, Ordering::SeqCst);
-                self.changed.notify_one();
-                if self.observation && first {
-                    // Phase two proves this actual provider was polled, then keeps response
-                    // persistence from taking dispatch ownership behind the records barrier.
-                    self.progressed_release.acquire().await.unwrap().forget();
-                }
-                vec![if self.observation && !first {
+                vec![if self.observation && first {
+                    PolicyCall {
+                        call: "sibling-inline-third",
+                        name: "workflow",
+                        arguments: json!({"action":"delegate_task","task_id":"third"}),
+                    }
+                } else if self.observation && !first {
                     PolicyCall {
                         call: "sibling-observation-denied",
                         name: "workflow",
@@ -166,7 +172,13 @@ async fn case(
         .await
         .unwrap()
         .unwrap();
-    Box::pin(backend.publish_plan(&original,serde_json::from_value(json!({"plan_id":format!("sibling-{mode}-plan"),"revision":"1","project_id":project,"scope":"Run independent authorized siblings","assumptions":[],"tasks":[{"task_id":"first","role_id":"product-manager","brief":"First independent sibling","write_files":[],"write_directories":if conflict {json!(["shared"])} else {json!([])},"depends_on":[]},{"task_id":"second","role_id":"product-manager","brief":"Second independent sibling","write_files":[],"write_directories":if conflict {json!(["shared"])} else {json!([])},"depends_on":[]}],"acceptance_criteria":["Keep actual owned siblings polled through waits"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":if conflict {json!(["workspace.write"])} else {json!([])}})).unwrap())).await.unwrap();
+    let mut plan = json!({"plan_id":format!("sibling-{mode}-plan"),"revision":"1","project_id":project,"scope":"Run independent authorized siblings","assumptions":[],"tasks":[{"task_id":"first","role_id":"product-manager","brief":"First independent sibling","write_files":[],"write_directories":if conflict {json!(["shared"])} else {json!([])},"depends_on":[]},{"task_id":"second","role_id":"product-manager","brief":"Second independent sibling","write_files":[],"write_directories":if conflict {json!(["shared"])} else {json!([])},"depends_on":[]}],"acceptance_criteria":["Keep actual owned siblings polled through waits"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":if conflict {json!(["workspace.write"])} else {json!([])}});
+    if mode == "observation" {
+        plan["tasks"].as_array_mut().unwrap().push(json!({"task_id":"third","role_id":"product-manager","brief":"Third independent sibling","write_files":[],"write_directories":[],"depends_on":[]}));
+    }
+    Box::pin(backend.publish_plan(&original, serde_json::from_value(plan).unwrap()))
+        .await
+        .unwrap();
     let snapshot = backend
         .snapshot(
             session.clone(),
@@ -186,13 +198,13 @@ async fn case(
         denied,
         observation: mode == "observation",
         entered: AtomicUsize::new(0),
-        progressed: AtomicUsize::new(0),
         changed: tokio::sync::Notify::new(),
         first: tokio::sync::Semaphore::new(0),
         second: tokio::sync::Semaphore::new(0),
-        progressed_release: tokio::sync::Semaphore::new(0),
     });
     let observation_guard = if mode == "observation" {
+        *gate.sibling_registration.lock().unwrap() = Some(claim.assignment_id.clone());
+        response.first.add_permits(1);
         Some(arm_observation(gate).await)
     } else {
         None
@@ -454,6 +466,9 @@ async fn observe_while_blocked(
     claim: &ironloom_storage::postgres::dispatch::DispatchLease,
     guard: sqlx::Transaction<'static, sqlx::Postgres>,
 ) {
+    tokio::time::timeout(OBSERVATION_TIMEOUT, gate.sibling_held.notified())
+        .await
+        .expect("the third actual registration must be admitted and held outside database locks");
     response.second.add_permits(1);
     tokio::time::timeout(OBSERVATION_TIMEOUT,async {
         loop {
@@ -491,14 +506,19 @@ async fn observe_while_blocked(
         }
     }).await.expect("the actual post-Step saved-call observation must be blocked");
     let before:i64=sqlx::query_scalar("SELECT floor(extract(epoch FROM lease_expires_at)*1000)::bigint FROM ironloom.dispatch WHERE assignment_id=$1").bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
-    response.first.add_permits(1);
+    let completed:bool=sqlx::query_scalar("SELECT count(*)=3 AND bool_and(state='completed') FROM ironloom.inference_requests WHERE assignment_id=$1").bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
+    assert!(
+        completed,
+        "no independently owned inference task may supply the decisive progress or renewal"
+    );
+    gate.sibling_resume.add_permits(1);
     tokio::time::timeout(OBSERVATION_TIMEOUT, async {
-        while response.progressed.load(Ordering::SeqCst) < 2 {
-            response.changed.notified().await
+        while !gate.sibling_progressed.load(Ordering::SeqCst) {
+            gate.sibling_progress.notified().await;
         }
     })
     .await
-    .expect("a blocked saved-call read must not stop the already admitted provider future");
+    .expect("a blocked saved-call read must not stop the already admitted inline registration");
     tokio::time::timeout(RENEWAL_TIMEOUT,async {
         loop {
             let renewed:bool=sqlx::query_scalar("SELECT clock_timestamp()>to_timestamp($4::double precision/1000) AND claim_instance=$2 AND fence=$3::numeric AND lease_expires_at>clock_timestamp() AND lease_expires_at>to_timestamp($5::double precision/1000) FROM ironloom.dispatch WHERE assignment_id=$1")
@@ -513,7 +533,7 @@ async fn observe_while_blocked(
         "a blocked observation cannot admit replacement provider requests"
     );
     barrier.rollback().await.unwrap();
-    response.progressed_release.add_permits(1);
+    gate.sibling_finish.add_permits(1);
     sqlx::raw_sql("DROP TRIGGER sibling_step_observation ON ironloom.records; DROP FUNCTION sibling_step_observation()").execute(&gate.pool).await.unwrap();
 }
 
