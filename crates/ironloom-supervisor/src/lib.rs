@@ -17,3 +17,6 @@ pub mod tools;
 
 /// Validated bounded workspace file proposals, independent from transport and execution authority.
 pub mod workspace_tools;
+
+/// Validated proposals for owned contained command execution.
+pub mod commands;

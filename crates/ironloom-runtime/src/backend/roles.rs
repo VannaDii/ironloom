@@ -492,6 +492,7 @@ impl FactoryBackend {
                 ironloom_supervisor::tools::definition().map_err(ServiceError::Validation)?,
                 ironloom_supervisor::workspace_tools::definition()
                     .map_err(ServiceError::Validation)?,
+                ironloom_supervisor::commands::definition().map_err(ServiceError::Validation)?,
             ],
         })
         .map_err(ServiceError::Validation)

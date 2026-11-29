@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+/// Managed per-role command artifacts; no other crate constructs private state paths.
+pub mod command_artifacts;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

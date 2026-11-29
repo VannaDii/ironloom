@@ -7590,6 +7590,38 @@ final class WorkerPaths implements WireModel {
   };
 }
 
+final class CommandProposal implements WireModel {
+  factory CommandProposal({
+    required List<String> argv,
+    required Counter timeoutMs,
+  }) => CommandProposal.fromJson({
+    'argv': _json(argv),
+    'timeout_ms': _json(timeoutMs),
+  });
+  CommandProposal._(this.argv, this.timeoutMs);
+  factory CommandProposal.fromJson(Object? json) {
+    final r = _Reader(json, ["argv", "timeout_ms"]);
+    final value = CommandProposal._(
+      r.read('argv', (v) => _list(v, _string)),
+      r.read('timeout_ms', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final List<String> argv;
+  final Counter timeoutMs;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'argv': _json(argv),
+    'timeout_ms': _json(timeoutMs),
+  };
+}
+
 final class CommandAction implements WireModel {
   factory CommandAction(String type, WireModel data) =>
       CommandAction.fromJson({'type': type, 'data': data.toJson()});

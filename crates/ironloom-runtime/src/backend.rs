@@ -47,6 +47,8 @@ mod projects;
 mod provider_credentials;
 mod source_access;
 pub use source_access::SourceAccessBinding;
+#[cfg(target_os = "linux")]
+mod command_tools;
 mod execution;
 mod file_tools;
 mod role_authority;
@@ -82,6 +84,8 @@ pub struct FactoryBackend {
     installation: ActorId,
     infrastructure: BackendInfrastructure,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
+    #[cfg(target_os = "linux")]
+    command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,7 +115,15 @@ impl FactoryBackend {
             installation,
             infrastructure,
             reader_shutdown: tokio::sync::watch::channel(false).0,
+            #[cfg(target_os = "linux")]
+            command_runner: None,
         })
+    }
+    /// Binds trusted containment executables; construction performs no capability probe or launch.
+    #[cfg(target_os = "linux")]
+    pub fn with_command_runner(mut self, runner: Arc<ironloom_workers::sandbox::Runner>) -> Self {
+        self.command_runner = Some(runner);
+        self
     }
     /// Closes transport readers during service shutdown so graceful HTTP draining can finish.
     /// This never cancels or confirms termination of assignment/process execution.

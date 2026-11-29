@@ -20,6 +20,8 @@ pub mod mutations;
 pub mod native;
 /// Durable filesystem ownership shared by commands, file tools and Git operations.
 pub mod paths;
+/// Original process launch intents and confirmed kernel ownership facts.
+pub mod processes;
 /// Durable project discovery independent from workspace mounts.
 pub mod projects;
 /// Persisted inference identities and confirmed/uncertain execution observations.

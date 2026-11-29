@@ -350,7 +350,7 @@
           "type": "string"
         },
         "tool_call_id": {
-          "description": "Present for complete or partial tool calls.",
+          "description": "Original call identity for complete/partial tool calls and command stdout/stderr.",
           "anyOf": [
             {
               "$ref": "#/$defs/ToolCallId"

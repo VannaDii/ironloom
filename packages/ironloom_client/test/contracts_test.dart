@@ -58,6 +58,7 @@ final Map<String, WireModel Function(Object?)> decoders = {
   'model_selection': ModelSelection.fromJson,
   'residency': Residency.fromJson,
   'worker_event': WorkerEvent.fromJson,
+  'command_proposal': CommandProposal.fromJson,
   'worker_paths': WorkerPaths.fromJson,
   'factory_artifact': FactoryArtifact.fromJson,
 };

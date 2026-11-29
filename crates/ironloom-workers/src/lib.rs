@@ -4,6 +4,14 @@
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 
+/// Exact Linux kernel identity for owned command cancellation and recovery.
+#[cfg(target_os = "linux")]
+pub mod process;
+
+/// Bounded continuously drained output from original owned command children.
+#[cfg(target_os = "linux")]
+pub mod output;
+
 use std::collections::BTreeMap;
 
 use ironloom_core::{CorrelationId, WorkItemId};

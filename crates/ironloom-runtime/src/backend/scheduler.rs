@@ -64,11 +64,21 @@ impl FactoryBackend {
                     tokio::pin!(decision, maintenance);
                     tokio::select! {
                         biased;
-                        result = &mut decision => result?,
+                        result = &mut decision => result,
                         result = &mut maintenance => {
-                            result?;
-                            return Err(ServiceError::Unavailable);
+                            result.and(Err(ServiceError::Unavailable))
                         }
+                    }
+                };
+                let step = match step {
+                    Ok(step) => step,
+                    Err(error) => {
+                        // An owned tool may confirm stop but withhold its result after
+                        // pause/cancel. Reconcile only actual quiescence, never an error as stop proof.
+                        if self.reconcile_control_boundary(&claim).await?.is_some() {
+                            return Ok(AssignmentProgress::Controlled);
+                        }
+                        return Err(error);
                     }
                 };
                 match step {

@@ -269,6 +269,18 @@ void _validateModel(WireModel model) {
       if (v.scope == RecordScope.assignment && v.assignmentId == null) {
         _fail('assignment_id', 'scope_requires_assignment');
       }
+    case CommandProposal v:
+      if (v.argv.isEmpty ||
+          _blank(v.argv.first) ||
+          v.argv.any((arg) => arg.contains('\u0000')) ||
+          v.argv.fold<int>(0, (total, arg) => total + utf8.encode(arg).length) >
+              65536) {
+        _fail('argv', 'bounded_command_required');
+      }
+      if (v.timeoutMs.value == BigInt.zero ||
+          v.timeoutMs.value > BigInt.from(300000)) {
+        _fail('timeout_ms', 'bounded_duration_required');
+      }
     case WorkerEvent v:
       if ((v.kind == StreamKind.usage) != (v.usage != null)) {
         _fail('usage', 'usage_kind_mismatch');
@@ -276,6 +288,8 @@ void _validateModel(WireModel model) {
       if ({
             StreamKind.toolArgumentsDelta,
             StreamKind.toolReady,
+            StreamKind.stdout,
+            StreamKind.stderr,
           }.contains(v.kind) !=
           (v.toolCallId != null)) {
         _fail('tool_call_id', 'tool_identity_mismatch');
