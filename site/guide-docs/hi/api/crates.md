@@ -14,7 +14,7 @@ Ironloom crate responsibilities को strict रखता है ताकि r
 | `ironloom-queue` | Durable work item lifecycle contracts. |
 | `ironloom-observability` | Audit और telemetry records. |
 | `ironloom-worktrees` | Local git worktree safety. |
-| `ironloom-gates` | Gate contracts और allow-listed command execution, जिसमें timeout, working directory, environment controls और captured streams शामिल हैं। |
+| `ironloom-gates` | Gate validation policy और result contracts। वास्तविक gate execution, worker process boundary के माध्यम से runtime के स्वामित्व में है। |
 | `ironloom-workers` | Worker request/response envelopes और in-process worker registry. |
 | `ironloom-supervisor` | कॉन्फ़िगर किए गए रोल रूटिंग और worker dispatch के शुद्ध नियम। |
 | `ironloom-github` | GitHub source-of-truth API requests, HTTP transport, और repository, pull request, तथा check-run projections. |
