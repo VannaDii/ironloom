@@ -67,8 +67,10 @@ async fn sql(config: &DependencyConfiguration, url: &str, statement: &str) -> St
 }
 fn schema_url(url: &str, schema: &str) -> String {
     let mut url = url::Url::parse(url).unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-c search_path={schema}"));
+    url.query_pairs_mut().append_pair(
+        "options",
+        &format!("-c search_path={schema} -c application_name=native+fixture"),
+    );
     url.into()
 }
 #[tokio::test]
@@ -201,6 +203,7 @@ async fn pinned_initializer_uses_only_fresh_selected_schema_and_preserves_applic
         }
     };
     assert_eq!(sql(&pg_config,&database,"SELECT to_regclass('native_grants.store') IS NOT NULL AND to_regclass('native_grants.goose_db_version') IS NOT NULL AND to_regclass('public.store') IS NULL AND to_regclass('ironloom.store') IS NULL").await,"t");
+    assert_eq!(sql(&pg_config,&database,"SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name='native+fixture' AND datname=current_database())").await,"t","literal plus survives the pinned driver alongside query spaces");
     assert_eq!(
         sql(
             &pg_config,
@@ -439,5 +442,58 @@ async fn partial_postgres_restart_preserves_recovered_authorization_consumer() {
             .status()
             .is_success()
     );
+    let _retained = root.keep();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires isolated Linux PostgreSQL18 and pinned OpenFGA1.23 binaries; no Mac qualification"]
+async fn serve_rejects_uninitialized_authorization_namespace_without_upstream_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let pg_config = config(root.path());
+    let owner = DependencyServices::open(&pg_config, DependencyMode::InitializeDatabase)
+        .await
+        .unwrap();
+    let database = owner.database_url().to_owned();
+    initialize_application(&database).await;
+    sql(&pg_config, &database, "CREATE SCHEMA empty_grants").await;
+    let mut fga = config(&root.path().join("interrupted-fga"));
+    fga.database_url = Some(database.clone());
+    fga.managed_root = None;
+    fga.openfga_database_url = Some(schema_url(&database, "empty_grants"));
+    // Simulate current-run interruption before initialization, using the real selected binary
+    // for version/run. Only its explicit initializer exits before doing any schema work.
+    let wrapper = root.path().join("fail-fga-initialize");
+    std::fs::write(&wrapper,b"#!/bin/sh\ncase \"$1\" in migrate) exit 1;; *) exec \"$IRONLOOM_NATIVE_TEST_OPENFGA_BIN\" \"$@\";; esac\n").unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pinned = fga.openfga_bin.clone();
+    fga.openfga_bin = wrapper;
+    assert!(
+        DependencyServices::open(&fga, DependencyMode::Initialize)
+            .await
+            .is_err()
+    );
+    fga.openfga_bin = pinned;
+    assert!(
+        DependencyServices::open(&fga, DependencyMode::Serve)
+            .await
+            .is_err()
+    );
+    assert_eq!(sql(&pg_config,&database,"SELECT NOT EXISTS(SELECT 1 FROM pg_class WHERE relnamespace=(SELECT oid FROM pg_namespace WHERE nspname='empty_grants'))").await,"t","Serve never lets upstream readiness create a version table");
+    let state = ironloom_storage::managed::ManagedState::open(
+        fga.state_root.as_ref().unwrap(),
+        &[11; 32],
+        false,
+    )
+    .unwrap();
+    assert!(
+        state
+            .process(ironloom_storage::managed::ManagedService::OpenFga)
+            .unwrap()
+            .is_none()
+    );
+    drop(state);
+    owner.shutdown().await.unwrap();
     let _retained = root.keep();
 }

@@ -15,6 +15,7 @@ const CONTROL: &str = "control.lock";
 const OWNER: &str = "owner.lock";
 const CONSUMERS: &str = "consumers.lock";
 const MAX_RECORD_BYTES: u64 = 65536;
+const OPENFGA_SCHEMA_REVISION: i64 = 6;
 const CONSUMER_LOCK: i64 = 0x6972_6f6e_6c6f_6f6d;
 
 /// Redacted private-state failure. Existing state is never replaced after an error.
@@ -344,9 +345,7 @@ impl ManagedDatabase {
         }
         Ok(())
     }
-    /// Requires a single effective writable namespace distinct from Ironloom/system schemas.
-    /// Only that selected schema must be pristine; another owned schema may share the database.
-    pub async fn require_empty(&self) -> Result<(), ManagedError> {
+    async fn selected_namespace(&self) -> Result<String, ManagedError> {
         let schemas: Vec<String> = sqlx::query_scalar("SELECT current_schemas(false)::text[]")
             .fetch_one(&self.pool)
             .await
@@ -357,9 +356,35 @@ impl ManagedDatabase {
         if schema == "ironloom" || schema == "information_schema" || schema.starts_with("pg_") {
             return Err(ManagedError);
         }
+        Ok(schema.clone())
+    }
+    /// Requires a single effective writable namespace distinct from Ironloom/system schemas.
+    /// Only that selected schema must be pristine; another owned schema may share the database.
+    pub async fn require_empty(&self) -> Result<(), ManagedError> {
+        let schema = self.selected_namespace().await?;
         let pristine:bool=sqlx::query_scalar("SELECT has_schema_privilege(current_user,$1,'USAGE') AND has_schema_privilege(current_user,$1,'CREATE') AND NOT EXISTS(SELECT 1 FROM pg_class WHERE relnamespace=(SELECT oid FROM pg_namespace WHERE nspname=$1)) AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE pronamespace=(SELECT oid FROM pg_namespace WHERE nspname=$1)) AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typnamespace=(SELECT oid FROM pg_namespace WHERE nspname=$1))")
             .bind(schema).fetch_one(&self.pool).await.map_err(|_|ManagedError)?;
         if pristine { Ok(()) } else { Err(ManagedError) }
+    }
+    /// Read-only startup guard for the exact pinned OpenFGA schema, before upstream readiness runs.
+    /// Goose readiness itself creates a version table if absent; Serve must reject first.
+    pub async fn require_initialized(&self) -> Result<(), ManagedError> {
+        let schema = self.selected_namespace().await?;
+        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname='goose_db_version' AND relkind='r' AND relnamespace=(SELECT oid FROM pg_namespace WHERE nspname=$1))").bind(schema).fetch_one(&self.pool).await.map_err(|_|ManagedError)?;
+        if !exists {
+            return Err(ManagedError);
+        }
+        let revision: Option<(i64, bool)> = sqlx::query_as(
+            "SELECT version_id,is_applied FROM goose_db_version ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ManagedError)?;
+        if revision == Some((OPENFGA_SCHEMA_REVISION, true)) {
+            Ok(())
+        } else {
+            Err(ManagedError)
+        }
     }
     /// Stops are forbidden while any client other than this observer and the exact owned FGA pool exists.
     pub async fn has_other_clients(

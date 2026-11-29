@@ -272,6 +272,11 @@ impl DependencyServices {
             let datastore = normalize_datastore_selector(&datastore)?;
             let endpoint = format!("http://{LOOPBACK}:{port}/");
             version(&config.openfga_bin, OPENFGA_VERSION, false).await?;
+            if !fresh {
+                let database = wait_database(&datastore).await?;
+                database.require_initialized().await?;
+                database.close().await;
+            }
             let already_ready = fga_ready(&endpoint, Some(&material.openfga_token)).await;
             if !already_ready
                 && previous_running(state_ref, ManagedService::OpenFga, material).await?
@@ -296,6 +301,9 @@ impl DependencyServices {
                 } else if fresh {
                     return Err(DependencyError);
                 }
+                let database = wait_database(&datastore).await?;
+                database.require_initialized().await?;
+                database.close().await;
                 let child = spawn(
                     Command::new(&config.openfga_bin)
                         .arg("run")
