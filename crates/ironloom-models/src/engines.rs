@@ -51,3 +51,6 @@ pub mod mistral;
 mod gguf;
 
 mod placement;
+
+/// Metadata-only requirements from exact selected verified inventory files.
+pub mod requirements;
