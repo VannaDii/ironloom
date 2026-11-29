@@ -679,7 +679,7 @@ impl FactoryBackend {
             .await?;
         let mut batch = self.commit_batch(claim, worker).await?;
         if let Some(call) = call {
-            self.require_original_role_call_pending(&mut batch, claim, worker, call)
+            self.require_unresolved_integration_call(&mut batch, claim, worker, call)
                 .await?;
         }
         if self
@@ -1281,7 +1281,7 @@ impl FactoryBackend {
         let operation = finalization_key(&materialized.operation, &request)?;
         let mut batch = self.commit_batch(claim, worker).await?;
         if let Some(call) = call {
-            self.require_original_role_call_pending(&mut batch, claim, worker, call)
+            self.require_unresolved_integration_call(&mut batch, claim, worker, call)
                 .await?;
         }
         if self
