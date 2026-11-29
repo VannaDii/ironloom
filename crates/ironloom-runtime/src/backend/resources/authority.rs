@@ -346,6 +346,16 @@ impl FactoryBackend {
                             && resident.owner.node_id == binding.claim.node_id
                             && resident.owner.instance == binding.claim.instance
                             && resident.owner.expires_at_ms.get() > now
+                            && (resident.state == ResidentState::Ready
+                                || (load.assignment_id == binding.claim.assignment_id
+                                    && load.worker_id == binding.worker_id
+                                    && load.role_id == binding.role_id
+                                    && load.dispatch_fence == binding.claim.fence
+                                    && load.operator_id == binding.session.operator_id
+                                    && load.session_id == binding.session.session_id
+                                    && load.load == binding.load
+                                    && load.configuration_binding == binding.configuration_binding
+                                    && load.source_binding == context.source_binding))
                     })
             })
             .ok_or(ServiceError::Conflict)?;
