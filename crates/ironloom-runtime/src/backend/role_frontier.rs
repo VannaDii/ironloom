@@ -17,6 +17,8 @@ struct Work {
     worker: WorkerId,
     call: Option<ToolCallId>,
     selected: bool,
+    failed: bool,
+    wait_intent: bool,
 }
 enum Admission {
     Ready {
@@ -78,9 +80,6 @@ impl FactoryBackend {
                         // The first attempted wait may have rolled back because another actual
                         // request/process was still running. Retry only that SAME saved intent,
                         // after every owned sibling future has been polled to its observation.
-                        if !self.role_has_wait_intent(claim, &worker, &call).await? {
-                            return Err(ServiceError::Conflict);
-                        }
                         self.push_frontier_work(
                             &mut jobs,
                             &mut running,
@@ -90,6 +89,8 @@ impl FactoryBackend {
                                 worker: worker.clone(),
                                 call: Some(call.clone()),
                                 selected: false,
+                                failed: false,
+                                wait_intent: false,
                             },
                         );
                         stop = Some(Stop::WaitIntent { worker, call });
@@ -211,16 +212,8 @@ impl FactoryBackend {
                     {
                         stop = Some(Stop::Drain)
                     }
-                    if let Some(call) = &work.call {
-                        match self.frontier_call_failed(claim, &work.worker, call).await {
-                            Ok(true) => {
-                                if stop.is_none() {
-                                    stop = Some(Stop::Drain)
-                                }
-                            }
-                            Ok(false) => {}
-                            Err(error) => stop = Some(Stop::Error(error)),
-                        }
+                    if work.failed && stop.is_none() {
+                        stop = Some(Stop::Drain);
                     }
                 }
                 Ok(RoleStep::Delegated(child)) => {
@@ -248,15 +241,9 @@ impl FactoryBackend {
                 }
                 Ok(RoleStep::Waiting) => stop = Some(Stop::Human),
                 Err(error) => {
-                    let waiting = if let Some(Stop::WaitIntent { worker, call }) = &stop {
+                    let waiting = if let Some(Stop::WaitIntent { worker, .. }) = &stop {
                         if worker == &work.worker && matches!(error, ServiceError::Conflict) {
-                            match self.role_has_wait_intent(claim, worker, call).await {
-                                Ok(waiting) => waiting,
-                                Err(error) => {
-                                    stop = Some(Stop::Error(error));
-                                    false
-                                }
-                            }
+                            work.wait_intent
                         } else {
                             false
                         }
@@ -280,7 +267,7 @@ impl FactoryBackend {
         running: &mut BTreeSet<WorkerId>,
         claim: &DispatchLease,
         providers: &RoleProviders,
-        work: Work,
+        mut work: Work,
     ) {
         running.insert(work.worker.clone());
         let backend = self.clone();
@@ -290,9 +277,10 @@ impl FactoryBackend {
             configured: providers.configured,
         };
         jobs.push(Box::pin(async move {
-            let result = backend
+            let mut result = backend
+                .clone()
                 .advance_selected_role_call(
-                    claim,
+                    claim.clone(),
                     work.worker.clone(),
                     providers,
                     if work.selected {
@@ -302,6 +290,26 @@ impl FactoryBackend {
                     },
                 )
                 .await;
+            if let Some(call) = &work.call {
+                let observed = match &result {
+                    Ok(RoleStep::Progress) => backend
+                        .frontier_call_failed(&claim, &work.worker, call)
+                        .await
+                        .map(|failed| {
+                            work.failed = failed;
+                        }),
+                    Err(ServiceError::Conflict) => backend
+                        .role_has_wait_intent(&claim, &work.worker, call)
+                        .await
+                        .map(|waiting| {
+                            work.wait_intent = waiting;
+                        }),
+                    _ => Ok(()),
+                };
+                if let Err(error) = observed {
+                    result = Err(error);
+                }
+            }
             (work, result)
         }));
     }
@@ -329,6 +337,8 @@ impl FactoryBackend {
                     worker: worker.clone(),
                     call,
                     selected,
+                    failed: false,
+                    wait_intent: false,
                 };
                 // A newly observed genuine question takes priority over further delegation.
                 if wait {
