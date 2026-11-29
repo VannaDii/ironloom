@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/command_cases.rs"]
 mod command_cases;
+#[path = "factory_workflow/dispatch_cases.rs"]
+mod dispatch_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finalization_cases.rs"]
 mod finalization_cases;
@@ -709,6 +711,16 @@ async fn workflow_fixture() {
         .await
         .unwrap();
     backend.configure(alice.session.clone(),serde_json::from_value(json!({"command_id":"restore-global-model-selection","project_id":null,"expected_revision":"3","changes":{"roles":config.roles,"models":config.models}})).unwrap()).await.unwrap();
+
+    Box::pin(dispatch_cases::revoked_origin_control(
+        &backend,
+        &store,
+        &auth,
+        &alice.session,
+        &project,
+        &node,
+    ))
+    .await;
 
     let initial = backend
         .create_conversation(
