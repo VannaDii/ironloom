@@ -10,6 +10,8 @@ pub(super) struct ConversationChange {
     pub project_id: ProjectId,
     /// Only authenticated human interactions update dashboard ordering.
     pub human_interaction: bool,
+    /// Exact validated worker observation, independent from assignment completion.
+    pub worker_event: Option<ironloom_workers::factory::WorkerEvent>,
 }
 impl FactoryBackend {
     /// Executes supported typed commands under their existing resource/actor identities.
@@ -37,7 +39,14 @@ impl FactoryBackend {
                 self.budget_command(session, command.clone(), request.clone())
                     .await
             }
-            _ => Err(ServiceError::Unavailable),
+            CommandAction::Answer(request) => {
+                self.answer_command(session, command.clone(), request.clone())
+                    .await
+            }
+            CommandAction::Approve(request) => {
+                self.approve_command(session, command.clone(), request.clone())
+                    .await
+            }
         }
     }
     /// Returns the original committed outcome only after rechecking present session/resource access.
@@ -106,6 +115,7 @@ impl FactoryBackend {
                 command_id: command.command_id.clone(),
                 project_id: command.project_id.clone(),
                 human_interaction: true,
+                worker_event: None,
             },
             previous,
             draft,
@@ -167,12 +177,13 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
+        let state_event = change.worker_event.is_none().then(|| next.clone());
         let event = ServiceEvent::new(ServiceEventData {
             cursor: next.cursor.clone(),
             command_id: change.command_id.clone(),
             project_id: change.project_id.clone(),
-            event: None,
-            snapshot: Some(next.clone()),
+            event: change.worker_event,
+            snapshot: state_event,
         })
         .map_err(ServiceError::Validation)?;
         batch

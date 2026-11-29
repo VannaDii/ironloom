@@ -1,8 +1,8 @@
 # 部署
 
-当前服务打开已配置的现有 PostgreSQL 安装和 OpenFGA 端点。故障时不会创建替代数据库。随附数据库服务和本地托管生命周期仍在实现中；本次连接配置并未完成整个部署计划。
+打包的 Helm chart 包含固定版本的 PostgreSQL 18 和 OpenFGA 服务。Ironloom 与 OpenFGA 使用独立的数据库和应用角色；数据库、服务状态、项目和模型使用独立持久卷。选择外部数据库时，设置 `postgresql.enabled=false` 以及 `database.existingSecret` / `database.urlKey`。选择外部 OpenFGA 时，设置 `openfga.enabled=false`、明确的 `openfga.url` 和可选服务令牌 secret。连接失败不会改用另一安装。原生主机上的托管依赖启动仍未完成。
 
-启动 Deployment 前，准备选定的全新 PostgreSQL 数据库和当前 OpenFGA 服务，使用 `IRONLOOM_DATABASE_URL` 和 `IRONLOOM_INSTALLER_TOKEN` 运行一次 `ironloom initialize`。它仅创建全新的 Ironloom 模式并拒绝已有模式。正常重启使用 `ironloom serve` 打开同一安装。初始授权恢复仅限已记录的同一管理员，不会替换账户，也不会在完成后恢复被明确撤销的授权。
+新的 Helm 安装通过 `initialization.enabled=true` 创建一次性初始化任务。Ironloom 拒绝已有 schema；OpenFGA 初始化器在运行其官方 schema 初始化命令前要求应用数据库为空。升级和 pod 重启不会运行这些任务。对于已初始化的安装，设置 `initialization.enabled=false` 并重新打开原有持久数据。不得通过删除数据或持久卷使初始化成功。首次引导保留原来唯一已认证管理员。
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,7 @@ flowchart LR
   Bootstrap --> Ready[Recover same-user initial grants]
 ```
 
-Chart 从 `database.existingSecret` / `database.urlKey` 读取 `IRONLOOM_DATABASE_URL`（默认为 `ironloom-database` / `database-url`）。将 `openfga.url` 设置为实际获准端点，可通过 `openfga.existingSecret` / `openfga.tokenKey` 提供服务令牌。默认端点名称需要配置，目前尚未随附 OpenFGA 部署。连接保持私有，远程连接必须保护传输。
+镜像构建固定版本的 Flutter 网页客户端，并从 `/usr/share/ironloom/operator` 提供文件。`runtime.operatorAssetsRoot` 设置 `IRONLOOM_OPERATOR_ASSETS_ROOT`；省略该环境变量即可仅提供 API。配置的绝对目录和索引必须已存在且可读；启动不会创建它们。导航遵循 `runtime.publicUrl` 及部署前缀，支持根路径末尾有无斜杠两种形式。GET/HEAD 支持 MIME 类型和字节范围且不缓存；缺失文件和未知 API 路径返回 404。SPA 导航返回索引。规范路径包含检查拒绝目录穿越和符号链接逃逸。服务无需 root、额外能力或可写根文件系统；这不代表命令命名空间、GPU、Mac 或真实原生 relay 注册已通过验证。
 
 通过现有配置 Secret 提供 `IRONLOOM_CONFIG_KEY`，值为 base64 编码的 32 字节密钥。安装令牌在首次认证引导时消耗，不是可重复使用的管理员密码。普通账户通过认证注册路由创建。配置包含部署基础路径的 `runtime.publicUrl`，以及明确的正数 `download.maxFileBytes` / `download.maxTransferBytes`。
 

@@ -1,8 +1,8 @@
 # परिनियोजन
 
-वर्तमान सेवा चुनी गई मौजूदा PostgreSQL स्थापना और OpenFGA endpoint खोलती है। विफलता पर प्रतिस्थापन डेटाबेस नहीं बनता। शामिल सेवाएँ और प्रबंधित स्थानीय जीवनचक्र अभी लागू हो रहे हैं; यह कनेक्शन वायरिंग पूरी परिनियोजन योजना नहीं है।
+पैकेज किए गए Helm chart में निश्चित संस्करण वाले PostgreSQL 18 और OpenFGA शामिल हैं। Ironloom और OpenFGA के लिए अलग डेटाबेस और भूमिकाएँ हैं; डेटाबेस, सेवा स्थिति, प्रोजेक्ट और मॉडल अलग स्थायी वॉल्यूम उपयोग करते हैं। बाहरी डेटाबेस के लिए `postgresql.enabled=false` तथा `database.existingSecret` / `database.urlKey` दें। बाहरी OpenFGA के लिए `openfga.enabled=false`, स्पष्ट `openfga.url` और वैकल्पिक सेवा-टोकन secret दें। कनेक्शन विफल होने पर दूसरी स्थापना नहीं चुनी जाती। मूल होस्ट पर प्रबंधित निर्भरता आरंभ अभी अधूरा है।
 
-Deployment शुरू करने से पहले चुना गया नया PostgreSQL डेटाबेस और OpenFGA तैयार करें; फिर `IRONLOOM_DATABASE_URL` तथा `IRONLOOM_INSTALLER_TOKEN` के साथ एक बार `ironloom initialize` चलाएँ। यह केवल नया Ironloom स्कीमा बनाता है और मौजूदा स्कीमा अस्वीकार करता है। सामान्य पुनः आरंभ `ironloom serve` से वही स्थापना खोलता है। प्रारंभिक अनुमति की पुनर्प्राप्ति केवल उसी सहेजे हुए प्रशासक के लिए है; खाता नहीं बदलेगा और पूर्ण होने के बाद हटाई गई अनुमति वापस नहीं मिलेगी।
+नए Helm install पर `initialization.enabled=true` एक बार चलने वाली आरंभीकरण jobs बनाता है। Ironloom मौजूदा schema अस्वीकार करता है; OpenFGA का आधिकारिक initializer चलने से पहले उसका application डेटाबेस खाली होना चाहिए। Upgrade और pod restart ये jobs नहीं चलाते। पहले से आरंभ की गई स्थापना के लिए `initialization.enabled=false` रखें और वही स्थायी डेटा खोलें। आरंभीकरण सफल कराने के लिए डेटा या वॉल्यूम न मिटाएँ। प्रारंभिक bootstrap उसी एक प्रमाणित administrator को बनाए रखता है।
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,7 @@ flowchart LR
   Bootstrap --> Ready[Recover same-user initial grants]
 ```
 
-Chart `database.existingSecret` / `database.urlKey` से `IRONLOOM_DATABASE_URL` लेता है (डिफ़ॉल्ट `ironloom-database` / `database-url`)। `openfga.url` को वास्तविक अधिकृत endpoint पर सेट करें; वैकल्पिक `openfga.existingSecret` / `openfga.tokenKey` उसका टोकन देते हैं। डिफ़ॉल्ट endpoint अभी शामिल OpenFGA सेवा नहीं है; उसे कॉन्फ़िगर करें। कनेक्शन निजी रखें और दूरस्थ परिवहन सुरक्षित करें।
+इमेज निश्चित Flutter वेब क्लाइंट बनाकर `/usr/share/ironloom/operator` से देती है। `runtime.operatorAssetsRoot`, `IRONLOOM_OPERATOR_ASSETS_ROOT` सेट करता है; केवल API सेवा के लिए यह environment setting छोड़ दें। पूर्ण निर्देशिका और index पहले से मौजूद तथा पढ़ने योग्य होने चाहिए; startup उन्हें नहीं बनाता। नेविगेशन `runtime.publicUrl`, deployment prefix और अंत में slash वाले तथा बिना slash वाले root का पालन करता है। GET/HEAD में MIME और byte ranges बिना caching मिलते हैं; अनुपस्थित फ़ाइल और अज्ञात API route को 404 मिलता है। SPA navigation को index मिलता है। Canonical containment traversal और symlink escape रोकता है। सेवा root, अतिरिक्त capabilities और writable root filesystem के बिना चलती है; यह command namespaces, GPU, Mac या वास्तविक native relay enrollment की योग्यता नहीं सिद्ध करता।
 
 मौजूदा setup secret में base64 में 32 बाइट का `IRONLOOM_CONFIG_KEY` दें। प्रारंभिक टोकन प्रमाणित bootstrap में एक बार खर्च होता है; यह पुनः उपयोग योग्य प्रशासक पासवर्ड नहीं है। खाते auth registration मार्ग से बनते हैं। आधार पथ वाला `runtime.publicUrl` और स्पष्ट धनात्मक `download.maxFileBytes` / `download.maxTransferBytes` सेट करें।
 

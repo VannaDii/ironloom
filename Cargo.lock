@@ -3221,11 +3221,13 @@ dependencies = [
 name = "ironloom-process-graph"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "ironloom-artifacts",
  "ironloom-core",
  "ironloom-policy",
  "schemars 1.2.1",
  "serde",
+ "sha2 0.11.0",
  "thiserror 2.0.18",
 ]
 
@@ -3374,9 +3376,11 @@ dependencies = [
  "ironloom-config",
  "ironloom-core",
  "ironloom-gates",
+ "ironloom-models",
  "ironloom-observability",
  "ironloom-policy",
  "ironloom-process-graph",
+ "ironloom-queue",
  "ironloom-storage",
  "ironloom-workers",
  "schemars 1.2.1",
