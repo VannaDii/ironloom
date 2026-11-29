@@ -6,7 +6,7 @@ use ironloom_models::providers::http::{Credentials, Secret};
 use ironloom_service::factory::{AuthenticatedSession, ServiceError};
 use std::sync::Arc;
 
-/// API-key callback bound to one original persisted response, service session and configured endpoint.
+/// Explicit remote credential callback bound to one persisted response, session and endpoint.
 /// A callback is not reusable across later role requests; construction performs no provider I/O.
 pub struct ProviderCredentials {
     backend: Arc<FactoryBackend>,
@@ -17,7 +17,8 @@ pub struct ProviderCredentials {
 impl ProviderCredentials {
     /// Captures trusted composition inputs. The backend rechecks the exact persisted request,
     /// assignment/worker/node/fence, current profile/endpoint and credential-use grant on every call.
-    /// Account billing remains unsupported here; native control material is never a substitute.
+    /// The validated endpoint retains Account URL/protocol/streaming restrictions. The backend
+    /// must resolve only the matching protected material kind; native control is never a substitute.
     pub fn new(
         backend: Arc<FactoryBackend>,
         session: AuthenticatedSession,
