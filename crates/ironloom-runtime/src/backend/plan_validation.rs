@@ -29,10 +29,12 @@ impl FactoryBackend {
         plan: &PlanRevision,
     ) -> Result<(), ServiceError> {
         let current = self.project_validation(batch, &plan.project_id).await?;
-        if plan.validation.as_ref()
-            != current
-                .as_ref()
-                .and_then(|state| state.changes.validation.as_ref())
+        if plan.validation.is_none()
+            || plan.validation_revision.is_none()
+            || plan.validation.as_ref()
+                != current
+                    .as_ref()
+                    .and_then(|state| state.changes.validation.as_ref())
             || plan.validation_revision != current.and_then(|state| state.validation_revision)
         {
             return Err(ServiceError::ApprovalRequired);
