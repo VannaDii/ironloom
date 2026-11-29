@@ -62,7 +62,42 @@ struct ScriptedWorkflow(
     Arc<std::sync::atomic::AtomicU8>,
     Arc<std::sync::Mutex<Option<ActorId>>>,
 );
+struct SchedulerGate {
+    pool: sqlx::PgPool,
+    worker: std::sync::Mutex<Option<WorkerId>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+impl SchedulerGate {
+    fn open() -> BoxFuture<'static, Arc<Self>> {
+        Box::pin(async {
+            Arc::new(SchedulerGate {
+                pool: Box::pin(sqlx::PgPool::connect(
+                    &std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap(),
+                ))
+                .await
+                .unwrap(),
+                worker: std::sync::Mutex::new(None),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            })
+        })
+    }
+    fn wait_for_blocked_renewal(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), Box::pin(async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND query LIKE 'UPDATE ironloom.dispatch SET lease_expires_at=%' AND cardinality(pg_blocking_pids(pid))>0)")
+                .fetch_one(&self.pool).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })).await.expect("assignment heartbeat did not actually wait behind the held dispatch row");
+        })
+    }
+}
 struct FileGrantFixture {
+    scheduler_gate: Arc<SchedulerGate>,
     authority: Arc<dyn Authority>,
     failure: Arc<std::sync::atomic::AtomicU8>,
     completed_effect: Arc<std::sync::Mutex<Option<ActorId>>>,
@@ -75,6 +110,21 @@ impl Authority for FileGrantFixture {
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
         Box::pin(async move {
             use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            // Gate only the inline workflow-intent authority check: its completed
+            // dialog is already committed and require_dispatch holds the actual row.
+            let worker = self.scheduler_gate.worker.lock().unwrap().clone();
+            if request.worker_id.is_none() && request.resource.kind == ResourceKind::Assignment
+                && let Some(worker) = worker
+                && let Some(record) = self.store.get("role_dialog", &ActorId::new(worker.as_str()).unwrap()).await.unwrap()
+                && record.body.get("request").is_some_and(serde_json::Value::is_null)
+                && record.body["messages"].as_array().unwrap().iter().any(|message| message["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()))
+                && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction' AND query LIKE 'SELECT NOT suspended AND NOT cancellation_requested FROM ironloom.dispatch%')")
+                    .fetch_one(&self.scheduler_gate.pool).await.unwrap()
+                && self.scheduler_gate.worker.lock().unwrap().take().is_some()
+            {
+                self.scheduler_gate.entered.notify_one();
+                self.scheduler_gate.release.notified().await;
+            }
             let failure = self.failure.load(std::sync::atomic::Ordering::SeqCst);
             if failure == 5
                 && request.worker_id.is_some()
@@ -257,6 +307,10 @@ fn control(
 #[tokio::test]
 #[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
 async fn human_input_atomically_creates_owned_queue_history_and_instruction_copies() {
+    Box::pin(workflow_fixture()).await;
+}
+
+async fn workflow_fixture() {
     let store = Store::connect(&std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -1964,7 +2018,9 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
     // Owned scheduling drives actual questions, exact approval and focused child tool results.
     let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let completed_effect = Arc::new(std::sync::Mutex::new(None));
+    let scheduler_gate = SchedulerGate::open().await;
     let file_authority = Arc::new(FileGrantFixture {
+        scheduler_gate: scheduler_gate.clone(),
         authority: authority.clone(),
         failure: file_failure.clone(),
         completed_effect: completed_effect.clone(),
@@ -2026,8 +2082,18 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
                 completed_effect.clone(),
             )) as Arc<dyn ironloom_models::providers::Provider>,
         )]);
+    *scheduler_gate.worker.lock().unwrap() = Some(root_worker.clone());
     let running = Arc::new(backend.clone())
         .start_assignment(protocol_claim.clone(), protocol_providers.clone());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        scheduler_gate.entered.notified(),
+    )
+    .await
+    .expect("inline workflow intent did not hold dispatch");
+    scheduler_gate.wait_for_blocked_renewal().await;
+    scheduler_gate.release.notify_one();
+    // Caller loss still leaves the owned scheduler responsible for committing the question.
     drop(running);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let waiting = loop {
