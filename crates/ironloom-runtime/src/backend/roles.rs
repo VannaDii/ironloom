@@ -110,6 +110,16 @@ impl FactoryBackend {
                 self.require_assignment_review_target(&claim, &worker)
                     .await?;
             }
+            if needs_provider
+                && self
+                    .store
+                    .get(tasks::TASK_WORKER_KIND, &actor(worker.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .is_some()
+            {
+                self.require_task_request(&claim, &run, &worker).await?;
+            }
             let (_, profile) =
                 ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
                     .map_err(ServiceError::Validation)?;

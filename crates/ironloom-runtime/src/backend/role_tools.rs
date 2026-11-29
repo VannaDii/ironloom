@@ -47,6 +47,11 @@ enum Effect {
         decision: ironloom_gates::factory::ReviewDecision,
         summary: String,
     },
+    Task {
+        task_id: WorkItemId,
+        context: Option<Box<tasks::ApprovedTaskContext>>,
+    },
+    Denied(String),
     Complete(String),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,7 +80,12 @@ impl validation::Validate for CallIntent {
                         matches!(&*action, WorkflowAction::Review {decision: original, summary: explanation} if original == decision && explanation == summary)
                     })
             }
-            Effect::Complete(summary) => !summary.trim().is_empty(),
+            Effect::Task {task_id, context} => {
+                if let Some(context) = context { validation::Validate::validate(context.as_ref())?; }
+                context.as_ref().is_none_or(|context| &context.task.task_id == task_id)
+                    && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| matches!(&*action, WorkflowAction::DelegateTask {task_id: original} if original == task_id))
+            }
+            Effect::Denied(summary) | Effect::Complete(summary) => !summary.trim().is_empty(),
         };
         if !valid {
             return Err(validation::ValidationErrors::field(
@@ -438,6 +448,82 @@ impl FactoryBackend {
                     )
                     .await?;
                 }
+                Effect::Denied(reason) => {
+                    self.role_tool_result_value(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        ToolResult::new(ToolResultData {
+                            tool_call_id: call.tool_call_id.clone(),
+                            status: ToolResultStatus::Failed,
+                            content: reason.clone(),
+                        })
+                        .map_err(ServiceError::Validation)?,
+                        None,
+                    )
+                    .await?;
+                }
+                Effect::Task { context, .. } => {
+                    let Some(context) = context else {
+                        self.role_tool_result_value(&claim, &run, &mut dialog, &call,
+                            ToolResult::new(ToolResultData { tool_call_id: call.tool_call_id.clone(), status: ToolResultStatus::Failed, content: "Task prerequisites have not actually completed; dispatch an approved prerequisite first.".into() }).map_err(ServiceError::Validation)?,None).await?;
+                        return Ok(RoleStep::Progress);
+                    };
+                    let paths = ironloom_worktrees::factory::WorkerPaths::new(
+                        ironloom_worktrees::factory::WorkerPathsData {
+                            assignment_id: run.assignment_id.clone(),
+                            worker_id: context.worker.clone(),
+                            write_files: context.task.write_files.clone(),
+                            write_directories: context.task.write_directories.clone(),
+                            artifact_area: format!("roles/{}", context.worker.as_str()),
+                        },
+                    )
+                    .map_err(ServiceError::Validation)?;
+                    match self
+                        .register_task_child(&claim, &run, context, &paths)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(ServiceError::ApprovalRequired | ServiceError::Conflict) => {
+                            self.role_tool_result_value(&claim, &run, &mut dialog, &call,
+                                ToolResult::new(ToolResultData {tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,content:"The original task target is no longer eligible; obtain a current approved plan and make a new decision.".into()}).map_err(ServiceError::Validation)?,None).await?;
+                            return Ok(RoleStep::Progress);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    let _ = self
+                        .role_dialog(
+                            &claim,
+                            &context.worker,
+                            &context.task.role_id,
+                            &context.task.brief,
+                        )
+                        .await?;
+                    let Some(outcome) = self
+                        .store
+                        .get("role_outcome", &actor(context.worker.as_str())?)
+                        .await
+                        .map_err(database)?
+                    else {
+                        return Ok(RoleStep::Delegated(context.worker.clone()));
+                    };
+                    if outcome.project.as_ref() != Some(&run.project_id)
+                        || outcome.assignment.as_ref() != Some(&run.assignment_id)
+                    {
+                        return Err(ServiceError::Conflict);
+                    }
+                    self.role_tool_result(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        serde_json::to_string(&outcome.body)
+                            .map_err(|_| ServiceError::Unavailable)?,
+                        None,
+                    )
+                    .await?;
+                }
                 Effect::Delegate {
                     worker,
                     role,
@@ -626,10 +712,12 @@ impl FactoryBackend {
                 acceptance_criteria,
                 model_assignments,
                 allowed_permissions,
+                tasks,
             } => {
                 let mut draft = PlanRevisionData {
                     validation: None,
                     validation_revision: None,
+                    tasks,
                     plan_id: match &snapshot.plan {
                         Some(plan) => plan.plan_id.clone(),
                         None => PlanId::new(uuid::Uuid::new_v4().to_string())
@@ -663,24 +751,34 @@ impl FactoryBackend {
                 write_files,
                 write_directories,
             } => {
-                let worker = WorkerId::new(uuid::Uuid::new_v4().to_string())
-                    .map_err(|_| ServiceError::Unavailable)?;
-                Effect::Delegate {
-                    paths: ironloom_worktrees::factory::WorkerPaths::new(
-                        ironloom_worktrees::factory::WorkerPathsData {
-                            assignment_id: run.assignment_id.clone(),
-                            worker_id: worker.clone(),
-                            write_files,
-                            write_directories,
-                            artifact_area: format!("roles/{}", worker.as_str()),
-                        },
+                if !write_files.is_empty() || !write_directories.is_empty() {
+                    Effect::Denied(
+                        "Source-write delegation requires an exact approved task ID.".into(),
                     )
-                    .map_err(ServiceError::Validation)?,
-                    worker,
-                    role: role_id,
-                    brief,
+                } else {
+                    let worker = WorkerId::new(uuid::Uuid::new_v4().to_string())
+                        .map_err(|_| ServiceError::Unavailable)?;
+                    Effect::Delegate {
+                        paths: ironloom_worktrees::factory::WorkerPaths::new(
+                            ironloom_worktrees::factory::WorkerPathsData {
+                                assignment_id: run.assignment_id.clone(),
+                                worker_id: worker.clone(),
+                                write_files,
+                                write_directories,
+                                artifact_area: format!("roles/{}", worker.as_str()),
+                            },
+                        )
+                        .map_err(ServiceError::Validation)?,
+                        worker,
+                        role: role_id,
+                        brief,
+                    }
                 }
             }
+            WorkflowAction::DelegateTask { task_id } => Effect::Task {
+                task_id,
+                context: None,
+            },
             WorkflowAction::Review { decision, summary } => {
                 #[cfg(target_os = "linux")]
                 {
@@ -729,6 +827,12 @@ impl FactoryBackend {
                 batch.lock_configuration().await.map_err(database)?;
                 batch.require_dispatch(claim).await.map_err(database)?;
                 self.role_authority(claim, run).await?;
+                if let Effect::Task { task_id, context } = &mut intent.effect {
+                    *context = self
+                        .bind_assignment_task(&mut batch, claim, run, &dialog.worker_id, task_id)
+                        .await?
+                        .map(Box::new);
+                }
                 if let Effect::Plan(plan) = &mut intent.effect {
                     *plan = self.bind_plan_validation(&mut batch, plan).await?;
                 }
@@ -759,7 +863,28 @@ impl FactoryBackend {
         role: &ActorId,
         paths: &ironloom_worktrees::factory::WorkerPaths,
     ) -> Result<(), ServiceError> {
-        let body = serde_json::json!({"role_id":role,"paths":paths});
+        self.register_role_child_inner(claim, original, role, paths, None)
+            .await
+    }
+    async fn register_task_child(
+        &self,
+        claim: &DispatchLease,
+        original: &AssignmentRun,
+        context: &tasks::ApprovedTaskContext,
+        paths: &ironloom_worktrees::factory::WorkerPaths,
+    ) -> Result<(), ServiceError> {
+        self.register_role_child_inner(claim, original, &context.task.role_id, paths, Some(context))
+            .await
+    }
+    async fn register_role_child_inner(
+        &self,
+        claim: &DispatchLease,
+        original: &AssignmentRun,
+        role: &ActorId,
+        paths: &ironloom_worktrees::factory::WorkerPaths,
+        task: Option<&tasks::ApprovedTaskContext>,
+    ) -> Result<(), ServiceError> {
+        let body = serde_json::json!({"role_id":role,"paths":paths,"task":task});
         let command = CommandId::new(format!("role-scope-{}", paths.worker_id.as_str()))
             .map_err(|_| ServiceError::Unavailable)?;
         let operation = self
@@ -776,11 +901,26 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         let Operation::Write(mut batch) = operation else {
+            if task.is_some() {
+                self.require_task_request(claim, original, &paths.worker_id)
+                    .await?;
+            }
             return Ok(());
         };
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, original).await?;
+        if let Some(expected) = task {
+            if self
+                .require_assignment_task_registration(&mut batch, claim, &paths.worker_id)
+                .await?
+                != *expected
+            {
+                return Err(ServiceError::Conflict);
+            }
+        } else if !paths.write_files.is_empty() || !paths.write_directories.is_empty() {
+            return Err(ServiceError::ApprovalRequired);
+        }
         let mut run = assignments::stored_run(
             batch
                 .get("assignment", &actor(original.assignment_id.as_str())?)
