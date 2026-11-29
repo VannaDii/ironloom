@@ -336,7 +336,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
             .await
             .unwrap()
             .unwrap();
-        self.backend.publish_plan(&claim,decode(json!({"plan_id":format!("plan-{name}"),"revision":"1","project_id":self.project,"scope":"Check the exact inspected source","assumptions":[],"acceptance_criteria":["Only confirmed current checks are eligible"],"content_hash":"untrusted","model_assignments":["fixture"],"allowed_permissions":[]}))).await.unwrap();
+        self.backend.publish_plan(&claim,decode(json!({"plan_id":format!("plan-{name}"),"revision":"1","project_id":self.project,"scope":"Check the exact inspected source","assumptions":[],"tasks":[],"acceptance_criteria":["Only confirmed current checks are eligible"],"content_hash":"untrusted","model_assignments":["fixture"],"allowed_permissions":[]}))).await.unwrap();
         let snapshot = self
             .backend
             .snapshot(
