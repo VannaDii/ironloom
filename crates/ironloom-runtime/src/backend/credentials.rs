@@ -106,6 +106,41 @@ impl FactoryBackend {
         .map(Some)
         .map_err(ServiceError::Validation)
     }
+    /// Resolves the selected current secret under live use authority and matching metadata revision.
+    pub(super) async fn credential_material(
+        &self,
+        operator: &OperatorId,
+        credential: &CredentialId,
+    ) -> Result<(Counter, Vec<u8>), ServiceError> {
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        let record = self
+            .store
+            .get(KIND, &actor(credential.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let state = stored(&record, credential)?;
+        if state.deleted {
+            return Err(forbidden());
+        }
+        let protected = self
+            .store
+            .credential_ciphertext(credential)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        if protected.owner != state.owner || protected.revision != state.revision.get() {
+            return Err(ServiceError::Conflict);
+        }
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        let secret = self
+            .authentication
+            .open_credential(&state.owner, credential, &protected.ciphertext)
+            .map_err(ServiceError::Authentication)?;
+        Ok((state.revision, secret))
+    }
     /// Lists only current opaque metadata available through present credential-operation grants.
     pub async fn credentials(
         &self,

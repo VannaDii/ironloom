@@ -191,6 +191,81 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .unwrap()
             .is_empty()
     );
+    restarted
+        .configure(
+            alice.session.clone(),
+            serde_json::from_value(json!({
+                "command_id":"bind-source-account","project_id":null,"expected_revision":"1",
+                "changes":{"source_accounts":[
+                    {"host":"huggingface","access":{"type":"credential","credential_id":id}},
+                    {"host":"modelscope","access":{"type":"anonymous"}}
+                ]}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let host = ActorId::new("huggingface").unwrap();
+    let source = restarted
+        .source_access(&alice.session, None, &host)
+        .await
+        .unwrap();
+    let source_request = reqwest::Client::new()
+        .get("https://huggingface.co/api/models/fixture/model")
+        .header("x-fixture-header", "preserved");
+    let authorized = source
+        .credentials
+        .authorize(source.hub, source_request)
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        authorized.headers()[reqwest::header::AUTHORIZATION],
+        "Bearer private-fixture-secret"
+    );
+    assert_eq!(authorized.headers()["x-fixture-header"], "preserved");
+    for target in [
+        "https://unapproved.example.test/",
+        "http://huggingface.co/",
+        "https://huggingface.co:444/",
+    ] {
+        assert!(
+            source
+                .credentials
+                .authorize(source.hub, reqwest::Client::new().get(target))
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        source
+            .credentials
+            .authorize(
+                ironloom_models::sources::hubs::Hub::ModelScope,
+                reqwest::Client::new().get("https://modelscope.cn/")
+            )
+            .await
+            .is_err()
+    );
+    let anonymous = restarted
+        .source_access(&alice.session, None, &ActorId::new("modelscope").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !anonymous
+            .credentials
+            .authorize(
+                anonymous.hub,
+                reqwest::Client::new().get("https://modelscope.cn/api/v1/models")
+            )
+            .await
+            .unwrap()
+            .build()
+            .unwrap()
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION)
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let transport = ironloom_runtime::http::auth::AuthTransport::new(auth.clone(), &base).unwrap();
@@ -344,6 +419,21 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         left.as_ref().err().or(right.as_ref().err()),
         Some(ServiceError::Conflict)
     ));
+    assert!(matches!(
+        source
+            .credentials
+            .authorize(
+                source.hub,
+                reqwest::Client::new().get("https://huggingface.co/api/models/fixture/model")
+            )
+            .await,
+        Err(ironloom_models::providers::AdapterError::Interrupted)
+    ));
+    let current_source = restarted
+        .source_access(&alice.session, None, &host)
+        .await
+        .unwrap();
+    assert_ne!(source.binding, current_source.binding);
     let revoked = request(
         "revoke-member",
         Some(&id),
@@ -434,6 +524,16 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .await,
         Err(ServiceError::Authentication(AuthenticationError::Forbidden))
     ));
+    assert!(
+        current_source
+            .credentials
+            .authorize(
+                current_source.hub,
+                reqwest::Client::new().get("https://huggingface.co/api/models/fixture/model")
+            )
+            .await
+            .is_err()
+    );
     auth.logout(alice.session.clone()).await.unwrap();
     assert!(matches!(
         restarted.credentials(alice.session).await,
@@ -441,5 +541,15 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             AuthenticationError::Unauthenticated
         ))
     ));
+    assert!(
+        anonymous
+            .credentials
+            .authorize(
+                anonymous.hub,
+                reqwest::Client::new().get("https://modelscope.cn/api/v1/models")
+            )
+            .await
+            .is_err()
+    );
     store.close().await;
 }
