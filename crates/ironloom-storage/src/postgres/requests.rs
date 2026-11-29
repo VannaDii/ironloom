@@ -216,3 +216,110 @@ impl Batch {
         Ok(())
     }
 }
+
+/// Read-only secret resolution guard for one original running inference and actual human session.
+/// Locks are released on drop; no command receipt, session or execution is manufactured.
+pub struct InferenceCredentials {
+    tx: Transaction<'static, Postgres>,
+    record: InferenceRecord,
+    operator: OperatorId,
+    session: ActorId,
+}
+impl Store {
+    /// Holds the original conversation scope before configuration, dispatch and request facts.
+    /// This shares control/response serialization without creating a command receipt or identity.
+    pub async fn inference_credentials(
+        &self,
+        operator: &OperatorId,
+        session: &ActorId,
+        inference: &InferenceId,
+        conversation: &ConversationId,
+    ) -> Result<InferenceCredentials, DatabaseError> {
+        let mut tx = self.pool.begin().await?;
+        // The owning runtime verifies this immutable conversation mapping again under the guard.
+        // Controls and response admission already take this scope before locking any state rows.
+        scope_lock(&mut tx, &format!("conversation:{}", conversation.as_str())).await?;
+        scope_lock(&mut tx, ironloom_core::CONFIGURATION_SCOPE).await?;
+        let assignment: String = sqlx::query_scalar(
+            "SELECT assignment_id FROM ironloom.inference_requests WHERE inference_id=$1",
+        )
+        .bind(inference.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DatabaseError::NotFound)?;
+        let _: Option<String> = sqlx::query_scalar(
+            "SELECT assignment_id FROM ironloom.dispatch WHERE assignment_id=$1 FOR SHARE",
+        )
+        .bind(&assignment)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let record = row(sqlx::query(
+            "SELECT * FROM ironloom.inference_requests WHERE inference_id=$1 FOR SHARE",
+        )
+        .bind(inference.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DatabaseError::NotFound)?)?;
+        let mut guard = InferenceCredentials {
+            tx,
+            record,
+            operator: operator.clone(),
+            session: session.clone(),
+        };
+        guard.require_active().await?;
+        Ok(guard)
+    }
+}
+impl InferenceCredentials {
+    /// Original immutable request and owner facts; reading them never admits another execution.
+    pub fn record(&self) -> &InferenceRecord {
+        &self.record
+    }
+    /// Rechecks actual current clock and live owner immediately before releasing protected material.
+    pub async fn require_active(&mut self) -> Result<(), DatabaseError> {
+        if self.record.state != InferenceState::Running {
+            return Err(DatabaseError::Conflict);
+        }
+        let active: Option<String> = sqlx::query_scalar("SELECT session_id FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR SHARE")
+            .bind(self.session.as_str()).bind(self.operator.as_str()).fetch_optional(&mut *self.tx).await?;
+        if active.is_none() {
+            return Err(DatabaseError::Conflict);
+        }
+        let claim: Option<String> = sqlx::query_scalar("SELECT assignment_id FROM ironloom.dispatch WHERE assignment_id=$1 AND owner_node_id=$2 AND claim_node_id=$2 AND claim_instance=$3 AND fence=$4 AND state='claimed' AND NOT suspended AND NOT cancellation_requested AND NOT requires_reconciliation AND lease_expires_at>clock_timestamp()")
+            .bind(self.record.assignment.as_str()).bind(self.record.node.as_str()).bind(self.record.instance.as_str()).bind(i64::try_from(self.record.fence.get()).map_err(|_|DatabaseError::Conflict)?).fetch_optional(&mut *self.tx).await?;
+        if claim.is_none() {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
+    }
+    /// Holds the selected credential's existing management/projection scope through resolution.
+    pub async fn lock_credential(
+        &mut self,
+        credential: &ironloom_core::CredentialId,
+    ) -> Result<(), DatabaseError> {
+        scope_lock(&mut self.tx, &format!("credential:{}", credential.as_str())).await
+    }
+    /// Reads current owning domain metadata while preventing replacement before secret resolution.
+    pub async fn get(&mut self, kind: &str, id: &ActorId) -> Result<Option<Record>, DatabaseError> {
+        sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2 FOR SHARE")
+            .bind(kind).bind(id.as_str()).fetch_optional(&mut *self.tx).await?.map(record).transpose()
+    }
+    /// Returns only protected selected material; the runtime must enforce current UseCredential.
+    pub async fn credential_ciphertext(
+        &mut self,
+        id: &ironloom_core::CredentialId,
+    ) -> Result<Option<ProtectedCredential>, DatabaseError> {
+        let row = sqlx::query("SELECT owner_id,revision,protected_secret FROM ironloom.credentials WHERE credential_id=$1 AND deleted_at IS NULL FOR SHARE")
+            .bind(id.as_str()).fetch_optional(&mut *self.tx).await?;
+        row.map(|row| {
+            Ok(ProtectedCredential {
+                owner: OperatorId::new(row.get::<String, _>("owner_id"))
+                    .map_err(|_| DatabaseError::Corrupt)?,
+                revision: u64::try_from(row.get::<i64, _>("revision"))
+                    .map_err(|_| DatabaseError::Corrupt)?,
+                ciphertext: row.get("protected_secret"),
+            })
+        })
+        .transpose()
+    }
+}

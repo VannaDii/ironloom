@@ -44,6 +44,7 @@ mod native_support;
 pub use native_support::native_turn_metadata;
 mod model_files;
 mod projects;
+mod provider_credentials;
 mod source_access;
 pub use source_access::SourceAccessBinding;
 mod execution;

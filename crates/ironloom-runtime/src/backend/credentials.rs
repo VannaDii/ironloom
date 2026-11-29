@@ -155,6 +155,40 @@ impl FactoryBackend {
             credential_material::Material::token_bytes(&secret, state.material_kind)?,
         ))
     }
+    /// Opens only the current selected credential while its mutation scope and metadata are held.
+    pub(super) async fn inference_credential_material(
+        &self,
+        guard: &mut ironloom_storage::postgres::requests::InferenceCredentials,
+        operator: &OperatorId,
+        credential: &CredentialId,
+    ) -> Result<Vec<u8>, ServiceError> {
+        guard.lock_credential(credential).await.map_err(database)?;
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        let record = guard
+            .get(KIND, &actor(credential.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let state = stored(&record, credential)?;
+        if state.deleted {
+            return Err(forbidden());
+        }
+        let protected = guard
+            .credential_ciphertext(credential)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        if protected.owner != state.owner || protected.revision != state.revision.get() {
+            return Err(ServiceError::Conflict);
+        }
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        guard.require_active().await.map_err(database)?;
+        self.authentication
+            .open_credential(&state.owner, credential, &protected.ciphertext)
+            .map_err(ServiceError::Authentication)
+    }
     /// Lists only current opaque metadata available through present credential-operation grants.
     pub async fn credentials(
         &self,
