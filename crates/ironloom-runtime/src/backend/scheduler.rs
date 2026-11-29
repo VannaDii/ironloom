@@ -7,6 +7,8 @@ use std::time::Duration;
 
 const ASSIGNMENT_LEASE: Duration = Duration::from_secs(30);
 const ASSIGNMENT_HEARTBEAT: Duration = Duration::from_secs(10);
+type ProviderPreparation =
+    BoxFuture<'static, Result<BTreeMap<ActorId, Arc<dyn Provider>>, ServiceError>>;
 
 /// A durable scheduler boundary, distinct from final assignment validation and delivery.
 pub enum AssignmentProgress {
@@ -54,7 +56,7 @@ impl FactoryBackend {
     fn start_assignment_with(
         self: Arc<Self>,
         claim: DispatchLease,
-        providers: BoxFuture<'static, Result<BTreeMap<ActorId, Arc<dyn Provider>>, ServiceError>>,
+        providers: ProviderPreparation,
     ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
         tokio::spawn(async move {
             let mut lease = claim.clone();

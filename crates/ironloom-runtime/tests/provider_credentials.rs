@@ -198,6 +198,12 @@ impl Provider for RemoteOpening {
         self.provider.cancel(request)
     }
 }
+struct PreparedCase {
+    project: ProjectId,
+    configured: ConfigurationSnapshot,
+    snapshot: ConversationSnapshot,
+    claim: DispatchLease,
+}
 struct Fixture {
     store: Store,
     auth: Arc<AuthenticationBackend>,
@@ -230,15 +236,93 @@ impl Fixture {
         billing: BillingMode,
         remote: Option<(String, Arc<Notify>)>,
     ) -> Case {
+        let PreparedCase {
+            project,
+            configured,
+            snapshot,
+            claim,
+        } = self
+            .prepare_case(
+                name,
+                credential,
+                billing,
+                remote.as_ref().map(|(base, _)| base.as_str()),
+            )
+            .await;
+        let providers: BTreeMap<ActorId, Arc<dyn Provider>> = if let Some((_, release)) = remote {
+            let mut captured = claim.clone();
+            if name == "remote-foreign-fence" {
+                captured.fence = Counter::new(claim.fence.get() + 1);
+            }
+            self.backend
+                .assignment_remote_providers(&captured)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, provider)| {
+                    (
+                        id,
+                        Arc::new(RemoteOpening {
+                            provider,
+                            requests: self.provider.requests.clone(),
+                            release: release.clone(),
+                        }) as Arc<dyn Provider>,
+                    )
+                })
+                .collect()
+        } else {
+            BTreeMap::from([(id("fixture"), self.provider.clone() as Arc<dyn Provider>)])
+        };
+        let opening = name
+            .starts_with("opening-")
+            .then(|| Arc::new(OpeningGate::default()));
+        if let Some(gate) = &opening {
+            *self.provider.opening.lock().unwrap() = Some(OpeningContext {
+                backend: self.backend.clone(),
+                session: self.session.clone(),
+                endpoint: configured.endpoints[0].clone(),
+                grants: self.grants.clone(),
+                gate: gate.clone(),
+                before_resolve: name == "opening-cancel",
+            });
+        }
+        let task = self.backend.clone().start_role_response(
+            claim.clone(),
+            WorkerId::new(format!("worker-{name}")).unwrap(),
+            id("product-manager"),
+            "Only this inert fixture brief".into(),
+            providers,
+        );
+        let request = tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.assignment_id, claim.assignment_id);
+        Case {
+            project,
+            conversation: snapshot.session.conversation_id.clone(),
+            endpoint: configured.endpoints[0].clone(),
+            models: serde_json::to_value(&configured.models).unwrap(),
+            revision: configured.revision,
+            request,
+            opening,
+            claim,
+            task,
+        }
+    }
+    async fn prepare_case(
+        &mut self,
+        name: &str,
+        credential: CredentialId,
+        billing: BillingMode,
+        endpoint_base: Option<&str>,
+    ) -> PreparedCase {
         let base = if billing == BillingMode::Account {
             "https://chatgpt.com/backend-api/codex/"
         } else {
             "https://provider.invalid/v1/"
         };
-        let base = remote
-            .as_ref()
-            .map(|(base, _)| base.as_str())
-            .unwrap_or(base);
+        let base = endpoint_base.unwrap_or(base);
         let project = ProjectId::new(name).unwrap();
         let repository = self.root.path().join(name).join("repository");
         std::fs::create_dir_all(&repository).unwrap();
@@ -335,65 +419,11 @@ impl Fixture {
             Some(&claim.assignment_id),
             snapshot.active_assignment_id.as_ref()
         );
-        let providers: BTreeMap<ActorId, Arc<dyn Provider>> = if let Some((_, release)) = remote {
-            let mut captured = claim.clone();
-            if name == "remote-foreign-fence" {
-                captured.fence = Counter::new(claim.fence.get() + 1);
-            }
-            self.backend
-                .assignment_remote_providers(&captured)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|(id, provider)| {
-                    (
-                        id,
-                        Arc::new(RemoteOpening {
-                            provider,
-                            requests: self.provider.requests.clone(),
-                            release: release.clone(),
-                        }) as Arc<dyn Provider>,
-                    )
-                })
-                .collect()
-        } else {
-            BTreeMap::from([(id("fixture"), self.provider.clone() as Arc<dyn Provider>)])
-        };
-        let opening = name
-            .starts_with("opening-")
-            .then(|| Arc::new(OpeningGate::default()));
-        if let Some(gate) = &opening {
-            *self.provider.opening.lock().unwrap() = Some(OpeningContext {
-                backend: self.backend.clone(),
-                session: self.session.clone(),
-                endpoint: configured.endpoints[0].clone(),
-                grants: self.grants.clone(),
-                gate: gate.clone(),
-                before_resolve: name == "opening-cancel",
-            });
-        }
-        let task = self.backend.clone().start_role_response(
-            claim.clone(),
-            WorkerId::new(format!("worker-{name}")).unwrap(),
-            id("product-manager"),
-            "Only this inert fixture brief".into(),
-            providers,
-        );
-        let request = tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(request.assignment_id, claim.assignment_id);
-        Case {
+        PreparedCase {
             project,
-            conversation: snapshot.session.conversation_id.clone(),
-            endpoint: configured.endpoints[0].clone(),
-            models: serde_json::to_value(&configured.models).unwrap(),
-            revision: configured.revision,
-            request,
-            opening,
+            configured,
+            snapshot,
             claim,
-            task,
         }
     }
     fn callback(&self, case: &Case) -> ProviderCredentials {
@@ -405,6 +435,112 @@ impl Fixture {
         )
         .unwrap()
     }
+}
+
+async fn configured_scheduler_case(fixture: &mut Fixture) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let prepared = fixture
+        .prepare_case(
+            "configured-scheduler",
+            fixture.credential.clone(),
+            BillingMode::ApiKey,
+            Some(&base),
+        )
+        .await;
+    let executing = fixture
+        .backend
+        .clone()
+        .start_configured_assignment(prepared.claim.clone());
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buffer = [0; 4096];
+        loop {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0);
+            received.extend_from_slice(&buffer[..count]);
+            if let Some(position) = received.windows(4).position(|value| value == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&received[..position]).to_ascii_lowercase();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if received.len() >= position + 4 + length {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let position = received
+        .windows(4)
+        .position(|value| value == b"\r\n\r\n")
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&received[position + 4..]).unwrap();
+    assert_eq!(payload["model"], "inert-model");
+    let arguments = json!({"action":"complete","summary":"fixture role report only"}).to_string();
+    let frames = [
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"complete-item","call_id":"complete-call","name":"workflow"}}),
+        json!({"type":"response.function_call_arguments.done","item_id":"complete-item","arguments":arguments}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}),
+    ];
+    let body: String = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, ironloom_runtime::backend::AssignmentProgress::RoleWorkFinished(summary) if summary == "fixture role report only")
+    );
+    let snapshot = fixture
+        .backend
+        .snapshot(
+            fixture.session.clone(),
+            prepared.snapshot.session.conversation_id.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.active_assignment_id,
+        Some(prepared.claim.assignment_id.clone()),
+        "role report cannot finalize an assignment"
+    );
+    assert!(
+        fixture
+            .store
+            .renew_claim(&prepared.claim, Duration::from_secs(30))
+            .await
+            .is_ok()
+    );
+    // Replaying the existing root outcome must not reopen HTTP or regenerate the response.
+    assert!(matches!(
+        fixture
+            .backend
+            .clone()
+            .start_configured_assignment(prepared.claim)
+            .await
+            .unwrap()
+            .unwrap(),
+        ironloom_runtime::backend::AssignmentProgress::RoleWorkFinished(_)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn remote_composition_cases(fixture: &mut Fixture) {
@@ -706,6 +842,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
         provider,
         requests,
     };
+    configured_scheduler_case(&mut fixture).await;
     remote_composition_cases(&mut fixture).await;
     let timeout = fixture.case("opening-timeout").await;
     let gate = timeout.opening.as_ref().unwrap().clone();
