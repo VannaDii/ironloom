@@ -326,16 +326,19 @@ async fn modelscope_revision_metadata_does_not_borrow_current_license() {
     let source = hub
         .metadata_at(
             ActorId::new("modelscope:publisher/model").unwrap(),
-            ActorId::new("exact-commit").unwrap(),
+            ActorId::new("1111111111111111111111111111111111111111").unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(source.revision.as_str(), "exact-commit");
+    assert_eq!(
+        source.revision.as_str(),
+        "1111111111111111111111111111111111111111"
+    );
     assert!(source.license.is_none());
     let requests = task.await.unwrap();
-    assert!(requests[0].contains("Revision=exact-commit"));
+    assert!(requests[0].contains("Revision=1111111111111111111111111111111111111111"));
     assert!(requests[1].starts_with("HEAD "));
-    assert!(requests[1].contains("Revision=exact-commit"));
+    assert!(requests[1].contains("Revision=1111111111111111111111111111111111111111"));
     assert!(!requests.iter().any(|request| request.contains("openapi")));
 }
 
@@ -366,4 +369,20 @@ async fn kaggle_pinned_revision_probe_does_not_export_unverified_archive_files()
     assert_eq!(body["framework"], "MODEL_FRAMEWORK_GGUF");
     assert_eq!(body["pageSize"], 1);
     assert!(!requests[0].contains("GetModel"));
+}
+
+#[tokio::test]
+async fn modelscope_metadata_rejects_mutable_revision_selectors_before_http() {
+    use ironloom_core::ActorId;
+    let hub = HubHttp::official(Hub::ModelScope, Arc::new(Anonymous)).unwrap();
+    for revision in ["master", "release-tag", "short-sha"] {
+        assert!(matches!(
+            hub.metadata_at(
+                ActorId::new("modelscope:publisher/model").unwrap(),
+                ActorId::new(revision).unwrap()
+            )
+            .await,
+            Err(ironloom_models::providers::AdapterError::Unsupported)
+        ));
+    }
 }

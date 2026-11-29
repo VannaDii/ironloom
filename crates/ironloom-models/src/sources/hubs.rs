@@ -14,6 +14,7 @@ const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MODELSCOPE_PAGE_SIZE: u64 = 50;
 const MODELSCOPE_WINDOW: u64 = 3000;
 const KAGGLE_REVISION_PROBE_PAGE_SIZE: u64 = 1;
+const GIT_OBJECT_ID_LENGTHS: [usize; 2] = [40, 64];
 /// Official catalog transports; publishers remain separate provenance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hub {
@@ -567,6 +568,14 @@ impl HubHttp {
                 ModelSource::new(source).map_err(|_| AdapterError::Unavailable)
             }
             Hub::ModelScope => {
+                if !GIT_OBJECT_ID_LENGTHS.contains(&revision.as_str().len())
+                    || !revision
+                        .as_str()
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err(AdapterError::Unsupported);
+                }
                 let files = self.ms_files(repo, revision.as_str()).await?;
                 if !files["Files"].is_array() {
                     return Err(AdapterError::Unavailable);
