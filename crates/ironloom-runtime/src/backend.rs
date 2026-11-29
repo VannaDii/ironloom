@@ -68,6 +68,10 @@ mod resources;
 pub(crate) use resources::EngineReservation;
 #[cfg(target_os = "linux")]
 mod resource_wait;
+#[cfg(target_os = "linux")]
+pub(crate) use resource_wait::ResourceWaitCapacity;
+#[cfg(target_os = "linux")]
+pub use resource_wait::ResourceWakeProgress;
 pub(crate) use resources::InferenceAdmission;
 mod role_authority;
 #[cfg(target_os = "linux")]
