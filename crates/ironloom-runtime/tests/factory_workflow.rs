@@ -80,7 +80,12 @@ impl ironloom_models::providers::Provider for ScriptedWorkflow {
             let results = request
                 .messages
                 .iter()
-                .filter(|message| message.tool_result.is_some())
+                .filter(|message| {
+                    message
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id.as_str() != "early-outcome")
+                })
                 .count();
             let args = if brief == "Independent child context" {
                 json!({"action":"complete","summary":"Child reviewed only its focused context"})
@@ -101,7 +106,11 @@ impl ironloom_models::providers::Provider for ScriptedWorkflow {
                 }
             };
             let call = json!({"tool_call_id":format!("{}-call-{results}",request.worker_id.as_str()),"name":"workflow","arguments":args});
-            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            let (sender, receiver) = tokio::sync::mpsc::channel(3);
+            if results == 0 && brief != "Independent child context" {
+                let early = json!({"tool_call_id":"early-outcome","name":"workflow","arguments":{"action":"complete","summary":"An early report cannot discard my following question"}});
+                sender.send(serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"usage":null,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"tool_call_id":"early-outcome","kind":"tool_ready","text":early.to_string(),"state":null})).unwrap()).await.unwrap();
+            }
             for (kind, text, call_id) in [
                 (
                     "tool_ready",
@@ -1830,6 +1839,29 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
             .unwrap()
             .is_none()
     );
+    assert!(
+        store
+            .get("role_outcome", &id(root_worker.as_str()))
+            .await
+            .unwrap()
+            .is_none(),
+        "early completion must not hide later calls"
+    );
+    let dialog = store
+        .get("role_dialog", &id(root_worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let early_results = dialog.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["tool_result"]["tool_call_id"] == "early-outcome")
+        .count();
+    assert_eq!(
+        early_results, 1,
+        "completion proposal still receives its matched result"
+    );
     let question = &waiting.pending_questions[0];
     let question_items = store
         .history_items(
@@ -1842,7 +1874,13 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         .unwrap();
     let question_item: HistoryItem = serde_json::from_value(question_items[0].clone()).unwrap();
     assert_eq!(
-        question_item.message.tool_calls[0].arguments["text"],
+        question_item
+            .message
+            .tool_calls
+            .iter()
+            .find(|call| call.arguments["action"] == "ask")
+            .unwrap()
+            .arguments["text"],
         question.text
     );
     backend.command(alice.session.clone(),serde_json::from_value(json!({"command_id":"protocol-answer","project_id":project,"expected_revision":waiting.revision,"action":{"type":"answer","data":{"question_id":question.question_id,"turn_id":question.turn_id,"item_id":question.item_id,"expected_revision":question.revision,"choices":["small"],"text":"Keep the exact original answer"}}})).unwrap()).await.unwrap();

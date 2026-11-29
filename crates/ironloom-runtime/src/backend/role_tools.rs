@@ -7,7 +7,7 @@ use ironloom_models::factory::{
 };
 use ironloom_process_graph::factory::{PlanRevision, PlanRevisionData};
 use ironloom_storage::postgres::dispatch::DispatchLease;
-use ironloom_supervisor::tools::WorkflowAction;
+use ironloom_supervisor::tools::WorkflowActionData as WorkflowAction;
 use ironloom_workers::factory::{PendingQuestion, PendingQuestionData};
 use roles::RoleDialog;
 
@@ -103,6 +103,7 @@ impl FactoryBackend {
                     pending.retain(|call| call.tool_call_id != result.tool_call_id);
                 }
             }
+            let remaining = pending.len();
             let Some(call) = pending.into_iter().next() else {
                 return self
                     .clone()
@@ -233,11 +234,13 @@ impl FactoryBackend {
                         &run,
                         &mut dialog,
                         &call,
-                        "Task outcome recorded; assignment gates and delivery are separate.".into(),
-                        Some(summary),
+                        format!("Task report: {summary}. Assignment gates and delivery are separate; all remaining tool calls must be resolved."),
+                        (remaining == 1).then_some(summary),
                     )
                     .await?;
-                    return Ok(RoleStep::Completed(summary.clone()));
+                    if remaining == 1 {
+                        return Ok(RoleStep::Completed(summary.clone()));
+                    }
                 }
             }
             Ok(RoleStep::Progress)
@@ -269,91 +272,93 @@ impl FactoryBackend {
             return Ok(intent);
         }
         let snapshot = self.role_snapshot(run).await?;
-        let effect =
-            match ironloom_supervisor::tools::action(call).map_err(ServiceError::Validation)? {
-                WorkflowAction::Ask {
+        let effect = match (*ironloom_supervisor::tools::action(call)
+            .map_err(ServiceError::Validation)?)
+        .clone()
+        {
+            WorkflowAction::Ask {
+                text,
+                choices,
+                allow_multiple,
+                allow_text,
+            } => Effect::Question(
+                PendingQuestion::new(PendingQuestionData {
+                    question_id: QuestionId::new(uuid::Uuid::new_v4().to_string())
+                        .map_err(|_| ServiceError::Unavailable)?,
+                    assignment_id: run.assignment_id.clone(),
+                    conversation_id: run.conversation_id.clone(),
+                    turn_id: run.turn_id.clone(),
+                    item_id: dialog.last_item.clone().ok_or(ServiceError::Unavailable)?,
+                    revision: Counter::new(1),
                     text,
                     choices,
                     allow_multiple,
                     allow_text,
-                } => Effect::Question(
-                    PendingQuestion::new(PendingQuestionData {
-                        question_id: QuestionId::new(uuid::Uuid::new_v4().to_string())
+                    resolved_by: None,
+                })
+                .map_err(ServiceError::Validation)?,
+            ),
+            WorkflowAction::Plan {
+                scope,
+                assumptions,
+                acceptance_criteria,
+                model_assignments,
+                allowed_permissions,
+            } => {
+                let mut draft = PlanRevisionData {
+                    plan_id: match &snapshot.plan {
+                        Some(plan) => plan.plan_id.clone(),
+                        None => PlanId::new(uuid::Uuid::new_v4().to_string())
                             .map_err(|_| ServiceError::Unavailable)?,
-                        assignment_id: run.assignment_id.clone(),
-                        conversation_id: run.conversation_id.clone(),
-                        turn_id: run.turn_id.clone(),
-                        item_id: dialog.last_item.clone().ok_or(ServiceError::Unavailable)?,
-                        revision: Counter::new(1),
-                        text,
-                        choices,
-                        allow_multiple,
-                        allow_text,
-                        resolved_by: None,
-                    })
-                    .map_err(ServiceError::Validation)?,
-                ),
-                WorkflowAction::Plan {
+                    },
+                    revision: Counter::new(match &snapshot.plan {
+                        Some(plan) => plan
+                            .revision
+                            .get()
+                            .checked_add(1)
+                            .ok_or(ServiceError::Conflict)?,
+                        None => 1,
+                    }),
+                    project_id: run.project_id.clone(),
                     scope,
                     assumptions,
                     acceptance_criteria,
                     model_assignments,
                     allowed_permissions,
-                } => {
-                    let mut draft = PlanRevisionData {
-                        plan_id: match &snapshot.plan {
-                            Some(plan) => plan.plan_id.clone(),
-                            None => PlanId::new(uuid::Uuid::new_v4().to_string())
-                                .map_err(|_| ServiceError::Unavailable)?,
+                    content_hash: actor("pending-service-hash")?,
+                };
+                draft.content_hash = ironloom_process_graph::plan::content_hash(
+                    &PlanRevision::new(draft.clone()).map_err(ServiceError::Validation)?,
+                )
+                .map_err(ServiceError::Validation)?;
+                Effect::Plan(PlanRevision::new(draft).map_err(ServiceError::Validation)?)
+            }
+            WorkflowAction::Delegate {
+                role_id,
+                brief,
+                write_files,
+                write_directories,
+            } => {
+                let worker = WorkerId::new(uuid::Uuid::new_v4().to_string())
+                    .map_err(|_| ServiceError::Unavailable)?;
+                Effect::Delegate {
+                    paths: ironloom_worktrees::factory::WorkerPaths::new(
+                        ironloom_worktrees::factory::WorkerPathsData {
+                            assignment_id: run.assignment_id.clone(),
+                            worker_id: worker.clone(),
+                            write_files,
+                            write_directories,
+                            artifact_area: format!("roles/{}", worker.as_str()),
                         },
-                        revision: Counter::new(match &snapshot.plan {
-                            Some(plan) => plan
-                                .revision
-                                .get()
-                                .checked_add(1)
-                                .ok_or(ServiceError::Conflict)?,
-                            None => 1,
-                        }),
-                        project_id: run.project_id.clone(),
-                        scope,
-                        assumptions,
-                        acceptance_criteria,
-                        model_assignments,
-                        allowed_permissions,
-                        content_hash: actor("pending-service-hash")?,
-                    };
-                    draft.content_hash = ironloom_process_graph::plan::content_hash(
-                        &PlanRevision::new(draft.clone()).map_err(ServiceError::Validation)?,
                     )
-                    .map_err(ServiceError::Validation)?;
-                    Effect::Plan(PlanRevision::new(draft).map_err(ServiceError::Validation)?)
-                }
-                WorkflowAction::Delegate {
-                    role_id,
+                    .map_err(ServiceError::Validation)?,
+                    worker,
+                    role: role_id,
                     brief,
-                    write_files,
-                    write_directories,
-                } => {
-                    let worker = WorkerId::new(uuid::Uuid::new_v4().to_string())
-                        .map_err(|_| ServiceError::Unavailable)?;
-                    Effect::Delegate {
-                        paths: ironloom_worktrees::factory::WorkerPaths::new(
-                            ironloom_worktrees::factory::WorkerPathsData {
-                                assignment_id: run.assignment_id.clone(),
-                                worker_id: worker.clone(),
-                                write_files,
-                                write_directories,
-                                artifact_area: format!("roles/{}", worker.as_str()),
-                            },
-                        )
-                        .map_err(ServiceError::Validation)?,
-                        worker,
-                        role: role_id,
-                        brief,
-                    }
                 }
-                WorkflowAction::Complete { summary } => Effect::Complete(summary),
-            };
+            }
+            WorkflowAction::Complete { summary } => Effect::Complete(summary),
+        };
         let intent = CallIntent {
             worker: dialog.worker_id.clone(),
             assignment: run.assignment_id.clone(),

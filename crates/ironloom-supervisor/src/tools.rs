@@ -1,7 +1,7 @@
 //! Typed workflow proposals. Model arguments describe work and never supply execution identities.
 use ironloom_core::{
     ActorId, ModelProfileId,
-    validation::{ValidationErrors, required},
+    validation::{Validate, Validated, ValidationErrors, decode, required},
 };
 use ironloom_models::factory::{ToolDefinition, ToolDefinitionData, ToolInvocation};
 use schemars::JsonSchema;
@@ -16,7 +16,7 @@ pub const WORKSPACE_WRITE_PERMISSION: &str = "workspace.write";
 /// A role's complete proposed workflow action; the service supplies all authority and correlation.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WorkflowAction {
+pub enum WorkflowActionData {
     /// Ask the human a material question and await its scoped durable answer.
     Ask {
         /// Original question wording, retained with the answer.
@@ -59,6 +59,9 @@ pub enum WorkflowAction {
     },
 }
 
+/// Validated immutable workflow proposal; construction and every decode enforce the same invariants.
+pub type WorkflowAction = Validated<WorkflowActionData>;
+
 /// Builds the single typed workflow schema; adapters only transport it and never execute it.
 pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
     let mut schema = serde_json::to_value(schemars::schema_for!(WorkflowAction))
@@ -76,77 +79,84 @@ pub fn action(call: &ToolInvocation) -> Result<WorkflowAction, ValidationErrors>
     if call.name.as_str() != WORKFLOW_TOOL {
         return Err(ValidationErrors::field("name", "workflow_tool_required"));
     }
-    let action: WorkflowAction = serde_json::from_value(call.arguments.clone())
-        .map_err(|_| ValidationErrors::field("arguments", "invalid_workflow_action"))?;
-    match &action {
-        WorkflowAction::Ask {
-            text,
-            choices,
-            allow_text,
-            ..
-        } => {
-            required("text", text)?;
-            if choices.is_empty() && !allow_text {
-                return Err(ValidationErrors::field("choices", "answer_mode_required"));
-            }
-            if choices
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != choices.len()
-            {
-                return Err(ValidationErrors::field("choices", "duplicate_choice"));
-            }
-        }
-        WorkflowAction::Plan {
-            scope,
-            assumptions,
-            acceptance_criteria,
-            model_assignments,
-            allowed_permissions,
-        } => {
-            required("scope", scope)?;
-            if acceptance_criteria.is_empty() {
-                return Err(ValidationErrors::field("acceptance_criteria", "required"));
-            }
-            for text in assumptions.iter().chain(acceptance_criteria) {
-                required("plan", text)?;
-            }
-            if model_assignments
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != model_assignments.len()
-                || allowed_permissions
+    decode(
+        &serde_json::to_vec(&call.arguments)
+            .map_err(|_| ValidationErrors::field("arguments", "invalid_workflow_action"))?,
+    )
+}
+
+impl Validate for WorkflowActionData {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        match self {
+            WorkflowActionData::Ask {
+                text,
+                choices,
+                allow_text,
+                ..
+            } => {
+                required("text", text)?;
+                if choices.is_empty() && !allow_text {
+                    return Err(ValidationErrors::field("choices", "answer_mode_required"));
+                }
+                if choices
                     .iter()
                     .collect::<std::collections::BTreeSet<_>>()
                     .len()
-                    != allowed_permissions.len()
-            {
-                return Err(ValidationErrors::field("plan", "duplicate_selection"));
+                    != choices.len()
+                {
+                    return Err(ValidationErrors::field("choices", "duplicate_choice"));
+                }
             }
-        }
-        WorkflowAction::Delegate {
-            brief,
-            write_files,
-            write_directories,
-            ..
-        } => {
-            required("brief", brief)?;
-            if write_files
-                .iter()
-                .chain(write_directories)
-                .any(|path| !ironloom_worktrees::files::ordinary_path(path))
-            {
-                return Err(ValidationErrors::field(
-                    "paths",
-                    "relative_normal_path_required",
-                ));
+            WorkflowActionData::Plan {
+                scope,
+                assumptions,
+                acceptance_criteria,
+                model_assignments,
+                allowed_permissions,
+            } => {
+                required("scope", scope)?;
+                if acceptance_criteria.is_empty() {
+                    return Err(ValidationErrors::field("acceptance_criteria", "required"));
+                }
+                for text in assumptions.iter().chain(acceptance_criteria) {
+                    required("plan", text)?;
+                }
+                if model_assignments
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != model_assignments.len()
+                    || allowed_permissions
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        != allowed_permissions.len()
+                {
+                    return Err(ValidationErrors::field("plan", "duplicate_selection"));
+                }
             }
+            WorkflowActionData::Delegate {
+                brief,
+                write_files,
+                write_directories,
+                ..
+            } => {
+                required("brief", brief)?;
+                if write_files
+                    .iter()
+                    .chain(write_directories)
+                    .any(|path| !ironloom_worktrees::files::ordinary_path(path))
+                {
+                    return Err(ValidationErrors::field(
+                        "paths",
+                        "relative_normal_path_required",
+                    ));
+                }
+            }
+            WorkflowActionData::Complete { summary } => required("summary", summary)?,
         }
-        WorkflowAction::Complete { summary } => required("summary", summary)?,
+        Ok(())
     }
-    Ok(action)
 }
 
 #[cfg(test)]
@@ -177,6 +187,33 @@ mod tests {
             let mut changed = valid.clone();
             changed[field] = serde_json::json!("invented");
             assert!(action(&call(changed)).is_err(), "{field}");
+        }
+    }
+    #[test]
+    fn shared_construction_deserialization_and_decode_enforce_identical_invariants() {
+        let valid = WorkflowActionData::Complete {
+            summary: "Recorded task result".into(),
+        };
+        let constructed = WorkflowAction::new(valid).unwrap();
+        let bytes = serde_json::to_vec(&constructed).unwrap();
+        assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_ok());
+        assert!(decode::<WorkflowAction>(&bytes).is_ok());
+        assert!(
+            WorkflowAction::new(WorkflowActionData::Complete {
+                summary: " ".into()
+            })
+            .is_err()
+        );
+        for invalid in [
+            serde_json::json!({"action":"complete","summary":" "}),
+            serde_json::json!({"action":"ask","text":"Choose","choices":[],"allow_multiple":false,"allow_text":false}),
+            serde_json::json!({"action":"delegate","role_id":"implementor","brief":"Work","write_files":["../escape"],"write_directories":[]}),
+        ] {
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            let draft: WorkflowActionData = serde_json::from_slice(&bytes).unwrap();
+            assert!(WorkflowAction::new(draft).is_err());
+            assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_err());
+            assert!(decode::<WorkflowAction>(&bytes).is_err());
         }
     }
     #[test]
