@@ -145,6 +145,20 @@ impl HttpProvider {
         endpoint: Endpoint,
         credentials: Arc<dyn Credentials>,
     ) -> Result<Self, AdapterError> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| AdapterError::Unavailable)?;
+        Self::with_client(endpoint, credentials, client)
+    }
+    /// Uses an existing transport whose connection ownership policy is supplied by the caller.
+    /// Owned local helpers share their original-generation guarded client across all requests.
+    pub(crate) fn with_client(
+        endpoint: Endpoint,
+        credentials: Arc<dyn Credentials>,
+        client: reqwest::Client,
+    ) -> Result<Self, AdapterError> {
         let local = endpoint.base.host_str().is_some_and(|h| {
             h == "localhost"
                 || h.parse::<std::net::IpAddr>()
@@ -168,11 +182,6 @@ impl HttpProvider {
         if endpoint.dialect == Dialect::Anthropic && endpoint.billing != BillingMode::ApiKey {
             return Err(AdapterError::Unsupported);
         }
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| AdapterError::Unavailable)?;
         Ok(Self {
             endpoint,
             client,

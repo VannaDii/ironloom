@@ -144,6 +144,27 @@ impl EngineAuthority for EngineCallbacks {
             }
         })
     }
+    fn helper_connection<'a>(
+        &'a self,
+        process: &'a ActorId,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> BoxFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            {
+                self.backend
+                    .engine_helper_connection(&self.admission, process, local, remote)
+                    .await
+                    .map_err(adapter)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (process, local, remote);
+                Err(AdapterError::Unsupported)
+            }
+        })
+    }
     fn helper_stopped(&self, process: ActorId) -> BoxFuture<'_, Result<(), AdapterError>> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]

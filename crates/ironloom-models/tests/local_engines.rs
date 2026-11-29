@@ -301,6 +301,46 @@ impl ironloom_models::engines::runtime::EngineAuthority for Authority {
             })
         })
     }
+    fn helper_connection<'a>(
+        &'a self,
+        process: &'a ironloom_core::ActorId,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> ironloom_core::BoxFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            let record: Value = serde_json::from_slice(
+                &std::fs::read(self.artifact.root.join("owned-process.json"))
+                    .map_err(|_| AdapterError::Unavailable)?,
+            )
+            .map_err(|_| AdapterError::Unavailable)?;
+            if record["process"] != process.as_str() {
+                return Err(AdapterError::Unavailable);
+            }
+            let original = ironloom_workers::process::Identity {
+                pid: record["pid"]
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .ok_or(AdapterError::Unavailable)?,
+                boot: ironloom_core::ActorId::new(
+                    record["boot"]
+                        .as_str()
+                        .ok_or(AdapterError::Unavailable)?
+                        .trim(),
+                )
+                .map_err(|_| AdapterError::Unavailable)?,
+                start: ironloom_core::Counter::new(
+                    record["start"]
+                        .as_str()
+                        .ok_or(AdapterError::Unavailable)?
+                        .parse()
+                        .map_err(|_| AdapterError::Unavailable)?,
+                ),
+            };
+            ironloom_workers::process::verify_connection(&original, local, remote)
+                .await
+                .map_err(|_| AdapterError::Unavailable)
+        })
+    }
     fn helper_stopped(
         &self,
         process: ironloom_core::ActorId,

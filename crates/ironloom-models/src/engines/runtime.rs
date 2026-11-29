@@ -99,6 +99,15 @@ pub trait EngineAuthority: Send + Sync {
         resident: ResidentModelId,
         launch: HelperLaunch,
     ) -> BoxFuture<'a, Result<OwnedHelper, AdapterError>>;
+    /// Verifies that this exact connected TCP peer belongs to the original persisted child.
+    /// The caller retains the same connection and sends no HTTP or credential bytes beforehand.
+    /// Missing observations fail closed; this never adopts another listener or process generation.
+    fn helper_connection<'a>(
+        &'a self,
+        process: &'a ActorId,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> BoxFuture<'a, Result<(), AdapterError>>;
     /// Persists confirmed exit for this exact service-owned process after the child has been reaped.
     /// Failure retains uncertain ownership/reservations; recovery rechecks boot/start identity before
     /// signaling, and never adopts/reaps a reused PID or treats service death as confirmed stop.

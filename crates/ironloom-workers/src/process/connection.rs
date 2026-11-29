@@ -1,0 +1,151 @@
+//! Original-child ownership of a connected loopback TCP peer before any request bytes.
+use super::{Identity, identity};
+use crate::sandbox::SandboxError;
+use std::{
+    collections::BTreeSet,
+    io::Read,
+    net::{Ipv4Addr, SocketAddr},
+    os::unix::fs::MetadataExt,
+    time::Duration,
+};
+
+const MAX_TCP_TABLE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PROCESS_DESCRIPTORS: usize = 16_384;
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(1);
+const ACCEPT_INTERVAL: Duration = Duration::from_millis(10);
+const ESTABLISHED: &str = "01";
+
+fn address(value: &str) -> Result<SocketAddr, SandboxError> {
+    let (ip, port) = value.split_once(':').ok_or(SandboxError)?;
+    let ip = u32::from_str_radix(ip, 16).map_err(|_| SandboxError)?;
+    let port = u16::from_str_radix(port, 16).map_err(|_| SandboxError)?;
+    Ok(SocketAddr::from((Ipv4Addr::from(ip.to_ne_bytes()), port)))
+}
+fn peer_inode(
+    table: &str,
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> Result<Option<u64>, SandboxError> {
+    let mut found = None;
+    for row in table.lines().skip(1) {
+        let fields = row.split_whitespace().collect::<Vec<_>>();
+        if fields.len() < 10 {
+            return Err(SandboxError);
+        }
+        // The observed peer has the inverse tuple of the client's retained connection.
+        if fields[3] == ESTABLISHED && address(fields[1])? == remote && address(fields[2])? == local
+        {
+            let inode = fields[9].parse::<u64>().map_err(|_| SandboxError)?;
+            if inode != 0 && found.replace(inode).is_some() {
+                return Err(SandboxError);
+            }
+        }
+    }
+    Ok(found)
+}
+fn owns(expected: &Identity, local: SocketAddr, remote: SocketAddr) -> Result<bool, SandboxError> {
+    if identity(expected.pid)? != *expected {
+        return Err(SandboxError);
+    }
+    let own_ns = std::fs::metadata("/proc/self/ns/net").map_err(|_| SandboxError)?;
+    let peer_ns =
+        std::fs::metadata(format!("/proc/{}/ns/net", expected.pid)).map_err(|_| SandboxError)?;
+    if (own_ns.dev(), own_ns.ino()) != (peer_ns.dev(), peer_ns.ino()) {
+        return Err(SandboxError);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(format!("/proc/{}/net/tcp", expected.pid))
+        .map_err(|_| SandboxError)?
+        .take(MAX_TCP_TABLE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SandboxError)?;
+    if bytes.len() as u64 > MAX_TCP_TABLE_BYTES {
+        return Err(SandboxError);
+    }
+    let inode = peer_inode(
+        std::str::from_utf8(&bytes).map_err(|_| SandboxError)?,
+        local,
+        remote,
+    )?;
+    let mut sockets = BTreeSet::new();
+    for (count, entry) in std::fs::read_dir(format!("/proc/{}/fd", expected.pid))
+        .map_err(|_| SandboxError)?
+        .enumerate()
+    {
+        if count >= MAX_PROCESS_DESCRIPTORS {
+            return Err(SandboxError);
+        }
+        let path = entry.map_err(|_| SandboxError)?.path();
+        let target = match std::fs::read_link(path) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(SandboxError),
+        };
+        if let Some(value) = target
+            .to_str()
+            .and_then(|s| s.strip_prefix("socket:["))
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            sockets.insert(value.parse::<u64>().map_err(|_| SandboxError)?);
+        }
+    }
+    if identity(expected.pid)? != *expected {
+        return Err(SandboxError);
+    }
+    Ok(inode.is_some_and(|inode| sockets.contains(&inode)))
+}
+/// Verifies the accepted server socket of one already connected IPv4 loopback stream.
+/// The original boot/start identity and network namespace must still match. The caller must
+/// retain this exact connection without sending request bytes until success; every reconnect
+/// needs a new check. Accept delay is bounded; missing, replaced or inaccessible facts deny use.
+pub async fn verify_connection(
+    expected: &Identity,
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> Result<(), SandboxError> {
+    if !local.is_ipv4()
+        || !remote.is_ipv4()
+        || !local.ip().is_loopback()
+        || !remote.ip().is_loopback()
+        || local.port() == 0
+        || remote.port() == 0
+    {
+        return Err(SandboxError);
+    }
+    tokio::time::timeout(ACCEPT_TIMEOUT, async {
+        loop {
+            if owns(expected, local, remote)? {
+                return Ok(());
+            }
+            tokio::time::sleep(ACCEPT_INTERVAL).await;
+        }
+    })
+    .await
+    .map_err(|_| SandboxError)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_inverse_established_tuple_only() {
+        let local = "127.0.0.1:40000".parse().unwrap();
+        let remote = "127.0.0.1:8080".parse().unwrap();
+        let table = "header\n0: 0100007F:1F90 0100007F:9C40 01 0:0 0:0 0 0 0 123\n";
+        assert_eq!(peer_inode(table, local, remote).unwrap(), Some(123));
+        assert_eq!(peer_inode(table, remote, local).unwrap(), None);
+        assert_eq!(
+            peer_inode(&table.replace(" 01 ", " 0A "), local, remote).unwrap(),
+            None
+        );
+        assert!(peer_inode("header\nmalformed", local, remote).is_err());
+        assert!(
+            peer_inode(
+                &format!("{table}{}", table.lines().nth(1).unwrap()),
+                local,
+                remote
+            )
+            .is_err()
+        );
+    }
+}

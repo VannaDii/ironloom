@@ -225,11 +225,6 @@ impl Driver for LlamaDriver {
                     .arg(super::runtime::local_file(&root, template).await?);
             }
             drop(listener); // A collision fails startup; it never attaches to an existing service.
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(2))
-                .build()
-                .map_err(|_| AdapterError::Unavailable)?;
             let base = url::Url::parse(&format!("http://127.0.0.1:{port}/v1/"))
                 .map_err(|_| AdapterError::Unavailable)?;
             let provider_id = request.selection.provider.clone();
@@ -246,6 +241,16 @@ impl Driver for LlamaDriver {
                     },
                 )
                 .await?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2))
+                .connector_layer(super::llama_connection::Guard {
+                    authority: self.authority.clone(),
+                    process: owned.process_id.clone(),
+                })
+                .build()
+                .map_err(|_| AdapterError::Unavailable)?;
             let inner = Arc::new(Inner {
                 authority: self.authority.clone(),
                 process_id: owned.process_id,
@@ -297,6 +302,7 @@ impl Driver for LlamaDriver {
                                     return Err(AdapterError::Unavailable);
                                 }
                                 return request_providers(
+                                    &client,
                                     &base,
                                     &key,
                                     &provider_id,
@@ -422,6 +428,7 @@ async fn helper_properties(
     serde_json::from_slice(&bytes).ok()
 }
 fn request_providers(
+    client: &reqwest::Client,
     base: &url::Url,
     key: &str,
     provider: &ironloom_core::ActorId,
@@ -462,7 +469,7 @@ fn request_providers(
                     .collect()
             })
             .unwrap_or_default();
-        HttpProvider::new(
+        HttpProvider::with_client(
             Endpoint {
                 provider: provider.clone(),
                 base: base.clone(),
@@ -476,6 +483,7 @@ fn request_providers(
                 },
             },
             Arc::new(Key(key.to_owned())),
+            client.clone(),
         )
         .map(Arc::new)
     };

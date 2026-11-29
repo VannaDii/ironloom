@@ -129,6 +129,14 @@ impl EngineAuthority for Authority {
     ) -> BoxFuture<'a, Result<OwnedHelper, AdapterError>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
+    fn helper_connection<'a>(
+        &'a self,
+        _: &'a ActorId,
+        _: std::net::SocketAddr,
+        _: std::net::SocketAddr,
+    ) -> BoxFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
     fn helper_stopped(&self, _: ActorId) -> BoxFuture<'_, Result<(), AdapterError>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }

@@ -3141,6 +3141,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "http",
+ "hyper-util",
  "ironloom-core",
  "ironloom-observability",
  "ironloom-policy",
@@ -3156,6 +3158,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tower-layer",
+ "tower-service",
  "url",
  "uuid 1.23.3",
 ]
