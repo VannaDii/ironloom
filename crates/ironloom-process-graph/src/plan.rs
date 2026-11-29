@@ -1,5 +1,5 @@
 //! Canonical current plan identity; approval binds exact scope, selected profiles and permissions.
-use crate::factory::{PlanRevision, PlanTask};
+use crate::factory::{PlanIntegration, PlanRevision, PlanTask};
 use ironloom_core::{ActorId, validation::ValidationErrors};
 use sha2::{Digest, Sha256};
 
@@ -37,6 +37,19 @@ pub fn validate_tasks(tasks: &[PlanTask]) -> Result<(), ValidationErrors> {
     }
     Ok(())
 }
+/// Validates exact destination task references and unique source assignments without choosing order.
+pub fn validate_integrations(tasks: &[PlanTask], order: &[PlanIntegration]) -> Result<(), ValidationErrors> {
+    let mut sources = std::collections::BTreeSet::new();
+    for step in order {
+        if !sources.insert(&step.source_assignment) {
+            return Err(ValidationErrors::field("integration_order", "duplicate_source"));
+        }
+        if !tasks.iter().any(|task| task.task_id == step.task_id) {
+            return Err(ValidationErrors::field("integration_order", "unknown_task"));
+        }
+    }
+    Ok(())
+}
 /// Computes the service-owned digest, excluding any caller-supplied digest itself.
 /// Length-framed fields and vectors prevent delimiter ambiguity and JSON key-order differences.
 pub fn content_hash(plan: &PlanRevision) -> Result<ActorId, ValidationErrors> {
@@ -64,6 +77,15 @@ pub fn content_hash(plan: &PlanRevision) -> Result<ActorId, ValidationErrors> {
                 text(&mut hash, value);
             }
         }
+    }
+    hash.update((plan.integration_order.len() as u64).to_be_bytes());
+    for step in &plan.integration_order {
+        text(&mut hash, step.source_assignment.as_str());
+        text(&mut hash, step.source_start_revision.as_str());
+        text(&mut hash, step.source_plan_id.as_str());
+        hash.update(step.source_plan_revision.get().to_be_bytes());
+        text(&mut hash, step.source_plan_hash.as_str());
+        text(&mut hash, step.task_id.as_str());
     }
     for values in [
         plan.assumptions

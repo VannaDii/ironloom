@@ -34,6 +34,8 @@ pub enum WorkflowActionData {
         scope: String,
         /// Exact tasks and dependencies presented for human approval.
         tasks: Vec<ironloom_process_graph::factory::PlanTask>,
+        /// Ordered source assignment/task selections; the service binds exact source provenance.
+        integration_order: Vec<ironloom_process_graph::factory::PlanIntegrationSelection>,
         /// Unanswered assumptions retained for the approving human.
         assumptions: Vec<String>,
         /// Observable requirements that guide implementation, validation and review.
