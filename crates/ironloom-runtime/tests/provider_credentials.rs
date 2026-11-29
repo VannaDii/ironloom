@@ -5,7 +5,7 @@ use ironloom_models::{
     providers::{AdapterError, InferenceStream, Provider, http::Credentials},
 };
 use ironloom_policy::{
-    factory::{AuthorityCheck, AuthorizationOutcome, Permission},
+    factory::{AuthorityCheck, AuthorizationOutcome, Permission, ResourceKind},
     live::{Authority, AuthorizationError, Relationship},
 };
 use ironloom_runtime::{
@@ -25,21 +25,40 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
+struct ControlGate {
+    assignment: AssignmentId,
+    checks: AtomicUsize,
+    entered: Notify,
+    release: Notify,
+}
 #[derive(Default)]
 struct Grants {
+    control_gate: Mutex<Option<Arc<ControlGate>>>,
     deny_use: AtomicBool,
     deny_human: AtomicBool,
     deny_worker: AtomicBool,
 }
 impl Authority for Grants {
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
+        let gate = self.control_gate.lock().unwrap().clone();
         Box::pin(async move {
+            if let Some(gate) = gate
+                && request.worker_id.is_none()
+                && request.permission == Permission::Operate
+                && request.resource.kind == ResourceKind::Assignment
+                && request.resource.id.as_str() == gate.assignment.as_str()
+                && gate.checks.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                // The owning control path has its conversation and assignment UPDATE locks now.
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             if request.permission == Permission::UseCredential
                 && self.deny_use.load(Ordering::SeqCst)
                 || request.permission == Permission::Operate
@@ -98,6 +117,7 @@ fn id(value: &str) -> ActorId {
 }
 struct Case {
     project: ProjectId,
+    conversation: ConversationId,
     endpoint: ProviderEndpoint,
     models: serde_json::Value,
     revision: Counter,
@@ -231,6 +251,7 @@ impl Fixture {
         assert_eq!(request.assignment_id, claim.assignment_id);
         Case {
             project,
+            conversation: snapshot.session.conversation_id.clone(),
             endpoint: configured.endpoints[0].clone(),
             models: serde_json::to_value(&configured.models).unwrap(),
             revision: configured.revision,
@@ -422,6 +443,75 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
     fenced.resolve(&fence_case.request).await.unwrap();
     store.uncertain_claim(&fence_case.claim).await.unwrap();
     assert!(fenced.resolve(&fence_case.request).await.is_err());
+    // Coordinate real pause/cancel against a callback waiting behind owning record locks.
+    // PostgreSQL's lock observation confirms the interleaving instead of relying on a sleep.
+    let observation = sqlx::PgPool::connect(
+        &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut controlled_cases = Vec::new();
+    for action in ["pause", "cancel"] {
+        let case = fixture.case(&format!("concurrent-{action}")).await;
+        let snapshot = backend
+            .snapshot(session.clone(), case.conversation.clone())
+            .await
+            .unwrap();
+        let gate = Arc::new(ControlGate {
+            assignment: case.request.assignment_id.clone(),
+            checks: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        *grants.control_gate.lock().unwrap() = Some(gate.clone());
+        let control: Command = serde_json::from_value(json!({
+            "command_id":format!("concurrent-{action}"),"project_id":case.project,
+            "expected_revision":snapshot.revision,
+            "action":{"type":"control","data":{"assignment_id":case.request.assignment_id,"action":action}}
+        })).unwrap();
+        let controlling_backend = backend.clone();
+        let controlling_session = session.clone();
+        let control_task = tokio::spawn(async move {
+            controlling_backend
+                .command(controlling_session, control)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        let resolving_callback = fixture.callback(&case);
+        let resolving_request = case.request.clone();
+        let resolution =
+            tokio::spawn(async move { resolving_callback.resolve(&resolving_request).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock')")
+                    .fetch_one(&observation).await.unwrap();
+                if blocked { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("credential callback reached its real database lock wait");
+        assert!(!resolution.is_finished());
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), control_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(5), resolution)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Err(AdapterError::Interrupted)
+            ),
+            "committed control must deny key release through current state, not a database/deadlock failure"
+        );
+        *grants.control_gate.lock().unwrap() = None;
+        controlled_cases.push(case);
+    }
+    observation.close().await;
     callback.resolve(&live.request).await.unwrap();
     store
         .revoke_session(&session.session_id, &session.operator_id)
@@ -430,7 +520,10 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
     assert!(callback.resolve(&live.request).await.is_err());
     // Release only these held scripted responses; EOF keeps uncertain ownership rather than faking stop.
     fixture.provider.streams.lock().unwrap().clear();
-    for case in [live, endpoint_case, profile_case, fence_case] {
+    for case in [live, endpoint_case, profile_case, fence_case]
+        .into_iter()
+        .chain(controlled_cases)
+    {
         let _ = tokio::time::timeout(Duration::from_secs(5), case.task)
             .await
             .unwrap();
