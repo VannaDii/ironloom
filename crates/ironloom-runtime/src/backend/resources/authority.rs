@@ -1110,7 +1110,7 @@ pub(super) fn capacity_demand(
             .unwrap_or(&device.device_id)
             .clone(),
         bytes: requirements
-            .total_bytes()
+            .reservation_bytes(load.options.memory_allowance_bytes)
             .ok_or(ServiceError::Unavailable)?
             .get(),
         concurrency: load.options.concurrency.get(),

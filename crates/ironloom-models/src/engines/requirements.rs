@@ -190,6 +190,31 @@ mod tests {
         })).unwrap()).unwrap();
         (request, capabilities, model)
     }
+    #[test]
+    fn explicit_total_allowance_never_fills_unknown_estimates_or_changes_compatibility() {
+        let (request, capabilities, model) = fixture();
+        let files = vec![measured("weights", 40)];
+        let requirements = from_metadata(&request, &capabilities, &model, &files).unwrap();
+        assert_eq!(requirements.total_bytes(), None);
+        assert_eq!(requirements.reservation_bytes(None), None);
+        assert_eq!(
+            requirements.reservation_bytes(Some(Counter::new(80))),
+            Some(Counter::new(80))
+        );
+        assert_eq!(requirements.reservation_bytes(Some(Counter::new(39))), None);
+        assert_eq!(requirements.cache_bytes, None);
+        assert_eq!(requirements.runtime_overhead_bytes, None);
+        let mut selected = serde_json::to_value(&request).unwrap();
+        selected["options"]["memory_allowance_bytes"] = json!("80");
+        let selected: EngineLoadRequest = decode(&serde_json::to_vec(&selected).unwrap()).unwrap();
+        assert_eq!(
+            from_metadata(&selected, &capabilities, &model, &files).unwrap(),
+            requirements
+        );
+        let mut invalid = serde_json::to_value(&selected).unwrap();
+        invalid["options"]["memory_allowance_bytes"] = json!("0");
+        assert!(decode::<EngineLoadRequest>(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
     fn file(
         path: &str,
         bytes: Option<u64>,

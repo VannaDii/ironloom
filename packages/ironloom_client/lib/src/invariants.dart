@@ -500,6 +500,8 @@ void _validateModel(WireModel model) {
     case ContextCache v:
       if (v.capacityBytes case final bytes?) _positive('capacity_bytes', bytes);
     case EngineLoadOptions v:
+      if (v.memoryAllowanceBytes case final bytes?)
+        _positive('memory_allowance_bytes', bytes);
       if (v.accelerators.map((a) => a.value).toSet().length !=
           v.accelerators.length) {
         _fail('accelerators', 'duplicate_accelerator');
