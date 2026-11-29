@@ -2431,8 +2431,15 @@ async fn commit_round_old_response_cannot_retarget_new_review_under_same_plan() 
 async fn recapture_combined_review(
     fixture: &Fixture,
     case: &mut Case,
-    root: &WorkerId,
 ) -> ironloom_runtime::backend::AssignmentReviewResult {
+    let saved = fixture
+        .store
+        .get("assignment_root", &id(case.claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let root = WorkerId::new(saved.body["worker"].as_str().unwrap()).unwrap();
+    let root = &root;
     let frozen = fixture
         .backend
         .freeze_assignment_source(&case.claim, root)
@@ -2484,7 +2491,7 @@ async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_com
         let first = fixture.backend.clone().commit_assignment_source(source.claim.clone(), source_worker.clone(), review_a.clone(), vec!["inspected.txt".into()], "feat: first exact source change".into()).await.unwrap();
         fixture.backend.resume_assignment_source(&source.claim, &source.worker, source.content.freeze_revision).await.unwrap();
         std::fs::write(&source.source, "second reviewed source commit").unwrap();
-        let review_b = Box::pin(recapture_combined_review(&fixture, &mut source, review_a.target().root())).await;
+        let review_b = Box::pin(recapture_combined_review(&fixture, &mut source)).await;
         let second = fixture.backend.clone().commit_assignment_source(source.claim.clone(), source_worker.clone(), review_b.clone(), vec!["inspected.txt".into()], "feat: second exact source change".into()).await.unwrap();
         assert_ne!(first.commit().commit(), second.commit().commit());
         assert_eq!(fixture.store.assignment_records("assignment_source_commit", &source.claim.assignment_id, None, 10).await.unwrap().len(), 2);
@@ -2516,7 +2523,7 @@ async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_com
         assert_eq!(std::fs::read(destination.source.parent().unwrap().join("unrelated.txt")).unwrap(), b"other dirty source");
         assert!(fixture.backend.clone().finalize_assignment_integration(destination.claim.clone(), implementor.clone(), materialized.clone(), original_review.clone(), vec!["inspected.txt".into()], "Do not reuse pre-merge review".into()).await.is_err());
         assert!(fixture.backend.prepare_assignment_integration_target(&destination.claim, &implementor, &original_review).await.is_err());
-        let combined = Box::pin(recapture_combined_review(&fixture, &mut destination, original_review.target().root())).await;
+        let combined = Box::pin(recapture_combined_review(&fixture, &mut destination)).await;
         assert_ne!(combined.target().content().content.source_digest, before);
         let digest = destination.content.content.source_digest.clone();
         let result = fixture.backend.clone().finalize_assignment_integration(destination.claim.clone(), implementor.clone(), materialized.clone(), combined.clone(), vec!["inspected.txt".into()], "Merge independently reviewed combined content".into()).await.unwrap();

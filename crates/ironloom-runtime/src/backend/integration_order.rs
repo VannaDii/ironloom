@@ -1345,15 +1345,29 @@ impl FactoryBackend {
             .ok_or(ServiceError::Conflict)?;
         self.require_commit_paths(&run, worker, &request.paths)
             .await?;
+        let operation = finalization_key(&key, request)?;
         batch
-            .require_frozen_integration_commit(
+            .require_integration_commit_observer(
                 claim,
                 expected.review.target().content().freeze_revision,
-                &finalization_key(&key, request)?,
+                &operation,
                 &record.finalization_inputs()?,
             )
             .await
             .map_err(database)?;
+        if self
+            .store
+            .mutation(&operation)
+            .await
+            .map_err(database)?
+            .is_none_or(|mutation| {
+                mutation.state != ironloom_storage::postgres::mutations::MutationState::Applied
+            })
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_validation_record(&mut batch, claim, &expected.review.target().content())
+            .await?;
         batch.require_dispatch(claim).await.map_err(database)?;
         (*batch)
             .commit(&serde_json::json!({"integration":key,"current":true}))
