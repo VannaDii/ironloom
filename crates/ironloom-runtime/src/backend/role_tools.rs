@@ -492,7 +492,7 @@ impl FactoryBackend {
                         }
                         Err(error) => return Err(error),
                     }
-                    let _ = self
+                    let (child_run, _) = self
                         .role_dialog(
                             &claim,
                             &context.worker,
@@ -500,6 +500,16 @@ impl FactoryBackend {
                             &context.task.brief,
                         )
                         .await?;
+                    // The mapped task and source scope are durable before its genuine grant
+                    // registration. Later request admission requires this exact current worker;
+                    // authorize_role_worker replays the original grant intent, never revocation.
+                    self.authorize_role_worker(
+                        &claim,
+                        &child_run,
+                        &context.task.role_id,
+                        &context.worker,
+                    )
+                    .await?;
                     let Some(outcome) = self
                         .store
                         .get("role_outcome", &actor(context.worker.as_str())?)
