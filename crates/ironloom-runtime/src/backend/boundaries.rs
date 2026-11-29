@@ -68,8 +68,9 @@ impl FactoryBackend {
             return Ok(None);
         }
         let mut next = (*snapshot).clone();
+        let released;
         if run.state == ExecutionState::CancellationRequested {
-            batch.finish_claim(claim).await.map_err(database)?;
+            released = batch.finish_claim(claim).await.map_err(database)?;
             run.state = ExecutionState::Terminated;
             run.pause_requested = false;
             let mut summary = (*next.session).clone();
@@ -79,7 +80,7 @@ impl FactoryBackend {
             next.pending_questions.clear();
             next.pause_requested = None;
         } else if run.pause_requested {
-            batch.yield_suspended_claim(claim).await.map_err(database)?;
+            released = batch.yield_suspended_claim(claim).await.map_err(database)?;
             run.state = ExecutionState::Paused;
             run.pause_requested = false;
             next.pause_requested = Some(false);
@@ -107,9 +108,23 @@ impl FactoryBackend {
         self.persist_turn_state(&mut batch, &run).await?;
         next.execution_state = Some(run.state.clone());
         batch.audit(Some(&run.project_id),"assignment.control_confirmed",&serde_json::json!({"assignment":run.assignment_id,"node":claim.node_id,"instance":claim.instance,"fence":claim.fence,"state":run.state,"control_command":run.control_command,"control_operator":run.control_operator})).await.map_err(database)?;
+        let mut changes = batch
+            .dispatch_changes(&run.assignment_id)
+            .await
+            .map_err(database)?;
+        changes
+            .push(released.change(ironloom_storage::postgres::changes::LeaseTransition::Released));
         self.commit_conversation_change(
             batch,
             ConversationChange {
+                dispatch: Some(commands::DispatchCommit {
+                    changes,
+                    // Accepted confirmed-control observation is independent of origin logout.
+                    // Original control identity, live fence/deadline and full quiescence remain required.
+                    session: None,
+                    released: Some(released),
+                    claim: None,
+                }),
                 command_id: command,
                 project_id: run.project_id,
                 human_interaction: false,

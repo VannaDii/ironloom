@@ -334,6 +334,7 @@ impl FactoryBackend {
             .commit_conversation_command(
                 batch,
                 &command,
+                &session,
                 &snapshot,
                 next,
                 Some(
