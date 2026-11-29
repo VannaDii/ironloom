@@ -244,6 +244,7 @@ impl FactoryBackend {
             worker_id: binding.worker_id.clone(),
             role_id: binding.role_id.clone(),
             dispatch_fence: binding.claim.fence,
+            process_owner: super::ownership::capture_owner()?,
             helper: None,
             dispatched_inferences: Vec::new(),
         };
@@ -262,6 +263,13 @@ impl FactoryBackend {
             {
                 return Err(ServiceError::Conflict);
             }
+            let load = context
+                .catalog
+                .loads
+                .iter()
+                .find(|load| load.resident_id == existing.resident_id)
+                .ok_or(ServiceError::Conflict)?;
+            super::ownership::require_current(&load.process_owner)?;
             let result = allocation(&context.catalog.ledger, existing)?;
             context.transaction.commit().await.map_err(database)?;
             return Ok(result);
@@ -411,6 +419,7 @@ impl FactoryBackend {
                     })
             })
             .ok_or(ServiceError::Conflict)?;
+        super::ownership::require_current(&matching.process_owner)?;
         let resident = context
             .catalog
             .ledger
@@ -493,6 +502,7 @@ impl FactoryBackend {
                     && resident.owner.instance == binding.claim.instance
             })
             .ok_or(ServiceError::Conflict)?;
+        super::ownership::require_current(&load.process_owner)?;
         if load.key().map_err(ServiceError::Validation)? != key
             || residency.draft != binding.load.options.draft
             || residency.selection.model_id != binding.load.selection.model_id
@@ -582,6 +592,13 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?,
         );
+        let load = context
+            .catalog
+            .loads
+            .iter()
+            .find(|load| load.resident_id == resident.resident_id)
+            .ok_or(ServiceError::Conflict)?;
+        super::ownership::require_current(&load.process_owner)?;
         if residency.active_requests.get() != 0
             || !resident.active.is_empty()
             || resident.owner.expires_at_ms <= now

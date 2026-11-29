@@ -1186,6 +1186,16 @@ impl ironloom_models::engines::runtime::Driver for ScriptDriver {
         })
     }
 }
+fn scripted_driver(binding: &EngineRequestBinding) -> Arc<ScriptDriver> {
+    Arc::new(ScriptDriver {
+        capabilities: decode(
+            json!({"engine":binding.load.selection.engine,"architectures":["fixture"],"formats":["gguf"],"quantizations":["q4"],"streaming":true,"tools":false,"draft_models":"unsupported","context_cache":"unsupported","batching":"unsupported","multi_gpu":"unsupported","accelerators":[],"max_context_tokens":"4096"}),
+        ),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+        kernel: Arc::new(ScriptKernel::default()),
+    })
+}
 fn owned_fixture_engine(
     fixture: &Fixture,
     binding: &EngineRequestBinding,
@@ -1194,14 +1204,7 @@ fn owned_fixture_engine(
     Arc<ironloom_runtime::engine_lifetimes::OwnedEngine>,
     Arc<ScriptDriver>,
 ) {
-    let driver = Arc::new(ScriptDriver {
-        capabilities: decode(
-            json!({"engine":binding.load.selection.engine,"architectures":["fixture"],"formats":["gguf"],"quantizations":["q4"],"streaming":true,"tools":false,"draft_models":"unsupported","context_cache":"unsupported","batching":"unsupported","multi_gpu":"unsupported","accelerators":[],"max_context_tokens":"4096"}),
-        ),
-        entered: tokio::sync::Semaphore::new(0),
-        release: tokio::sync::Semaphore::new(0),
-        kernel: Arc::new(ScriptKernel::default()),
-    });
+    let driver = scripted_driver(binding);
     let callbacks = Arc::new(ironloom_runtime::backend::EngineCallbacks::new(
         fixture.backend.clone(),
         binding.clone(),
@@ -1744,4 +1747,436 @@ async fn rejected_foreign_facade_open_cannot_mutate_or_cancel_the_original_activ
         completed.is_ok(),
         "the actual original admitted response remains functional"
     );
+}
+
+const PROCESS_HANDOFF_ENV: &str = "IRONLOOM_RESOURCE_PROCESS_HANDOFF";
+const PROCESS_OWNER_LEASE_MS: u64 = 900;
+
+#[tokio::test]
+#[ignore = "subprocess entry selected only by the actual process reconciliation fixture"]
+async fn resource_owner_subprocess() {
+    use ironloom_models::engines::Engine;
+    let Some(directory) = std::env::var_os(PROCESS_HANDOFF_ENV).map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let (fixture, database) = fresh_fixture(PROCESS_OWNER_LEASE_MS).await;
+    let binding = fixture.case("process-owned-resident", "4096").await;
+    let admission = fixture
+        .backend
+        .reserve_engine(&binding, &requirements())
+        .await
+        .unwrap();
+    let driver = scripted_driver(&binding);
+    driver.release.add_permits(1);
+    let callbacks = Arc::new(ironloom_runtime::backend::EngineCallbacks::new(
+        fixture.backend.clone(),
+        binding.clone(),
+        admission.clone(),
+    ));
+    let engine = ironloom_models::engines::runtime::LocalEngine::new(driver.clone(), callbacks);
+    // No OwnedEngine maintenance task: a live process and an expired residency lease must
+    // remain distinct facts for recovery. This is an inert scripted driver, not a model load.
+    let resident = engine
+        .load(binding.load.clone(), admission.reservations.clone())
+        .await
+        .unwrap();
+    fixture
+        .backend
+        .engine_loaded(&admission, &resident)
+        .await
+        .unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(vec![]));
+    let provider: Arc<dyn ironloom_models::providers::Provider> = Arc::new(LocalRequest {
+        store: fixture.store.clone(),
+        requests: requests.clone(),
+        backend: fixture.backend.clone(),
+        binding: binding.clone(),
+        resident,
+    });
+    fixture
+        .backend
+        .clone()
+        .start_role_response(
+            binding.claim,
+            binding.worker_id,
+            binding.role_id,
+            "Synthetic local role preparation".into(),
+            BTreeMap::from([(id("scripted"), provider)]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let handoff = json!({
+        "database":database.database,"node":fixture.node,"session":fixture.session,
+        "device":binding.load.selection.devices[0],"capabilities":driver.capabilities,
+        "root":fixture.root.path(),"engine":fixture.profile["engine"],
+        "resident":admission.resident_id,"requests":*requests.lock().unwrap()
+    });
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.join("handoff.tmp"))
+        .unwrap();
+    file.write_all(&serde_json::to_vec(&handoff).unwrap())
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::rename(
+        directory.join("handoff.tmp"),
+        directory.join("handoff.json"),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !directory.join("exit").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Parent owns database cleanup after it observes this actual original process exit.
+    drop(fixture);
+    drop(database.auth);
+    database.pool.close().await;
+    database.admin.close().await;
+}
+
+async fn save_resource_fixture(store: &Store, body: &Value) {
+    let mut transaction = store.resource_observation().await.unwrap();
+    let previous = transaction.state().await.unwrap().unwrap().revision;
+    transaction.save(Some(previous), body).await.unwrap();
+    transaction.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and current Linux /proc; scripted process only"]
+async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_claims() {
+    let handoff_root = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "resource_owner_subprocess",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(
+            "IRONLOOM_TEST_DATABASE_URL",
+            std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
+        )
+        .env(PROCESS_HANDOFF_ENV, handoff_root.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !handoff_root.path().join("handoff.json").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "original process must complete public setup before handoff"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let handoff: Value =
+        serde_json::from_slice(&std::fs::read(handoff_root.path().join("handoff.json")).unwrap())
+            .unwrap();
+    let options = sqlx::postgres::PgConnectOptions::from_str(
+        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
+    )
+    .unwrap()
+    .disable_statement_logging();
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let database = handoff["database"].as_str().unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.database(database))
+        .await
+        .unwrap();
+    let store = Store::from_pool(pool.clone());
+    let grants = Arc::new(Grants::default());
+    let auth = Arc::new(
+        AuthenticationBackend::new(
+            store.clone(),
+            grants.clone(),
+            SecretCipher::new(&[7; 32]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let root = std::path::PathBuf::from(handoff["root"].as_str().unwrap());
+    let session: AuthenticatedSession = decode(handoff["session"].clone());
+    let device: DeviceIdentity = decode(handoff["device"].clone());
+    let mut observed = (*device).clone();
+    observed.reconciled = false;
+    // Captured before recovery, with a node timestamp far beyond the database clock.
+    // A timestamp comparison must never make this stale cached snapshot authoritative.
+    let snapshot = |observed_at_ms: u64| {
+        LocalResources::new(root.join("models"),vec![decode(handoff["capabilities"].clone())],vec![DeviceView {
+        identity:DeviceIdentity::new(observed.clone()).unwrap(),
+        address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},
+        resources:decode(json!({"device_id":device.device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":observed_at_ms.to_string()}))
+    }],vec![PoolPolicy {device_id:device.device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(2),observation_max_age_ms:Counter::new(120_000)}],Counter::new(PROCESS_OWNER_LEASE_MS)).unwrap()
+    };
+    let captured_time = resource_database_time(&store).await;
+    let future_observation_ms = captured_time + FUTURE_NODE_SKEW_MS;
+    let stale_resources = snapshot(captured_time);
+    let resources = snapshot(future_observation_ms);
+    let native_host = device.host_id.clone();
+    let backend = Arc::new(
+        FactoryBackend::new(
+            store.clone(),
+            auth.clone(),
+            grants,
+            BackendInfrastructure {
+                node_id: decode(handoff["node"].clone()),
+                providers: BTreeSet::from([id("scripted")]),
+                engines: vec![decode(handoff["engine"].clone())],
+                devices: vec![device],
+                sandbox_available: true,
+                projects_root: root.join("projects"),
+            },
+        )
+        .await
+        .unwrap()
+        .with_local_resources(Arc::new(resources)),
+    );
+    let stale_backend = (*backend)
+        .clone()
+        .with_local_resources(Arc::new(stale_resources));
+    let original = catalog_state(&store).await;
+    let resident: ResidentModelId = decode(handoff["resident"].clone());
+    let load = original.1["loads"][0].clone();
+    let original_process = ironloom_workers::process::identity(child.id().unwrap()).unwrap();
+    assert_eq!(
+        load["process_owner"]["identity"]["pid"],
+        original_process.pid.to_string()
+    );
+    assert_eq!(
+        load["process_owner"]["identity"]["start"],
+        original_process.start.get().to_string()
+    );
+    assert_eq!(
+        load["process_owner"]["identity"]["boot"],
+        json!(original_process.boot)
+    );
+    assert_eq!(load["dispatched_inferences"], handoff["requests"]);
+    assert_eq!(handoff["requests"].as_array().unwrap().len(), 1);
+    backend.reconcile_engine_residencies().await.unwrap();
+    assert_eq!(
+        catalog_state(&store).await,
+        original,
+        "live original owner must retain claims"
+    );
+    tokio::time::sleep(Duration::from_millis(PROCESS_OWNER_LEASE_MS * 2)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    backend.reconcile_engine_residencies().await.unwrap();
+    assert_eq!(
+        catalog_state(&store).await,
+        original,
+        "lease expiry alone cannot confirm original process disappearance"
+    );
+    std::fs::write(handoff_root.path().join("exit"), []).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    for field in ["pid_namespace_device", "pid_namespace_inode", "init_start"] {
+        let mut unknown = original.1.clone();
+        let domain = &mut unknown["loads"][0]["process_owner"]["domain"];
+        if field == "init_start" {
+            domain[field] =
+                json!((domain[field].as_str().unwrap().parse::<u64>().unwrap() + 1).to_string());
+        } else {
+            domain[field] = json!(domain[field].as_u64().unwrap() + 1);
+        }
+        save_resource_fixture(&store, &unknown).await;
+        let before = catalog_state(&store).await;
+        backend.reconcile_engine_residencies().await.unwrap();
+        assert_eq!(
+            catalog_state(&store).await,
+            before,
+            "different original observation domain must retain claims: {field}"
+        );
+        save_resource_fixture(&store, &original.1).await;
+    }
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        native_host,
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    let refreshing_backend = backend.clone();
+    let refreshing_session = session.clone();
+    let refreshing_devices = devices.clone();
+    let refreshing = tokio::spawn(async move {
+        refreshing_backend
+            .refresh_resource_catalog(&refreshing_session, &refreshing_devices)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    // The authorized refresh captured the old revision, then blocked in the existing observer.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        backend.reconcile_engine_residencies(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stopped = catalog_state(&store).await;
+    reader.release.add_permits(1);
+    assert!(
+        matches!(refreshing.await.unwrap(), Err(ServiceError::Conflict)),
+        "an observation spanning recovery must fail its original revision check"
+    );
+    assert_eq!(
+        catalog_state(&store).await,
+        stopped,
+        "rejected in-flight metadata cannot overwrite recovered stop or unknown pressure"
+    );
+    assert_eq!(resident_row(&stopped.1, &resident)["state"], "stopped");
+    assert_eq!(stopped.1["ledger"]["reservations"], json!([]));
+    assert_eq!(stopped.1["ledger"]["pools"][0]["used_bytes"], Value::Null);
+    assert_eq!(
+        stopped.1["ledger"]["pools"][0]["external_used_bytes"],
+        Value::Null
+    );
+    assert_eq!(
+        stopped.1["ledger"]["pools"][0]["total_bytes"],
+        original.1["ledger"]["pools"][0]["total_bytes"]
+    );
+    assert_eq!(
+        stopped.1["loads"], original.1["loads"],
+        "original process and once-only dispatch facts survive reconciliation"
+    );
+    backend.reconcile_engine_residencies().await.unwrap();
+    assert_eq!(
+        catalog_state(&store).await,
+        stopped,
+        "confirmed recovery is idempotent"
+    );
+    assert!(
+        resource_database_time(&store).await < future_observation_ms,
+        "the pre-recovery node timestamp must still lie beyond actual invalidation"
+    );
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while resource_database_time(&store).await <= future_observation_ms {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Let the real DB clock catch up so the old future-time rejection cannot mask stale replay.
+    backend.reconcile_resource_catalog(&session).await.unwrap();
+    assert_eq!(
+        catalog_state(&store).await.1["ledger"]["pools"],
+        stopped.1["ledger"]["pools"]
+    );
+    stale_backend
+        .reconcile_resource_catalog(&session)
+        .await
+        .unwrap();
+    let cached = catalog_state(&store).await;
+    assert_eq!(
+        cached.1["ledger"]["pools"], stopped.1["ledger"]["pools"],
+        "old future-skewed cached pressure cannot restore any invalidated usage, total or observation time"
+    );
+    assert_eq!(cached.1["loads"], stopped.1["loads"]);
+    assert_eq!(reader.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let receipt_before = resource_database_time(&store).await;
+    reader.release.add_permits(1);
+    backend
+        .refresh_resource_catalog(&session, &devices)
+        .await
+        .unwrap();
+    let receipt_after = resource_database_time(&store).await;
+    let fresh = catalog_state(&store).await;
+    let pressure = &fresh.1["ledger"]["pools"][0];
+    assert_eq!(pressure["used_bytes"], "0");
+    assert_eq!(
+        pressure["external_used_bytes"],
+        Value::Null,
+        "scripted native metadata does not invent external attribution"
+    );
+    assert_eq!(
+        pressure["total_bytes"],
+        SCRIPTED_REFRESH_TOTAL_BYTES.to_string()
+    );
+    let receipt = pressure["observed_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        (receipt_before..=receipt_after).contains(&receipt),
+        "freshness uses the database receipt, not the node clock"
+    );
+    assert!(receipt > future_observation_ms);
+    assert_eq!(fresh.1["loads"], stopped.1["loads"]);
+    assert_eq!(reader.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    drop(stale_backend);
+    drop(backend);
+    drop(auth);
+    drop(store);
+    pool.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+const FUTURE_NODE_SKEW_MS: u64 = 5_000;
+const SCRIPTED_REFRESH_TOTAL_BYTES: u64 = 1024 * 1024;
+struct ScriptedRefreshRead {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl Default for ScriptedRefreshRead {
+    fn default() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+impl ironloom_models::devices::native::ProbeRunner for ScriptedRefreshRead {
+    fn read(
+        &self,
+        probe: ironloom_models::devices::native::Probe,
+    ) -> BoxFuture<'_, Result<Vec<u8>, ironloom_models::providers::AdapterError>> {
+        Box::pin(async move {
+            assert_eq!(probe, ironloom_models::devices::native::Probe::Nvidia);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            Ok(b"fixture-uuid, 1, 0\n".to_vec())
+        })
+    }
+}
+async fn resource_database_time(store: &Store) -> u64 {
+    let mut transaction = store.resource_observation().await.unwrap();
+    let time = transaction.database_time_ms().await.unwrap();
+    transaction.commit().await.unwrap();
+    time
 }

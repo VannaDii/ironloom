@@ -1,5 +1,7 @@
 //! Linux kernel process identity and exact owned-child termination, without PID-only signalling.
 mod connection;
+/// Consistent original Linux process observation domain, without absence or authority decisions.
+pub mod domain;
 pub use connection::verify_connection;
 use ironloom_core::{ActorId, Counter};
 use nix::{
