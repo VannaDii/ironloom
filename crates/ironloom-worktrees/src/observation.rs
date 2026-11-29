@@ -134,6 +134,9 @@ fn register_tree(
             )
             .map_err(|_| WorkspaceError)?;
             for entry in directory.iter() {
+                if Instant::now() >= deadline {
+                    return Err(WorkspaceError);
+                }
                 let entry = entry.map_err(|_| WorkspaceError)?;
                 let name = entry.file_name().to_str().map_err(|_| WorkspaceError)?;
                 if matches!(name, "." | "..") {
