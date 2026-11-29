@@ -119,44 +119,9 @@ impl CommandFixture {
     }
     pub fn exercise(self) -> BoxFuture<'static, ()> {
         Box::pin(async move {
-            use std::os::unix::fs::PermissionsExt;
             let temporary = tempfile::tempdir().unwrap();
             let helper = temporary.path().join("scripted-contained-child");
-            // This trusted fixture runs only the supplied deterministic shell snippets.
-            // Production Runner still requires the real containment helper without fallback.
-            tokio::fs::write(
-                &helper,
-                br#"#!/usr/bin/python3
-import json,os,sys
-r=json.loads(sys.stdin.buffer.readline())['launch']
-read,write=os.pipe()
-pid=os.fork()
-if pid==0:
-    os.close(0)
-    os.close(write)
-    if os.read(read,1)!=b'r': os._exit(1)
-    os.close(read)
-    os.chdir(r['worktree'])
-    os.execve(r['command'][0],r['command'],{})
-os.close(read)
-if 'release-failure' in r['command'][-1]:
-    os.close(0)
-    print(json.dumps({'child-pid':pid}),flush=True)
-    os.waitpid(pid,0)
-    os._exit(1)
-print(json.dumps({'child-pid':pid}),flush=True)
-if sys.stdin.buffer.read(1)!=b'r': os.kill(pid,9)
-else: os.write(write,b'r')
-os.close(write)
-_,status=os.waitpid(pid,0)
-os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
-"#,
-            )
-            .await
-            .unwrap();
-            tokio::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))
-                .await
-                .unwrap();
+            prepare_scripted_helper(&helper).await;
             for mode in [
                 "denied",
                 "unavailable",
@@ -612,4 +577,44 @@ fn result(
         .flat_map(|request| request.messages.iter())
         .find_map(|message| message.tool_result.clone())
         .unwrap()
+}
+
+/// Creates only the deterministic process helper shared by public command/gate scenarios.
+pub(super) async fn prepare_scripted_helper(helper: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // This trusted fixture runs only the supplied deterministic shell snippets.
+    // Production Runner still requires the real containment helper without fallback.
+    tokio::fs::write(
+        helper,
+        br#"#!/usr/bin/python3
+import json,os,sys
+r=json.loads(sys.stdin.buffer.readline())['launch']
+read,write=os.pipe()
+pid=os.fork()
+if pid==0:
+    os.close(0)
+    os.close(write)
+    if os.read(read,1)!=b'r': os._exit(1)
+    os.close(read)
+    os.chdir(r['worktree'])
+    os.execve(r['command'][0],r['command'],{})
+os.close(read)
+if 'release-failure' in r['command'][-1]:
+    os.close(0)
+    print(json.dumps({'child-pid':pid}),flush=True)
+    os.waitpid(pid,0)
+    os._exit(1)
+print(json.dumps({'child-pid':pid}),flush=True)
+if sys.stdin.buffer.read(1)!=b'r': os.kill(pid,9)
+else: os.write(write,b'r')
+os.close(write)
+_,status=os.waitpid(pid,0)
+os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
+"#,
+    )
+    .await
+    .unwrap();
+    tokio::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
 }
