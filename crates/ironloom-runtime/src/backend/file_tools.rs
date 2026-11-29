@@ -34,7 +34,24 @@ impl FactoryBackend {
         call: ToolInvocation,
     ) -> tokio::task::JoinHandle<Result<(), ServiceError>> {
         tokio::spawn(async move {
-            let outcome = self.role_file(&claim, &run, &dialog, &call).await?;
+            let mut outcome = self.role_file(&claim, &run, &dialog, &call).await?;
+            // A read observation is durable, but its content still requires current delivery authority.
+            // Recheck without reopening the file or repeating any original filesystem operation.
+            if outcome.status == ToolResultStatus::Succeeded
+                && let Ok(proposal) = ironloom_supervisor::workspace_tools::action(&call)
+                && !proposal.writes()
+            {
+                let mut batch = self.file_batch(&run, &call).await?;
+                if let Err(error) = self
+                    .file_authority(&mut batch, &claim, &run, &dialog, &call, &proposal)
+                    .await
+                {
+                    match error {
+                        ServiceError::Conflict => return Err(error),
+                        _ => outcome = file_failure(&run, &dialog, &call, failure_kind(&error)),
+                    }
+                }
+            }
             self.require_worker(
                 &run.operator_id,
                 &dialog.worker_id,

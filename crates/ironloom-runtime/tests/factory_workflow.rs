@@ -100,6 +100,14 @@ impl Authority for FileGrantFixture {
                     2 if destination => return AuthorizationOutcome::Unavailable,
                     3 if destination => return AuthorizationOutcome::ApprovalRequired,
                     4 if source => return AuthorizationOutcome::Denied,
+                    6 if request
+                        .resource
+                        .id
+                        .as_str()
+                        .ends_with("/before-restart.txt") =>
+                    {
+                        return AuthorizationOutcome::Denied;
+                    }
                     _ => {}
                 }
             }
@@ -184,7 +192,7 @@ impl ironloom_models::providers::Provider for ScriptedWorkflow {
             self.1.store(
                 if brief == "Independent child context" {
                     match results {
-                        2 => 5,
+                        0 | 2 => 5,
                         5 => 1,
                         6 => 2,
                         7 => 3,
@@ -202,7 +210,7 @@ impl ironloom_models::providers::Provider for ScriptedWorkflow {
                 "workflow"
             };
             let call = json!({"tool_call_id":format!("{}-call-{results}",request.worker_id.as_str()),"name":name,"arguments":args});
-            if brief == "Independent child context" && results == 2 {
+            if brief == "Independent child context" && matches!(results, 0 | 2) {
                 *self.2.lock().unwrap() = Some(id(&format!(
                     "file-{}-{}",
                     request.worker_id.as_str(),
@@ -2342,6 +2350,74 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         matches!(interrupted, Err(ServiceError::Authentication(_))),
         "fixture must interrupt result delivery after confirmed file persistence"
     );
+    let saved_read = completed_effect.lock().unwrap().clone().unwrap();
+    let observed_read = store
+        .get("file_outcome", &saved_read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed_read.body["content"], "retained interrupted work");
+    // Reconstruct after the read fact committed but before its result reached the worker.
+    // Only file View is revoked: assignment/worker authority remains available.
+    file_failure.store(6, std::sync::atomic::Ordering::SeqCst);
+    let reconstructed = FactoryBackend::new(
+        store.clone(),
+        auth.clone(),
+        file_authority.clone(),
+        BackendInfrastructure {
+            node_id: node.clone(),
+            providers: BTreeSet::from([id("fixture")]),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: true,
+            projects_root: root.path().into(),
+        },
+    )
+    .await
+    .unwrap();
+    let interrupted = Arc::new(reconstructed)
+        .start_assignment(protocol_claim.clone(), protocol_providers.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(interrupted, Err(ServiceError::Authentication(_))),
+        "later write must still exercise lost result delivery independently"
+    );
+    let repaired_requests = protocol_requests.lock().unwrap().clone();
+    let repaired = repaired_requests
+        .iter()
+        .rev()
+        .find(|request| request.worker_id != root_worker)
+        .unwrap();
+    let denied_read = repaired
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_result.as_ref())
+        .next()
+        .unwrap();
+    assert_eq!(
+        denied_read.status,
+        ironloom_models::factory::ToolResultStatus::Failed
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&denied_read.content).unwrap()["outcome"],
+        "denied"
+    );
+    assert!(
+        !serde_json::to_string(repaired)
+            .unwrap()
+            .contains("retained interrupted work")
+    );
+    assert_eq!(
+        store
+            .get("file_outcome", &saved_read)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        observed_read.body,
+        "delivery denial must preserve the original observation"
+    );
     let committed_effect = completed_effect.lock().unwrap().clone().unwrap();
     assert!(
         store
@@ -2400,7 +2476,14 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         .filter_map(|message| message.tool_result.as_ref())
         .collect::<Vec<_>>();
     assert_eq!(file_results.len(), 12);
-    assert_eq!(file_results[0].content, "retained interrupted work");
+    assert_eq!(
+        file_results[0].status,
+        ironloom_models::factory::ToolResultStatus::Failed
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&file_results[0].content).unwrap()["outcome"],
+        "denied"
+    );
     assert_eq!(
         file_results[1].status,
         ironloom_models::factory::ToolResultStatus::Failed
@@ -2433,7 +2516,7 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
         file_results[10].content,
         "retained after lost result delivery"
     );
-    for index in [0, 2, 9, 10, 11] {
+    for index in [2, 9, 10, 11] {
         assert_eq!(
             file_results[index].status,
             ironloom_models::factory::ToolResultStatus::Succeeded
