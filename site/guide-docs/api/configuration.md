@@ -32,3 +32,6 @@ Runtime configuration resolves with environment values taking precedence over en
 3. Missing runtime field error.
 
 Empty required values fail closed.
+
+
+The infrastructure parser accepts optional `IRONLOOM_OPERATOR_ASSETS_ROOT` for the packaged Flutter web files. An explicit value must be an absolute, nonblank path; parsing never creates directories. Without it, the service composition can remain API-only. Asset router registration is supplied by the runtime packaging integration.

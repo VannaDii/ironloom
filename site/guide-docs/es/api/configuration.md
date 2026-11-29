@@ -32,3 +32,6 @@ La configuración de runtime se resuelve dando prioridad a los valores del entor
 3. Error de campo de runtime faltante.
 
 Los valores requeridos vacíos fallan de forma cerrada.
+
+
+El analizador de infraestructura admite `IRONLOOM_OPERATOR_ASSETS_ROOT` opcional para los archivos web de Flutter. Un valor explícito debe ser una ruta absoluta no vacía; el análisis no crea directorios. Sin esta opción, el servicio puede ofrecer solo la API. La integración del paquete registra el router de archivos.

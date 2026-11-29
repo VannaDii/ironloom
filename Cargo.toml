@@ -19,6 +19,7 @@ ironloom-service = { path = "crates/ironloom-service", version = "0.1.0" }
 futures-util = "=0.3.34"
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-stream = "=0.1.19"
+tower-http = { version = "=0.6.11", features = ["fs"] }
 argon2 = "=0.6.0"
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 nix = { version = "=0.32.0", features = ["fs", "signal", "process"] }

@@ -1,7 +1,10 @@
 //! Infrastructure-selected node identity and persistent roots. Parsing performs no filesystem I/O.
 use crate::factory::{StorageRoots, StorageRootsData};
 use ironloom_core::{NodeId, validation::ValidationErrors};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// Stable enrolled service-node identity; never derived from an ephemeral pod/container ID.
 pub const NODE_ID_ENV: &str = "IRONLOOM_NODE_ID";
@@ -11,6 +14,26 @@ pub const PROJECTS_ROOT_ENV: &str = "IRONLOOM_PROJECTS_ROOT";
 pub const MODELS_ROOT_ENV: &str = "IRONLOOM_MODELS_ROOT";
 /// Optional designated managed PostgreSQL persistence root; unused with an external server.
 pub const MANAGED_DATABASE_ROOT_ENV: &str = "IRONLOOM_MANAGED_DATABASE_ROOT";
+
+/// Infrastructure-controlled immutable packaged Flutter web assets, never a worker filesystem root.
+pub const OPERATOR_ASSETS_ROOT_ENV: &str = "IRONLOOM_OPERATOR_ASSETS_ROOT";
+
+/// Parses an optional absolute packaged-assets root without creating directories or reading assets.
+/// Explicit empty/relative values fail; absence leaves the API available without an asset router.
+pub fn operator_assets_root(
+    values: &BTreeMap<String, String>,
+) -> Result<Option<PathBuf>, ValidationErrors> {
+    let Some(value) = values.get(OPERATOR_ASSETS_ROOT_ENV) else {
+        return Ok(None);
+    };
+    if value.trim().is_empty() || !Path::new(value).is_absolute() {
+        return Err(ValidationErrors::field(
+            OPERATOR_ASSETS_ROOT_ENV,
+            "absolute_path_required",
+        ));
+    }
+    Ok(Some(PathBuf::from(value)))
+}
 
 /// Trusted node configuration; browser requests cannot select host filesystem roots.
 pub struct NodeConfiguration {
@@ -51,6 +74,26 @@ pub fn node_configuration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packaged_asset_root_is_optional_but_explicit_values_are_absolute() {
+        let mut values = BTreeMap::new();
+        assert!(operator_assets_root(&values).unwrap().is_none());
+        for value in ["", " ", "relative/operator"] {
+            values.insert(OPERATOR_ASSETS_ROOT_ENV.into(), value.into());
+            assert_eq!(
+                operator_assets_root(&values).unwrap_err(),
+                ValidationErrors::field(OPERATOR_ASSETS_ROOT_ENV, "absolute_path_required")
+            );
+        }
+        values.insert(
+            OPERATOR_ASSETS_ROOT_ENV.into(),
+            "/not-created/operator".into(),
+        );
+        assert_eq!(
+            operator_assets_root(&values).unwrap(),
+            Some(PathBuf::from("/not-created/operator"))
+        );
+    }
     #[test]
     fn identity_and_independent_absolute_roots_are_explicit_without_filesystem_mutation() {
         let mut values = BTreeMap::from([
