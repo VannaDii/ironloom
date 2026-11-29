@@ -51,7 +51,7 @@ pub struct EngineLoadAdmission {
 pub(crate) enum EngineReservation {
     Admitted(EngineLoadAdmission),
     Missing,
-    Capacity(AdmissionFailure),
+    Capacity(AdmissionFailure, Counter),
 }
 impl FactoryBackend {
     /// Returns the exact currently bound driver manifest without starting a device or model.
@@ -229,7 +229,7 @@ impl FactoryBackend {
     ) -> Result<EngineLoadAdmission, ServiceError> {
         match self.reserve_engine_capacity(binding, requirements).await? {
             EngineReservation::Admitted(admission) => Ok(admission),
-            EngineReservation::Capacity(_) => Err(ServiceError::Conflict),
+            EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
             EngineReservation::Missing => Err(ServiceError::Unavailable),
         }
     }
@@ -247,7 +247,7 @@ impl FactoryBackend {
         {
             EngineReservation::Admitted(admission) => Ok(Some(admission)),
             EngineReservation::Missing => Ok(None),
-            EngineReservation::Capacity(_) => Err(ServiceError::Conflict),
+            EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
         }
     }
 
@@ -271,9 +271,7 @@ impl FactoryBackend {
         if requirements.compatibility != Compatibility::Supported {
             return Err(ServiceError::Unavailable);
         }
-        let bytes = requirements
-            .total_bytes()
-            .ok_or(ServiceError::Unavailable)?;
+        let demand = capacity_demand(&context.load, requirements)?;
         let measured = context
             .binding
             .weights
@@ -356,11 +354,6 @@ impl FactoryBackend {
             return Ok(EngineReservation::Missing);
         }
         let selected = &context.load.selection.devices[0];
-        let pool_id = selected
-            .parent_id
-            .as_ref()
-            .unwrap_or(&selected.device_id)
-            .clone();
         let expires_at_ms = Counter::new(
             now.checked_add(
                 self.local_resources
@@ -374,11 +367,7 @@ impl FactoryBackend {
         let requested = vec![PoolAllocation {
             reservation_id: ReservationId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| ServiceError::Unavailable)?,
-            demand: PoolDemand {
-                device_id: pool_id,
-                bytes: bytes.get(),
-                concurrency: context.load.options.concurrency.get(),
-            },
+            demand,
             partition_id: selected
                 .parent_id
                 .as_ref()
@@ -391,7 +380,10 @@ impl FactoryBackend {
             .check_capacity(&demand, Counter::new(now))
         {
             context.transaction.commit().await.map_err(database)?;
-            return Ok(EngineReservation::Capacity(reason));
+            return Ok(EngineReservation::Capacity(
+                reason,
+                Counter::new(context.previous.ok_or(ServiceError::Unavailable)?),
+            ));
         }
         let ledger = context
             .catalog
@@ -1100,6 +1092,49 @@ pub(super) fn original_reservations(
                 renewed.expires_at_ms = current.expires_at_ms;
                 renewed == **current
             })
+}
+
+/// Uses the same selected-pool demand for actual reservation and non-admitting wake checks.
+pub(super) fn capacity_demand(
+    load: &EngineLoadRequest,
+    requirements: &EngineRequirements,
+) -> Result<PoolDemand, ServiceError> {
+    if requirements.compatibility != Compatibility::Supported || load.selection.devices.len() != 1 {
+        return Err(ServiceError::Unavailable);
+    }
+    let device = &load.selection.devices[0];
+    Ok(PoolDemand {
+        device_id: device
+            .parent_id
+            .as_ref()
+            .unwrap_or(&device.device_id)
+            .clone(),
+        bytes: requirements
+            .total_bytes()
+            .ok_or(ServiceError::Unavailable)?
+            .get(),
+        concurrency: load.options.concurrency.get(),
+    })
+}
+
+impl FactoryBackend {
+    /// Reads central capacity only; this creates no reservation, claim or execution authority.
+    pub(in crate::backend) async fn resource_wait_capacity(
+        &self,
+        load: &EngineLoadRequest,
+        requirements: &EngineRequirements,
+    ) -> Result<(Counter, Result<(), AdmissionFailure>), ServiceError> {
+        let demand = capacity_demand(load, requirements)?;
+        let mut transaction = self.store.resource_observation().await.map_err(database)?;
+        let (revision, catalog) = resource_state(&mut transaction).await?;
+        let now = Counter::new(transaction.database_time_ms().await.map_err(database)?);
+        let result = catalog.ledger.check_capacity(&[demand], now);
+        transaction.commit().await.map_err(database)?;
+        Ok((
+            Counter::new(revision.ok_or(ServiceError::Unavailable)?),
+            result,
+        ))
+    }
 }
 
 #[cfg(test)]

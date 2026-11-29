@@ -1592,7 +1592,7 @@ async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_b
 async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadmitted_assignment() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
-    for original_session in ["active", "revoked", "expired"] {
+    for original_session in ["active", "automatic", "revoked", "expired"] {
         let (mut fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
         let controller = database.auth.register(
         decode(json!({"username":"resource-controller","password":"fixture-controller-password"})),
@@ -1707,7 +1707,7 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             unchanged,
             "controller authority is independently required"
         );
-        if original_session != "active" {
+        if matches!(original_session, "revoked" | "expired") {
             if original_session == "revoked" {
                 database.auth.logout(fixture.session.clone()).await.unwrap();
             } else {
@@ -1733,13 +1733,63 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             database.cleanup(fixture).await;
             continue;
         }
+        if original_session == "automatic" {
+            let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(progress.requeued.is_empty() && progress.blocked.is_empty());
+            let checked = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(checked.body["checked_revision"].is_string());
+            let unchanged = fixture.state().await;
+            let again = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(again.requeued.is_empty() && again.blocked.is_empty());
+            let retained = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.revision, checked.revision);
+            assert_eq!(retained.body, checked.body);
+            assert_eq!(
+                fixture.state().await,
+                unchanged,
+                "unchanged capacity cannot churn dispatch or resources"
+            );
+        }
         assert!(
             owners
                 .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
                 .await
                 .unwrap()
         );
-        fixture.backend.command(controller.clone(), decode(json!({"command_id":"resume-resource-wait","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
+        if original_session == "automatic" {
+            let interaction: String = sqlx::query_scalar("SELECT last_human_interaction_at::text FROM ironloom.conversations WHERE conversation_id=$1").bind(conversation.as_str()).fetch_one(&database.pool).await.unwrap();
+            fixture.grants.deny_worker.store(true, Ordering::SeqCst);
+            let denied = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert_eq!(denied.blocked, vec![next.claim.assignment_id.clone()]);
+            assert!(denied.requeued.is_empty());
+            fixture.grants.deny_worker.store(false, Ordering::SeqCst);
+            let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert_eq!(progress.requeued, vec![next.claim.assignment_id.clone()]);
+            assert!(progress.blocked.is_empty());
+            let after: String = sqlx::query_scalar("SELECT last_human_interaction_at::text FROM ironloom.conversations WHERE conversation_id=$1").bind(conversation.as_str()).fetch_one(&database.pool).await.unwrap();
+            assert_eq!(
+                interaction, after,
+                "a service wake must not fabricate human activity"
+            );
+        } else {
+            fixture.backend.command(controller.clone(), decode(json!({"command_id":"resume-resource-wait","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
+        }
         let resumed = fixture
             .store
             .claim_next(
@@ -1758,6 +1808,15 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             .await
             .unwrap()
             .unwrap();
+        if original_session == "automatic" {
+            assert_eq!(resumed_run.body["control_operator"], Value::Null);
+            assert!(
+                resumed_run.body["control_command"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("resource-wake-")
+            );
+        }
         assert_eq!(resumed_run.body["operator_id"], run.body["operator_id"]);
         assert_eq!(
             resumed_run.body["origin_session"], run.body["origin_session"],
@@ -1773,6 +1832,265 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
             driver.kernel.requests.lock().unwrap().len(),
             1,
             "waiting never dispatched or replayed an inference"
+        );
+        assert!(
+            owners
+                .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+        );
+        drop(original);
+        drop(owners);
+        drop(driver);
+        database.cleanup(fixture).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; resource-change wake uses original scripted kernels"]
+async fn resource_wake_observes_original_completion_even_when_it_precedes_wait_publication() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    const WAIT: Duration = Duration::from_secs(5);
+    const PUBLICATION_LOCK: i64 = 7_294_615;
+    for raced_publication in [false, true] {
+        let (mut fixture, database) = fresh_fixture(60_000).await;
+        let first = fixture.case("wake-active", "4096").await;
+        let driver = scripted_driver(&first);
+        let reader = Arc::new(ScriptedRefreshRead::default());
+        reader.release.add_permits(6);
+        let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+            first.load.selection.devices[0].host_id.clone(),
+            ironloom_models::devices::native::Probe::Nvidia,
+            reader.clone(),
+        ));
+        let owners = Arc::new(
+            LocalEngineOwners::new(vec![Arc::new(LargeInstallation(driver.clone()))])
+                .unwrap()
+                .with_observer(observer),
+        );
+        fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+        driver.release.add_permits(2);
+        let original = owners
+            .prepare_role(
+                fixture.backend.clone(),
+                first.claim.clone(),
+                first.worker_id.clone(),
+                first.role_id.clone(),
+                "Synthetic local role preparation",
+            )
+            .await
+            .unwrap();
+        let response = fixture.backend.clone().start_role_response(
+            first.claim.clone(),
+            first.worker_id.clone(),
+            first.role_id.clone(),
+            "Synthetic local role preparation".into(),
+            BTreeMap::from([(
+                id("scripted"),
+                original.clone() as Arc<dyn ironloom_models::providers::Provider>,
+            )]),
+        );
+        tokio::time::timeout(WAIT, async {
+            while driver.kernel.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let first_request = driver.kernel.requests.lock().unwrap()[0].clone();
+        let next = fixture.case("wake-waiting", "2048").await;
+        let mut barrier = if raced_publication {
+            // This disposable trigger blocks the actual wait INSERT after its real capacity refusal.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.resource_wait_barrier() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind='assignment_resource_wait' AND NEW.body->>'released'='false' THEN PERFORM pg_advisory_xact_lock({PUBLICATION_LOCK}); END IF; RETURN NEW; END $$; CREATE TRIGGER resource_wait_barrier BEFORE INSERT ON ironloom.records FOR EACH ROW EXECUTE FUNCTION public.resource_wait_barrier();"))).execute(&database.pool).await.unwrap();
+            let mut lock = database.pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(PUBLICATION_LOCK)
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            Some(lock)
+        } else {
+            None
+        };
+        let mut waiting_task = fixture
+            .backend
+            .clone()
+            .start_configured_assignment(next.claim.clone());
+        if raced_publication {
+            tokio::time::timeout(WAIT, async {loop {
+                let blocked:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND objid::bigint=$1 AND NOT granted)").bind(PUBLICATION_LOCK).fetch_one(&database.pool).await.unwrap();
+                if blocked {break;} tokio::time::sleep(Duration::from_millis(10)).await;
+            }}).await.unwrap();
+            assert!(
+                fixture
+                    .store
+                    .get(
+                        "assignment_resource_wait",
+                        &id(next.claim.assignment_id.as_str())
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(matches!(
+                tokio::time::timeout(WAIT, &mut waiting_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                AssignmentProgress::WaitingForResources
+            ));
+            let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(
+                progress.requeued.is_empty() && progress.blocked.is_empty(),
+                "an active original request remains protected"
+            );
+            let record = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let state = fixture.state().await;
+            let again = fixture.backend.wake_resource_waits(None).await.unwrap();
+            assert!(again.requeued.is_empty() && again.blocked.is_empty());
+            let unchanged = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unchanged.body, record.body);
+            assert_eq!(unchanged.revision, record.revision);
+            assert_eq!(fixture.state().await, state);
+        }
+        let sender = driver.kernel.outputs.lock().unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .clone();
+        sender.send(decode(json!({"worker_id":first_request.worker_id,"turn_id":first_request.turn_id,"item_id":first_request.item_id,"assignment_id":first_request.assignment_id,"inference_id":first_request.inference_id,"tool_call_id":null,"kind":"text_delta","text":"Original scripted response","usage":null,"state":null}))).await.unwrap();
+        driver
+            .kernel
+            .finish(Some(ironloom_workers::factory::StreamKind::Completed))
+            .await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if fixture.state().await.1["ledger"]["residents"][0]["active"] == json!([]) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if let Some(lock) = barrier.take() {
+            lock.commit().await.unwrap();
+        }
+        if raced_publication {
+            assert!(matches!(
+                tokio::time::timeout(WAIT, &mut waiting_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                AssignmentProgress::WaitingForResources
+            ));
+        }
+        tokio::time::timeout(WAIT, response)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let wait = fixture
+            .store
+            .get(
+                "assignment_resource_wait",
+                &id(next.claim.assignment_id.as_str()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let refused: u64 = wait.body["capacity"]["refused_revision"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            fixture.state().await.0 > refused,
+            "actual original completion advances the central catalog beyond the actual refusal"
+        );
+        assert_eq!(
+            driver.kernel.requests.lock().unwrap().len(),
+            1,
+            "waiting creates no second inference"
+        );
+        let run = fixture
+            .store
+            .get("assignment", &id(next.claim.assignment_id.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        let conversation: ConversationId =
+            serde_json::from_value(run.body["conversation_id"].clone()).unwrap();
+        let before = fixture
+            .backend
+            .snapshot(fixture.session.clone(), conversation.clone())
+            .await
+            .unwrap();
+        let progress = fixture.backend.wake_resource_waits(None).await.unwrap();
+        assert_eq!(progress.requeued, vec![next.claim.assignment_id.clone()]);
+        assert!(progress.blocked.is_empty());
+        let after = fixture
+            .backend
+            .snapshot(fixture.session.clone(), conversation)
+            .await
+            .unwrap();
+        assert_eq!(
+            after.session.last_human_interaction_ms,
+            before.session.last_human_interaction_ms
+        );
+        assert_eq!(
+            driver.entered.available_permits(),
+            1,
+            "wake itself does not load, evict or infer"
+        );
+        let claim = fixture
+            .store
+            .claim_next(
+                &fixture.node,
+                &id("shared-service-instance"),
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.assignment_id, next.claim.assignment_id);
+        assert!(claim.fence > next.claim.fence);
+        let task = fixture.backend.clone().start_configured_assignment(claim);
+        tokio::time::timeout(WAIT, async {
+            while driver.kernel.requests.lock().unwrap().len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            json!(driver.kernel.requests.lock().unwrap()[1].worker_id),
+            wait.body["worker"]
+        );
+        finish_configured_local(task, &driver).await;
+        assert_eq!(
+            driver.kernel.requests.lock().unwrap().len(),
+            2,
+            "only the original and one newly admitted request executed"
         );
         assert!(
             owners
@@ -2184,9 +2502,16 @@ async fn owned_load_renews_after_caller_loss_and_preserves_ready_before_delivery
 
 impl ScriptKernel {
     async fn finish(&self, terminal: Option<ironloom_workers::factory::StreamKind>) {
-        let sender = self.outputs.lock().unwrap()[0].take().unwrap();
+        let index = self
+            .outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .rposition(Option::is_some)
+            .unwrap();
+        let sender = self.outputs.lock().unwrap()[index].take().unwrap();
         if let Some(kind) = terminal {
-            let request = self.requests.lock().unwrap()[0].clone();
+            let request = self.requests.lock().unwrap()[index].clone();
             let state = (kind == ironloom_workers::factory::StreamKind::TerminationConfirmed)
                 .then_some(ironloom_queue::factory::ExecutionState::Terminated);
             *self.active.lock().unwrap() = None;

@@ -118,8 +118,8 @@ impl FactoryBackend {
                         .await?;
                     let provider = match preparation {
                         crate::local_engines::LocalPreparation::Ready(provider) => provider,
-                        crate::local_engines::LocalPreparation::Waiting(reason) => {
-                            self.wait_for_role_resources(&claim, &worker, &role, reason)
+                        crate::local_engines::LocalPreparation::Waiting(reason, capacity) => {
+                            self.wait_for_role_resources(&claim, &worker, &role, reason, &capacity)
                                 .await?;
                             return Err(ServiceError::Unavailable);
                         }
