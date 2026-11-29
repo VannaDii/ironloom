@@ -5,6 +5,7 @@ mod callbacks;
 #[cfg(target_os = "linux")]
 mod helpers;
 mod lifecycle;
+mod observations;
 mod ownership;
 mod state;
 mod templates;
@@ -173,28 +174,7 @@ impl FactoryBackend {
         if enrollment.installation_id.as_str() != self.installation.as_str() {
             return Err(forbidden());
         }
-        let management = Resource::new(ResourceData {
-            kind: ResourceKind::Installation,
-            id: self.installation.clone(),
-            project_id: None,
-        })
-        .map_err(ServiceError::Validation)?;
-        self.require(&session.operator_id, management.clone(), Permission::Manage)
-            .await?;
-        let mut transaction = self
-            .store
-            .resource_configuration()
-            .await
-            .map_err(database)?;
-        if !transaction
-            .session_active(&session.operator_id, &session.session_id)
-            .await
-            .map_err(database)?
-        {
-            return Err(forbidden());
-        }
-        self.require(&session.operator_id, management, Permission::Manage)
-            .await?;
+        let mut transaction = self.resource_management(session).await?;
         let (previous, catalog) = resource_state(&mut transaction).await?;
         let ledger = &catalog.ledger;
         let evidence: Vec<_> = local
@@ -262,7 +242,12 @@ impl FactoryBackend {
                 .iter_mut()
                 .find(|pool| pool.device_id == record.device_id)
             {
-                *existing = record;
+                // This inert configured snapshot may predate a physical stop. Policy changes
+                // cannot replace the existing authoritative observation, even with a later
+                // node timestamp. Only a revision-bound fresh capture may refresh pressure.
+                existing.max_age_ms = record.max_age_ms;
+                existing.headroom_bytes = record.headroom_bytes;
+                existing.concurrency = record.concurrency;
             } else {
                 next.pools.push(record);
             }
@@ -278,6 +263,35 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         transaction.commit().await.map_err(database)
+    }
+    async fn resource_management(
+        &self,
+        session: &AuthenticatedSession,
+    ) -> Result<ResourceTransaction, ServiceError> {
+        self.authenticated(session).await?;
+        let management = Resource::new(ResourceData {
+            kind: ResourceKind::Installation,
+            id: self.installation.clone(),
+            project_id: None,
+        })
+        .map_err(ServiceError::Validation)?;
+        self.require(&session.operator_id, management.clone(), Permission::Manage)
+            .await?;
+        let mut transaction = self
+            .store
+            .resource_configuration()
+            .await
+            .map_err(database)?;
+        if !transaction
+            .session_active(&session.operator_id, &session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        self.require(&session.operator_id, management, Permission::Manage)
+            .await?;
+        Ok(transaction)
     }
 }
 async fn resource_state(
