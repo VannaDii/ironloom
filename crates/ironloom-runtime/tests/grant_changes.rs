@@ -82,6 +82,13 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     reader_url
         .set_password(Some("fixture-reader-only"))
         .unwrap();
+    grant_reader_access(&url, reader_url.as_str())
+        .await
+        .unwrap();
+    let valid_reader = GrantChangeReader::connect(reader_url.as_str())
+        .await
+        .unwrap();
+    valid_reader.close().await;
     let reader_pool = PgPoolOptions::new()
         .connect(reader_url.as_str())
         .await
@@ -118,6 +125,10 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         .execute(&pool)
         .await
         .unwrap();
+    let restored_reader = GrantChangeReader::connect(reader_url.as_str())
+        .await
+        .unwrap();
+    restored_reader.close().await;
     sqlx::query("REVOKE SELECT ON ironloom_grants.heads FROM ironloom_grant_fixture_reader")
         .execute(&pool)
         .await
