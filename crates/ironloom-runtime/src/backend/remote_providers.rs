@@ -42,6 +42,27 @@ impl Credentials for AssignmentCredentials {
 }
 
 impl FactoryBackend {
+    pub(super) fn remote_profile_available(
+        &self,
+        profile: &ModelProfileConfiguration,
+        endpoints: &[ProviderEndpoint],
+    ) -> bool {
+        profile.engine.is_none()
+            && profile.credential_id.is_some()
+            && matches!(profile.billing, BillingMode::ApiKey | BillingMode::Account)
+            && endpoints.iter().any(|endpoint| {
+                endpoint.provider == profile.provider
+                    && endpoint.billing == profile.billing
+                    && matches!(
+                        endpoint.dialect,
+                        ProviderDialect::Responses
+                            | ProviderDialect::Anthropic
+                            | ProviderDialect::ChatCompletions
+                    )
+            })
+            && (self.remote_http || self.infrastructure.providers.contains(&profile.provider))
+    }
+
     /// Composes explicit remote adapters for one original assignment claim without endpoint I/O.
     /// Each actual admitted request resolves credentials under the saved creation session and
     /// current profile, endpoint, worker, dispatch and credential authority before sending bytes.
@@ -77,8 +98,11 @@ impl FactoryBackend {
             .await?;
         let mut providers: BTreeMap<ActorId, Arc<dyn Provider>> = BTreeMap::new();
         for endpoint in &configuration.endpoints {
-            if !self.infrastructure.providers.contains(&endpoint.provider)
-                || !matches!(endpoint.billing, BillingMode::ApiKey | BillingMode::Account)
+            if !configuration.models.iter().any(|profile| {
+                profile.provider == endpoint.provider
+                    && profile.billing == endpoint.billing
+                    && self.remote_profile_available(profile, &configuration.endpoints)
+            }) || !matches!(endpoint.billing, BillingMode::ApiKey | BillingMode::Account)
             {
                 continue;
             }

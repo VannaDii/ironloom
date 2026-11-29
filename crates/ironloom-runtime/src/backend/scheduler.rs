@@ -7,6 +7,8 @@ use std::time::Duration;
 
 const ASSIGNMENT_LEASE: Duration = Duration::from_secs(30);
 const ASSIGNMENT_HEARTBEAT: Duration = Duration::from_secs(10);
+type ProviderPreparation =
+    BoxFuture<'static, Result<BTreeMap<ActorId, Arc<dyn Provider>>, ServiceError>>;
 
 /// A durable scheduler boundary, distinct from final assignment validation and delivery.
 pub enum AssignmentProgress {
@@ -33,13 +35,49 @@ impl FactoryBackend {
         claim: DispatchLease,
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
     ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+        self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }))
+    }
+
+    /// Runs the configured role scheduler using explicit remote adapters and the original session.
+    /// Adapter preparation and assignment initialization remain polled with live claim renewal.
+    /// RoleWorkFinished remains a handoff requiring the same owned claim for validation/delivery.
+    pub fn start_configured_assignment(
+        self: Arc<Self>,
+        claim: DispatchLease,
+    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+        let backend = self.clone();
+        let captured = claim.clone();
+        self.start_assignment_with(
+            claim,
+            Box::pin(async move { backend.assignment_remote_providers(&captured).await }),
+        )
+    }
+
+    fn start_assignment_with(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        providers: ProviderPreparation,
+    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
         tokio::spawn(async move {
-            let (_, root) = self.assignment_root(&claim).await?;
-            let mut stack = vec![root.worker];
             let mut lease = claim.clone();
             let mut heartbeat = tokio::time::interval(ASSIGNMENT_HEARTBEAT);
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             heartbeat.tick().await;
+            let (providers, root) = {
+                let opening = Box::pin(async {
+                    let providers = providers.await?;
+                    let (_, root) = self.assignment_root(&claim).await?;
+                    Ok::<_, ServiceError>((providers, root))
+                });
+                let maintenance = self.maintain_assignment(&mut lease, &mut heartbeat);
+                tokio::pin!(opening, maintenance);
+                tokio::select! {
+                    biased;
+                    result = &mut opening => result,
+                    result = &mut maintenance => result.and(Err(ServiceError::Unavailable)),
+                }
+            }?;
+            let mut stack = vec![root.worker];
             loop {
                 if self.reconcile_control_boundary(&claim).await?.is_some() {
                     return Ok(AssignmentProgress::Controlled);
@@ -52,15 +90,7 @@ impl FactoryBackend {
                 // Keep both futures polled, and drop the pending renewal before handling
                 // a decision that may have released its claim for a human wait.
                 let step = {
-                    let maintenance = Box::pin(async {
-                        loop {
-                            heartbeat.tick().await;
-                            match self.store.renew_claim(&lease, ASSIGNMENT_LEASE).await {
-                                Ok(renewed) => lease = renewed,
-                                Err(error) => break Err::<(), ServiceError>(database(error)),
-                            }
-                        }
-                    });
+                    let maintenance = self.maintain_assignment(&mut lease, &mut heartbeat);
                     tokio::pin!(decision, maintenance);
                     tokio::select! {
                         biased;
@@ -109,6 +139,21 @@ impl FactoryBackend {
                 }
             }
         })
+    }
+
+    async fn maintain_assignment(
+        &self,
+        lease: &mut DispatchLease,
+        heartbeat: &mut tokio::time::Interval,
+    ) -> Result<(), ServiceError> {
+        loop {
+            heartbeat.tick().await;
+            *lease = self
+                .store
+                .renew_claim(lease, ASSIGNMENT_LEASE)
+                .await
+                .map_err(database)?;
+        }
     }
     async fn assignment_root(
         &self,
