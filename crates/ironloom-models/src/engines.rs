@@ -57,3 +57,6 @@ pub mod requirements;
 
 /// Exact compiled template-interpreter identities without capability probing.
 pub mod templates;
+
+/// Pure pinned llama.cpp properties normalization for an exact verified template source.
+pub mod llama_props;
