@@ -345,10 +345,10 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
     .await
     .unwrap();
 
-    let credential = backend.credential(alice.session.clone(),serde_json::from_value(json!({
+    let credential = Box::pin(backend.credential(alice.session.clone(),serde_json::from_value(json!({
         "command_id":"workflow-credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture-token",
         "secret":{"type":"token","value":"inert fixture value, never sent to a provider"},"grantee":null,"permissions":[],"revoke":false
-    })).unwrap()).await.unwrap().unwrap().credential_id.clone();
+    })).unwrap())).await.unwrap().unwrap().credential_id.clone();
     let project = ProjectId::new("workflow-project").unwrap();
     let repository = root.path().join(project.as_str()).join("repository");
     tokio::fs::create_dir_all(&repository).await.unwrap();

@@ -185,9 +185,11 @@ impl FactoryBackend {
         self.require(operator, resource(credential)?, Permission::UseCredential)
             .await?;
         guard.require_active().await.map_err(database)?;
-        self.authentication
+        let bytes = self
+            .authentication
             .open_credential(&state.owner, credential, &protected.ciphertext)
-            .map_err(ServiceError::Authentication)
+            .map_err(ServiceError::Authentication)?;
+        credential_material::Material::token_bytes(&bytes, state.material_kind)
     }
     /// Lists only current opaque metadata available through present credential-operation grants.
     pub async fn credentials(

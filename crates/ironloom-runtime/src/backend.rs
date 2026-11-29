@@ -233,7 +233,9 @@ impl FactoryBackend {
                     continue;
                 }
                 let metadata = if let Some(batch) = batch.as_deref_mut() {
-                    batch.get(credentials::KIND, &actor(credential.as_str())?).await
+                    batch
+                        .get(credentials::KIND, &actor(credential.as_str())?)
+                        .await
                 } else {
                     self.store
                         .get(credentials::KIND, &actor(credential.as_str())?)

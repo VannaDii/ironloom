@@ -348,7 +348,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
         .unwrap(),
     );
     let credential=backend.credential(session.clone(),serde_json::from_value(json!({"command_id":"create-provider-credential","credential_id":null,"expected_revision":"0","operation":"create",
-        "label":"fixture-provider","secret":"inert fixture secret; never sent to a provider","grantee":null,"permissions":[],"revoke":false})).unwrap()).await.unwrap().unwrap().credential_id.clone();
+        "label":"fixture-provider","secret":{"type":"token","value":"inert fixture secret; never sent to a provider"},"grantee":null,"permissions":[],"revoke":false})).unwrap()).await.unwrap().unwrap().credential_id.clone();
     backend.configure(session.clone(),serde_json::from_value(json!({"command_id":"global-fixture-setup","project_id":null,"expected_revision":"1","changes":{
         "setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}
     }})).unwrap()).await.unwrap();
