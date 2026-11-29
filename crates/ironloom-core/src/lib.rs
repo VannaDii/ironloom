@@ -227,3 +227,6 @@ typed_id!(EnvironmentId, "environment_id");
 pub const PRODUCT_MANAGER_ROLE_ID: &str = "product-manager";
 /// Optional explicitly configured coordination role.
 pub const ORCHESTRATOR_ROLE_ID: &str = "orchestrator";
+
+/// Shared serialization scope for source configuration changes and current download authorization.
+pub const CONFIGURATION_SCOPE: &str = "configuration";
