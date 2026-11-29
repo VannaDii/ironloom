@@ -248,6 +248,7 @@ impl FactoryBackend {
         })
     }
 
+    /// Resolves the original saved child, then checks its exact connected peer outside the transaction.
     pub(super) async fn engine_helper_connection(
         &self,
         admission: &EngineLoadAdmission,
