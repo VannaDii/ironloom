@@ -278,7 +278,7 @@ impl FactoryBackend {
             .set_dispatch_control(&run.assignment_id, &run.project_id, true, false)
             .await
             .map_err(database)?;
-        batch.yield_suspended_claim(claim).await.map_err(database)?;
+        let released = batch.yield_suspended_claim(claim).await.map_err(database)?;
         let previous = run.revision;
         run.revision = Counter::new(
             previous
@@ -300,9 +300,21 @@ impl FactoryBackend {
             .map_err(database)?;
         self.persist_turn_state(&mut batch, &run).await?;
         next.execution_state = Some(run.state);
+        let mut changes = batch
+            .dispatch_changes(&run.assignment_id)
+            .await
+            .map_err(database)?;
+        changes
+            .push(released.change(ironloom_storage::postgres::changes::LeaseTransition::Released));
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {
+                dispatch: Some(commands::DispatchCommit {
+                    changes,
+                    session: run.origin_session.clone(),
+                    released: Some(released),
+                    claim: None,
+                }),
                 command_id,
                 project_id: claim.project_id.clone(),
                 human_interaction: false,
@@ -620,7 +632,7 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
-        self.commit_conversation_command(batch, &command, &snapshot, next, None)
+        self.commit_conversation_command(batch, &command, &session, &snapshot, next, None)
             .await
     }
 }

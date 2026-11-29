@@ -244,9 +244,19 @@ impl FactoryBackend {
                 state: Some(run.state),
             })
             .map_err(ServiceError::Validation)?;
+            let changes = batch
+                .dispatch_changes(&run.assignment_id)
+                .await
+                .map_err(database)?;
             self.commit_conversation_change(
                 batch,
                 commands::ConversationChange {
+                    dispatch: Some(commands::DispatchCommit {
+                        changes,
+                        session: run.origin_session.clone(),
+                        released: None,
+                        claim: Some(claim.clone()),
+                    }),
                     command_id: command,
                     project_id: run.project_id,
                     human_interaction: false,
@@ -298,7 +308,7 @@ impl FactoryBackend {
                 return Err(ServiceError::Conflict);
             }
             if batch.claim_quiescent(claim).await.map_err(database)? {
-                batch.yield_suspended_claim(claim).await.map_err(database)?;
+                let released_lease = batch.yield_suspended_claim(claim).await.map_err(database)?;
                 let row = batch
                     .get(RESOURCE_WAIT, &key)
                     .await
@@ -318,6 +328,31 @@ impl FactoryBackend {
                         Some(row.revision),
                         &value(&released)?,
                     )
+                    .await
+                    .map_err(database)?;
+                let mut changes = batch
+                    .dispatch_changes(&run.assignment_id)
+                    .await
+                    .map_err(database)?;
+                changes.push(
+                    released_lease
+                        .change(ironloom_storage::postgres::changes::LeaseTransition::Released),
+                );
+                batch.append_changes(&changes).await.map_err(database)?;
+                if !batch
+                    .session_active_for(
+                        &run.origin_session.session_id,
+                        &run.origin_session.operator_id,
+                    )
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Authentication(
+                        AuthenticationError::Unauthenticated,
+                    ));
+                }
+                batch
+                    .require_released_claim(&released_lease)
                     .await
                     .map_err(database)?;
                 batch

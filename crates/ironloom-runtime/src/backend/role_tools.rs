@@ -1826,6 +1826,7 @@ impl FactoryBackend {
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {
+                dispatch: None,
                 command_id: command,
                 project_id: run.project_id.clone(),
                 human_interaction: false,

@@ -4,6 +4,8 @@ use ironloom_observability::budget::BudgetError;
 
 /// Causal identity for a durable conversation change; it grants no authority.
 pub(super) struct ConversationChange {
+    /// Explicit owning dispatch notifications and their existing final live checks.
+    pub dispatch: Option<DispatchCommit>,
     /// Persisted human command or service observation identity.
     pub command_id: CommandId,
     /// Actual immutable project scope.
@@ -12,6 +14,17 @@ pub(super) struct ConversationChange {
     pub human_interaction: bool,
     /// Exact validated worker observation, independent from assignment completion.
     pub worker_event: Option<ironloom_workers::factory::WorkerEvent>,
+}
+/// Explicit values carried to one owning commit, not staged transaction state or authority.
+pub(super) struct DispatchCommit {
+    /// Complete affected scopes; append once after all owning writes.
+    pub changes: Vec<ironloom_storage::postgres::changes::ChangeInput>,
+    /// Actual existing command/origin session to recheck after feed-head waits.
+    pub session: AuthenticatedSession,
+    /// Exact owner for a still-claimed state transition, rechecked after feed-head waits.
+    pub claim: Option<ironloom_storage::postgres::dispatch::DispatchLease>,
+    /// Actual locked lease released in this transaction, if any.
+    pub released: Option<ironloom_storage::postgres::dispatch::DispatchLease>,
 }
 impl FactoryBackend {
     /// Executes supported typed commands under their existing resource/actor identities.
@@ -101,15 +114,28 @@ impl FactoryBackend {
     /// Commits an authenticated human command without fabricating an execution identity.
     pub(super) async fn commit_conversation_command(
         &self,
-        batch: Box<Batch>,
+        mut batch: Box<Batch>,
         command: &Command,
+        session: &AuthenticatedSession,
         previous: &ConversationSnapshot,
         draft: ConversationSnapshotData,
         item: Option<HistoryItem>,
     ) -> Result<CommandReceipt, ServiceError> {
+        let assignment = draft
+            .active_assignment_id
+            .as_ref()
+            .or(previous.active_assignment_id.as_ref())
+            .ok_or(ServiceError::Conflict)?;
+        let changes = batch.dispatch_changes(assignment).await.map_err(database)?;
         self.commit_conversation_change(
             batch,
             ConversationChange {
+                dispatch: Some(DispatchCommit {
+                    changes,
+                    session: session.clone(),
+                    released: None,
+                    claim: None,
+                }),
                 command_id: command.command_id.clone(),
                 project_id: command.project_id.clone(),
                 human_interaction: true,
@@ -236,6 +262,30 @@ impl FactoryBackend {
             cursor: Some(next.cursor.clone()),
         })
         .map_err(ServiceError::Validation)?;
+        if let Some(dispatch) = change.dispatch {
+            batch
+                .append_changes(&dispatch.changes)
+                .await
+                .map_err(database)?;
+            if !batch
+                .session_active_for(&dispatch.session.session_id, &dispatch.session.operator_id)
+                .await
+                .map_err(database)?
+            {
+                return Err(ServiceError::Authentication(
+                    AuthenticationError::Unauthenticated,
+                ));
+            }
+            if let Some(claim) = dispatch.claim {
+                batch.require_claim(&claim).await.map_err(database)?;
+            }
+            if let Some(released) = dispatch.released {
+                batch
+                    .require_released_claim(&released)
+                    .await
+                    .map_err(database)?;
+            }
+        }
         (*batch).commit(&value(&receipt)?).await.map_err(database)?;
         Ok(receipt)
     }

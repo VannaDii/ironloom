@@ -346,9 +346,19 @@ impl FactoryBackend {
             None
         };
         batch.audit(Some(&command.project_id),if history.is_some(){"assignment.steered"}else if human_interaction {"assignment.control_requested"}else{"assignment.resource_woken"},&serde_json::json!({"assignment":assignment,"turn":run.turn_id,"state":run.state,"pause_requested":run.pause_requested})).await.map_err(database)?;
+        let changes = batch
+            .dispatch_changes(&assignment)
+            .await
+            .map_err(database)?;
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {
+                dispatch: Some(commands::DispatchCommit {
+                    changes,
+                    session: session.clone(),
+                    released: None,
+                    claim: None,
+                }),
                 command_id: command.command_id.clone(),
                 project_id: command.project_id.clone(),
                 human_interaction,
