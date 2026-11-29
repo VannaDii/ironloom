@@ -1729,3 +1729,6 @@ pub mod downloads;
 
 /// Request-scoped trusted provider credential resolution.
 pub mod provider_credentials;
+
+/// Trusted fresh model source transfer composition.
+pub mod source_transfers;
