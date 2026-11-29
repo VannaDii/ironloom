@@ -2,7 +2,6 @@
 use super::state::{HelperIdentity, HelperPhase, HelperProcess};
 use super::*;
 use ironloom_models::engines::runtime::{HelperLaunch, OwnedHelper};
-use ironloom_policy::resources::ledger::ResidentState;
 use ironloom_workers::process::{self, Identity};
 use sha2::{Digest, Sha256};
 use std::{
@@ -404,8 +403,7 @@ impl FactoryBackend {
         }
         let mut transaction = self.store.resource_observation().await.map_err(database)?;
         let (previous, catalog) = resource_state(&mut transaction).await?;
-        let resident =
-            super::lifecycle::original_resident(&catalog, admission, &self.infrastructure.node_id)?;
+        super::lifecycle::original_resident(&catalog, admission, &self.infrastructure.node_id)?;
         let mut loads = catalog.loads.clone();
         let helper = loads
             .iter_mut()
@@ -417,17 +415,9 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         helper.phase = HelperPhase::Stopped;
-        let ledger = if resident.state == ResidentState::Ready {
-            catalog
-                .ledger
-                .uncertain(&admission.resident_id, &admission.owner)
-                .map_err(|_| ServiceError::Conflict)?
-        } else {
-            catalog.ledger.clone()
-        };
-        let ledger = ledger
-            .stopped(&admission.resident_id, &admission.owner)
-            .map_err(|_| ServiceError::Conflict)?;
+        let ledger = super::lifecycle::confirmed_stop(
+            &catalog.ledger, &admission.resident_id, &admission.owner,
+        )?;
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
         transaction

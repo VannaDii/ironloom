@@ -155,31 +155,10 @@ impl FactoryBackend {
                 .find(|resident| resident.resident_id == id)
                 .ok_or(ServiceError::Unavailable)?;
             let owner = resident.owner.clone();
-            let affected: BTreeSet<_> = catalog
-                .ledger
-                .reservations
-                .iter()
-                .filter(|claim| resident.reservations.contains(&claim.reservation_id))
-                .map(|claim| claim.device_id.clone())
-                .collect();
             if let Some(helper) = &mut load.helper {
                 helper.phase = HelperPhase::Stopped;
             }
-            catalog.ledger = catalog
-                .ledger
-                .uncertain(&id, &owner)
-                .and_then(|ledger| ledger.stopped(&id, &owner))
-                .map_err(|_| ServiceError::Conflict)?;
-            // Kernel disappearance confirms the original execution stopped, not current free GPU
-            // memory. Existing trusted pressure refresh must precede another pool admission.
-            let mut ledger = (*catalog.ledger).clone();
-            for pool in &mut ledger.pools {
-                if affected.contains(&pool.device_id) {
-                    pool.used_bytes = None;
-                    pool.external_used_bytes = None;
-                }
-            }
-            catalog.ledger = ResourceLedger::new(ledger).map_err(ServiceError::Validation)?;
+            catalog.ledger = super::lifecycle::confirmed_stop(&catalog.ledger, &id, &owner)?;
         }
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
         transaction

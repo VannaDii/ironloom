@@ -115,17 +115,7 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
-        let ledger = if resident.state == ResidentState::Ready {
-            catalog
-                .ledger
-                .uncertain(&admission.resident_id, &admission.owner)
-                .map_err(|_| ServiceError::Conflict)?
-        } else {
-            catalog.ledger.clone()
-        };
-        let ledger = ledger
-            .stopped(&admission.resident_id, &admission.owner)
-            .map_err(|_| ServiceError::Conflict)?;
+        let ledger = confirmed_stop(&catalog.ledger, &admission.resident_id, &admission.owner)?;
         let catalog = ResourceCatalog::new(ResourceCatalogData {
             ledger,
             loads: catalog.loads.clone(),
@@ -260,6 +250,33 @@ impl FactoryBackend {
             .map_err(database)?;
         transaction.commit().await.map_err(database)
     }
+}
+
+/// Clears confirmed original claims while requiring a new pressure observation before admission.
+pub(super) fn confirmed_stop(
+    ledger: &ResourceLedger,
+    id: &ironloom_core::ResidentModelId,
+    owner: &ResidentOwner,
+) -> Result<ResourceLedger, ServiceError> {
+    let resident = ledger.residents.iter().find(|resident| &resident.resident_id == id)
+        .ok_or(ServiceError::Conflict)?;
+    let affected: BTreeSet<_> = ledger.reservations.iter()
+        .filter(|claim| resident.reservations.contains(&claim.reservation_id))
+        .map(|claim| claim.device_id.clone()).collect();
+    let ledger = if resident.state == ResidentState::Ready {
+        ledger.uncertain(id, owner).map_err(|_| ServiceError::Conflict)?
+    } else {
+        ledger.clone()
+    };
+    let stopped = ledger.stopped(id, owner).map_err(|_| ServiceError::Conflict)?;
+    let mut next = (*stopped).clone();
+    for pool in &mut next.pools {
+        if affected.contains(&pool.device_id) {
+            pool.used_bytes = None;
+            pool.external_used_bytes = None;
+        }
+    }
+    ResourceLedger::new(next).map_err(ServiceError::Validation)
 }
 
 /// Finds only the original service residency generation, ignoring untrusted caller deadlines.
