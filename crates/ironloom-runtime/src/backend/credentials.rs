@@ -2,7 +2,8 @@
 use super::*;
 use ironloom_policy::live::Relationship;
 
-const KIND: &str = "credential";
+/// Owning current credential metadata record kind.
+pub(super) const KIND: &str = "credential";
 const PAGE: i64 = 100;
 const PERMISSIONS: [Permission; 5] = [
     Permission::View,
@@ -40,6 +41,14 @@ fn stored(record: &Record, id: &CredentialId) -> Result<CredentialState, Service
         return Err(ServiceError::Unavailable);
     }
     Ok(state)
+}
+/// Validates owning metadata before using its nonsecret material purpose for readiness.
+pub(super) fn material_kind(
+    record: &Record,
+    id: &CredentialId,
+) -> Result<Option<CredentialMaterialKind>, ServiceError> {
+    let state = stored(record, id)?;
+    Ok((!state.deleted).then_some(state.material_kind))
 }
 fn resource(id: &CredentialId) -> Result<Resource, ServiceError> {
     Resource::new(ResourceData {

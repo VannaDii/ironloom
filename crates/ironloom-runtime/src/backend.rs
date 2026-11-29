@@ -231,6 +231,32 @@ impl FactoryBackend {
                 if !exists {
                     continue;
                 }
+                let metadata = if let Some(batch) = batch.as_deref_mut() {
+                    batch.get(credentials::KIND, &actor(credential.as_str())?).await
+                } else {
+                    self.store
+                        .get(credentials::KIND, &actor(credential.as_str())?)
+                        .await
+                }
+                .map_err(database)?;
+                let expected = match profile.billing {
+                    ironloom_observability::factory::BillingMode::ApiKey => {
+                        CredentialMaterialKind::Token
+                    }
+                    ironloom_observability::factory::BillingMode::Account => {
+                        CredentialMaterialKind::ChatgptOauth
+                    }
+                    ironloom_observability::factory::BillingMode::LocalEstimate => continue,
+                };
+                if metadata
+                    .as_ref()
+                    .map(|record| credentials::material_kind(record, credential))
+                    .transpose()?
+                    .flatten()
+                    != Some(expected)
+                {
+                    continue;
+                }
                 let resource = Resource::new(ResourceData {
                     kind: ResourceKind::Credential,
                     id: actor(credential.as_str())?,
