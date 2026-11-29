@@ -503,6 +503,12 @@ impl FactoryBackend {
                     .apply_integration_effect(claim, run, dialog, call, intent)
                     .await;
             }
+            #[cfg(target_os = "linux")]
+            if matches!(&intent.effect, Effect::Review { .. }) {
+                return self
+                    .apply_review_effect(claim, run, dialog, call, intent)
+                    .await;
+            }
             self.apply_workflow_effect(claim, run, dialog, call, intent, remaining)
                 .await
         })
@@ -766,48 +772,7 @@ impl FactoryBackend {
                     .await?;
                 }
                 #[cfg(target_os = "linux")]
-                Effect::Review {
-                    target,
-                    decision,
-                    summary,
-                } => {
-                    self.require_original_review_intent(
-                        &run, &dialog, &call, target, *decision, summary,
-                    )
-                    .await?;
-                    let original = self
-                        .assignment_review_target(&claim, &dialog.worker_id)
-                        .await?;
-                    if original != **target {
-                        return Err(ServiceError::Conflict);
-                    }
-                    let observed = self
-                        .record_assignment_review(&claim, &dialog.worker_id, *decision, summary)
-                        .await?;
-                    if observed.result.target() != target.as_ref() {
-                        return Err(ServiceError::Conflict);
-                    }
-                    let current = observed.eligibility == review::ReviewEligibility::Current;
-                    self.role_tool_result_value(
-                        &claim,
-                        &run,
-                        &mut dialog,
-                        &call,
-                        ToolResult::new(ToolResultData {
-                            tool_call_id: call.tool_call_id.clone(),
-                            status: if current {
-                                ToolResultStatus::Succeeded
-                            } else {
-                                ToolResultStatus::Failed
-                            },
-                            content: serde_json::to_string(&observed)
-                                .map_err(|_| ServiceError::Unavailable)?,
-                        })
-                        .map_err(ServiceError::Validation)?,
-                        None,
-                    )
-                    .await?;
-                }
+                Effect::Review { .. } => return Err(ServiceError::Conflict),
                 #[cfg(target_os = "linux")]
                 Effect::CommitSource {
                     round,
@@ -878,6 +843,62 @@ impl FactoryBackend {
                     }
                 }
             }
+            Ok(RoleStep::Progress)
+        })
+    }
+    // Review observation has its own frame rather than the large sibling workflow match.
+    #[cfg(target_os = "linux")]
+    fn apply_review_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        run: AssignmentRun,
+        mut dialog: RoleDialog,
+        call: ToolInvocation,
+        intent: CallIntent,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        Box::pin(async move {
+            let Effect::Review {
+                target,
+                decision,
+                summary,
+            } = &intent.effect
+            else {
+                return Err(ServiceError::Conflict);
+            };
+            self.require_original_review_intent(&run, &dialog, &call, target, *decision, summary)
+                .await?;
+            let original = self
+                .assignment_review_target(&claim, &dialog.worker_id)
+                .await?;
+            if original != **target {
+                return Err(ServiceError::Conflict);
+            }
+            let observed = self
+                .record_assignment_review(&claim, &dialog.worker_id, *decision, summary)
+                .await?;
+            if observed.result.target() != target.as_ref() {
+                return Err(ServiceError::Conflict);
+            }
+            let current = observed.eligibility == review::ReviewEligibility::Current;
+            self.role_tool_result_value(
+                &claim,
+                &run,
+                &mut dialog,
+                &call,
+                ToolResult::new(ToolResultData {
+                    tool_call_id: call.tool_call_id.clone(),
+                    status: if current {
+                        ToolResultStatus::Succeeded
+                    } else {
+                        ToolResultStatus::Failed
+                    },
+                    content: serde_json::to_string(&observed)
+                        .map_err(|_| ServiceError::Unavailable)?,
+                })
+                .map_err(ServiceError::Validation)?,
+                None,
+            )
+            .await?;
             Ok(RoleStep::Progress)
         })
     }

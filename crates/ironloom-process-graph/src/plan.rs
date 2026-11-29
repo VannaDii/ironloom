@@ -208,6 +208,45 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn git_attribution_and_material_revision_are_approval_content() {
+        let unknown = plan();
+        let unknown_hash = content_hash(&unknown).unwrap();
+        let mut selected = (*unknown).clone();
+        selected.git_identity = Some(
+            ironloom_core::git::GitIdentity::new(ironloom_core::git::GitIdentityData {
+                name: "Selected Author".into(),
+                email: "selected@example.invalid".into(),
+            })
+            .unwrap(),
+        );
+        selected.git_identity_revision = Some(Counter::new(2));
+        let selected = PlanRevision::new(selected).unwrap();
+        let selected_hash = content_hash(&selected).unwrap();
+        assert_ne!(unknown_hash, selected_hash);
+        for (name, email, revision) in [
+            ("Changed Author", "selected@example.invalid", 2),
+            ("Selected Author", "changed@example.invalid", 2),
+            ("Selected Author", "selected@example.invalid", 4),
+        ] {
+            let mut changed = (*selected).clone();
+            changed.git_identity = Some(
+                ironloom_core::git::GitIdentity::new(ironloom_core::git::GitIdentityData {
+                    name: name.into(),
+                    email: email.into(),
+                })
+                .unwrap(),
+            );
+            changed.git_identity_revision = Some(Counter::new(revision));
+            assert_ne!(
+                content_hash(&PlanRevision::new(changed).unwrap()).unwrap(),
+                selected_hash
+            );
+        }
+        let mut unpaired = (*selected).clone();
+        unpaired.git_identity_revision = None;
+        assert!(PlanRevision::new(unpaired).is_err());
+    }
     fn task(id: &str, dependencies: &[&str]) -> PlanTask {
         PlanTask::new(crate::factory::PlanTaskData {
             task_id: WorkItemId::new(id).unwrap(),
