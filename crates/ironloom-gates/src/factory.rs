@@ -117,6 +117,12 @@ pub enum ReviewDecision {
     ChangesRequested,
 }
 
+impl ironloom_core::validation::Validate for ReviewDecision {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod review_tests {
     use super::ReviewDecision;

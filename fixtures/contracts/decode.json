@@ -6856,6 +6856,40 @@
           "code": "validation_pair_required"
         }
       ]
+    },
+    {
+      "contract": "review_decision",
+      "name": "review-approve-is-explicit",
+      "input": "approve",
+      "expected_errors": []
+    },
+    {
+      "contract": "review_decision",
+      "name": "review-changes-requested-is-explicit",
+      "input": "changes_requested",
+      "expected_errors": []
+    },
+    {
+      "contract": "review_decision",
+      "name": "review-completion-prose-is-not-approval",
+      "input": "complete",
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "review_decision",
+      "name": "review-null-is-not-approval",
+      "input": null,
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
     }
   ]
 }

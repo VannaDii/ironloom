@@ -161,7 +161,8 @@ impl Validate for WorkflowActionData {
                     ));
                 }
             }
-            WorkflowActionData::Complete { summary } | WorkflowActionData::Review { summary, .. } => required("summary", summary)?,
+            WorkflowActionData::Complete { summary }
+            | WorkflowActionData::Review { summary, .. } => required("summary", summary)?,
         }
         Ok(())
     }
@@ -222,6 +223,37 @@ mod tests {
             assert!(WorkflowAction::new(draft).is_err());
             assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_err());
             assert!(decode::<WorkflowAction>(&bytes).is_err());
+        }
+    }
+    #[test]
+    fn review_preserves_explicit_decision_and_rejects_invented_target_authority() {
+        let valid = serde_json::json!({"action":"review","decision":"approve","summary":"Exact target inspected"});
+        assert!(action(&call(valid.clone())).is_ok());
+        let constructed = WorkflowAction::new(WorkflowActionData::Review {
+            decision: ironloom_gates::factory::ReviewDecision::ChangesRequested,
+            summary: "Correct the inspected target".into(),
+        })
+        .unwrap();
+        let bytes = serde_json::to_vec(&constructed).unwrap();
+        assert!(serde_json::from_slice::<WorkflowAction>(&bytes).is_ok());
+        assert!(decode::<WorkflowAction>(&bytes).is_ok());
+        for field in [
+            "worker_id",
+            "target",
+            "plan_id",
+            "approved_by",
+            "source_digest",
+        ] {
+            let mut changed = valid.clone();
+            changed[field] = serde_json::json!("invented");
+            assert!(action(&call(changed)).is_err(), "{field}");
+        }
+        for invalid in [
+            serde_json::json!({"action":"review","decision":"approve","summary":" "}),
+            serde_json::json!({"action":"review","decision":"complete","summary":"Done"}),
+            serde_json::json!({"action":"review","decision":null,"summary":"Done"}),
+        ] {
+            assert!(action(&call(invalid)).is_err());
         }
     }
     #[test]
