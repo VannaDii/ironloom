@@ -298,6 +298,9 @@ final class CredentialMaterialInput implements WireModel {
     if (type == 'chatgpt_oauth') {
       if (r.data.containsKey('value')) _fail(r'$', 'invalid_structure');
       final login = r.read('completed_login', SecretInput.fromJson);
+      if (r.data['inference_consent'] is! bool) {
+        _fail(r'$', 'invalid_structure');
+      }
       final consent = r.read('inference_consent', _boolean);
       if (!consent) {
         _fail('inference_consent', 'explicit_inference_consent_required');
