@@ -282,10 +282,12 @@ void _validateModel(WireModel model) {
       _planTasks(v.tasks);
       final sources = <String>{};
       for (final step in v.integrationOrder) {
-        if (!sources.add(step.sourceAssignment.value))
+        if (!sources.add(step.sourceAssignment.value)) {
           _fail('integration_order', 'duplicate_source');
-        if (!v.tasks.any((task) => task.taskId.value == step.taskId.value))
+        }
+        if (!v.tasks.any((task) => task.taskId.value == step.taskId.value)) {
           _fail('integration_order', 'unknown_task');
+        }
       }
       if (v.acceptanceCriteria.isEmpty) {
         _fail('acceptance_criteria', 'required');

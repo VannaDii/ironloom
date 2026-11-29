@@ -2576,11 +2576,16 @@ async fn ordered_integration_rejects_source_head_drift_without_retarget_or_desti
             "source_plan_id":plan.plan_id,"source_plan_revision":plan.revision,"source_plan_hash":plan.content_hash,"task_id":"local-commit"}));
         let (destination, implementor, review) = Box::pin(prepared_commit_case_with_order(&fixture, "drift-destination", vec![order], true)).await;
         let target = fixture.backend.prepare_assignment_integration_target(&destination.claim, &implementor, &review).await.unwrap();
+        Box::pin(complete_commit_task(&fixture, &destination, &implementor)).await;
+        fixture.backend.prepare_assignment_integration_round(&destination.claim, &implementor, &target).await.unwrap();
+        assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), implementor.clone(), workflow_provider(json!({"action":"integrate_source","message":"This actual response belongs only to the original source head"})))).await.unwrap(), ironloom_runtime::backend::RoleStep::Response(_)));
         let before = commit_git(destination.source.parent().unwrap(), &["rev-parse","HEAD"]).await;
         let index = commit_git(destination.source.parent().unwrap(), &["ls-files","--stage","-z"]).await;
         // An external unrecorded source ref edit changes HEAD without changing inspected bytes.
         commit_git(source.source.parent().unwrap(), &["-c","commit.gpgsign=false","commit","--no-gpg-sign","--allow-empty","-m","test: external unrecorded source head"]).await;
         assert_ne!(String::from_utf8(commit_git(source.source.parent().unwrap(), &["rev-parse","HEAD"]).await).unwrap().trim(), committed.commit().commit().as_str());
+        assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), implementor.clone(), BTreeMap::new())).await.unwrap(), ironloom_runtime::backend::RoleStep::Progress));
+        assert_eq!(last_task_result(&fixture, &implementor).await["status"], "failed", "an actual old response must resolve against its original target without creating a new integration intent");
         assert!(fixture.backend.require_assignment_integration_target(&destination.claim, &implementor, &target).await.is_err());
         assert!(fixture.backend.prepare_assignment_integration_target(&destination.claim, &implementor, &review).await.is_err());
         assert!(fixture.backend.clone().materialize_assignment_integration(destination.claim.clone(), implementor, target, "Never retarget original source".into()).await.is_err());

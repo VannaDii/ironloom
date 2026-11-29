@@ -196,7 +196,9 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
-        selected.ok_or(ServiceError::Unavailable)
+        // The current native HEAD was positively observed but is not an eligible service result.
+        // An old response must resolve as obsolete, not wait as if the source could not be read.
+        selected.ok_or(ServiceError::Conflict)
     }
 
     /// Rechecks current importing human/worker View independently from historical source leases.

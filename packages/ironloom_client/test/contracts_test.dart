@@ -102,22 +102,22 @@ void main() {
       'revision': '1',
       'project_id': 'project',
       'scope': 'Integrate exact approved source',
-      'assumptions': [],
+      'assumptions': <String>[],
       'tasks': [
         {
           'task_id': 'implement',
           'role_id': 'configured-role',
           'brief': 'Integrate only approved source',
           'write_files': ['src/change.dart'],
-          'write_directories': [],
-          'depends_on': [],
+          'write_directories': <String>[],
+          'depends_on': <String>[],
         },
       ],
       'integration_order': order,
       'acceptance_criteria': ['Fresh combined validation'],
       'content_hash': 'service-hash',
-      'model_assignments': [],
-      'allowed_permissions': [],
+      'model_assignments': <String>[],
+      'allowed_permissions': <String>[],
     });
     order.clear();
     expect(plan.integrationOrder.single.toJson(), step.toJson());
