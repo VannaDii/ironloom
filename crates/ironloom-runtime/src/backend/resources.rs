@@ -2,6 +2,7 @@
 use super::*;
 mod authority;
 mod callbacks;
+mod eviction;
 #[cfg(target_os = "linux")]
 mod helpers;
 mod lifecycle;

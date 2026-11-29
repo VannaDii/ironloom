@@ -1091,8 +1091,13 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
     admin.close().await;
 }
 
+struct ScriptStop {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
 #[derive(Default)]
 struct ScriptKernel {
+    stop_gate: std::sync::Mutex<Option<Arc<ScriptStop>>>,
     alive: AtomicBool,
     active: std::sync::Mutex<Option<InferenceId>>,
     requests: std::sync::Mutex<Vec<InferenceRequest>>,
@@ -1151,6 +1156,11 @@ impl ironloom_models::engines::runtime::Kernel for ScriptKernel {
     }
     fn stop(&self) -> BoxFuture<'_, Result<(), ironloom_models::providers::AdapterError>> {
         Box::pin(async move {
+            let gate = self.stop_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.entered.add_permits(1);
+                gate.release.acquire().await.unwrap().forget();
+            }
             self.alive.store(false, Ordering::SeqCst);
             Ok(())
         })
@@ -1481,6 +1491,23 @@ async fn owned_output_drains_after_viewer_loss_and_distinguishes_confirmed_termi
         // The public response consumer has lost its stream; physical ownership remains held.
         let running = resident_row(&fixture.state().await.1, &admission.resident_id);
         assert_eq!(running["active"], json!([request.inference_id]));
+        let active_state = fixture.state().await;
+        assert!(
+            fixture
+                .backend
+                .engine_eviction_order(&[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+                .is_empty(),
+            "active inference protects shared weights"
+        );
+        assert!(owner.evict().await.is_err());
+        assert_eq!(
+            fixture.state().await,
+            active_state,
+            "denied eviction cannot mark active weights uncertain"
+        );
+        assert!(driver.kernel.alive.load(Ordering::SeqCst));
         let expected_state = match terminal {
             Some(StreamKind::Completed) => "ready",
             Some(StreamKind::TerminationConfirmed) => "stopped",
@@ -1597,11 +1624,38 @@ async fn idle_resident_renewal_does_not_extend_assignment_or_restore_logged_out_
                 .await
                 .is_err()
         );
-        // These inert resources are disposed with this database. No revoked actor may claim a
-        // confirmed service unload merely because the synthetic kernel is locally stopped.
-        ironloom_models::engines::runtime::Kernel::stop(driver.kernel.as_ref())
+        // Idle physical ownership is independent of the original loading assignment/session.
+        // The service may relinquish weights without granting that actor fresh model-use rights.
+        let candidates = fixture
+            .backend
+            .engine_eviction_order(&[DeviceId::new("gpu").unwrap()])
             .await
             .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].resident_id, admission.resident_id);
+        let before_eviction = fixture.state().await.1;
+        let last_used =
+            resident_row(&before_eviction, &admission.resident_id)["last_used_at_ms"].clone();
+        owner.evict().await.unwrap();
+        assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+        let stopped = fixture.state().await.1;
+        let record = resident_row(&stopped, &admission.resident_id);
+        assert_eq!(record["state"], "stopped");
+        assert_eq!(
+            record["last_used_at_ms"], last_used,
+            "idle maintenance and eviction are not use"
+        );
+        assert_eq!(stopped["ledger"]["reservations"], json!([]));
+        assert!(stopped["ledger"]["pools"][0]["used_bytes"].is_null());
+        assert!(stopped["ledger"]["pools"][0]["external_used_bytes"].is_null());
+        assert!(
+            fixture
+                .backend
+                .engine_eviction_order(&[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         drop(owner);
         drop(driver);
         database.cleanup(fixture).await;
@@ -2179,4 +2233,179 @@ async fn resource_database_time(store: &Store) -> u64 {
     let time = transaction.database_time_ms().await.unwrap();
     transaction.commit().await.unwrap();
     time
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted idle eviction only"]
+async fn idle_eviction_orders_only_current_known_idle_original_owners() {
+    let (fixture, database) = fresh_fixture(120_000).await;
+    let first = fixture.case("old-idle", "4096").await;
+    let second = fixture.case("new-idle", "2048").await;
+    // Two explicit scripted demands exactly share the configured 110-byte pool.
+    let demand: EngineRequirements = decode(
+        json!({"compatibility":"supported","reason":"Explicit synthetic two-resident demand","target_weight_bytes":"40","draft_weight_bytes":"0","cache_bytes":"5","runtime_overhead_bytes":"10","accelerator_bytes":"0"}),
+    );
+    let old = fixture
+        .backend
+        .reserve_engine(&first, &demand)
+        .await
+        .unwrap();
+    let (old_owner, old_driver) = owned_fixture_engine(&fixture, &first, &old);
+    old_driver.release.add_permits(1);
+    old_owner.load().await.unwrap();
+    let old_time =
+        resident_row(&fixture.state().await.1, &old.resident_id)["last_used_at_ms"].clone();
+    // Use the database clock, rather than assuming two admissions receive distinct milliseconds.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while resource_database_time(&fixture.store).await
+            <= old_time.as_str().unwrap().parse::<u64>().unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let new = fixture
+        .backend
+        .reserve_engine(&second, &demand)
+        .await
+        .unwrap();
+    let (new_owner, new_driver) = owned_fixture_engine(&fixture, &second, &new);
+    new_driver.release.add_permits(1);
+    new_owner.load().await.unwrap();
+    let pools = [DeviceId::new("gpu").unwrap()];
+    let ordered = fixture.backend.engine_eviction_order(&pools).await.unwrap();
+    assert_eq!(
+        ordered.iter().map(|a| &a.resident_id).collect::<Vec<_>>(),
+        vec![&old.resident_id, &new.resident_id]
+    );
+    let original = fixture.state().await.1;
+    for protected in ["uncertain", "expired", "foreign-domain"] {
+        let mut changed = original.clone();
+        let index = changed["ledger"]["residents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| r["resident_id"] == json!(old.resident_id))
+            .unwrap();
+        match protected {
+            "uncertain" => changed["ledger"]["residents"][index]["state"] = json!("uncertain"),
+            "expired" => {
+                changed["ledger"]["residents"][index]["owner"]["expires_at_ms"] = json!("1");
+                let reservations = changed["ledger"]["residents"][index]["reservations"]
+                    .as_array()
+                    .unwrap()
+                    .clone();
+                for reservation in changed["ledger"]["reservations"].as_array_mut().unwrap() {
+                    if reservations.contains(&reservation["reservation_id"]) {
+                        reservation["expires_at_ms"] = json!("1");
+                    }
+                }
+            }
+            _ => {
+                let load = changed["loads"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|l| l["resident_id"] == json!(old.resident_id))
+                    .unwrap();
+                let inode = load["process_owner"]["domain"]["pid_namespace_inode"]
+                    .as_u64()
+                    .unwrap();
+                load["process_owner"]["domain"]["pid_namespace_inode"] = json!(inode + 1);
+            }
+        }
+        // Negative ownership/state corruption cannot manufacture a positive original identity.
+        save_resource_fixture(&fixture.store, &changed).await;
+        let before = fixture.state().await;
+        let candidates = fixture.backend.engine_eviction_order(&pools).await.unwrap();
+        assert_eq!(candidates.len(), 1, "{protected}");
+        assert_eq!(candidates[0].resident_id, new.resident_id, "{protected}");
+        assert_eq!(
+            fixture.state().await,
+            before,
+            "candidate inspection is read-only: {protected}"
+        );
+        save_resource_fixture(&fixture.store, &original).await;
+    }
+    old_owner.evict().await.unwrap();
+    new_owner.evict().await.unwrap();
+    drop((old_owner, new_owner, old_driver, new_driver));
+    database.cleanup(fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted held physical stop only"]
+async fn idle_eviction_fences_reuse_and_retains_capacity_until_stop_after_caller_loss() {
+    let (fixture, database) = fresh_fixture(120_000).await;
+    let first = fixture.case("evicted-original", "4096").await;
+    let reuse = fixture.case("eviction-reuse", "4096").await;
+    let admission = fixture
+        .backend
+        .reserve_engine(&first, &requirements())
+        .await
+        .unwrap();
+    let (owner, driver) = owned_fixture_engine(&fixture, &first, &admission);
+    driver.release.add_permits(1);
+    owner.load().await.unwrap();
+    let gate = Arc::new(ScriptStop {
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    *driver.kernel.stop_gate.lock().unwrap() = Some(gate.clone());
+    let caller_owner = owner.clone();
+    let caller = tokio::spawn(async move { caller_owner.evict().await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let held = fixture.state().await;
+    assert_eq!(
+        resident_row(&held.1, &admission.resident_id)["state"],
+        "unloading"
+    );
+    assert!(driver.kernel.alive.load(Ordering::SeqCst));
+    assert_eq!(
+        held.1["ledger"]["reservations"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&reuse, &requirements())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.state().await,
+        held,
+        "Unloading must fence reuse without changing claims"
+    );
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        fixture.state().await,
+        held,
+        "losing the caller cannot prove stop"
+    );
+    gate.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = fixture.state().await.1;
+            if resident_row(&state, &admission.resident_id)["state"] == "stopped" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+    let stopped = fixture.state().await.1;
+    assert_eq!(stopped["ledger"]["reservations"], json!([]));
+    assert!(stopped["ledger"]["pools"][0]["used_bytes"].is_null());
+    assert!(stopped["ledger"]["pools"][0]["external_used_bytes"].is_null());
+    drop((owner, driver));
+    database.cleanup(fixture).await;
 }
