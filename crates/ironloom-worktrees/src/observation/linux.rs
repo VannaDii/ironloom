@@ -45,6 +45,17 @@ impl Observation {
         })
     }
 
+    pub(super) fn anchor(&mut self, file: &File) -> Result<(), WorkspaceError> {
+        // Ancestors supply only their own identity changes, never global subtree activity.
+        self.source
+            .add_watch(
+                &format!("/proc/self/fd/{}", file.as_raw_fd())[..],
+                AddWatchFlags::IN_MOVE_SELF | AddWatchFlags::IN_DELETE_SELF,
+            )
+            .map_err(|_| WorkspaceError)?;
+        Ok(())
+    }
+
     pub(super) fn watch(
         &mut self,
         _path: &Path,

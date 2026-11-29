@@ -67,6 +67,17 @@ impl Observation {
         Ok(())
     }
 
+    pub(super) fn anchor(&mut self, file: &File) -> Result<(), WorkspaceError> {
+        self.add(KEvent::new(
+            file.as_raw_fd() as _,
+            EventFilter::EVFILT_VNODE,
+            EvFlags::EV_ADD | EvFlags::EV_RECEIPT,
+            FilterFlag::NOTE_RENAME | FilterFlag::NOTE_DELETE | FilterFlag::NOTE_REVOKE,
+            0,
+            0,
+        ))
+    }
+
     pub(super) fn watch(
         &mut self,
         _path: &Path,

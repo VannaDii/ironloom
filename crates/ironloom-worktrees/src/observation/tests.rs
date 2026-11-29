@@ -119,3 +119,32 @@ async fn unrelated_parent_entry_does_not_claim_source_mutation() {
     assert!(observation.changed().await.is_err());
     observation.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn ancestor_swap_cannot_redirect_writes_away_from_the_original_observation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let outer = temporary.path().join("outer");
+    let root = outer.join("inner/source");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("file"), b"original").unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: original").unwrap();
+    let mut observation = SourceObservation::register(root.clone(), Instant::now() + TEST_DEADLINE)
+        .await
+        .unwrap();
+    // Both the old source and its immediate parent stay alive and unmodified. Only a higher
+    // ancestor moves; the same workspace pathname now resolves to different retained objects.
+    std::fs::rename(&outer, temporary.path().join("retained")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("file"), b"original").unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: original").unwrap();
+    std::fs::write(
+        root.join("file"),
+        b"changed through original workspace path",
+    )
+    .unwrap();
+    let changed = tokio::time::timeout(Duration::from_millis(500), observation.changed()).await;
+    observation.close().await.unwrap();
+    changed
+        .expect("the original ancestor swap must notify before the observation deadline")
+        .unwrap();
+}

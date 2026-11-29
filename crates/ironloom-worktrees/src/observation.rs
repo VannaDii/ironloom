@@ -14,7 +14,7 @@ use nix::{
 use std::{
     fs::File,
     os::unix::{fs::MetadataExt, net::UnixStream},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -43,19 +43,24 @@ impl SourceObservation {
         let (cancel, cancelled) = UnixStream::pair().map_err(|_| WorkspaceError)?;
         let backend = tokio::task::spawn_blocking(move || {
             let mut backend = native::Observation::new(cancelled, deadline)?;
-            let parent = root.parent().ok_or(WorkspaceError)?;
-            let parent_file = open_directory(parent)?;
-            backend.watch(parent, &parent_file, true, &root)?;
-            backend.retain(parent_file);
-            let original_root = open_directory(&root)?;
-            register_tree(
-                &root,
-                original_root.try_clone().map_err(|_| WorkspaceError)?,
-                &mut backend,
-                deadline,
-            )?;
+            let (original_root, ancestors) = anchor_path(&root, &mut backend, deadline)?;
+            let parent = ancestors.last().ok_or(WorkspaceError)?;
+            backend.watch(&parent.0, &parent.1, true, &root)?;
+            let root_identity = original_root.metadata().map_err(|_| WorkspaceError)?;
+            register_tree(&root, original_root, &mut backend, deadline)?;
+            // Verify the original path chain once after every native registration. A path changed
+            // during setup cannot silently substitute a different tree before initial validation.
+            for (path, original) in ancestors {
+                if !same_object(
+                    &original.metadata().map_err(|_| WorkspaceError)?,
+                    &std::fs::symlink_metadata(path).map_err(|_| WorkspaceError)?,
+                ) {
+                    return Err(WorkspaceError);
+                }
+                backend.retain(original);
+            }
             if !same_object(
-                &original_root.metadata().map_err(|_| WorkspaceError)?,
+                &root_identity,
                 &std::fs::symlink_metadata(&root).map_err(|_| WorkspaceError)?,
             ) {
                 return Err(WorkspaceError);
@@ -109,6 +114,46 @@ fn open_directory(path: &Path) -> Result<File, WorkspaceError> {
 
 fn same_object(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino() && a.mode() == b.mode()
+}
+
+fn anchor_path(
+    root: &Path,
+    backend: &mut native::Observation,
+    deadline: Instant,
+) -> Result<(File, Vec<(PathBuf, File)>), WorkspaceError> {
+    if !root.is_absolute() || root.file_name().is_none() {
+        return Err(WorkspaceError);
+    }
+    let mut path = PathBuf::from("/");
+    let first = open_directory(&path)?;
+    backend.anchor(&first)?;
+    let mut ancestors = vec![(path.clone(), first)];
+    for component in root.components() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(WorkspaceError),
+        };
+        if Instant::now() >= deadline {
+            return Err(WorkspaceError);
+        }
+        let original = File::from(
+            openat(
+                &ancestors.last().ok_or(WorkspaceError)?.1,
+                name,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| WorkspaceError)?,
+        );
+        path.push(name);
+        if path == root {
+            return Ok((original, ancestors));
+        }
+        backend.anchor(&original)?;
+        ancestors.push((path.clone(), original));
+    }
+    Err(WorkspaceError)
 }
 
 fn register_tree(
