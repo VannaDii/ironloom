@@ -1630,6 +1630,8 @@ DownloadCommand, DownloadCommandData {
     command_id: CommandId,
     /// Authorized project context or installation-level model management.
     project_id: Option<ProjectId>,
+    /// Explicit selected source host; identical repository IDs across hosts are distinct.
+    host: ActorId,
     /// Selected source repository ID.
     repository_id: ActorId,
     /// Pinned source revision; never silently substitute latest.
