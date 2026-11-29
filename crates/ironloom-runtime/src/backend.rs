@@ -27,7 +27,6 @@ use std::{
 };
 
 const CONFIGURATION_KIND: &str = "configuration";
-const CONFIGURATION_SCOPE: &str = "configuration";
 mod assignments;
 mod boundaries;
 mod commands;
@@ -35,6 +34,7 @@ mod configuration_bindings;
 mod controls;
 mod conversations;
 mod credentials;
+mod download_authority;
 mod lessons;
 mod maintenance;
 mod native_commands;
