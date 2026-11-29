@@ -3270,6 +3270,7 @@ dependencies = [
  "ironloom-workers",
  "ironloom-worktrees",
  "jsonwebtoken",
+ "nix 0.32.0",
  "reqwest 0.12.28",
  "schemars 1.2.1",
  "serde",

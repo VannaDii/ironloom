@@ -4,6 +4,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Explicit selected PostgreSQL connection; failure never selects another installation.
+pub const DATABASE_URL_ENV: &str = "IRONLOOM_DATABASE_URL";
+/// Explicit selected OpenFGA endpoint.
+pub const OPENFGA_URL_ENV: &str = "IRONLOOM_OPENFGA_URL";
+/// Service-to-service OpenFGA authentication, independent from provider inference.
+pub const OPENFGA_TOKEN_ENV: &str = "IRONLOOM_OPENFGA_TOKEN";
+
 /// Shared result type for Ironloom domain validation.
 pub type IronloomResult<T> = Result<T, IronloomError>;
 
