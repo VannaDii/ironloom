@@ -262,14 +262,12 @@ impl FactoryBackend {
             .get("role_worker", &actor(worker.as_str())?)
             .await
             .map_err(database)?
-        {
-            if row.project.as_ref() != Some(&run.project_id)
+            && (row.project.as_ref() != Some(&run.project_id)
                 || row.assignment.as_ref() != Some(&run.assignment_id)
                 || row.body
-                    != serde_json::json!({"worker_id":worker,"assignment_id":run.assignment_id,"role_id":context.task.role_id,"profile_id":profile.profile_id})
-            {
-                return Err(ServiceError::Conflict);
-            }
+                    != serde_json::json!({"worker_id":worker,"assignment_id":run.assignment_id,"role_id":context.task.role_id,"profile_id":profile.profile_id}))
+        {
+            return Err(ServiceError::Conflict);
         }
         Ok(context)
     }
