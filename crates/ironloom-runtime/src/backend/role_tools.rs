@@ -126,6 +126,14 @@ impl FactoryBackend {
                     .map_err(|_| ServiceError::Unavailable)??;
                 return Ok(RoleStep::Progress);
             }
+            #[cfg(target_os = "linux")]
+            if call.name.as_str() == ironloom_supervisor::commands::COMMAND_TOOL {
+                self.clone()
+                    .start_role_command(claim, run, dialog, call)
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)??;
+                return Ok(RoleStep::Progress);
+            }
             let intent = self.role_call_intent(&claim, &run, &dialog, &call).await?;
             match &intent.effect {
                 Effect::Question(question) => {

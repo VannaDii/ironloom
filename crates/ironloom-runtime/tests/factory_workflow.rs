@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/command_cases.rs"]
+mod command_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -126,7 +129,7 @@ impl Authority for FileGrantFixture {
                 self.scheduler_gate.release.notified().await;
             }
             let failure = self.failure.load(std::sync::atomic::Ordering::SeqCst);
-            if failure == 5
+            if matches!(failure, 5 | 7)
                 && request.worker_id.is_some()
                 && request.resource.kind == ResourceKind::Assignment
             {
@@ -134,7 +137,14 @@ impl Authority for FileGrantFixture {
                 if let Some(target) = target
                     && self
                         .store
-                        .get("file_outcome", &target)
+                        .get(
+                            if failure == 7 {
+                                "command_outcome"
+                            } else {
+                                "file_outcome"
+                            },
+                            &target,
+                        )
                         .await
                         .unwrap()
                         .is_some()
@@ -150,6 +160,9 @@ impl Authority for FileGrantFixture {
                     2 if destination => return AuthorizationOutcome::Unavailable,
                     3 if destination => return AuthorizationOutcome::ApprovalRequired,
                     4 if source => return AuthorizationOutcome::Denied,
+                    8 if request.resource.id.as_str().ends_with("/command-owned") => {
+                        return AuthorizationOutcome::Denied;
+                    }
                     6 if request
                         .resource
                         .id
@@ -2500,7 +2513,7 @@ async fn workflow_fixture() {
     let backend = FactoryBackend::new(
         store.clone(),
         auth.clone(),
-        file_authority,
+        file_authority.clone(),
         BackendInfrastructure {
             node_id: node.clone(),
             providers: BTreeSet::from([id("fixture")]),
@@ -2658,6 +2671,21 @@ async fn workflow_fixture() {
         .await
         .unwrap()
         .unwrap();
+    #[cfg(target_os = "linux")]
+    command_cases::CommandFixture {
+        backend: backend.clone(),
+        store: store.clone(),
+        session: alice.session.clone(),
+        project: project.clone(),
+        node: node.clone(),
+        authentication: auth.clone(),
+        authority: file_authority.clone(),
+        projects_root: root.path().into(),
+        failure: file_failure.clone(),
+        completed_effect: completed_effect.clone(),
+    }
+    .exercise()
+    .await;
     // Accepted command replay is independent from later editable model/team configuration.
     backend.configure(alice.session.clone(),serde_json::from_value(json!({"command_id":"disable-team","project_id":null,"expected_revision":"4","changes":{"roles":[],"models":[]}})).unwrap()).await.unwrap();
     let replay = backend

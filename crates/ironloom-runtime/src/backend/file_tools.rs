@@ -238,7 +238,7 @@ impl FactoryBackend {
         (*batch).commit(&value(&outcome)?).await.map_err(database)?;
         Ok(outcome)
     }
-    async fn file_batch(
+    pub(super) async fn file_batch(
         &self,
         run: &AssignmentRun,
         call: &ToolInvocation,
@@ -260,15 +260,14 @@ impl FactoryBackend {
             Operation::Replay(_) => Err(ServiceError::Unavailable),
         }
     }
-    async fn file_authority(
+    pub(super) async fn role_tool_authority(
         &self,
         batch: &mut Batch,
         claim: &DispatchLease,
         run: &AssignmentRun,
         dialog: &RoleDialog,
         call: &ToolInvocation,
-        proposal: &FileProposal,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<AssignmentRun, ServiceError> {
         batch.require_dispatch(claim).await.map_err(database)?;
         let current_run = stored_run(
             batch
@@ -354,6 +353,21 @@ impl FactoryBackend {
         if role != live_role || profile != live_profile {
             return Err(ServiceError::Conflict);
         }
+        Ok(current_run)
+    }
+    async fn file_authority(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        call: &ToolInvocation,
+        proposal: &FileProposal,
+    ) -> Result<(), ServiceError> {
+        let current_run = self
+            .role_tool_authority(batch, claim, run, dialog, call)
+            .await?;
+        let run = &current_run;
         let _ = self.file_scope(batch, run, dialog, proposal).await?;
         for path in proposal.paths() {
             let resource = self.workspace_file_resource(run, path).await?;
@@ -391,6 +405,26 @@ impl FactoryBackend {
         let Some(action) = proposal.mutation() else {
             return Ok(None);
         };
+        let paths = self
+            .approved_role_paths(
+                batch,
+                run,
+                dialog,
+                ironloom_supervisor::tools::WORKSPACE_WRITE_PERMISSION,
+            )
+            .await?;
+        action
+            .scope(&paths)
+            .map(Some)
+            .map_err(ServiceError::Validation)
+    }
+    pub(super) async fn approved_role_paths(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        required_permission: &str,
+    ) -> Result<ironloom_worktrees::factory::WorkerPaths, ServiceError> {
         let record = batch
             .get("role_scope", &actor(dialog.worker_id.as_str())?)
             .await
@@ -444,16 +478,14 @@ impl FactoryBackend {
         let binding = serde_json::json!({"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash});
         if record.body.get("plan") != Some(&binding)
             || !plan.model_assignments.contains(&profile.profile_id)
-            || !plan.allowed_permissions.iter().any(|permission| {
-                permission.as_str() == ironloom_supervisor::tools::WORKSPACE_WRITE_PERMISSION
-            })
+            || !plan
+                .allowed_permissions
+                .iter()
+                .any(|permission| permission.as_str() == required_permission)
         {
             return Err(ServiceError::ApprovalRequired);
         }
-        action
-            .scope(&paths)
-            .map(Some)
-            .map_err(ServiceError::Validation)
+        Ok(paths)
     }
 }
 impl FactoryBackend {
@@ -489,7 +521,7 @@ impl FactoryBackend {
         Ok(resource)
     }
 }
-fn failure_kind(error: &ServiceError) -> &'static str {
+pub(super) fn failure_kind(error: &ServiceError) -> &'static str {
     match error {
         ServiceError::Authentication(_) | ServiceError::Validation(_) => "denied",
         ServiceError::ApprovalRequired => "approval_required",
