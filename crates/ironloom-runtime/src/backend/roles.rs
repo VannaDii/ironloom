@@ -563,7 +563,7 @@ impl FactoryBackend {
                 &actor(&format!(
                     "{}:{}",
                     run.assignment_id.as_str(),
-                    dialog.role_id.as_str()
+                    configured.instructions_id.as_str()
                 ))?,
             )
             .await

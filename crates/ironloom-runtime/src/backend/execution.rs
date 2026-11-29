@@ -471,7 +471,11 @@ impl FactoryBackend {
             )
             .await?;
         }
-        let copy_key = actor(&format!("{}:{}", run.assignment_id.as_str(), role.as_str()))?;
+        let copy_key = actor(&format!(
+            "{}:{}",
+            run.assignment_id.as_str(),
+            configured.instructions_id.as_str()
+        ))?;
         let copy_record = batch
             .get("instruction_copy", &copy_key)
             .await
