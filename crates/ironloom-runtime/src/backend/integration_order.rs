@@ -92,6 +92,7 @@ struct IntegrationRecord {
     original: MergePreparation,
     computed: Option<ComputedMerge>,
     materialized: Option<AssignmentIntegrationMaterialization>,
+    finalization_request: Option<FinalizationRequest>,
     finalization: Option<MergeFinalization>,
     staged: Option<StagedMerge>,
     result: Option<AssignmentIntegrationResult>,
@@ -346,7 +347,47 @@ fn integration_record(
     {
         return Err(ServiceError::Conflict);
     }
-    serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)
+    let record: IntegrationRecord =
+        serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+    validation::Validate::validate(&record.target.task).map_err(ServiceError::Validation)?;
+    let target = &record.target;
+    let index = target
+        .position
+        .get()
+        .checked_sub(1)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(ServiceError::Conflict)?;
+    if target.task.plan.project_id != claim.project_id
+        || target.review.target().content().content.assignment_id != claim.assignment_id
+        || target.review.decision() != ReviewDecision::Approve
+        || target.review.target().plan() != &target.task.plan
+        || target.task.plan.integration_order.get(index) != Some(&target.source.selection)
+        || target.source.selection.task_id != target.task.task.task_id
+        || record.materialized.as_ref().is_some_and(|materialized| {
+            materialized.target != *target
+                || integration_key(claim, &target.task.plan, target.position)
+                    .ok()
+                    .as_ref()
+                    != Some(&materialized.operation)
+        })
+        || record.finalization_request.is_some() != record.finalization.is_some()
+        || record.finalization.is_some() && record.materialized.is_none()
+        || record.staged.is_some() && record.finalization.is_none()
+        || record.result.as_ref().is_some_and(|result| {
+            record.staged.is_none()
+                || result.target != *target
+                || result.native.destination() != &target.destination_head
+                || result.native.source() != target.source.commit.commit()
+                || record.finalization_request.as_ref().is_none_or(|request| {
+                    request.review != result.review
+                        || request.review.decision() != ReviewDecision::Approve
+                        || request.review.target().plan() != &target.task.plan
+                })
+        })
+    {
+        return Err(ServiceError::Conflict);
+    }
+    Ok(record)
 }
 async fn integration_run(
     batch: &mut Batch,
@@ -366,4 +407,974 @@ fn merge_error(error: ironloom_worktrees::merges::MergeError) -> ServiceError {
         ironloom_worktrees::merges::MergeError::Unavailable => ServiceError::Unavailable,
         _ => ServiceError::Conflict,
     }
+}
+
+const MATERIALIZE_OPERATION: &str = "source.integrate";
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinalizationRequest {
+    review: AssignmentReviewResult,
+    paths: Vec<String>,
+    message: String,
+}
+impl IntegrationRecord {
+    fn materialization_inputs(&self) -> Result<Value, ServiceError> {
+        Ok(
+            serde_json::json!({"target":self.target,"message":self.message,"original":self.original}),
+        )
+    }
+    fn finalization_inputs(&self) -> Result<Value, ServiceError> {
+        Ok(
+            serde_json::json!({"target":self.target,"materialized":self.materialized,"request":self.finalization_request,"original":self.finalization}),
+        )
+    }
+}
+impl FactoryBackend {
+    /// Starts only the original approved integration target. Admission atomically invalidates its
+    /// drained freeze, journals exact inputs and acquires actual task paths before source effects.
+    /// Caller loss never abandons the owned continuation; pending retries never merge a second time.
+    pub async fn materialize_assignment_integration(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        target: AssignmentIntegrationTarget,
+        message: String,
+    ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
+        tokio::spawn(async move {
+            self.materialize_integration_owned(&claim, &worker, &target, message)
+                .await
+        })
+        .await
+        .map_err(|_| ServiceError::Unavailable)?
+    }
+    async fn materialize_integration_owned(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        target: &AssignmentIntegrationTarget,
+        message: String,
+    ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
+        let key = integration_key(claim, &target.task.plan, target.position)?;
+        // A repeated admitted operation is observed, never silently re-prepared or re-applied.
+        if let Some(saved) = self
+            .store
+            .get(INTEGRATION_KIND, &key)
+            .await
+            .map_err(database)?
+        {
+            let record = integration_record(saved, claim)?;
+            if record.target != *target || record.message != message {
+                return Err(ServiceError::Conflict);
+            }
+            let observed = record.materialized.ok_or(ServiceError::Conflict)?;
+            self.require_assignment_integration_materialization(claim, worker, &observed)
+                .await?;
+            return Ok(observed);
+        }
+        self.require_assignment_integration_target(claim, worker, target)
+            .await?;
+        let (run, dialog) = self
+            .role_dialog(
+                claim,
+                worker,
+                &target.task.task.role_id,
+                &target.task.task.brief,
+            )
+            .await?;
+        let mut batch = self.commit_batch(claim, worker).await?;
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_validation_record(&mut batch, claim, &target.review.target().content())
+            .await?;
+        self.require_assignment_review_record(
+            &mut batch,
+            claim,
+            target.review.target().root(),
+            &target.review,
+        )
+        .await?;
+        let scope = self
+            .approved_role_paths(
+                &mut batch,
+                &run,
+                &dialog,
+                ironloom_supervisor::tools::WORKSPACE_WRITE_PERMISSION,
+            )
+            .await?;
+        if scope.write_files != target.task.task.write_files
+            || scope.write_directories != target.task.task.write_directories
+        {
+            return Err(ServiceError::Conflict);
+        }
+        if self
+            .bound_source_commit(&mut batch, claim, &run, worker, &target.source.selection)
+            .await?
+            != target.source
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let workspace = self
+            .attach_recorded_workspace(&mut batch, &run, &claim.node_id)
+            .await?;
+        let original = workspace
+            .inspect_merge(
+                target.source.commit.commit(),
+                &target.destination_head,
+                &target.review.target().content().content.source_digest,
+                &scope,
+                &message,
+            )
+            .await
+            .map_err(merge_error)?;
+        let record = IntegrationRecord {
+            target: target.clone(),
+            message,
+            original,
+            computed: None,
+            materialized: None,
+            finalization_request: None,
+            finalization: None,
+            staged: None,
+            result: None,
+        };
+        // Source mutation admission and the freeze transition use the same existing dispatch lock.
+        batch
+            .resume_source(claim, target.review.target().content().freeze_revision)
+            .await
+            .map_err(database)?;
+        if !batch
+            .prepare_mutation(
+                claim,
+                &key,
+                &actor(MATERIALIZE_OPERATION)?,
+                &record.materialization_inputs()?,
+            )
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let paths = integration_paths(&scope)?;
+        batch
+            .acquire_paths(
+                claim,
+                worker,
+                &ironloom_storage::postgres::paths::PathOperation::Mutation(key.clone()),
+                &paths,
+            )
+            .await
+            .map_err(database)?;
+        put_integration(&mut batch, claim, &key, None, &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":key,"prepared":true}))
+            .await
+            .map_err(database)?;
+        let native = self
+            .continue_integration_materialization(claim, worker, &key, &workspace, record)
+            .await;
+        if native.is_err() {
+            self.mark_integration_uncertain(claim, &key).await?;
+        }
+        native
+    }
+    async fn continue_integration_materialization(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        key: &ActorId,
+        workspace: &ironloom_worktrees::lifecycle::Workspace,
+        mut record: IntegrationRecord,
+    ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
+        let (mut batch, revision) = self
+            .integration_materialization_boundary(claim, worker, key, &record)
+            .await?;
+        let computed = workspace
+            .compute_merge(&record.original)
+            .await
+            .map_err(merge_error)?;
+        self.require_commit_paths(
+            &integration_run(&mut batch, claim).await?,
+            worker,
+            computed.paths(),
+        )
+        .await?;
+        record.computed = Some(computed);
+        put_integration(&mut batch, claim, key, Some(revision), &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":key,"computed":true}))
+            .await
+            .map_err(database)?;
+        let (mut batch, revision) = self
+            .integration_materialization_boundary(claim, worker, key, &record)
+            .await?;
+        let observed = workspace
+            .materialize_merge(record.computed.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(merge_error)?;
+        let result = AssignmentIntegrationMaterialization {
+            operation: key.clone(),
+            target: record.target.clone(),
+            native: observed,
+        };
+        record.materialized = Some(result.clone());
+        // Persist actual physical observation before checking current delivery rights.
+        batch
+            .observe_mutation(
+                claim,
+                key,
+                ironloom_storage::postgres::mutations::MutationState::Applied,
+            )
+            .await
+            .map_err(database)?;
+        batch
+            .release_paths(
+                claim,
+                &ironloom_storage::postgres::paths::PathOperation::Mutation(key.clone()),
+            )
+            .await
+            .map_err(database)?;
+        put_integration(&mut batch, claim, key, Some(revision), &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":key,"materialized":true}))
+            .await
+            .map_err(database)?;
+        self.require_assignment_integration_materialization(claim, worker, &result)
+            .await?;
+        Ok(result)
+    }
+    async fn integration_materialization_boundary(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        key: &ActorId,
+        expected: &IntegrationRecord,
+    ) -> Result<(Box<Batch>, u64), ServiceError> {
+        let mut batch = self.commit_batch(claim, worker).await?;
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != expected.target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch
+            .require_source_mutable(claim)
+            .await
+            .map_err(database)?;
+        let saved = batch
+            .get(INTEGRATION_KIND, key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let revision = saved.revision;
+        let record = integration_record(saved, claim)?;
+        if value(&record)? != value(expected)? {
+            return Err(ServiceError::Conflict);
+        }
+        let mutation = self
+            .store
+            .mutation(key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if mutation.assignment_id != claim.assignment_id
+            || mutation.fence != claim.fence
+            || mutation.operation.as_str() != MATERIALIZE_OPERATION
+            || mutation.state != ironloom_storage::postgres::mutations::MutationState::Pending
+            || mutation.body != expected.materialization_inputs()?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let run = integration_run(&mut batch, claim).await?;
+        if self
+            .bound_source_commit(
+                &mut batch,
+                claim,
+                &run,
+                worker,
+                &expected.target.source.selection,
+            )
+            .await?
+            != expected.target.source
+        {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(computed) = &expected.computed {
+            self.require_commit_paths(&run, worker, computed.paths())
+                .await?;
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        Ok((batch, revision))
+    }
+    /// Checks actual saved materialization without treating it as completed integration or approval.
+    /// Scoped repair may change source afterward; it must obtain fresh combined gates and review.
+    pub async fn require_assignment_integration_materialization(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        expected: &AssignmentIntegrationMaterialization,
+    ) -> Result<(), ServiceError> {
+        let mut batch = self.commit_batch(claim, worker).await?;
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != expected.target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let saved = batch
+            .get(INTEGRATION_KIND, &expected.operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let record = integration_record(saved, claim)?;
+        if record.materialized.as_ref() != Some(expected) {
+            return Err(ServiceError::Conflict);
+        }
+        let mutation = self
+            .store
+            .mutation(&expected.operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if mutation.assignment_id != claim.assignment_id
+            || mutation.fence != claim.fence
+            || mutation.operation.as_str() != MATERIALIZE_OPERATION
+            || mutation.state != ironloom_storage::postgres::mutations::MutationState::Applied
+            || mutation.body != record.materialization_inputs()?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let run = integration_run(&mut batch, claim).await?;
+        let workspace = self
+            .attach_recorded_workspace(&mut batch, &run, &claim.node_id)
+            .await?;
+        if workspace
+            .observed_revision()
+            .await
+            .map_err(integration::commit_error)?
+            != expected.target.destination_head
+            || self
+                .bound_source_commit(
+                    &mut batch,
+                    claim,
+                    &run,
+                    worker,
+                    &expected.target.source.selection,
+                )
+                .await?
+                != expected.target.source
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":expected.operation,"materialized":true}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    async fn integration_observation_batch(
+        &self,
+        claim: &DispatchLease,
+    ) -> Result<Box<Batch>, ServiceError> {
+        let run = stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        let mut batch = self
+            .workspace_batch(
+                &run,
+                &actor(&format!("conversation:{}", run.conversation_id.as_str()))?,
+                &serde_json::json!({"integration_observation":claim.assignment_id}),
+            )
+            .await?;
+        batch
+            .lock_source_commit_scope(&workspaces::workspace_scope(&run.project_id)?)
+            .await
+            .map_err(database)?;
+        batch
+            .require_mutation_observer(claim)
+            .await
+            .map_err(database)?;
+        Ok(batch)
+    }
+    async fn mark_integration_uncertain(
+        &self,
+        claim: &DispatchLease,
+        operation: &ActorId,
+    ) -> Result<(), ServiceError> {
+        let mut batch = self.integration_observation_batch(claim).await?;
+        let mutation = self
+            .store
+            .mutation(operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if mutation.state == ironloom_storage::postgres::mutations::MutationState::Pending {
+            batch
+                .observe_mutation(
+                    claim,
+                    operation,
+                    ironloom_storage::postgres::mutations::MutationState::Uncertain,
+                )
+                .await
+                .map_err(database)?;
+        }
+        (*batch)
+            .commit(&serde_json::json!({"integration":operation,"uncertain":true}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    /// Observes only the original computed materialization after interruption or authority expiry.
+    /// Missing/partial source never means NotApplied and never authorizes a second native merge.
+    pub async fn reconcile_assignment_integration_materialization(
+        &self,
+        claim: &DispatchLease,
+        expected: &AssignmentIntegrationTarget,
+    ) -> Result<(), ServiceError> {
+        let operation = integration_key(claim, &expected.task.plan, expected.position)?;
+        let mut batch = self.integration_observation_batch(claim).await?;
+        let saved = batch
+            .get(INTEGRATION_KIND, &operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let revision = saved.revision;
+        let mut record = integration_record(saved, claim)?;
+        if record.target != *expected {
+            return Err(ServiceError::Conflict);
+        }
+        let mutation = self
+            .store
+            .mutation(&operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if mutation.assignment_id != claim.assignment_id
+            || mutation.fence != claim.fence
+            || mutation.operation.as_str() != MATERIALIZE_OPERATION
+            || mutation.body != record.materialization_inputs()?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let run = integration_run(&mut batch, claim).await?;
+        let workspace = self
+            .observe_assignment_workspace(&mut batch, claim, &run)
+            .await?;
+        let native = workspace
+            .observe_materialized_merge(record.computed.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(merge_error)?;
+        let result = AssignmentIntegrationMaterialization {
+            operation: operation.clone(),
+            target: expected.clone(),
+            native,
+        };
+        if record
+            .materialized
+            .as_ref()
+            .is_some_and(|old| old != &result)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        record.materialized = Some(result);
+        batch
+            .observe_mutation(
+                claim,
+                &operation,
+                ironloom_storage::postgres::mutations::MutationState::Applied,
+            )
+            .await
+            .map_err(database)?;
+        batch
+            .release_paths(
+                claim,
+                &ironloom_storage::postgres::paths::PathOperation::Mutation(operation.clone()),
+            )
+            .await
+            .map_err(database)?;
+        put_integration(&mut batch, claim, &operation, Some(revision), &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":operation,"observed":true}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+}
+fn integration_paths(
+    scope: &ironloom_worktrees::factory::WorkerPaths,
+) -> Result<Vec<ironloom_storage::postgres::paths::PathAccess>, ServiceError> {
+    use ironloom_storage::postgres::paths::{PathAccess, PathArea};
+    scope
+        .write_files
+        .iter()
+        .map(|path| PathAccess::new(PathArea::Workspace, path.clone(), false))
+        .chain(
+            scope
+                .write_directories
+                .iter()
+                .map(|path| PathAccess::new(PathArea::Workspace, path.clone(), true)),
+        )
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(database)
+}
+async fn put_integration(
+    batch: &mut Batch,
+    claim: &DispatchLease,
+    operation: &ActorId,
+    revision: Option<u64>,
+    record: &IntegrationRecord,
+) -> Result<(), ServiceError> {
+    batch
+        .put(
+            INTEGRATION_KIND,
+            operation,
+            Some(&claim.project_id),
+            Some(&actor(claim.assignment_id.as_str())?),
+            revision,
+            &value(record)?,
+        )
+        .await
+        .map_err(database)?;
+    Ok(())
+}
+
+impl FactoryBackend {
+    /// Finalizes only a saved materialization and fresh independently reviewed combined content.
+    /// Exact paths, original parents, tree/index and identity commit before native staging. Caller
+    /// loss cannot abandon the owned operation; uncertainty never permits blind stage/ref retries.
+    pub async fn finalize_assignment_integration(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        materialized: AssignmentIntegrationMaterialization,
+        review: AssignmentReviewResult,
+        paths: Vec<String>,
+        message: String,
+    ) -> Result<AssignmentIntegrationResult, ServiceError> {
+        tokio::spawn(async move {
+            self.finalize_integration_owned(
+                &claim,
+                &worker,
+                &materialized,
+                FinalizationRequest {
+                    review,
+                    paths,
+                    message,
+                },
+            )
+            .await
+        })
+        .await
+        .map_err(|_| ServiceError::Unavailable)?
+    }
+    async fn finalize_integration_owned(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        materialized: &AssignmentIntegrationMaterialization,
+        request: FinalizationRequest,
+    ) -> Result<AssignmentIntegrationResult, ServiceError> {
+        if request.review.decision() != ReviewDecision::Approve
+            || request.review.target().plan() != &materialized.target.task.plan
+        {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        self.require_assignment_integration_materialization(claim, worker, materialized)
+            .await?;
+        self.require_assignment_review_result(
+            claim,
+            request.review.target().root(),
+            &request.review,
+        )
+        .await?;
+        let operation = finalization_key(&materialized.operation, &request)?;
+        let mut batch = self.commit_batch(claim, worker).await?;
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != materialized.target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_validation_record(&mut batch, claim, &request.review.target().content())
+            .await?;
+        let saved = batch
+            .get(INTEGRATION_KIND, &materialized.operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let revision = saved.revision;
+        let mut record = integration_record(saved, claim)?;
+        if record.materialized.as_ref() != Some(materialized) {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(original) = &record.finalization_request {
+            if original != &request {
+                return Err(ServiceError::Conflict);
+            }
+            let result = record.result.ok_or(ServiceError::Conflict)?;
+            drop(batch);
+            self.require_assignment_integration_result(claim, worker, &result)
+                .await?;
+            return Ok(result);
+        }
+        let run = integration_run(&mut batch, claim).await?;
+        self.require_commit_paths(&run, worker, &request.paths)
+            .await?;
+        let workspace = self
+            .attach_recorded_workspace(&mut batch, &run, &claim.node_id)
+            .await?;
+        let original = workspace
+            .inspect_merge_finalization(
+                &materialized.native,
+                &request.review.target().content().content.source_digest,
+                &request.paths,
+                &request.message,
+            )
+            .await
+            .map_err(merge_error)?;
+        record.finalization_request = Some(request);
+        record.finalization = Some(original);
+        let content = record
+            .finalization_request
+            .as_ref()
+            .ok_or(ServiceError::Conflict)?
+            .review
+            .target()
+            .content();
+        let inputs = record.finalization_inputs()?;
+        if !batch
+            .prepare_integration_commit(claim, content.freeze_revision, &operation, &inputs)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_integration_commit_review(
+            &mut batch,
+            claim,
+            &run,
+            &record
+                .finalization_request
+                .as_ref()
+                .ok_or(ServiceError::Conflict)?
+                .review,
+            &operation,
+            &inputs,
+        )
+        .await?;
+        put_integration(
+            &mut batch,
+            claim,
+            &materialized.operation,
+            Some(revision),
+            &record,
+        )
+        .await?;
+        (*batch)
+            .commit(
+                &serde_json::json!({"integration":materialized.operation,"finalization":operation}),
+            )
+            .await
+            .map_err(database)?;
+        let native = self
+            .continue_integration_finalization(
+                claim,
+                worker,
+                &materialized.operation,
+                &operation,
+                &workspace,
+                record,
+            )
+            .await;
+        if native.is_err() {
+            self.mark_integration_uncertain(claim, &operation).await?;
+        }
+        native
+    }
+    async fn continue_integration_finalization(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        key: &ActorId,
+        operation: &ActorId,
+        workspace: &ironloom_worktrees::lifecycle::Workspace,
+        mut record: IntegrationRecord,
+    ) -> Result<AssignmentIntegrationResult, ServiceError> {
+        let (mut batch, revision) = self
+            .integration_finalization_boundary(claim, worker, key, operation, &record)
+            .await?;
+        let staged = workspace
+            .stage_merge_finalization(record.finalization.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(merge_error)?;
+        record.staged = Some(staged);
+        put_integration(&mut batch, claim, key, Some(revision), &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":key,"staged":true}))
+            .await
+            .map_err(database)?;
+        let (mut batch, revision) = self
+            .integration_finalization_boundary(claim, worker, key, operation, &record)
+            .await?;
+        let observed = workspace
+            .commit_frozen_merge(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(merge_error)?;
+        let result = AssignmentIntegrationResult {
+            target: record.target.clone(),
+            review: record
+                .finalization_request
+                .as_ref()
+                .ok_or(ServiceError::Conflict)?
+                .review
+                .clone(),
+            native: observed,
+        };
+        record.result = Some(result.clone());
+        // The confirmed native result is independent from current delivery or review eligibility.
+        batch
+            .observe_mutation(
+                claim,
+                operation,
+                ironloom_storage::postgres::mutations::MutationState::Applied,
+            )
+            .await
+            .map_err(database)?;
+        put_integration(&mut batch, claim, key, Some(revision), &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":key,"applied":true}))
+            .await
+            .map_err(database)?;
+        self.require_assignment_integration_result(claim, worker, &result)
+            .await?;
+        Ok(result)
+    }
+    async fn integration_finalization_boundary(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        key: &ActorId,
+        operation: &ActorId,
+        expected: &IntegrationRecord,
+    ) -> Result<(Box<Batch>, u64), ServiceError> {
+        let mut batch = self.commit_batch(claim, worker).await?;
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != expected.target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let saved = batch
+            .get(INTEGRATION_KIND, key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let revision = saved.revision;
+        let record = integration_record(saved, claim)?;
+        if value(&record)? != value(expected)? {
+            return Err(ServiceError::Conflict);
+        }
+        let run = integration_run(&mut batch, claim).await?;
+        if self
+            .bound_source_commit(
+                &mut batch,
+                claim,
+                &run,
+                worker,
+                &expected.target.source.selection,
+            )
+            .await?
+            != expected.target.source
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let request = expected
+            .finalization_request
+            .as_ref()
+            .ok_or(ServiceError::Conflict)?;
+        if finalization_key(key, request)? != *operation {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_commit_paths(&run, worker, &request.paths)
+            .await?;
+        self.require_integration_commit_review(
+            &mut batch,
+            claim,
+            &run,
+            &request.review,
+            operation,
+            &record.finalization_inputs()?,
+        )
+        .await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        Ok((batch, revision))
+    }
+    /// Requires the exact saved observed result plus current combined content, task, review and source
+    /// grants. Historical result records remain provenance; they never revive expired authority.
+    pub async fn require_assignment_integration_result(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        expected: &AssignmentIntegrationResult,
+    ) -> Result<(), ServiceError> {
+        self.require_assignment_review_result(
+            claim,
+            expected.review.target().root(),
+            &expected.review,
+        )
+        .await?;
+        let key = integration_key(claim, &expected.target.task.plan, expected.target.position)?;
+        let mut batch = self.commit_batch(claim, worker).await?;
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != expected.target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let record = integration_record(
+            batch
+                .get(INTEGRATION_KIND, &key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?,
+            claim,
+        )?;
+        if record.result.as_ref() != Some(expected) {
+            return Err(ServiceError::Conflict);
+        }
+        let run = integration_run(&mut batch, claim).await?;
+        let workspace = self
+            .attach_recorded_workspace(&mut batch, &run, &claim.node_id)
+            .await?;
+        if workspace
+            .observe_frozen_merge(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(merge_error)?
+            != expected.native
+            || self
+                .bound_source_commit(
+                    &mut batch,
+                    claim,
+                    &run,
+                    worker,
+                    &expected.target.source.selection,
+                )
+                .await?
+                != expected.target.source
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let request = record
+            .finalization_request
+            .as_ref()
+            .ok_or(ServiceError::Conflict)?;
+        self.require_commit_paths(&run, worker, &request.paths)
+            .await?;
+        batch
+            .require_frozen_integration_commit(
+                claim,
+                expected.review.target().content().freeze_revision,
+                &finalization_key(&key, request)?,
+                &record.finalization_inputs()?,
+            )
+            .await
+            .map_err(database)?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":key,"current":true}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    /// Observes only the exact original staged two-parent result, including after delivery authority
+    /// expires. No staging, object creation or ref update occurs, and uncertainty is never retried.
+    pub async fn reconcile_assignment_integration_result(
+        &self,
+        claim: &DispatchLease,
+        target: &AssignmentIntegrationTarget,
+    ) -> Result<(), ServiceError> {
+        let key = integration_key(claim, &target.task.plan, target.position)?;
+        let mut batch = self.integration_observation_batch(claim).await?;
+        let saved = batch
+            .get(INTEGRATION_KIND, &key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let revision = saved.revision;
+        let mut record = integration_record(saved, claim)?;
+        if record.target != *target {
+            return Err(ServiceError::Conflict);
+        }
+        let request = record
+            .finalization_request
+            .as_ref()
+            .ok_or(ServiceError::Conflict)?;
+        let operation = finalization_key(&key, request)?;
+        batch
+            .require_integration_commit_observer(
+                claim,
+                request.review.target().content().freeze_revision,
+                &operation,
+                &record.finalization_inputs()?,
+            )
+            .await
+            .map_err(database)?;
+        let run = integration_run(&mut batch, claim).await?;
+        let workspace = self
+            .observe_assignment_workspace(&mut batch, claim, &run)
+            .await?;
+        let native = workspace
+            .observe_frozen_merge(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(merge_error)?;
+        let result = AssignmentIntegrationResult {
+            target: target.clone(),
+            review: request.review.clone(),
+            native,
+        };
+        if record.result.as_ref().is_some_and(|old| old != &result) {
+            return Err(ServiceError::Conflict);
+        }
+        record.result = Some(result);
+        batch
+            .observe_mutation(
+                claim,
+                &operation,
+                ironloom_storage::postgres::mutations::MutationState::Applied,
+            )
+            .await
+            .map_err(database)?;
+        put_integration(&mut batch, claim, &key, Some(revision), &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"integration":key,"observed":true}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+}
+fn finalization_key(
+    operation: &ActorId,
+    request: &FinalizationRequest,
+) -> Result<ActorId, ServiceError> {
+    actor(&format!(
+        "integration-final-{}",
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&(operation, request)).map_err(|_| ServiceError::Unavailable)?
+        ))
+    ))
 }

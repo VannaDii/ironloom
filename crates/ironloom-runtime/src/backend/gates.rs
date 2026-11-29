@@ -421,6 +421,31 @@ impl FactoryBackend {
         self.require_saved_gate_results(expected).await
     }
 
+    /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
+    /// retain their complete source-drain requirement and accept no caller-selected exclusion.
+    pub(super) async fn require_integration_commit_gates(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentGateResults,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        self.gate_authority_in_batch(
+            batch,
+            claim,
+            &expected.binding.worker,
+            &expected.content(),
+            Some(&expected.binding),
+            run,
+        )
+        .await?;
+        self.require_integration_commit_content(batch, claim, &expected.content(), id, inputs)
+            .await?;
+        self.require_saved_gate_results(expected).await
+    }
+
     async fn gate_observation_batch(
         &self,
         run: &AssignmentRun,

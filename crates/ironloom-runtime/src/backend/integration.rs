@@ -430,7 +430,7 @@ impl FactoryBackend {
         Ok((batch, revision))
     }
 
-    async fn require_commit_paths(
+    pub(super) async fn require_commit_paths(
         &self,
         run: &AssignmentRun,
         worker: &WorkerId,
