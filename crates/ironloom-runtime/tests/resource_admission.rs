@@ -1481,6 +1481,23 @@ async fn owned_output_drains_after_viewer_loss_and_distinguishes_confirmed_termi
         // The public response consumer has lost its stream; physical ownership remains held.
         let running = resident_row(&fixture.state().await.1, &admission.resident_id);
         assert_eq!(running["active"], json!([request.inference_id]));
+        let active_state = fixture.state().await;
+        assert!(
+            fixture
+                .backend
+                .engine_eviction_order(&[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+                .is_empty(),
+            "active inference protects shared weights"
+        );
+        assert!(owner.evict().await.is_err());
+        assert_eq!(
+            fixture.state().await,
+            active_state,
+            "denied eviction cannot mark active weights uncertain"
+        );
+        assert!(driver.kernel.alive.load(Ordering::SeqCst));
         let expected_state = match terminal {
             Some(StreamKind::Completed) => "ready",
             Some(StreamKind::TerminationConfirmed) => "stopped",
@@ -1597,11 +1614,38 @@ async fn idle_resident_renewal_does_not_extend_assignment_or_restore_logged_out_
                 .await
                 .is_err()
         );
-        // These inert resources are disposed with this database. No revoked actor may claim a
-        // confirmed service unload merely because the synthetic kernel is locally stopped.
-        ironloom_models::engines::runtime::Kernel::stop(driver.kernel.as_ref())
+        // Idle physical ownership is independent of the original loading assignment/session.
+        // The service may relinquish weights without granting that actor fresh model-use rights.
+        let candidates = fixture
+            .backend
+            .engine_eviction_order(&[DeviceId::new("gpu").unwrap()])
             .await
             .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].resident_id, admission.resident_id);
+        let before_eviction = fixture.state().await.1;
+        let last_used =
+            resident_row(&before_eviction, &admission.resident_id)["last_used_at_ms"].clone();
+        owner.evict().await.unwrap();
+        assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+        let stopped = fixture.state().await.1;
+        let record = resident_row(&stopped, &admission.resident_id);
+        assert_eq!(record["state"], "stopped");
+        assert_eq!(
+            record["last_used_at_ms"], last_used,
+            "idle maintenance and eviction are not use"
+        );
+        assert_eq!(stopped["ledger"]["reservations"], json!([]));
+        assert!(stopped["ledger"]["pools"][0]["used_bytes"].is_null());
+        assert!(stopped["ledger"]["pools"][0]["external_used_bytes"].is_null());
+        assert!(
+            fixture
+                .backend
+                .engine_eviction_order(&[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         drop(owner);
         drop(driver);
         database.cleanup(fixture).await;
