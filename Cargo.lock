@@ -3356,7 +3356,6 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "ironloom-artifacts",
- "ironloom-config",
  "ironloom-core",
  "ironloom-worktrees",
  "schemars 1.2.1",
