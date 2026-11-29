@@ -16,6 +16,10 @@
           "description": "Explicit deployment authority.",
           "type": "boolean"
         },
+        "git_identity": {
+          "description": "Required operator-provided attribution for every original product Git operation.",
+          "$ref": "#/$defs/Validated"
+        },
         "lesson_handling": {
           "description": "Explicitly saved lesson handling choice.",
           "$ref": "#/$defs/LessonHandling"
@@ -31,11 +35,31 @@
       },
       "additionalProperties": false,
       "required": [
+        "git_identity",
         "lesson_handling",
         "delivery_confirmed",
         "publish_branch",
         "merge",
         "deploy"
+      ]
+    },
+    "GitIdentityData": {
+      "description": "Unchecked construction draft for `GitIdentity`; validate before use.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "description": "Explicit attribution email; this does not establish account ownership.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Explicit attribution name; never inferred from the service or host account.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "email"
       ]
     },
     "LessonHandling": {
@@ -57,6 +81,10 @@
           "const": "track_for_review"
         }
       ]
+    },
+    "Validated": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/GitIdentityData"
     }
   }
 }

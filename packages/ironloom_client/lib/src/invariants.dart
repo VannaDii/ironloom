@@ -28,6 +28,14 @@ void _validateIdentity(String type, String value) {
 // Keep ordering aligned with Rust Validate implementations: the first failure wins.
 void _validateModel(WireModel model) {
   switch (model) {
+    case GitIdentity v:
+      for (final entry in {'name': v.name, 'email': v.email}.entries) {
+        _required(entry.key, entry.value);
+        if (entry.value.trim() != entry.value ||
+            ['<', '>', '\u0000', '\r', '\n'].any(entry.value.contains)) {
+          _fail(entry.key, 'exact_git_identity_required');
+        }
+      }
     case FactorySetup v:
       if (!v.deliveryConfirmed) {
         _fail('delivery_confirmed', 'confirmation_required');
@@ -273,6 +281,12 @@ void _validateModel(WireModel model) {
     case PlanIntegration v:
       _positive('source_plan_revision', v.sourcePlanRevision);
     case PlanRevision v:
+      if ((v.gitIdentity != null) != (v.gitIdentityRevision != null)) {
+        _fail('git_identity_revision', 'git_identity_pair_required');
+      }
+      if (v.gitIdentityRevision case final revision?) {
+        _positive('git_identity_revision', revision);
+      }
       if ((v.validation != null) != (v.validationRevision != null))
         _fail('validation_revision', 'validation_pair_required');
       if (v.validationRevision case final revision?)

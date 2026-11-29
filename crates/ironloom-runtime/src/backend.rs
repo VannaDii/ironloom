@@ -202,6 +202,7 @@ struct StoredConfiguration {
     project_id: Option<ProjectId>,
     revision: Counter,
     validation_revision: Option<Counter>,
+    git_identity_revision: Option<Counter>,
     changes: ConfigurationChange,
 }
 impl FactoryBackend {
@@ -468,9 +469,12 @@ impl FactoryBackend {
         };
         let base = effective_snapshot(
             None,
-            global
-                .map(|state| state.revision)
-                .unwrap_or(Counter::new(1)),
+            ironloom_service::configuration::ConfigurationRevision {
+                current: global
+                    .map(|state| state.revision)
+                    .unwrap_or(Counter::new(1)),
+                git_identity: global.and_then(|state| state.git_identity_revision),
+            },
             global.and_then(|state| state.validation_revision),
             None,
             global.map(|state| &state.changes),
@@ -481,7 +485,10 @@ impl FactoryBackend {
         let effective = if let Some(project) = project {
             effective_snapshot(
                 Some(project.clone()),
-                local.map(|state| state.revision).unwrap_or(Counter::new(1)),
+                ironloom_service::configuration::ConfigurationRevision {
+                    current: local.map(|state| state.revision).unwrap_or(Counter::new(1)),
+                    git_identity: None,
+                },
                 local.and_then(|state| state.validation_revision),
                 Some(&base),
                 local.map(|state| &state.changes),
@@ -536,7 +543,10 @@ impl FactoryBackend {
         };
         effective_snapshot(
             effective.project_id.clone(),
-            effective.revision,
+            ironloom_service::configuration::ConfigurationRevision {
+                current: effective.revision,
+                git_identity: effective.git_identity_revision,
+            },
             effective.validation_revision,
             Some(&effective),
             None,
@@ -660,6 +670,18 @@ impl FactoryBackend {
         let state = StoredConfiguration {
             project_id: request.project_id.clone(),
             revision: Counter::new(revision),
+            git_identity_revision: if previous
+                .as_ref()
+                .and_then(|state| state.changes.setup.as_ref())
+                .map(|setup| &setup.git_identity)
+                == changes.setup.as_ref().map(|setup| &setup.git_identity)
+            {
+                previous
+                    .as_ref()
+                    .and_then(|state| state.git_identity_revision)
+            } else {
+                changes.setup.as_ref().map(|_| Counter::new(revision))
+            },
             validation_revision: if previous
                 .as_ref()
                 .and_then(|state| state.changes.validation.as_ref())
@@ -744,7 +766,10 @@ impl FactoryBackend {
                     let local = configuration_record(record, Some(&project))?;
                     let candidate = effective_snapshot(
                         Some(project.clone()),
-                        local.revision,
+                        ironloom_service::configuration::ConfigurationRevision {
+                            current: local.revision,
+                            git_identity: None,
+                        },
                         local.validation_revision,
                         Some(&snapshot),
                         Some(&local.changes),
@@ -761,7 +786,10 @@ impl FactoryBackend {
                     })?;
                     let previous = effective_snapshot(
                         Some(project),
-                        local.revision,
+                        ironloom_service::configuration::ConfigurationRevision {
+                            current: local.revision,
+                            git_identity: None,
+                        },
                         local.validation_revision,
                         Some(&before),
                         Some(&local.changes),
@@ -1114,6 +1142,10 @@ fn configuration_record(
         || record.project.as_ref() != project
         || record.assignment.is_some()
         || state.changes.validation.is_some() != state.validation_revision.is_some()
+        || state.changes.setup.is_some() != state.git_identity_revision.is_some()
+        || state
+            .git_identity_revision
+            .is_some_and(|revision| revision.get() == 0 || revision > state.revision)
         || state
             .validation_revision
             .is_some_and(|revision| revision.get() == 0 || revision > state.revision)

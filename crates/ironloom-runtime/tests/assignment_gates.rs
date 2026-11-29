@@ -296,7 +296,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
             )),
         );
         let credential=backend.credential(session.clone(),decode(json!({"command_id":"credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture","secret":{"type":"token","value":"inert fixture material"},"grantee":null,"permissions":[],"revoke":false}))).await.unwrap().unwrap().credential_id.clone();
-        backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
+        backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
         let project = ProjectId::new("project").unwrap();
         let repository = root.path().join(project.as_str()).join("repository");
         std::fs::create_dir_all(&repository).unwrap();
@@ -2333,6 +2333,111 @@ async fn completed_task_round_uses_genuine_source_read_commit_and_preserves_orig
             .unwrap()
             .len(),
         1
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; exact setup attribution and immutable native journals"]
+async fn setup_identity_turnover_invalidates_approval_without_rewriting_original_commit() {
+    let fixture = Fixture::open().await;
+    let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "git-identity")).await;
+    complete_commit_task(&fixture, &case, &worker).await;
+    let round = fixture
+        .backend
+        .prepare_assignment_commit_round(&case.claim, &worker, &review)
+        .await
+        .unwrap();
+    fixture.backend.clone().advance_role(case.claim.clone(), worker.clone(), workflow_provider(json!({"action":"commit_source","paths":["inspected.txt"],"message":"feat: selected setup identity"}))).await.unwrap();
+    fixture
+        .backend
+        .clone()
+        .advance_role(case.claim.clone(), worker.clone(), BTreeMap::new())
+        .await
+        .unwrap();
+    let tool = last_task_result(&fixture, &worker).await;
+    assert_eq!(tool["status"], "succeeded");
+    let result = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+    let original = fixture
+        .store
+        .assignment_records(
+            "assignment_source_commit",
+            &case.claim.assignment_id,
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(original.len(), 1);
+    let head = commit_git(case.source.parent().unwrap(), &["rev-parse", "HEAD"]).await;
+    assert_eq!(
+        commit_git(
+            case.source.parent().unwrap(),
+            &["show", "-s", "--format=%an <%ae>%n%cn <%ce>", "HEAD"]
+        )
+        .await,
+        b"Fixture Author <fixture@example.invalid>\nFixture Author <fixture@example.invalid>\n"
+    );
+    let initial = fixture
+        .backend
+        .configuration(fixture.session.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        round.review().target().plan().git_identity_revision,
+        initial.git_identity_revision
+    );
+    let selected = initial.setup.as_ref().unwrap().git_identity.clone();
+    let mut setup = serde_json::to_value(initial.setup.as_ref().unwrap()).unwrap();
+    setup["publish_branch"] = json!(true);
+    let unchanged = fixture.backend.configure(fixture.session.clone(), decode(json!({"command_id":"identity-unrelated","project_id":null,"expected_revision":initial.revision,"changes":{"setup":setup}}))).await.unwrap();
+    assert_eq!(
+        unchanged.git_identity_revision,
+        initial.git_identity_revision
+    );
+    fixture
+        .backend
+        .require_assignment_source_commit(&case.claim, &worker, &result)
+        .await
+        .unwrap();
+    let mut revision = unchanged.revision;
+    for (command, identity) in [
+        (
+            "identity-change",
+            json!({"name":"Other Selected","email":"other@example.invalid"}),
+        ),
+        ("identity-restore", json!(selected)),
+    ] {
+        setup["git_identity"] = identity;
+        let current = fixture.backend.configure(fixture.session.clone(), decode(json!({"command_id":command,"project_id":null,"expected_revision":revision,"changes":{"setup":setup}}))).await.unwrap();
+        revision = current.revision;
+        assert_ne!(current.git_identity_revision, initial.git_identity_revision);
+        assert!(matches!(
+            fixture
+                .backend
+                .require_assignment_source_commit(&case.claim, &worker, &result)
+                .await,
+            Err(ServiceError::ApprovalRequired)
+        ));
+    }
+    assert_eq!(
+        fixture
+            .store
+            .assignment_records(
+                "assignment_source_commit",
+                &case.claim.assignment_id,
+                None,
+                10
+            )
+            .await
+            .unwrap()[0]
+            .1
+            .body,
+        original[0].1.body
+    );
+    assert_eq!(
+        commit_git(case.source.parent().unwrap(), &["rev-parse", "HEAD"]).await,
+        head
     );
     fixture.close().await;
 }

@@ -111,7 +111,7 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
     let setup = config(
         "initial-settings",
         1,
-        json!({"setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false}}),
+        json!({"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false}}),
     );
     let result = backend
         .configure(session.clone(), setup.clone())

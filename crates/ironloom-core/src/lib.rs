@@ -243,3 +243,5 @@ pub const SANDBOX_RELEASE_EXEC: &str = "sandbox-exec";
 
 /// Shared argument and lifetime validation for controlled commands and required gates.
 pub mod commands;
+/// Operator-provided Git attribution shared by setup and fixed native operations.
+pub mod git;

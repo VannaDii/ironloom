@@ -400,6 +400,10 @@ impl FactoryBackend {
             .await?;
         let original = workspace
             .inspect_commit(
+                task.plan
+                    .git_identity
+                    .as_ref()
+                    .ok_or(ServiceError::ApprovalRequired)?,
                 &content.content.source_digest,
                 &request.paths,
                 &request.message,

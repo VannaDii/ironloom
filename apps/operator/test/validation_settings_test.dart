@@ -261,4 +261,83 @@ void main() {
       client.close();
     },
   );
+  testWidgets(
+    'installation editor saves exact operator Git attribution through CAS',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 4000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final initial = <String, Object?>{
+        ...settings('unused'),
+        'project_id': null,
+        'git_identity_revision': '2',
+        'setup': {
+          'git_identity': {
+            'name': 'Old Author',
+            'email': 'old@example.invalid',
+          },
+          'lesson_handling': 'project_only',
+          'delivery_confirmed': true,
+          'publish_branch': false,
+          'merge': false,
+          'deploy': false,
+        },
+      };
+      final submitted = <Map<String, dynamic>>[];
+      ConfigurationSnapshot? saved;
+      final client = IronloomClient(
+        ServerConnection(Uri.parse('https://settings.fixture/')),
+        MockClient((request) async {
+          expect(request.method, 'POST');
+          final command = jsonDecode(request.body) as Map<String, dynamic>;
+          submitted.add(command);
+          return http.Response(
+            jsonEncode({
+              ...initial,
+              'revision': '5',
+              'git_identity_revision': '5',
+              'setup': command['changes']['setup'],
+            }),
+            200,
+          );
+        }),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SettingsPage(
+              client: client,
+              settings: ConfigurationSnapshot.fromJson(initial),
+              onChanged: (value) => saved = value,
+              reload: () async {},
+            ),
+          ),
+        ),
+      );
+      await reveal(tester, 'Required Git name');
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Required Git name'),
+        'Selected Author',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Required Git email'),
+        'selected@example.invalid',
+      );
+      await reveal(tester, 'Save lesson & delivery choices');
+      await tester.tap(find.text('Save lesson & delivery choices'));
+      await settleHttp(tester);
+      expect(submitted, hasLength(1));
+      expect(submitted.single['project_id'], isNull);
+      expect(submitted.single['expected_revision'], '4');
+      expect(submitted.single['changes']['setup']['git_identity'], {
+        'name': 'Selected Author',
+        'email': 'selected@example.invalid',
+      });
+      expect(saved?.setup?.gitIdentity.name, 'Selected Author');
+      expect(saved?.gitIdentityRevision?.toJson(), '5');
+      await tester.pumpWidget(const SizedBox());
+      client.close();
+    },
+  );
 }

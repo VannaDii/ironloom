@@ -52,6 +52,25 @@
         "timeout_ms"
       ]
     },
+    "GitIdentityData": {
+      "description": "Unchecked construction draft for `GitIdentity`; validate before use.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "description": "Explicit attribution email; this does not establish account ownership.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Explicit attribution name; never inferred from the service or host account.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "email"
+      ]
+    },
     "ModelProfileId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "string",
@@ -134,11 +153,33 @@
           "description": "Canonical hash including model assignments and permissions.",
           "$ref": "#/$defs/ActorId"
         },
+        "git_identity": {
+          "description": "Exact installation attribution shown at approval; absent means unknown.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Validated"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "git_identity_revision": {
+          "description": "Installation configuration revision at the last actual attribution change.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "integration_order": {
           "description": "Explicit cross-assignment integration order; the destination is this plan's actual assignment.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated4"
+            "$ref": "#/$defs/Validated5"
           }
         },
         "model_assignments": {
@@ -168,14 +209,14 @@
           "description": "Explicit approved tasks and their dependencies; no implicit decomposition.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated3"
+            "$ref": "#/$defs/Validated4"
           }
         },
         "validation": {
           "description": "Exact project requirements shown for human approval; None is unknown.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated"
+              "$ref": "#/$defs/Validated2"
             },
             {
               "type": "null"
@@ -283,7 +324,7 @@
           "description": "Exact owner/repository-required gate selections; no additional gates are invented.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated2"
+            "$ref": "#/$defs/Validated3"
           }
         },
         "reviewer_role_id": {
@@ -299,17 +340,21 @@
     },
     "Validated": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/ProjectValidationData"
+      "$ref": "#/$defs/GitIdentityData"
     },
     "Validated2": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/GateSpecData"
+      "$ref": "#/$defs/ProjectValidationData"
     },
     "Validated3": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PlanTaskData"
+      "$ref": "#/$defs/GateSpecData"
     },
     "Validated4": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PlanTaskData"
+    },
+    "Validated5": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
       "$ref": "#/$defs/PlanIntegrationData"
     },

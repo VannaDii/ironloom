@@ -722,6 +722,12 @@ impl FactoryBackend {
             .await?;
         let original = workspace
             .inspect_merge(
+                target
+                    .task
+                    .plan
+                    .git_identity
+                    .as_ref()
+                    .ok_or(ServiceError::ApprovalRequired)?,
                 target.source.commit.commit(),
                 &target.destination_head,
                 &target.review.target().content().content.source_digest,
@@ -1319,6 +1325,13 @@ impl FactoryBackend {
             .await?;
         let original = workspace
             .inspect_merge_finalization(
+                materialized
+                    .target
+                    .task
+                    .plan
+                    .git_identity
+                    .as_ref()
+                    .ok_or(ServiceError::ApprovalRequired)?,
                 &materialized.native,
                 &request.review.target().content().content.source_digest,
                 &request.paths,
