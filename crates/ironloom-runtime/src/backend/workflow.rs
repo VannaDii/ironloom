@@ -107,6 +107,7 @@ impl FactoryBackend {
             Operation::Replay(outcome) => return read(outcome),
             Operation::Write(batch) => batch,
         };
+        batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.require(
             &original.operator_id,
@@ -159,6 +160,7 @@ impl FactoryBackend {
                 next.pending_questions.push(question);
             }
             HumanWait::Plan(plan) => {
+                let plan = self.bind_plan_validation(&mut batch, &plan).await?;
                 let expected = snapshot
                     .plan
                     .as_ref()
@@ -369,6 +371,7 @@ impl FactoryBackend {
             }
             Operation::Write(batch) => batch,
         };
+        batch.lock_configuration().await.map_err(database)?;
         if !batch
             .session_active(&session.session_id)
             .await
@@ -515,6 +518,8 @@ impl FactoryBackend {
             }
             CommandAction::Approve(request) => {
                 let plan = next.plan.as_ref().ok_or(ServiceError::Conflict)?;
+                self.require_current_plan_validation(&mut batch, plan)
+                    .await?;
                 ironloom_supervisor::workflow::approve(
                     plan,
                     &request.plan,

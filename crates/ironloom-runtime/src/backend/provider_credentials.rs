@@ -181,6 +181,7 @@ impl FactoryBackend {
                 .as_ref()
                 .map(|state| state.revision)
                 .unwrap_or(Counter::new(1)),
+            global.as_ref().and_then(|state| state.validation_revision),
             None,
             global.as_ref().map(|state| &state.changes),
             self.infrastructure.devices.clone(),
@@ -193,6 +194,7 @@ impl FactoryBackend {
                 .as_ref()
                 .map(|state| state.revision)
                 .unwrap_or(Counter::new(1)),
+            local.as_ref().and_then(|state| state.validation_revision),
             Some(&base),
             local.as_ref().map(|state| &state.changes),
             self.infrastructure.devices.clone(),
