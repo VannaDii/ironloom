@@ -151,10 +151,10 @@ pub mod downloads;
 /// Request-scoped trusted provider credential resolution.
 pub mod provider_credentials;
 
-/// Trusted fresh model source transfer composition.
-pub mod source_transfers;
 /// Service-owned source command and original transfer-handle composition.
 pub mod source_downloads;
+/// Trusted fresh model source transfer composition.
+pub mod source_transfers;
 
 /// Service-owned local engine maintenance and stream completion, separate from viewer delivery.
 pub mod engine_lifetimes;

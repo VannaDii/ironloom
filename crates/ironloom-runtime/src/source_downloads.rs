@@ -217,7 +217,7 @@ impl SourceDownloads {
     }
 
     async fn start(
-        &self,
+        self: &Arc<Self>,
         session: &AuthenticatedSession,
         command: &DownloadCommand,
         id: ActorId,
@@ -284,13 +284,17 @@ impl SourceDownloads {
             .lock()
             .map_err(|_| ServiceError::Unavailable)?
             .insert(id.clone(), transfer.clone());
-        let progress = transfer.start_fresh(model).await?;
-        if progress.terminated {
-            self.handles
-                .lock()
-                .map_err(|_| ServiceError::Unavailable)?
-                .remove(&id);
-        }
+        let (_, completion) = transfer.start_fresh_owned(model).await?;
+        let owner = self.clone();
+        let completed_id = id.clone();
+        tokio::spawn(async move {
+            if matches!(completion.await, Ok(Ok(progress)) if progress.terminated)
+                && let Ok(mut handles) = owner.handles.lock()
+            {
+                handles.remove(&completed_id);
+            }
+            // Errors/uncertain quiescence retain the original physical handle for cancellation.
+        });
         self.backend
             .download_command_status(session, command, &id)
             .await

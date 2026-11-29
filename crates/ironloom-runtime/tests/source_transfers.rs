@@ -653,13 +653,14 @@ async fn composed_download_route(
     assert_eq!(post(command.clone()).send().await.unwrap().status(), 403);
     assert_eq!(catalogs.calls.load(Ordering::SeqCst), 0);
     grants.0.store(true, Ordering::SeqCst);
-    let caller = tokio::spawn(post(command.clone()).send());
+    // The ordinary fresh POST must expose its durable ID while payload I/O is still held.
+    let response = tokio::time::timeout(WAIT, post(command.clone()).send())
+        .await
+        .expect("fresh Start must return before the held payload completes")
+        .unwrap();
     tokio::time::timeout(WAIT, started.notified())
         .await
         .unwrap();
-    caller.abort();
-    let _ = caller.await;
-    let response = post(command.clone()).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let pending: ironloom_models::factory::DownloadProgress = response.json().await.unwrap();
     assert!(!pending.terminated);
@@ -708,13 +709,13 @@ async fn composed_download_route(
     grants.0.store(true, Ordering::SeqCst);
     writer.await.unwrap();
     let start_cancel = json!({"command_id":"route-stalled-start","project_id":null,"host":"huggingface","repository_id":ROUTE_REPOSITORY,"revision":ROUTE_CANCEL_REVISION,"download_id":null,"operation":"start"});
-    let waiter = tokio::spawn(post(start_cancel.clone()).send());
+    let response = tokio::time::timeout(WAIT, post(start_cancel.clone()).send())
+        .await
+        .expect("fresh Start must expose cancellation before payload completion")
+        .unwrap();
     tokio::time::timeout(WAIT, stalled_started.notified())
         .await
         .unwrap();
-    waiter.abort();
-    let _ = waiter.await;
-    let response = post(start_cancel).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let active: ironloom_models::factory::DownloadProgress = response.json().await.unwrap();
     assert!(!active.terminated);
