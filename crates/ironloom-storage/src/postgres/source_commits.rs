@@ -10,6 +10,12 @@ fn body(revision: u64, inputs: &Value) -> Result<Value, DatabaseError> {
     Ok(serde_json::json!({"freeze_revision":revision, "inputs":inputs}))
 }
 impl Batch {
+    /// Takes the existing project Git scope after conversation serialization, before configuration
+    /// and dispatch locks. This serializes only the fixed original source-commit continuation.
+    pub async fn lock_source_commit_scope(&mut self, scope: &ActorId) -> Result<(), DatabaseError> {
+        scope_lock(&mut self.tx, scope.as_str()).await
+    }
+
     /// Records one exact fixed source-commit operation before staging or native commit effects.
     /// This never authorizes source edits. False means observe the original operation, not retry it.
     /// Current human/task/plan/content/review authority remains the runtime caller's responsibility.

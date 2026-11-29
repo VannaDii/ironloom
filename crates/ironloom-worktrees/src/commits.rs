@@ -1,7 +1,7 @@
 //! Fixed Git metadata effects over frozen source. These ports grant no task or delivery authority.
 use crate::lifecycle::{Workspace, configured_command, output};
 use ironloom_core::{ActorId, validation::required};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::process::Output;
 
@@ -29,7 +29,8 @@ pub enum CommitError {
 }
 
 /// Immutable service-journal inputs captured before staging; construction is read-only.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitPreparation {
     root: std::path::PathBuf,
     reference: String,
@@ -42,21 +43,24 @@ pub struct CommitPreparation {
     author: Identity,
     committer: Identity,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Identity {
     name: String,
     email: String,
     date: String,
 }
 /// The observed approved index tree, to persist before creating a commit or changing its ref.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StagedCommit {
     original: CommitPreparation,
     tree: ActorId,
     index: ActorId,
 }
 /// Exact observed local commit. It does not grant branch publication, merge or deployment permission.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceCommit {
     commit: ActorId,
     parent: ActorId,

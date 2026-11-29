@@ -23,6 +23,10 @@ pub struct AssignmentReview {
     gates: AssignmentGateResults,
 }
 impl AssignmentReview {
+    /// Actual original root worker for sibling integration authority checks.
+    pub(super) fn root(&self) -> &WorkerId {
+        &self.root
+    }
     /// Actual new service-created reviewer; never supplied by a workflow proposal.
     pub fn worker(&self) -> &WorkerId {
         &self.worker
@@ -514,6 +518,51 @@ impl FactoryBackend {
         }
         self.require_assignment_gate_results(claim, root, &target.gates)
             .await
+    }
+
+    /// Rechecks a saved current approval for only its exact frozen metadata commit continuation.
+    pub(super) async fn require_source_commit_review(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentReviewResult,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        let target = &expected.target;
+        if expected.decision != ReviewDecision::Approve
+            || !target.gates.original_claim(claim, &target.root)
+        {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        let saved = batch
+            .get(REVIEW_KIND, &target.key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let record = review_record(saved, run)?;
+        if !record.prepared
+            || record.target != *target
+            || record.result.as_ref().is_none_or(|saved| {
+                saved.eligibility != ReviewEligibility::Current || saved.result != *expected
+            })
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_source_commit_gates(batch, claim, run, &target.gates, id, inputs)
+            .await?;
+        self.require_review_configuration(batch, run, &target.gates, &target.role)
+            .await?;
+        self.require_readonly_reviewer(batch, run, target).await?;
+        self.require_worker(
+            &run.operator_id,
+            &target.worker,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        self.require_review_current(batch, claim, run).await
     }
 
     async fn review_observation_batch(

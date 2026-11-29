@@ -57,6 +57,10 @@ mod file_tools;
 #[cfg(target_os = "linux")]
 mod gates;
 #[cfg(target_os = "linux")]
+mod integration;
+#[cfg(target_os = "linux")]
+pub use integration::AssignmentSourceCommit;
+#[cfg(target_os = "linux")]
 mod review;
 #[cfg(target_os = "linux")]
 pub use review::{AssignmentReview, AssignmentReviewResult};

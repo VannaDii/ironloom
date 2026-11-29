@@ -142,6 +142,14 @@ impl FactoryBackend {
     ) -> Result<(), ServiceError> {
         self.require_gate_binding(claim, worker, &expected.binding)
             .await?;
+        self.require_saved_gate_results(expected).await?;
+        self.require_gate_binding(claim, worker, &expected.binding)
+            .await
+    }
+    async fn require_saved_gate_results(
+        &self,
+        expected: &AssignmentGateResults,
+    ) -> Result<(), ServiceError> {
         let required = &expected
             .binding
             .plan
@@ -189,8 +197,7 @@ impl FactoryBackend {
                 return Err(ServiceError::Conflict);
             }
         }
-        self.require_gate_binding(claim, worker, &expected.binding)
-            .await
+        Ok(())
     }
     /// Locks the original current gate/content binding for the sibling review stage.
     pub(super) async fn review_gate_batch(
@@ -292,6 +299,37 @@ impl FactoryBackend {
             &claim.assignment_id,
         )?;
         self.workspace_authority(claim, worker, &run).await?;
+        let binding = self
+            .gate_authority_in_batch(&mut batch, claim, worker, content, expected, &run)
+            .await?;
+        self.require_validation_record(&mut batch, claim, content)
+            .await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active(&run.origin_session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        Ok((batch, binding, run))
+    }
+    /// Rechecks gate plan/configuration authority without choosing a source-drain exception.
+    async fn gate_authority_in_batch(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        content: &SourceValidationContent,
+        expected: Option<&GateBinding>,
+        run: &AssignmentRun,
+    ) -> Result<GateBinding, ServiceError> {
+        if content.content.assignment_id != claim.assignment_id
+            || content.content.mutation_fence != claim.fence
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.workspace_authority(claim, worker, run).await?;
         let snapshot = conversations::stored_snapshot(
             batch
                 .get("conversation", &actor(run.conversation_id.as_str())?)
@@ -314,8 +352,7 @@ impl FactoryBackend {
             .approval
             .clone()
             .ok_or(ServiceError::ApprovalRequired)?;
-        self.require_current_plan_validation(&mut batch, &plan)
-            .await?;
+        self.require_current_plan_validation(batch, &plan).await?;
         ironloom_supervisor::workflow::approve(
             &plan,
             &approval,
@@ -349,8 +386,6 @@ impl FactoryBackend {
         if expected.is_some_and(|expected| expected != &binding) {
             return Err(ServiceError::Conflict);
         }
-        self.require_validation_record(&mut batch, claim, content)
-            .await?;
         batch.require_dispatch(claim).await.map_err(database)?;
         if !batch
             .session_active(&run.origin_session.session_id)
@@ -359,8 +394,33 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
-        Ok((batch, binding, run))
+        Ok(binding)
     }
+
+    /// Uses only the fixed original commit journal while preserving the exact gate authority/results.
+    pub(super) async fn require_source_commit_gates(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentGateResults,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        self.gate_authority_in_batch(
+            batch,
+            claim,
+            &expected.binding.worker,
+            &expected.content(),
+            Some(&expected.binding),
+            run,
+        )
+        .await?;
+        self.require_source_commit_content(batch, claim, &expected.content(), id, inputs)
+            .await?;
+        self.require_saved_gate_results(expected).await
+    }
+
     async fn gate_observation_batch(
         &self,
         run: &AssignmentRun,
