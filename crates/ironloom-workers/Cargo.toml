@@ -22,6 +22,7 @@ ironloom-worktrees = { path = "../ironloom-worktrees", version = "0.1.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix.workspace = true
+rustix.workspace = true
 
 [lints]
 workspace = true

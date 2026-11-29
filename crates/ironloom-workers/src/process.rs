@@ -151,6 +151,139 @@ pub async fn stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const EXIT_TEST_DEADLINE: Duration = Duration::from_secs(5);
+    const UNREAPED_TEST_WINDOW: Duration = Duration::from_millis(30);
+
+    struct OwnedTestChild(std::process::Child);
+
+    impl Drop for OwnedTestChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn notification_handle(
+        expected: &Identity,
+    ) -> Result<std::os::fd::OwnedFd, super::super::sandbox::SandboxError> {
+        if identity(expected.pid)? != *expected {
+            return Err(super::super::sandbox::SandboxError);
+        }
+        let pid = rustix::process::Pid::from_raw(expected.pid as i32)
+            .ok_or(super::super::sandbox::SandboxError)?;
+        let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK)
+            .map_err(|_| super::super::sandbox::SandboxError)?;
+        if identity(expected.pid)? != *expected {
+            return Err(super::super::sandbox::SandboxError);
+        }
+        Ok(fd)
+    }
+
+    fn kernel_notification(
+        fd: std::os::fd::OwnedFd,
+        flags: rustix::event::PollFlags,
+        deadline: Duration,
+    ) -> Result<rustix::event::PollFlags, super::super::sandbox::SandboxError> {
+        let timeout = rustix::event::Timespec::try_from(deadline)
+            .map_err(|_| super::super::sandbox::SandboxError)?;
+        let mut fds = [rustix::event::PollFd::new(&fd, flags)];
+        let count = rustix::event::poll(&mut fds, Some(&timeout))
+            .map_err(|_| super::super::sandbox::SandboxError)?;
+        let events = fds[0].revents();
+        if count != 1
+            || events.intersects(rustix::event::PollFlags::ERR | rustix::event::PollFlags::NVAL)
+        {
+            return Err(super::super::sandbox::SandboxError);
+        }
+        Ok(events)
+    }
+
+    fn blocked_child() -> OwnedTestChild {
+        use std::process::{Command, Stdio};
+        OwnedTestChild(
+            Command::new("/bin/sh")
+                .args(["-c", "read release; exit 7"])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    async fn qualify_terminal_notification(reap_before_wait: bool) {
+        use rustix::event::PollFlags;
+        let mut child = blocked_child();
+        let original = identity(child.0.id()).unwrap();
+        let fd = notification_handle(&original).unwrap();
+        let exit_fd = fd.try_clone().unwrap();
+        drop(child.0.stdin.take());
+        // A separate one-shot kernel notification witnesses exit without a status query.
+        let exit = tokio::task::spawn_blocking(move || {
+            kernel_notification(exit_fd, PollFlags::IN, EXIT_TEST_DEADLINE)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(exit.contains(PollFlags::IN));
+        assert!(!exit.contains(PollFlags::HUP));
+        if reap_before_wait {
+            assert_eq!(child.0.wait().unwrap().code(), Some(7));
+        }
+        // The closure owns the descriptor, and its single kernel wait has its own deadline.
+        let mut terminal = tokio::task::spawn_blocking(move || {
+            kernel_notification(fd, PollFlags::HUP, EXIT_TEST_DEADLINE)
+        });
+        if !reap_before_wait {
+            assert!(
+                tokio::time::timeout(UNREAPED_TEST_WINDOW, &mut terminal)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(child.0.wait().unwrap().code(), Some(7));
+        }
+        assert!(terminal.await.unwrap().unwrap().contains(PollFlags::HUP));
+        assert_eq!(boot_identity().unwrap(), original.boot);
+        assert_eq!(
+            std::fs::read_to_string(format!("/proc/{}/stat", original.pid))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_pidfd_notification_waits_for_actual_reaping() {
+        qualify_terminal_notification(false).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_pidfd_notification_retains_reaping_before_await() {
+        qualify_terminal_notification(true).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_pidfd_notification_denies_wrong_identity_and_timeout() {
+        let child = blocked_child();
+        let original = identity(child.0.id()).unwrap();
+        let mut wrong = original.clone();
+        wrong.start = Counter::new(original.start.get() + 1);
+        assert!(notification_handle(&wrong).is_err());
+        let fd = notification_handle(&original).unwrap();
+        assert!(
+            tokio::task::spawn_blocking(move || kernel_notification(
+                fd,
+                rustix::event::PollFlags::HUP,
+                UNREAPED_TEST_WINDOW
+            ))
+            .await
+            .unwrap()
+            .is_err()
+        );
+        assert_eq!(identity(original.pid).unwrap(), original);
+    }
+
     #[test]
     fn kernel_start_field_preserves_spaces_and_parentheses_in_command_names() {
         let tail = (3..=22)
