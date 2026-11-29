@@ -89,6 +89,8 @@ impl From<&DispatchLease> for ClaimDeadline {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseTransition {
+    /// Schedule the initial exact database deadline of a newly acquired claim.
+    Claimed,
     /// Schedule the exact new deadline from this renewal.
     Renewed,
     /// The original claim was explicitly released.
