@@ -543,7 +543,7 @@ impl FactoryBackend {
                 .find(|file| &file.path == path)
                 .ok_or(ServiceError::Unavailable)?;
             if selected.bytes.is_none()
-                || selected.checksum.is_none()
+                || selected.sha256.is_none()
                 || !matches!(
                     selected.checksum_provenance,
                     ironloom_models::factory::FileChecksumProvenance::Computed
