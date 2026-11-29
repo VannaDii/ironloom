@@ -17,6 +17,7 @@ struct CredentialState {
     credential_id: CredentialId,
     owner: OperatorId,
     label: ActorId,
+    material_kind: CredentialMaterialKind,
     revision: Counter,
     deleted: bool,
     // Retain empty entries to remove previously projected grants during delayed recovery.
@@ -100,6 +101,7 @@ impl FactoryBackend {
             credential_id: state.credential_id.clone(),
             owner: state.owner.clone(),
             label: state.label.clone(),
+            material_kind: state.material_kind,
             revision: state.revision,
             permissions,
         })
@@ -139,7 +141,10 @@ impl FactoryBackend {
             .authentication
             .open_credential(&state.owner, credential, &protected.ciphertext)
             .map_err(ServiceError::Authentication)?;
-        Ok((state.revision, secret))
+        Ok((
+            state.revision,
+            credential_material::Material::token_bytes(&secret, state.material_kind)?,
+        ))
     }
     /// Lists only current opaque metadata available through present credential-operation grants.
     pub async fn credentials(
@@ -254,6 +259,11 @@ impl FactoryBackend {
                         credential_id: id.clone(),
                         owner: session.operator_id.clone(),
                         label: request.label.clone().ok_or(ServiceError::Conflict)?,
+                        material_kind: request
+                            .secret
+                            .as_ref()
+                            .ok_or(ServiceError::Conflict)?
+                            .kind(),
                         revision: Counter::new(1),
                         deleted: false,
                         grants: BTreeMap::new(),
@@ -286,13 +296,13 @@ impl FactoryBackend {
                         if let Some(label) = &request.label {
                             state.label = label.clone();
                         }
+                        let material = credential_material::Material::from_input(
+                            request.secret.as_ref().ok_or(ServiceError::Conflict)?,
+                        )?;
+                        state.material_kind = material.kind();
                         let protected = self
                             .authentication
-                            .protect_credential(
-                                &state.owner,
-                                &id,
-                                request.secret.as_ref().ok_or(ServiceError::Conflict)?,
-                            )
+                            .protect_credential(&state.owner, &id, &material.protected_input()?)
                             .map_err(ServiceError::Authentication)?;
                         batch
                             .write_credential(

@@ -33,6 +33,7 @@ mod commands;
 mod configuration_bindings;
 mod controls;
 mod conversations;
+mod credential_material;
 mod credentials;
 mod download_authority;
 mod lessons;

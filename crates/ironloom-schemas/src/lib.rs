@@ -122,6 +122,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_service::factory::CredentialSummary>(
             "crates/ironloom-service/schemas/credential-summary.schema.json",
         )?,
+        schema::<ironloom_service::factory::CredentialMaterialInput>(
+            "crates/ironloom-service/schemas/credential-material-input.schema.json",
+        )?,
         schema::<ironloom_service::factory::CredentialCommand>(
             "crates/ironloom-service/schemas/credential-command.schema.json",
         )?,

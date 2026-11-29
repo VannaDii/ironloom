@@ -3180,7 +3180,10 @@
         "expected_revision": "0",
         "operation": "create",
         "label": "source-account",
-        "secret": "fixture-secret-only",
+        "secret": {
+          "type": "token",
+          "value": "fixture-secret-only"
+        },
         "grantee": null,
         "permissions": [],
         "revoke": false
@@ -3196,7 +3199,10 @@
         "expected_revision": "1",
         "operation": "delete",
         "label": "source-account",
-        "secret": "fixture-secret-only",
+        "secret": {
+          "type": "token",
+          "value": "fixture-secret-only"
+        },
         "grantee": null,
         "permissions": [],
         "revoke": false
@@ -5751,6 +5757,51 @@
         {
           "field": "changes.models.0.local_binding",
           "code": "local_engine_required"
+        }
+      ]
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "explicit-opaque-token",
+      "input": {
+        "type": "token",
+        "value": "fixture-only"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "explicit-inference-account-consent",
+      "input": {
+        "type": "chatgpt_oauth",
+        "completed_login": "server-validates-supported-login",
+        "inference_consent": true
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "account-consent-required",
+      "input": {
+        "type": "chatgpt_oauth",
+        "completed_login": "fixture-only",
+        "inference_consent": false
+      },
+      "expected_errors": [
+        {
+          "field": "inference_consent",
+          "code": "explicit_inference_consent_required"
+        }
+      ]
+    },
+    {
+      "contract": "credential_material_input",
+      "name": "opaque-old-secret-is-not-a-material-variant",
+      "input": "fixture-only",
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
         }
       ]
     }
