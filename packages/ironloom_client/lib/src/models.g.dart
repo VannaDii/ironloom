@@ -4041,6 +4041,73 @@ final class InstructionCopy implements WireModel {
   };
 }
 
+final class PlanTask implements WireModel {
+  factory PlanTask({
+    required WorkItemId taskId,
+    required ActorId roleId,
+    required String brief,
+    required List<String> writeFiles,
+    required List<String> writeDirectories,
+    required List<WorkItemId> dependsOn,
+  }) => PlanTask.fromJson({
+    'task_id': _json(taskId),
+    'role_id': _json(roleId),
+    'brief': _json(brief),
+    'write_files': _json(writeFiles),
+    'write_directories': _json(writeDirectories),
+    'depends_on': _json(dependsOn),
+  });
+  PlanTask._(
+    this.taskId,
+    this.roleId,
+    this.brief,
+    this.writeFiles,
+    this.writeDirectories,
+    this.dependsOn,
+  );
+  factory PlanTask.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "task_id",
+      "role_id",
+      "brief",
+      "write_files",
+      "write_directories",
+      "depends_on",
+    ]);
+    final value = PlanTask._(
+      r.read('task_id', WorkItemId.fromJson),
+      r.read('role_id', ActorId.fromJson),
+      r.read('brief', _string),
+      r.read('write_files', (v) => _list(v, _string)),
+      r.read('write_directories', (v) => _list(v, _string)),
+      r.read('depends_on', (v) => _list(v, WorkItemId.fromJson)),
+    );
+    value.validate();
+    return value;
+  }
+  final WorkItemId taskId;
+  final ActorId roleId;
+  final String brief;
+  final List<String> writeFiles;
+  final List<String> writeDirectories;
+  final List<WorkItemId> dependsOn;
+  @override
+  void validate() {
+    _required('brief', brief);
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'task_id': _json(taskId),
+    'role_id': _json(roleId),
+    'brief': _json(brief),
+    'write_files': _json(writeFiles),
+    'write_directories': _json(writeDirectories),
+    'depends_on': _json(dependsOn),
+  };
+}
+
 final class PlanRevision implements WireModel {
   factory PlanRevision({
     ProjectValidation? validation,
@@ -4049,6 +4116,7 @@ final class PlanRevision implements WireModel {
     required Counter revision,
     required ProjectId projectId,
     required String scope,
+    required List<PlanTask> tasks,
     required List<String> assumptions,
     required List<String> acceptanceCriteria,
     required ActorId contentHash,
@@ -4061,6 +4129,7 @@ final class PlanRevision implements WireModel {
     'revision': _json(revision),
     'project_id': _json(projectId),
     'scope': _json(scope),
+    'tasks': _json(tasks),
     'assumptions': _json(assumptions),
     'acceptance_criteria': _json(acceptanceCriteria),
     'content_hash': _json(contentHash),
@@ -4074,6 +4143,7 @@ final class PlanRevision implements WireModel {
     this.revision,
     this.projectId,
     this.scope,
+    this.tasks,
     this.assumptions,
     this.acceptanceCriteria,
     this.contentHash,
@@ -4088,6 +4158,7 @@ final class PlanRevision implements WireModel {
       "revision",
       "project_id",
       "scope",
+      "tasks",
       "assumptions",
       "acceptance_criteria",
       "content_hash",
@@ -4101,6 +4172,7 @@ final class PlanRevision implements WireModel {
       r.read('revision', Counter.fromJson),
       r.read('project_id', ProjectId.fromJson),
       r.read('scope', _string),
+      r.read('tasks', (v) => _list(v, PlanTask.fromJson)),
       r.read('assumptions', (v) => _list(v, _string)),
       r.read('acceptance_criteria', (v) => _list(v, _string)),
       r.read('content_hash', ActorId.fromJson),
@@ -4116,6 +4188,7 @@ final class PlanRevision implements WireModel {
   final Counter revision;
   final ProjectId projectId;
   final String scope;
+  final List<PlanTask> tasks;
   final List<String> assumptions;
   final List<String> acceptanceCriteria;
   final ActorId contentHash;
@@ -4134,6 +4207,7 @@ final class PlanRevision implements WireModel {
     'revision': _json(revision),
     'project_id': _json(projectId),
     'scope': _json(scope),
+    'tasks': _json(tasks),
     'assumptions': _json(assumptions),
     'acceptance_criteria': _json(acceptanceCriteria),
     'content_hash': _json(contentHash),

@@ -2481,8 +2481,9 @@ async fn workflow_fixture() {
         .await
         .unwrap();
     assert!(
-        matches!(interrupted, Err(ServiceError::Authentication(_))),
-        "fixture must interrupt result delivery after confirmed file persistence"
+        matches!(&interrupted, Err(ServiceError::Authentication(_))),
+        "fixture must interrupt result delivery after confirmed file persistence; actual error: {:?}",
+        interrupted.as_ref().err()
     );
     let saved_read = completed_effect.lock().unwrap().clone().unwrap();
     let observed_read = store
@@ -3711,7 +3712,7 @@ async fn approved_task_fixture(
             )
             .await
             .unwrap();
-        let plan = snapshot.plan.unwrap();
+        let plan = snapshot.plan.as_ref().unwrap();
         backend.command(session.clone(), serde_json::from_value(json!({"command_id":format!("task-approve-{revision}"),
             "project_id":project, "expected_revision":snapshot.revision, "action":{"type":"approve", "data":{"plan":{
                 "plan_id":plan.plan_id, "revision":plan.revision, "content_hash":plan.content_hash, "approved_by":session.operator_id}}}})).unwrap()).await.unwrap();
