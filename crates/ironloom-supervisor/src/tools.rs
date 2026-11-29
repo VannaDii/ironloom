@@ -161,7 +161,8 @@ impl Validate for WorkflowActionData {
                     ));
                 }
             }
-            WorkflowActionData::Complete { summary } | WorkflowActionData::Review { summary, .. } => required("summary", summary)?,
+            WorkflowActionData::Complete { summary }
+            | WorkflowActionData::Review { summary, .. } => required("summary", summary)?,
         }
         Ok(())
     }

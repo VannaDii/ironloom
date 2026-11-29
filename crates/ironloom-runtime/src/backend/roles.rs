@@ -96,6 +96,19 @@ impl FactoryBackend {
                     .is_none(),
                 None => true,
             };
+            // Only an actual prepared reviewer acquires this boundary. A completed original
+            // response may still resolve its immutable historical Review call after drift.
+            if needs_provider
+                && self
+                    .store
+                    .get(review::REVIEW_WORKER_KIND, &actor(worker.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .is_some()
+            {
+                self.require_assignment_review_target(&claim, &worker)
+                    .await?;
+            }
             let (_, profile) =
                 ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
                     .map_err(ServiceError::Validation)?;
