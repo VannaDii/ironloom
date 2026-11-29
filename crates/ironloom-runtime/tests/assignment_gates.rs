@@ -2660,7 +2660,7 @@ async fn ordered_integration_saved_intent_rejects_drift_before_materialize_and_f
             let index = commit_git(root, &["ls-files", "--stage", "-z"]).await;
             let contents = std::fs::read(&destination.source).ok();
             caller.abort();
-            assert!(caller.await.unwrap_err().is_cancelled());
+            assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
             commit_git(source.source.parent().unwrap(), &["-c","commit.gpgsign=false","commit","--no-gpg-sign","--allow-empty","-m","test: source changed after original saved intent"]).await;
             gate.release.notify_one();
             assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), worker.clone(), BTreeMap::new())).await.unwrap(), ironloom_runtime::backend::RoleStep::Progress));
