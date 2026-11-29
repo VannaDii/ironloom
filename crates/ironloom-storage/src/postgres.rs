@@ -26,6 +26,8 @@ pub mod processes;
 pub mod projects;
 /// Persisted inference identities and confirmed/uncertain execution observations.
 pub mod requests;
+/// Atomic canonical resource ownership shared across nodes and engines.
+pub mod resources;
 /// Historical turn outcomes and exact item lookup at durable service watermarks.
 pub mod turns;
 
