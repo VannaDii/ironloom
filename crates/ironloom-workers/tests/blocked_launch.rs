@@ -23,39 +23,73 @@ fn launch(root: &std::path::Path) -> Launch {
     )
     .unwrap()
 }
+const RELEASE_ARGS_ENV: &str = "IRONLOOM_TEST_RELEASE_GUARD_ARGS";
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+// Explicit subprocess entry: exercise the production guard without a runtime binary or namespaces.
+#[test]
+#[ignore = "subprocess fixture entry, selected only with explicit guard arguments"]
+fn production_release_guard_subprocess() {
+    let args = std::env::var(RELEASE_ARGS_ENV).expect("explicit fixture arguments are required");
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    if ironloom_workers::sandbox::release_main(args).is_err() {
+        std::process::exit(1);
+    }
+    unreachable!("successful release replaces the test subprocess");
+}
+
+fn faithful_helper(root: &std::path::Path, marker: &std::path::Path) -> std::path::PathBuf {
+    let helper = root.join("fixture-helper");
+    let args = vec![
+        "/bin/sh",
+        "-c",
+        "printf released > \"$1\"",
+        "fixture",
+        marker.to_str().unwrap(),
+    ];
+    // The outer gate faithfully accepts a byte OR EOF, like bubblewrap. Only the real
+    // production release guard may decide whether the original command can execute.
+    std::fs::write(&helper, format!(r#"#!/usr/bin/python3
+import json,os,sys
+json.loads(sys.stdin.buffer.readline())
+gate_read,gate_write=os.pipe()
+release_read,release_write=os.pipe()
+pid=os.fork()
+if pid==0:
+    os.close(gate_write)
+    os.close(release_write)
+    os.read(gate_read,1)
+    os.close(gate_read)
+    os.dup2(release_read,0)
+    os.close(release_read)
+    env=os.environ.copy()
+    env[{env_key}]={args}
+    os.execve({executable},[{executable},'--exact','production_release_guard_subprocess','--ignored','--nocapture'],env)
+os.close(gate_read)
+os.close(release_read)
+print(json.dumps({{'child-pid':pid}}),flush=True)
+release=sys.stdin.buffer.read(1)
+if release:
+    os.write(release_write,release)
+    os.write(gate_write,release)
+os.close(release_write)
+os.close(gate_write)
+_,status=os.waitpid(pid,0)
+os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
+"#,
+        env_key=serde_json::to_string(RELEASE_ARGS_ENV).unwrap(),
+        args=serde_json::to_string(&serde_json::to_string(&args).unwrap()).unwrap(),
+        executable=serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
+    )).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    helper
+}
+
 #[tokio::test]
 async fn original_helper_cannot_execute_before_both_durable_identity_releases() {
     let root = tempfile::tempdir().unwrap();
     let marker = root.path().join("released");
-    let helper = root.path().join("fixture-helper");
-    // This scripted helper tests both barriers, not containment.
-    std::fs::write(
-        &helper,
-        format!(
-            r#"#!/usr/bin/python3
-import json,os,sys
-json.loads(sys.stdin.buffer.readline())
-read,write=os.pipe()
-pid=os.fork()
-if pid==0:
-    os.close(0)
-    os.close(write)
-    if os.read(read,1)!=b'r': os._exit(1)
-    open({},'w').write('released')
-    os._exit(0)
-os.close(read)
-print(json.dumps({{'child-pid':pid}}),flush=True)
-if sys.stdin.buffer.read(1)==b'r': os.write(write,b'r')
-else: os.kill(pid,9)
-os.close(write)
-_,status=os.waitpid(pid,0)
-os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
-"#,
-            serde_json::to_string(marker.to_str().unwrap()).unwrap()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper = faithful_helper(root.path(), &marker);
     let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
     let mut pending = runner.prepare(launch(root.path())).await.unwrap();
     let identity = process::identity(pending.child().id().unwrap()).unwrap();
@@ -79,9 +113,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
     assert!(pending.release().await.is_err());
     let mut child = pending.into_child();
     assert!(child.wait().await.unwrap().success());
-    process::wait_gone(&namespace, std::time::Duration::from_secs(1))
-        .await
-        .unwrap();
+    process::wait_gone(&namespace, STOP_TIMEOUT).await.unwrap();
     assert_eq!(std::fs::read(marker).unwrap(), b"released");
 }
 #[tokio::test]
@@ -107,4 +139,37 @@ async fn missing_malformed_or_unbounded_namespace_report_cannot_release_payload(
         assert!(pending.release().await.is_err());
         let _ = pending.child().wait().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn staged_namespace_cannot_execute_when_service_release_writer_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("released");
+    let helper = faithful_helper(root.path(), &marker);
+    let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
+    let mut pending = runner.prepare(launch(root.path())).await.unwrap();
+    let original = process::identity(pending.child().id().unwrap()).unwrap();
+    let namespace = pending.stage(&original).await.unwrap();
+    assert_eq!(
+        process::child_identity(namespace.pid, &original).unwrap(),
+        namespace
+    );
+    assert!(!marker.exists(), "staging must leave the command blocked");
+    // Simulate the service losing its release writer after identity persistence but
+    // before final admission. The faithful outer gate proceeds on this EOF.
+    drop(pending.child().stdin.take().unwrap());
+    let mut child = pending.into_child();
+    let status = tokio::time::timeout(STOP_TIMEOUT, child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    process::wait_gone(&namespace, STOP_TIMEOUT).await.unwrap();
+    assert!(
+        !status.success(),
+        "the production guard must reject missing explicit release"
+    );
+    assert!(
+        !marker.exists(),
+        "EOF must never execute the original payload"
+    );
 }
