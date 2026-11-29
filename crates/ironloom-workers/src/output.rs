@@ -23,7 +23,7 @@ pub struct Chunk {
 /// Bounded capture retained for a final correlated tool outcome.
 #[derive(Debug)]
 pub struct Capture {
-    /// At most the configured fixed capture bound, decoded as display text.
+    /// A fixed bound of original bytes, lossily decoded as display text.
     pub text: String,
     /// All continuously consumed bytes, including discarded display overflow.
     pub bytes: u64,

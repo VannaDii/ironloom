@@ -48,8 +48,9 @@ impl Validate for CommandProposalData {
 }
 /// Advertises only complete validated proposals; adapters cannot execute them.
 pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
-    let schema = serde_json::to_value(schemars::schema_for!(CommandProposal))
+    let mut schema = serde_json::to_value(schemars::schema_for!(CommandProposal))
         .map_err(|_| ValidationErrors::field("tools", "schema_unavailable"))?;
+    schema["type"] = serde_json::Value::String("object".into());
     ToolDefinition::new(ToolDefinitionData {
         name:ActorId::new(COMMAND_TOOL).expect("static tool name"),
         description:"Run explicit argv inside the owned assignment workspace with a cleared environment and approved writable directories. Requires exact approved command.execute permission and current grants. Exact file grants never make parent directories writable; /artifacts is the role's managed output area. No unrestricted execution fallback exists.".into(),
@@ -73,6 +74,10 @@ mod tests {
     fn every_construction_path_rejects_injected_authority_and_unbounded_commands() {
         let valid =
             serde_json::json!({"argv":["/bin/sh","-c","printf complete"],"timeout_ms":"1000"});
+        assert!(
+            definition().is_ok(),
+            "the advertised tool must satisfy the same object-schema contract"
+        );
         let parsed: CommandProposal = serde_json::from_value(valid.clone()).unwrap();
         assert!(CommandProposal::new((*parsed).clone()).is_ok());
         assert!(decode::<CommandProposal>(&serde_json::to_vec(&valid).unwrap()).is_ok());
