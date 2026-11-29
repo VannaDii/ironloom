@@ -452,6 +452,7 @@ impl Provider for MistralKernel {
                 let mut normal = Normalizer::new(request.clone(), Dialect::ChatCompletions);
                 let deadline = tokio::time::Instant::now()
                     + Duration::from_millis(request.controls.max_duration_ms.get());
+                let mut completion = None;
                 let result: Result<(), AdapterError> = async {
                     let mut output = dispatch(&inner.sender, input, deadline).await?;
                     let _ = sender
@@ -488,6 +489,10 @@ impl Provider for MistralKernel {
                             _ => return Err(AdapterError::Interrupted),
                         };
                         for event in events {
+                            if event.kind == StreamKind::Completed {
+                                completion = Some(event);
+                                continue;
+                            }
                             tokio::time::timeout_at(deadline, sender.send(event))
                                 .await
                                 .map_err(|_| AdapterError::Interrupted)?
@@ -523,6 +528,11 @@ impl Provider for MistralKernel {
                     }
                 } else {
                     inner.facts.lock().unwrap_or_else(|e| e.into_inner()).active = None;
+                    // The SDK runner borrow and original active state are released before
+                    // publishing completion, independently of the output receiver's lifetime.
+                    if let Some(completion) = completion {
+                        let _ = tokio::time::timeout(STOP_TIMEOUT, sender.send(completion)).await;
+                    }
                 }
             });
             Ok(receiver)

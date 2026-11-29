@@ -88,7 +88,7 @@ impl FactoryBackend {
         ))
     }
 
-    /// Records confirmed stop of the original engine after its trusted adapter finished unloading.
+    /// Records confirmed stop of the original engine after trusted adapter unloading or observation.
     /// Helper-backed engines must also have their original process stop recorded; no new owner
     /// or lease expiry can stand in for observed termination.
     pub async fn engine_unloaded(
@@ -115,8 +115,15 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
-        let ledger = catalog
-            .ledger
+        let ledger = if resident.state == ResidentState::Ready {
+            catalog
+                .ledger
+                .uncertain(&admission.resident_id, &admission.owner)
+                .map_err(|_| ServiceError::Conflict)?
+        } else {
+            catalog.ledger.clone()
+        };
+        let ledger = ledger
             .stopped(&admission.resident_id, &admission.owner)
             .map_err(|_| ServiceError::Conflict)?;
         let catalog = ResourceCatalog::new(ResourceCatalogData {

@@ -150,12 +150,41 @@ impl OwnedEngine {
             requests: Arc::default(),
         }))
     }
+    async fn completed(
+        &self,
+        engine: &LocalEngine,
+        inference: &InferenceId,
+    ) -> Result<(), AdapterError> {
+        let observed = engine.owned_execution(&self.admission.resident_id).await?;
+        let active = observed.active.ok_or(AdapterError::Unavailable)?;
+        if active.contains(inference) {
+            return Err(AdapterError::Unavailable);
+        }
+        self.backend
+            .engine_inference_completed(&self.admission, inference)
+            .await
+            .map_err(|_| AdapterError::Unavailable)?;
+        if !observed.alive {
+            if !active.is_empty() {
+                return Err(AdapterError::Unavailable);
+            }
+            self.backend
+                .engine_unloaded(&self.admission)
+                .await
+                .map_err(|_| AdapterError::Unavailable)?;
+            let _ = self.stopped.send_replace(true);
+        }
+        Ok(())
+    }
     /// Unloads through a separately current role facade; only confirmed stop ends renewal and
     /// releases reservations. A failed authority or physical stop keeps original ownership intact.
     pub async fn unload(
         self: &Arc<Self>,
         binding: EngineRequestBinding,
     ) -> Result<(), AdapterError> {
+        if self.load.get().is_none() {
+            return Err(AdapterError::Unavailable);
+        }
         let facade = self.provider(binding).await?;
         facade
             .engine
@@ -219,8 +248,7 @@ impl Provider for OwnedEngineProvider {
                     ) && !completed
                     {
                         if owner
-                            .backend
-                            .engine_inference_completed(&owner.admission, &request.inference_id)
+                            .completed(&engine, &request.inference_id)
                             .await
                             .is_err()
                         {

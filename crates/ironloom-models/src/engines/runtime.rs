@@ -190,6 +190,23 @@ impl LocalEngine {
             state: self.state.clone(),
         }
     }
+    /// Observes cached execution facts for this exact original resident without granting use.
+    /// It performs no model/device discovery or generation. Original helper exit observation may
+    /// persist its confirmed stop; missing/unknown facts never authorize capacity reclamation.
+    pub fn owned_execution<'a>(
+        &'a self,
+        resident: &'a ResidentModelId,
+    ) -> BoxFuture<'a, Result<KernelState, AdapterError>> {
+        Box::pin(async move {
+            let state = self.state.lock().await;
+            let loaded = state
+                .loaded
+                .as_ref()
+                .filter(|loaded| &loaded.record.resident_id == resident)
+                .ok_or(AdapterError::Unavailable)?;
+            loaded.kernel.state().await
+        })
+    }
     fn check(&self, request: &EngineLoadRequest) -> Result<(), AdapterError> {
         if request.selection.engine.as_ref() != Some(&self.driver.capabilities().engine)
             || request.selection.devices.len() != 1
