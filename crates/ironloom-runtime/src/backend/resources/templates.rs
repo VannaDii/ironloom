@@ -14,6 +14,8 @@ const HASH_BUFFER_BYTES: usize = 8192;
 type Facts = (CapabilitySupport, Option<Vec<String>>);
 const UNKNOWN: Facts = (CapabilitySupport::Unknown, None);
 
+/// Applies recorded formatting facts only to the exact selected verified template and interpreter.
+/// Missing or mismatched facts remain unknown; this never analyzes a template or loads a model.
 pub(super) async fn selected(
     root: &Path,
     template: Option<&Path>,
