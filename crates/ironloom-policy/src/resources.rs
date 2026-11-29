@@ -1,6 +1,8 @@
 //! Pure admission against canonical physical pools; expiry is never reclaimed capacity.
 /// Stable physical-host and partition evidence reconciliation.
 pub mod identity;
+/// Validated current ownership, admission and reconciliation state.
+pub mod ledger;
 
 use crate::factory::ResourceReservation;
 use ironloom_core::{DeviceId, ResidentModelId};

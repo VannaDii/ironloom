@@ -1,9 +1,12 @@
 //! Reconcile trusted hardware evidence without treating nodes, ordinals or partitions as pools.
 use ironloom_core::{ActorId, DeviceId, HostId};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Scope supplied by the selected trusted discovery mechanism, never inferred from a node ID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum HardwareScope {
     /// A vendor hardware UUID; observation on another host requires explicit reconciliation.
     Global,
@@ -11,7 +14,8 @@ pub enum HardwareScope {
     Host,
 }
 /// Current hardware facts from a selected discovery mechanism on an enrolled physical host.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceEvidence {
     /// View identity; different containers may expose aliases of the same physical device.
     pub view_id: DeviceId,
@@ -25,7 +29,8 @@ pub struct DeviceEvidence {
     pub parent_id: Option<DeviceId>,
 }
 /// Durable relation from one observed alias or partition to one canonical physical pool.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceMapping {
     /// Exact evidence accepted when this mapping was reconciled.
     pub evidence: DeviceEvidence,
@@ -148,7 +153,7 @@ fn same_hardware(left: &DeviceEvidence, right: &DeviceEvidence) -> bool {
         && left.hardware_key == right.hardware_key
         && left.scope == right.scope
 }
-fn validate_registry(known: &[DeviceMapping]) -> Result<(), IdentityFailure> {
+pub(super) fn validate_registry(known: &[DeviceMapping]) -> Result<(), IdentityFailure> {
     let mut views = BTreeSet::new();
     for item in known {
         if !views.insert(&item.evidence.view_id)
@@ -179,7 +184,8 @@ fn validate_registry(known: &[DeviceMapping]) -> Result<(), IdentityFailure> {
                     && root.evidence.parent_id.is_none()
                     && root.evidence.host_id == item.evidence.host_id
                     && root.pool_id == item.pool_id
-            }) {
+            })
+        {
             return Err(IdentityFailure::MissingParent);
         }
     }

@@ -134,7 +134,7 @@ impl ResourceTransaction {
         if self.claim.is_none() {
             return Err(DatabaseError::Conflict);
         }
-        sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2")
+        sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2 FOR SHARE")
             .bind(kind).bind(id.as_str()).fetch_optional(&mut *self.tx).await?.map(record).transpose()
     }
     /// Reads the single current authority snapshot; absence is explicit fresh resource state.
