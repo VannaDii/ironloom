@@ -1592,147 +1592,199 @@ async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_b
 async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadmitted_assignment() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
-    let (mut fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
-    let first = fixture.case("slots-original", "4096").await;
-    let driver = scripted_driver(&first);
-    let reader = Arc::new(ScriptedRefreshRead::default());
-    reader.release.add_permits(4);
-    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
-        first.load.selection.devices[0].host_id.clone(),
-        ironloom_models::devices::native::Probe::Nvidia,
-        reader.clone(),
-    ));
-    let owners = Arc::new(
-        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
-            driver: driver.clone(),
-            complete: true,
-        })])
-        .unwrap()
-        .with_observer(observer),
-    );
-    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
-    driver.release.add_permits(2);
-    let original = owners
-        .prepare_role(
-            fixture.backend.clone(),
-            first.claim.clone(),
-            first.worker_id.clone(),
-            first.role_id.clone(),
-            "Synthetic local role preparation",
+    for original_session in ["active", "revoked", "expired"] {
+        let (mut fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
+        let controller = database.auth.register(
+        decode(json!({"username":"resource-controller","password":"fixture-controller-password"})),
+        Some(fixture.session.clone()), None,
+    ).await.unwrap().session;
+        assert_ne!(controller.operator_id, fixture.session.operator_id);
+        let first = fixture.case("slots-original", "4096").await;
+        let driver = scripted_driver(&first);
+        let reader = Arc::new(ScriptedRefreshRead::default());
+        reader.release.add_permits(4);
+        let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+            first.load.selection.devices[0].host_id.clone(),
+            ironloom_models::devices::native::Probe::Nvidia,
+            reader.clone(),
+        ));
+        let owners = Arc::new(
+            LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+                driver: driver.clone(),
+                complete: true,
+            })])
+            .unwrap()
+            .with_observer(observer),
+        );
+        fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+        driver.release.add_permits(2);
+        let original = owners
+            .prepare_role(
+                fixture.backend.clone(),
+                first.claim.clone(),
+                first.worker_id.clone(),
+                first.role_id.clone(),
+                "Synthetic local role preparation",
+            )
+            .await
+            .unwrap();
+        let next = fixture.case("slots-new", "2048").await;
+        let result = tokio::time::timeout(
+            WAIT,
+            fixture
+                .backend
+                .clone()
+                .start_configured_assignment(next.claim.clone()),
         )
         .await
+        .unwrap()
+        .unwrap()
         .unwrap();
-    let next = fixture.case("slots-new", "2048").await;
-    let result = tokio::time::timeout(
-        WAIT,
-        fixture
+        assert!(matches!(result, AssignmentProgress::WaitingForResources));
+        assert!(
+            driver.kernel.alive.load(Ordering::SeqCst),
+            "concurrency shortage cannot evict idle weights"
+        );
+        assert!(driver.kernel.requests.lock().unwrap().is_empty());
+        assert_eq!(driver.entered.available_permits(), 1);
+        let state = fixture.state().await;
+        assert_eq!(
+            state.1["ledger"]["reservations"].as_array().unwrap().len(),
+            1
+        );
+        let run = fixture
+            .store
+            .get("assignment", &id(next.claim.assignment_id.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.body["state"], "waiting_for_resources");
+        let conversation: ConversationId =
+            serde_json::from_value(run.body["conversation_id"].clone()).unwrap();
+        let waiting = fixture
             .backend
-            .clone()
-            .start_configured_assignment(next.claim.clone()),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert!(matches!(result, AssignmentProgress::WaitingForResources));
-    assert!(
-        driver.kernel.alive.load(Ordering::SeqCst),
-        "concurrency shortage cannot evict idle weights"
-    );
-    assert!(driver.kernel.requests.lock().unwrap().is_empty());
-    assert_eq!(driver.entered.available_permits(), 1);
-    let state = fixture.state().await;
-    assert_eq!(
-        state.1["ledger"]["reservations"].as_array().unwrap().len(),
-        1
-    );
-    let run = fixture
-        .store
-        .get("assignment", &id(next.claim.assignment_id.as_str()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(run.body["state"], "waiting_for_resources");
-    let conversation: ConversationId =
-        serde_json::from_value(run.body["conversation_id"].clone()).unwrap();
-    let waiting = fixture
-        .backend
-        .snapshot(fixture.session.clone(), conversation.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        waiting.execution_state,
-        Some(ironloom_queue::factory::ExecutionState::WaitingForResources)
-    );
-    assert!(
-        waiting.plan.is_none(),
-        "a read-only planning model has no fabricated approval"
-    );
-    let saved = fixture
-        .store
-        .get(
-            "assignment_resource_wait",
-            &id(next.claim.assignment_id.as_str()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(saved.body["reason"], "concurrency");
-    assert_eq!(saved.body["released"], true);
-    let unchanged = fixture.state().await;
-    fixture.grants.deny_worker.store(true, Ordering::SeqCst);
-    assert!(fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"denied-resource-resume","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.is_err());
-    fixture.grants.deny_worker.store(false, Ordering::SeqCst);
-    assert_eq!(fixture.state().await, unchanged);
-    let denied = fixture
-        .backend
-        .snapshot(fixture.session.clone(), conversation.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        denied.revision, waiting.revision,
-        "denied resume cannot requeue or mutate the original wait"
-    );
-    assert!(
-        owners
-            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .snapshot(fixture.session.clone(), conversation.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            waiting.execution_state,
+            Some(ironloom_queue::factory::ExecutionState::WaitingForResources)
+        );
+        assert!(
+            waiting.plan.is_none(),
+            "a read-only planning model has no fabricated approval"
+        );
+        let saved = fixture
+            .store
+            .get(
+                "assignment_resource_wait",
+                &id(next.claim.assignment_id.as_str()),
+            )
             .await
             .unwrap()
-    );
-    fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"resume-resource-wait","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
-    let resumed = fixture
-        .store
-        .claim_next(
-            &fixture.node,
-            &id("shared-service-instance"),
-            Duration::from_secs(120),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(resumed.assignment_id, next.claim.assignment_id);
-    assert!(resumed.fence > next.claim.fence);
-    finish_configured_local(
-        fixture.backend.clone().start_configured_assignment(resumed),
-        &driver,
-    )
-    .await;
-    assert_eq!(driver.entered.available_permits(), 2);
-    assert_eq!(
-        driver.kernel.requests.lock().unwrap().len(),
-        1,
-        "waiting never dispatched or replayed an inference"
-    );
-    assert!(
-        owners
-            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .unwrap();
+        assert_eq!(saved.body["reason"], "concurrency");
+        assert_eq!(saved.body["released"], true);
+        let unchanged = fixture.state().await;
+        fixture.grants.deny_worker.store(true, Ordering::SeqCst);
+        assert!(fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"denied-resource-resume","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.is_err());
+        fixture.grants.deny_worker.store(false, Ordering::SeqCst);
+        assert_eq!(fixture.state().await, unchanged);
+        let denied = fixture
+            .backend
+            .snapshot(fixture.session.clone(), conversation.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            denied.revision, waiting.revision,
+            "denied resume cannot requeue or mutate the original wait"
+        );
+        fixture.grants.deny_human.store(true, Ordering::SeqCst);
+        assert!(fixture.backend.command(controller.clone(), decode(json!({"command_id":"denied-controller-resource-resume","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.is_err());
+        fixture.grants.deny_human.store(false, Ordering::SeqCst);
+        assert_eq!(
+            fixture.state().await,
+            unchanged,
+            "controller authority is independently required"
+        );
+        if original_session != "active" {
+            if original_session == "revoked" {
+                database.auth.logout(fixture.session.clone()).await.unwrap();
+            } else {
+                sqlx::query("UPDATE ironloom.sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1")
+                .bind(fixture.session.session_id.as_str()).execute(&database.pool).await.unwrap();
+            }
+            let unchanged = fixture.state().await;
+            assert!(fixture.backend.command(controller.clone(), decode(json!({"command_id":"inactive-origin-resume","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.is_err(), "a live controller cannot replace an inactive original session");
+            assert_eq!(fixture.state().await, unchanged);
+            let retained = fixture
+                .store
+                .get("assignment", &id(next.claim.assignment_id.as_str()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                retained.body, run.body,
+                "inactive original session cannot mutate or requeue the wait"
+            );
+            drop(original);
+            drop(owners);
+            drop(driver);
+            database.cleanup(fixture).await;
+            continue;
+        }
+        assert!(
+            owners
+                .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+        );
+        fixture.backend.command(controller.clone(), decode(json!({"command_id":"resume-resource-wait","project_id":next.claim.project_id,"expected_revision":waiting.revision,"action":{"type":"control","data":{"assignment_id":next.claim.assignment_id,"action":"resume"}}}))).await.unwrap();
+        let resumed = fixture
+            .store
+            .claim_next(
+                &fixture.node,
+                &id("shared-service-instance"),
+                Duration::from_secs(120),
+            )
             .await
             .unwrap()
-    );
-    drop(original);
-    drop(owners);
-    drop(driver);
-    database.cleanup(fixture).await;
+            .unwrap();
+        assert_eq!(resumed.assignment_id, next.claim.assignment_id);
+        assert!(resumed.fence > next.claim.fence);
+        let resumed_run = fixture
+            .store
+            .get("assignment", &id(next.claim.assignment_id.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed_run.body["operator_id"], run.body["operator_id"]);
+        assert_eq!(
+            resumed_run.body["origin_session"], run.body["origin_session"],
+            "controller must not replace execution identity"
+        );
+        finish_configured_local(
+            fixture.backend.clone().start_configured_assignment(resumed),
+            &driver,
+        )
+        .await;
+        assert_eq!(driver.entered.available_permits(), 2);
+        assert_eq!(
+            driver.kernel.requests.lock().unwrap().len(),
+            1,
+            "waiting never dispatched or replayed an inference"
+        );
+        assert!(
+            owners
+                .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+                .await
+                .unwrap()
+        );
+        drop(original);
+        drop(owners);
+        drop(driver);
+        database.cleanup(fixture).await;
+    }
 }
 
 #[cfg(target_os = "linux")]

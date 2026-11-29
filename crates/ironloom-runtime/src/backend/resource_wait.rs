@@ -331,7 +331,7 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         if !batch
-            .session_active(&run.origin_session.session_id)
+            .session_active_for(&run.origin_session.session_id, &run.operator_id)
             .await
             .map_err(database)?
         {
