@@ -6,8 +6,11 @@ use ironloom_storage::postgres::{dispatch::DispatchLease, requests::InferenceSta
 
 const ROLE_DIALOG: &str = "role_dialog";
 
+/// Existing injected adapters or configured-service composition for one original role decision.
 pub(super) struct RoleProviders {
+    /// Already captured remote adapters; local service dispatch never falls back to these.
     pub(super) adapters: BTreeMap<ActorId, Arc<dyn Provider>>,
+    /// Selects the existing configured entrypoint rather than the explicit fixture injection port.
     pub(super) configured: bool,
 }
 
@@ -70,6 +73,7 @@ impl FactoryBackend {
         )
     }
 
+    /// Preserves explicit injection while composing local ownership only for configured dispatch.
     pub(super) fn start_role_response_with(
         self: Arc<Self>,
         claim: DispatchLease,

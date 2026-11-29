@@ -222,6 +222,7 @@ impl FactoryBackend {
         )
     }
 
+    /// Carries the original service adapter composition through a single persisted role step.
     pub(super) fn advance_role_with(
         self: Arc<Self>,
         claim: DispatchLease,
