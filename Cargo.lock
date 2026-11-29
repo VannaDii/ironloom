@@ -3401,6 +3401,7 @@ dependencies = [
 name = "ironloom-worktrees"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "ironloom-core",
  "nix 0.32.0",

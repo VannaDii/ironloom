@@ -159,3 +159,115 @@ impl GitHubTransport for &RecordingTransport {
         self.response.clone()
     }
 }
+
+struct ImportTransport {
+    responses: RefCell<std::collections::VecDeque<GitHubHttpResponse>>,
+    requests: RefCell<Vec<GitHubHttpRequest>>,
+}
+impl ImportTransport {
+    fn new(responses: &[(u16, &str)]) -> Self {
+        Self {
+            responses: RefCell::new(
+                responses
+                    .iter()
+                    .map(|(status, body)| GitHubHttpResponse {
+                        status: *status,
+                        body: (*body).to_owned(),
+                    })
+                    .collect(),
+            ),
+            requests: RefCell::new(Vec::new()),
+        }
+    }
+}
+impl GitHubTransport for &ImportTransport {
+    fn send(&self, request: GitHubHttpRequest) -> GitHubHttpResponse {
+        self.requests.borrow_mut().push(request);
+        self.responses
+            .borrow_mut()
+            .pop_front()
+            .expect("only original expected metadata reads")
+    }
+}
+#[test]
+fn project_import_keeps_exact_source_and_explicit_anonymous_or_private_auth() {
+    for token in [None, Some("fixture-private-token")] {
+        let transport = ImportTransport::new(&[
+            (
+                200,
+                r#"{"full_name":"owner/repository","default_branch":"main"}"#,
+            ),
+            (
+                200,
+                r#"{"object":{"type":"commit","sha":"1111111111111111111111111111111111111111"}}"#,
+            ),
+        ]);
+        let client = token.map_or_else(
+            || GitHubApiClient::anonymous(&transport),
+            |token| GitHubApiClient::new(token, &transport),
+        );
+        let source = client
+            .read_import_source(&RepositorySlug::new("owner/repository").unwrap())
+            .unwrap();
+        assert_eq!(
+            source.commit.unwrap().as_str(),
+            "1111111111111111111111111111111111111111"
+        );
+        assert_eq!(source.branch.as_str(), "main");
+        assert!(!format!("{client:?}").contains("fixture-private-token"));
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].path,
+            "/repos/owner/repository/git/ref/heads/main"
+        );
+        for request in requests.iter() {
+            assert_eq!(
+                request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name == "Authorization"),
+                token.is_some()
+            );
+        }
+    }
+}
+#[test]
+fn missing_metadata_is_never_itself_an_empty_repository_observation() {
+    for branches in [
+        (200, "[]", true),
+        (200, r#"[{"name":"other"}]"#, false),
+        (403, r#"{"message":"Forbidden"}"#, false),
+        (200, "{}", false),
+    ] {
+        let transport = ImportTransport::new(&[
+            (
+                200,
+                r#"{"full_name":"owner/repository","default_branch":"main"}"#,
+            ),
+            (404, r#"{"message":"Not Found"}"#),
+            (branches.0, branches.1),
+        ]);
+        let source = GitHubApiClient::anonymous(&transport)
+            .read_import_source(&RepositorySlug::new("owner/repository").unwrap());
+        if branches.2 {
+            assert!(
+                source.unwrap().commit.is_none(),
+                "native must still positively prove no advertised refs"
+            );
+        } else {
+            assert!(source.is_err());
+        }
+    }
+    let transport = ImportTransport::new(&[(401, r#"{"message":"Bad credentials"}"#)]);
+    assert!(
+        GitHubApiClient::new("revoked", &transport)
+            .read_import_source(&RepositorySlug::new("owner/repository").unwrap())
+            .is_err()
+    );
+    assert_eq!(
+        transport.requests.borrow().len(),
+        1,
+        "failed private authentication never falls back to anonymous"
+    );
+}

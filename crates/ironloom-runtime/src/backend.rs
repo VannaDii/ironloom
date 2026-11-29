@@ -134,6 +134,7 @@ pub struct FactoryBackend {
     installation: ActorId,
     infrastructure: BackendInfrastructure,
     remote_http: bool,
+    project_github: Option<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
     local_resources: Option<Arc<LocalResources>>,
     #[cfg(target_os = "linux")]
@@ -220,6 +221,7 @@ impl FactoryBackend {
             installation,
             infrastructure,
             remote_http: false,
+            project_github: None,
             reader_shutdown: tokio::sync::watch::channel(false).0,
             local_resources: None,
             #[cfg(target_os = "linux")]
@@ -228,6 +230,16 @@ impl FactoryBackend {
             command_runner: None,
         })
     }
+    /// Binds the existing GitHub metadata transport for project import source-of-truth reads.
+    /// This never changes the fixed native source host or supplies credential material.
+    pub fn with_project_github(
+        mut self,
+        transport: Arc<dyn ironloom_github::GitHubTransport + Send + Sync>,
+    ) -> Self {
+        self.project_github = Some(transport);
+        self
+    }
+
     /// Binds the compiled HTTP adapter for explicitly configured remote profiles only.
     /// Availability still requires a supported matching endpoint, billing and credential reference;
     /// this neither registers bare provider IDs nor chooses a model, endpoint or credential.
