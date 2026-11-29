@@ -2,7 +2,8 @@
 //! Only storage handles private files; loss of this handle never kills uncertain/recovered children.
 use ironloom_config::infrastructure::DependencyConfiguration;
 use ironloom_storage::managed::{
-    ManagedCluster, ManagedDatabase, ManagedMaterial, ManagedProcess, ManagedService, ManagedState,
+    ManagedCluster, ManagedConsumer, ManagedDatabase, ManagedMaterial, ManagedProcess,
+    ManagedService, ManagedState,
 };
 use std::{
     path::{Path, PathBuf},
@@ -47,6 +48,7 @@ pub struct DependencyServices {
     openfga_url: Option<String>,
     openfga_token: Option<String>,
     state: Option<ManagedState>,
+    consumer: Option<ManagedConsumer>,
     postgres: Option<Child>,
     openfga: Option<Child>,
     postgres_admin: Option<String>,
@@ -82,6 +84,16 @@ impl DependencyServices {
             match state.material()? {
                 Some(material) => Some(material),
                 None if mode != DependencyMode::Serve && state.is_owner() => {
+                    // Fresh credentials never authorize starting/adopting an existing cluster.
+                    if manage_pg {
+                        let cluster = ManagedCluster::open(
+                            config.managed_root.as_ref().ok_or(DependencyError)?,
+                            true,
+                        )?;
+                        if cluster.initialized()? {
+                            return Err(DependencyError);
+                        }
+                    }
                     fresh = true;
                     let (postgres_port, openfga_port) = free_ports(manage_pg, manage_fga)?;
                     let material = ManagedMaterial {
@@ -143,6 +155,7 @@ impl DependencyServices {
                 config.openfga_token.clone()
             },
             state: None,
+            consumer: None,
             postgres: None,
             openfga: None,
             postgres_admin: None,
@@ -158,7 +171,7 @@ impl DependencyServices {
             }
             let cluster = ManagedCluster::open(root, mode != DependencyMode::Serve)?;
             let initialized = cluster.initialized()?;
-            if !initialized && (!fresh || mode == DependencyMode::Serve) {
+            if fresh && initialized || !initialized && (!fresh || mode == DependencyMode::Serve) {
                 return Err(DependencyError);
             }
             version(&binary(config, "postgres"), POSTGRES_MAJOR, true).await?;
@@ -299,6 +312,7 @@ impl DependencyServices {
         } else if let Some(endpoint) = &result.openfga_url {
             wait_fga(endpoint, result.openfga_token.as_deref()).await?;
         }
+        result.consumer = Some(ManagedConsumer::open(&result.database_url).await?);
         if let Some(state) = &mut state {
             state.ready();
         }
@@ -333,13 +347,28 @@ impl DependencyServices {
         if !exclusive? {
             return Ok(());
         }
+        let Some(consumer) = self
+            .consumer
+            .take()
+            .ok_or(DependencyError)?
+            .exclusive_shutdown()
+            .await?
+        else {
+            return Ok(());
+        };
+        // A recovered authorization process is itself an uncertain consumer of managed PostgreSQL.
+        if !self.fga_application.is_empty() && self.openfga.is_none() {
+            return Ok(());
+        }
         let database = if let Some(url) = &self.postgres_admin {
             Some(ManagedDatabase::connect(url).await?)
         } else {
             None
         };
         if let Some(database) = &database
-            && database.has_other_clients(&self.fga_application).await?
+            && database
+                .has_other_clients(&self.fga_application, consumer.backend_pid())
+                .await?
         {
             database.close().await;
             return Ok(());

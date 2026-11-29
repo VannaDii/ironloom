@@ -15,6 +15,7 @@ const CONTROL: &str = "control.lock";
 const OWNER: &str = "owner.lock";
 const CONSUMERS: &str = "consumers.lock";
 const MAX_RECORD_BYTES: u64 = 65536;
+const CONSUMER_LOCK: i64 = 0x6972_6f6e_6c6f_6f6d;
 
 /// Redacted private-state failure. Existing state is never replaced after an error.
 #[derive(Debug, thiserror::Error)]
@@ -364,12 +365,63 @@ impl ManagedDatabase {
     pub async fn has_other_clients(
         &self,
         owned_fga_application: &str,
+        lifetime_pid: i32,
     ) -> Result<bool, ManagedError> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE backend_type='client backend' AND pid<>pg_backend_pid() AND application_name<>$1)").bind(owned_fga_application).fetch_one(&self.pool).await.map_err(|_|ManagedError)
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE backend_type='client backend' AND pid<>pg_backend_pid() AND pid<>$2 AND ($1='' OR application_name IS DISTINCT FROM $1))").bind(owned_fga_application).bind(lifetime_pid).fetch_one(&self.pool).await.map_err(|_|ManagedError)
     }
     /// Closes the lifecycle observer before terminating an owned PostgreSQL child.
     pub async fn close(&self) {
         self.pool.close().await;
+    }
+}
+/// Cross-node current-service lifetime on the actual selected PostgreSQL database.
+/// Connection loss releases the lock; no schema, identity, grant or persistent marker is created.
+pub struct ManagedConsumer {
+    connection: sqlx::PgConnection,
+    pid: i32,
+}
+impl ManagedConsumer {
+    /// Admits a selected service only while no owner has exclusive shutdown admission.
+    pub async fn open(url: &str) -> Result<Self, ManagedError> {
+        use sqlx::Connection;
+        let mut connection = sqlx::PgConnection::connect(url)
+            .await
+            .map_err(|_| ManagedError)?;
+        let admitted: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock_shared($1)")
+            .bind(CONSUMER_LOCK)
+            .fetch_one(&mut connection)
+            .await
+            .map_err(|_| ManagedError)?;
+        if !admitted {
+            return Err(ManagedError);
+        }
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut connection)
+            .await
+            .map_err(|_| ManagedError)?;
+        Ok(Self { connection, pid })
+    }
+    /// Releases this caller's shared lease and tries to exclude all other admitted service instances.
+    /// None preserves services. Retain the returned connection until owned process shutdown finishes.
+    pub async fn exclusive_shutdown(mut self) -> Result<Option<Self>, ManagedError> {
+        let released: bool = sqlx::query_scalar("SELECT pg_advisory_unlock_shared($1)")
+            .bind(CONSUMER_LOCK)
+            .fetch_one(&mut self.connection)
+            .await
+            .map_err(|_| ManagedError)?;
+        if !released {
+            return Err(ManagedError);
+        }
+        let exclusive: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(CONSUMER_LOCK)
+            .fetch_one(&mut self.connection)
+            .await
+            .map_err(|_| ManagedError)?;
+        if exclusive { Ok(Some(self)) } else { Ok(None) }
+    }
+    /// Exact observer process excluded from the owner's remaining raw-client check.
+    pub fn backend_pid(&self) -> i32 {
+        self.pid
     }
 }
 /// Scoped private subprocess input. No content or path is included in Debug/errors.

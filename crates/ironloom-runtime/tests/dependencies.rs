@@ -267,3 +267,177 @@ async fn configured_external_failure_never_creates_or_selects_managed_storage() 
     assert!(!config.state_root.as_ref().unwrap().exists());
     assert!(!config.managed_root.as_ref().unwrap().exists());
 }
+
+#[tokio::test]
+#[ignore = "requires isolated Linux PostgreSQL18 and pinned OpenFGA1.23 binaries; no Mac qualification"]
+async fn external_service_lifetimes_and_unknown_database_clients_prevent_owner_stop() {
+    for raw_client in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let managed = config(root.path());
+        let owner = DependencyServices::open(&managed, DependencyMode::InitializeDatabase)
+            .await
+            .unwrap();
+        let database = owner.database_url().to_owned();
+        initialize_application(&database).await;
+        let mut selected = config(root.path());
+        selected.database_url = Some(database.clone());
+        let external = if raw_client {
+            None
+        } else {
+            Some(
+                DependencyServices::open(&selected, DependencyMode::InitializeDatabase)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let raw = if raw_client {
+            Some(Store::connect(&database).await.unwrap())
+        } else {
+            None
+        };
+        owner.shutdown().await.unwrap();
+        let current = Store::connect(&database)
+            .await
+            .expect("owner preserves an admitted external instance or unknown raw client");
+        assert_eq!(
+            current.installation().await.unwrap().0.as_str(),
+            "native-fixture-installation"
+        );
+        current.close().await;
+        if let Some(external) = external {
+            external.shutdown().await.unwrap();
+        }
+        if let Some(raw) = raw {
+            raw.close().await;
+        }
+        let _retained = root.keep();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Linux PostgreSQL18 and pinned OpenFGA1.23 binaries; no Mac qualification"]
+async fn fresh_private_state_cannot_start_or_adopt_an_existing_cluster() {
+    let root = tempfile::tempdir().unwrap();
+    let original = config(root.path());
+    let owner = DependencyServices::open(&original, DependencyMode::InitializeDatabase)
+        .await
+        .unwrap();
+    let database = owner.database_url().to_owned();
+    initialize_application(&database).await;
+    owner.shutdown().await.unwrap();
+    assert!(!reachable(&database).await);
+    let mut fresh = config(root.path());
+    fresh.state_root = Some(root.path().join("new-private-state"));
+    assert!(
+        DependencyServices::open(&fresh, DependencyMode::Initialize)
+            .await
+            .is_err()
+    );
+    assert!(
+        !reachable(&database).await,
+        "fresh material must not start an existing cluster"
+    );
+    let state = ironloom_storage::managed::ManagedState::open(
+        fresh.state_root.as_ref().unwrap(),
+        &[11; 32],
+        false,
+    )
+    .unwrap();
+    assert!(
+        state.material().unwrap().is_none(),
+        "foreign cluster rejection must not mint replacement credentials"
+    );
+    drop(state);
+    let reopened = DependencyServices::open(&original, DependencyMode::InitializeDatabase)
+        .await
+        .unwrap();
+    assert_eq!(reopened.database_url(), database);
+    let store = Store::connect(&database).await.unwrap();
+    assert_eq!(
+        store.installation().await.unwrap().0.as_str(),
+        "native-fixture-installation"
+    );
+    store.close().await;
+    reopened.shutdown().await.unwrap();
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires isolated Linux PostgreSQL18 and pinned OpenFGA1.23 binaries; no Mac qualification"]
+async fn partial_postgres_restart_preserves_recovered_authorization_consumer() {
+    use ironloom_storage::managed::{ManagedService, ManagedState};
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let owner = DependencyServices::open(&config, DependencyMode::Initialize)
+        .await
+        .unwrap();
+    let database = owner.database_url().to_owned();
+    let endpoint = owner.openfga_url().unwrap().to_owned();
+    initialize_application(&database).await;
+    let observed =
+        ManagedState::open(config.state_root.as_ref().unwrap(), &[11; 32], false).unwrap();
+    let old_pg = observed.process(ManagedService::Postgres).unwrap().unwrap();
+    let old_fga = observed.process(ManagedService::OpenFga).unwrap().unwrap();
+    drop(observed);
+    // Simulate only the owned fixture PostgreSQL ending; FGA remains alive and may reconnect.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(old_pg.pid).unwrap()),
+        nix::sys::signal::Signal::SIGQUIT,
+    )
+    .unwrap();
+    drop(owner);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let status =
+                tokio::process::Command::new(config.postgres_bin.as_ref().unwrap().join("pg_ctl"))
+                    .arg("status")
+                    .arg("-D")
+                    .arg(config.managed_root.as_ref().unwrap().join("postgres"))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .unwrap();
+            if status.code() == Some(3) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let restarted = DependencyServices::open(&config, DependencyMode::Serve)
+        .await
+        .unwrap();
+    let observed =
+        ManagedState::open(config.state_root.as_ref().unwrap(), &[11; 32], false).unwrap();
+    assert_ne!(
+        observed
+            .process(ManagedService::Postgres)
+            .unwrap()
+            .unwrap()
+            .pid,
+        old_pg.pid
+    );
+    assert_eq!(
+        observed
+            .process(ManagedService::OpenFga)
+            .unwrap()
+            .unwrap()
+            .pid,
+        old_fga.pid
+    );
+    drop(observed);
+    restarted.shutdown().await.unwrap();
+    assert!(
+        reachable(&database).await,
+        "owned restarted PG is retained beneath recovered FGA"
+    );
+    assert!(
+        reqwest::get(format!("{endpoint}healthz"))
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let _retained = root.keep();
+}
