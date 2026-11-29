@@ -239,6 +239,25 @@ impl Workspace {
         }
         ActorId::new(revision).map_err(|_| WorkspaceError)
     }
+    /// Hashes exact source paths, file bytes, executable bits and contained symbolic links.
+    /// Includes dirty, untracked and ignored files; only the validated root Git pointer is omitted.
+    /// The caller must first freeze/drain source mutations and keep that ownership until validation
+    /// and coordinated commit finish. Revalidate before consuming a result: this detects observed
+    /// drift, but does not turn an externally writable directory into a read-only snapshot.
+    /// Escaping/cyclic links, metadata paths, hard-link aliases and nonregular entries fail closed.
+    pub async fn source_digest(&self) -> Result<ActorId, WorkspaceError> {
+        #[cfg(unix)]
+        {
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || crate::content::digest(&root, || {}))
+                .await
+                .map_err(|_| WorkspaceError)?
+        }
+        #[cfg(not(unix))]
+        {
+            Err(WorkspaceError)
+        }
+    }
     /// The existing shared assignment worktree; every role uses this same directory.
     pub fn root(&self) -> &Path {
         &self.root

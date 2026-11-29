@@ -340,6 +340,21 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         .await
         .unwrap();
     assert!(frozen.frozen && !frozen.drained);
+    assert!(
+        backend
+            .capture_assignment_validation_content(&claim, &worker, frozen.revision)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .get("validation_content", &id(claim.assignment_id.as_str()))
+            .await
+            .unwrap()
+            .is_none(),
+        "active original mutations must drain before content capture"
+    );
+
     backend
         .clone()
         .start_role_response(
@@ -425,6 +440,21 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         owners, 0,
         "read completion leaves no source-write ownership"
     );
+    let captured = backend
+        .capture_assignment_validation_content(&claim, &worker, frozen.revision)
+        .await
+        .unwrap();
+    assert_eq!(captured.content.assignment_id, claim.assignment_id);
+    assert_eq!(captured.content.mutation_fence, claim.fence);
+    backend
+        .require_assignment_validation_content(&claim, &worker, &captured)
+        .await
+        .unwrap();
+    let before_content = store
+        .get("validation_content", &id(claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
     let original = store
         .get("source_freeze", &id(claim.assignment_id.as_str()))
         .await
@@ -459,6 +489,21 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
             .await
             .is_err()
     );
+    assert!(
+        backend
+            .require_assignment_validation_content(&claim, &worker, &captured)
+            .await
+            .is_err()
+    );
+    let denied_content = store
+        .get("validation_content", &id(claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (denied_content.revision, denied_content.body),
+        (before_content.revision, before_content.body)
+    );
     grants.0.store(false, Ordering::SeqCst);
     let unchanged = store
         .get("source_freeze", &id(claim.assignment_id.as_str()))
@@ -469,11 +514,76 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         (unchanged.revision, unchanged.body),
         (original.revision, original.body)
     );
+    // Simulate an out-of-band dirty edit. It changes inspected content without a Git commit.
+    let head_before =
+        ironloom_worktrees::lifecycle::Workspace::repository_revision(root.path(), &project)
+            .await
+            .unwrap();
+    std::fs::write(
+        workspace.root().join("inspected.txt"),
+        "Dirty edited source.",
+    )
+    .unwrap();
+    assert!(
+        backend
+            .require_assignment_validation_content(&claim, &worker, &captured)
+            .await
+            .is_err()
+    );
+    let invalid = store
+        .get("validation_content", &id(claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(invalid.body["valid"], false);
+    std::fs::write(
+        workspace.root().join("inspected.txt"),
+        "Frozen source remains readable.",
+    )
+    .unwrap();
+    assert!(
+        backend
+            .require_assignment_validation_content(&claim, &worker, &captured)
+            .await
+            .is_err(),
+        "restoring bytes cannot revive an invalidated content token"
+    );
+    assert!(
+        backend
+            .capture_assignment_validation_content(&claim, &worker, frozen.revision)
+            .await
+            .is_err(),
+        "the same frozen revision cannot adopt changed content"
+    );
+    assert_eq!(
+        head_before,
+        ironloom_worktrees::lifecycle::Workspace::repository_revision(root.path(), &project)
+            .await
+            .unwrap()
+    );
     let resumed = backend
         .resume_assignment_source(&claim, &worker, frozen.revision)
         .await
         .unwrap();
     assert!(!resumed.frozen && resumed.revision > frozen.revision);
+    assert!(
+        backend
+            .require_assignment_validation_content(&claim, &worker, &captured)
+            .await
+            .is_err()
+    );
+    assert!(
+        backend
+            .capture_assignment_validation_content(&claim, &worker, frozen.revision)
+            .await
+            .is_err()
+    );
+    std::fs::write(
+        workspace.root().join("inspected.txt"),
+        "Corrected source awaiting new validation.",
+    )
+    .unwrap();
+
     assert!(
         backend
             .resume_assignment_source(&claim, &worker, frozen.revision)
@@ -484,7 +594,35 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         .freeze_assignment_source(&claim, &worker)
         .await
         .unwrap();
+    let corrected = backend
+        .capture_assignment_validation_content(&claim, &worker, next.revision)
+        .await
+        .unwrap();
+    assert_ne!(
+        corrected.content.source_digest,
+        captured.content.source_digest
+    );
+    assert_ne!(corrected.freeze_revision, captured.freeze_revision);
+    backend
+        .require_assignment_validation_content(&claim, &worker, &corrected)
+        .await
+        .unwrap();
+    let mut forged = corrected.clone();
+    forged.freeze_revision = frozen.revision;
+    assert!(
+        backend
+            .require_assignment_validation_content(&claim, &worker, &forged)
+            .await
+            .is_err()
+    );
     auth.logout(session).await.unwrap();
+    assert!(
+        backend
+            .require_assignment_validation_content(&claim, &worker, &corrected)
+            .await
+            .is_err()
+    );
+
     assert!(
         backend
             .resume_assignment_source(&claim, &worker, next.revision)
