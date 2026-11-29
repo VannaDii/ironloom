@@ -50,3 +50,6 @@ pub mod commits;
 
 #[cfg(unix)]
 mod content;
+
+/// Original creator-owned repository initialization and read-only native observation.
+pub mod projects;
