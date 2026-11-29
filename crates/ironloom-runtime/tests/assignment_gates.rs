@@ -25,6 +25,9 @@ use std::{
     },
     time::Duration,
 };
+const CONFIRMED_OWNER_TTL: Duration = Duration::from_secs(90);
+const LOST_OWNER_TTL: Duration = Duration::from_millis(20);
+
 fn id(text: &str) -> ActorId {
     ActorId::new(text).unwrap()
 }
@@ -711,7 +714,7 @@ async fn exercise() {
     fixture.released(3).await;
     fixture
         .store
-        .renew_claim(&held.claim, Duration::from_secs(30))
+        .renew_claim(&held.claim, CONFIRMED_OWNER_TTL)
         .await
         .unwrap();
     caller.abort();
@@ -810,21 +813,31 @@ async fn exercise() {
         Duration::from_secs(3),
     ))
     .await;
-    assert!(
-        fixture
-            .backend
-            .clone()
-            .run_assignment_gates(
-                expired.claim.clone(),
-                expired.worker.clone(),
-                expired.content.clone()
-            )
-            .await
-            .is_err()
-    );
-    let (_, observed) = fixture.observation(&expired).await;
+    let running = tokio::spawn({
+        let backend = fixture.backend.clone();
+        let claim = expired.claim.clone();
+        let worker = expired.worker.clone();
+        let content = expired.content.clone();
+        async move { backend.run_assignment_gates(claim, worker, content).await }
+    });
+    fixture.released(5).await;
+    let confirmed = fixture.store.observe_claim(&expired.claim).await.unwrap();
+    assert!(confirmed.claim.expires_at_ms.get() > expired.claim.expires_at_ms.get());
+    // Lose the real running owner's confirmed deadline, after release. A short setup claim
+    // alone is no longer an expiry scenario: admission first renews it to the canonical TTL.
+    fixture
+        .store
+        .renew_claim(&confirmed.claim, LOST_OWNER_TTL)
+        .await
+        .unwrap();
+    assert!(running.await.unwrap().is_err());
+    let (key, observed) = fixture.observation(&expired).await;
     assert_eq!(observed.body["outcome"]["cancelled"], true);
     assert_eq!(observed.body["outcome"]["result"]["status"], "failed");
+    assert_eq!(
+        fixture.store.process(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::processes::ProcessState::Stopped
+    );
     assert_eq!(fixture.launches(), 5);
     let drifted = Box::pin(fixture.case(
         "active-drift",
