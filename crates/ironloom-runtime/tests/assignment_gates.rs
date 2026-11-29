@@ -1468,15 +1468,37 @@ async fn prepared_commit_case_with_order(
     WorkerId,
     ironloom_runtime::backend::AssignmentReviewResult,
 ) {
+    Box::pin(prepared_commit_case_with_extra_tasks(
+        fixture,
+        name,
+        integration_order,
+        empty_destination,
+        vec![],
+    ))
+    .await
+}
+async fn prepared_commit_case_with_extra_tasks(
+    fixture: &Fixture,
+    name: &str,
+    integration_order: Vec<ironloom_process_graph::factory::PlanIntegration>,
+    empty_destination: bool,
+    extra_tasks: Vec<ironloom_process_graph::factory::PlanTask>,
+) -> (
+    Case,
+    WorkerId,
+    ironloom_runtime::backend::AssignmentReviewResult,
+) {
     let task = decode(
         json!({"task_id":"local-commit","role_id":"product-manager","brief":"Inspect and commit only the approved local path","write_files":["inspected.txt"],"write_directories":[],"depends_on":[]}),
     );
+    let mut tasks = vec![task];
+    tasks.extend(extra_tasks);
     let mut case = Box::pin(fixture.case_with_order(
         name,
         &["printf inspected-check"],
         10000,
         Duration::from_secs(30),
-        vec![task],
+        tasks,
         integration_order,
     ))
     .await;
@@ -2576,7 +2598,6 @@ async fn perform_order_action<T: serde::de::DeserializeOwned>(
     worker: &WorkerId,
     action: Value,
 ) -> T {
-    eprintln!("order action: response");
     let response = Box::pin(fixture.backend.clone().advance_role(
         case.claim.clone(),
         worker.clone(),
@@ -2588,7 +2609,6 @@ async fn perform_order_action<T: serde::de::DeserializeOwned>(
         response,
         ironloom_runtime::backend::RoleStep::Response(_)
     ));
-    eprintln!("order action: effect");
     let effect = Box::pin(fixture.backend.clone().advance_role(
         case.claim.clone(),
         worker.clone(),
@@ -2630,7 +2650,6 @@ async fn order_for_source(
 #[ignore = "requires disposable PostgreSQL; real Git and genuine scripted integration/repair decisions"]
 async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_conflict_repair() {
     tokio::spawn(async {
-        eprintln!("order phase: open");
         let fixture = Box::pin(Fixture::open()).await;
         let (source_a, worker_a, review_a) = Box::pin(prepared_commit_case(&fixture, "tool-source-a")).await;
         let commit_a = fixture.backend.clone().commit_assignment_source(source_a.claim.clone(), worker_a, review_a.clone(), vec!["inspected.txt".into()], "feat: first ordered source".into()).await.unwrap();
@@ -2640,20 +2659,19 @@ async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_c
         let review_b = Box::pin(recapture_combined_review(&fixture, &mut source_b)).await;
         let commit_b = fixture.backend.clone().commit_assignment_source(source_b.claim.clone(), worker_b, review_b.clone(), vec!["inspected.txt".into()], "feat: conflicting ordered source".into()).await.unwrap();
         let order = vec![order_for_source(&fixture, &source_a, &review_a).await, order_for_source(&fixture, &source_b, &review_b).await];
-        let (mut destination, worker, review) = Box::pin(prepared_commit_case_with_order(&fixture, "actual-order", order, true)).await;
+        let (mut destination, worker, review) = Box::pin(prepared_commit_case_with_extra_tasks(&fixture, "actual-order", order, true, vec![decode(json!({"task_id":"after-repair","role_id":"product-manager","brief":"Inspect only after the actual implementor completes its current repair","write_files":[],"write_directories":[],"depends_on":["local-commit"]}))])).await;
         Box::pin(complete_commit_task(&fixture, &destination, &worker)).await;
+        assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), destination.worker.clone(), BTreeMap::new())).await.unwrap(), ironloom_runtime::backend::RoleStep::Progress), "resolve the actual original delegation from its child's genuine completion before a new delegator decision");
         let initial = commit_git(destination.source.parent().unwrap(), &["rev-parse", "HEAD"]).await;
-        eprintln!("order phase: target");
         let target = fixture.backend.prepare_assignment_integration_target(&destination.claim, &worker, &review).await.unwrap();
         assert_eq!(target.position().get(), 1);
         let round = fixture.backend.prepare_assignment_integration_round(&destination.claim, &worker, &target).await.unwrap();
         assert_eq!(fixture.backend.prepare_assignment_integration_round(&destination.claim, &worker, &target).await.unwrap(), round);
-        eprintln!("order phase: first action");
         let first: ironloom_runtime::backend::AssignmentIntegrationMaterialization = Box::pin(perform_order_action(&fixture, &destination, &worker, json!({"action":"integrate_source","message":"Materialize only the exact first ordered source"}))).await;
         assert!(first.conflicts().is_empty());
         assert_eq!(commit_git(destination.source.parent().unwrap(), &["rev-parse", "HEAD"]).await, initial);
         assert!(fixture.backend.prepare_assignment_integration_target(&destination.claim, &worker, &review).await.is_err(), "materialization must not unlock the next source");
-        Box::pin(complete_commit_task(&fixture, &destination, &worker)).await;
+
         let combined_a = Box::pin(recapture_combined_review(&fixture, &mut destination)).await;
         fixture.backend.prepare_assignment_integration_finalization_round(&destination.claim, &worker, &first, &combined_a).await.unwrap();
         let merged_a: ironloom_runtime::backend::AssignmentIntegrationResult = Box::pin(perform_order_action(&fixture, &destination, &worker, json!({"action":"finalize_integration","paths":["inspected.txt"],"message":"Merge the freshly reviewed first combined source"}))).await;
@@ -2665,9 +2683,12 @@ async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_c
         let conflict: ironloom_runtime::backend::AssignmentIntegrationMaterialization = Box::pin(perform_order_action(&fixture, &destination, &worker, json!({"action":"integrate_source","message":"Materialize the exact second source without pretending conflicts are complete"}))).await;
         assert_eq!(conflict.conflicts(), &["inspected.txt"]);
         assert_eq!(String::from_utf8(commit_git(destination.source.parent().unwrap(), &["rev-parse", "HEAD"]).await).unwrap().trim(), merged_a.commit().commit().as_str());
-        Box::pin(complete_commit_task(&fixture, &destination, &worker)).await;
+
         let repair = fixture.backend.prepare_assignment_integration_repair_round(&destination.claim, &worker, &conflict).await.unwrap();
         assert_eq!(fixture.backend.prepare_assignment_integration_repair_round(&destination.claim, &worker, &conflict).await.unwrap(), repair);
+        assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), destination.worker.clone(), workflow_provider(json!({"action":"delegate_task","task_id":"after-repair"})))).await.unwrap(), ironloom_runtime::backend::RoleStep::Response(_)));
+        assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), destination.worker.clone(), BTreeMap::new())).await.unwrap(), ironloom_runtime::backend::RoleStep::Progress));
+        assert_eq!(last_task_result(&fixture, &destination.worker).await["status"], "failed", "old Complete cannot satisfy a currently active repair dependency");
         let files = BTreeMap::from([(id("fixture"), Arc::new(WorkflowResponse { name: "files", arguments: json!({"action":"write","path":"inspected.txt","contents":"Explicit implementor resolution combining both approved sources"}) }) as Arc<dyn ironloom_models::providers::Provider>)]);
         assert!(matches!(fixture.backend.clone().advance_role(destination.claim.clone(), worker.clone(), files).await.unwrap(), ironloom_runtime::backend::RoleStep::Response(_)));
         assert!(matches!(fixture.backend.clone().advance_role(destination.claim.clone(), worker.clone(), BTreeMap::new()).await.unwrap(), ironloom_runtime::backend::RoleStep::Progress));
@@ -2675,6 +2696,8 @@ async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_c
         let combined_b = Box::pin(recapture_combined_review(&fixture, &mut destination)).await;
         assert!(fixture.backend.prepare_assignment_integration_finalization_round(&destination.claim, &worker, &conflict, &combined_b).await.is_err(), "resolved edits are not the repair worker's actual new Complete");
         Box::pin(complete_commit_task(&fixture, &destination, &worker)).await;
+        assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), destination.worker.clone(), workflow_provider(json!({"action":"delegate_task","task_id":"after-repair"})))).await.unwrap(), ironloom_runtime::backend::RoleStep::Response(_)));
+        assert!(matches!(Box::pin(fixture.backend.clone().advance_role(destination.claim.clone(), destination.worker.clone(), BTreeMap::new())).await.unwrap(), ironloom_runtime::backend::RoleStep::Delegated(_)), "genuine new repair Complete restores ordinary dependency eligibility");
         fixture.backend.prepare_assignment_integration_finalization_round(&destination.claim, &worker, &conflict, &combined_b).await.unwrap();
         let merged_b: ironloom_runtime::backend::AssignmentIntegrationResult = Box::pin(perform_order_action(&fixture, &destination, &worker, json!({"action":"finalize_integration","paths":["inspected.txt"],"message":"Merge explicitly repaired independently reviewed combined source"}))).await;
         assert_eq!(merged_b.commit().destination(), merged_a.commit().commit());
