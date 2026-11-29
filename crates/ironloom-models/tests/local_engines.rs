@@ -12,6 +12,7 @@ use ironloom_workers::factory::StreamKind;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{os::unix::fs::PermissionsExt, time::Duration};
+const HOLD_COMPLETION: &str = "hold-completion";
 fn capabilities() -> EngineCapabilities {
     decode(&serde_json::to_vec(&json!({"engine":{"name":"llama.cpp","version":REVISION,"backend":"cpu","configuration_hash":"fixture"},"architectures":["llama"],"formats":["gguf"],"quantizations":["Q4_K_M"],"streaming":true,"tools":true,"draft_models":"unsupported","context_cache":"unsupported","batching":"unsupported","multi_gpu":"unsupported","accelerators":[]})).unwrap()).unwrap()
 }
@@ -469,6 +470,218 @@ async fn admitted_lifecycle_survives_caller_loss_reuses_residency_and_never_refr
         .unwrap();
     assert_eq!(state.state, EngineState::Stopped);
     assert_eq!(state.generation.get(), 2);
+}
+
+struct SelectedAuthority {
+    inner: std::sync::Arc<Authority>,
+    selection: ModelSelection,
+}
+impl ironloom_models::engines::runtime::EngineAuthority for SelectedAuthority {
+    fn artifact<'a>(
+        &'a self,
+        request: &'a EngineLoadRequest,
+    ) -> ironloom_core::BoxFuture<'a, Result<Artifact, AdapterError>> {
+        Box::pin(async move {
+            if request.selection != self.selection {
+                return Err(AdapterError::Interrupted);
+            }
+            ironloom_models::engines::runtime::EngineAuthority::artifact(
+                self.inner.as_ref(),
+                request,
+            )
+            .await
+        })
+    }
+    fn load<'a>(
+        &'a self,
+        request: &'a EngineLoadRequest,
+        reservations: &'a [ironloom_policy::factory::ResourceReservation],
+    ) -> ironloom_core::BoxFuture<'a, Result<ironloom_core::ResidentModelId, AdapterError>> {
+        Box::pin(async move {
+            if request.selection != self.selection {
+                return Err(AdapterError::Interrupted);
+            }
+            ironloom_models::engines::runtime::EngineAuthority::load(
+                self.inner.as_ref(),
+                request,
+                reservations,
+            )
+            .await
+        })
+    }
+    fn inference<'a>(
+        &'a self,
+        request: &'a InferenceRequest,
+        resident: &'a Residency,
+    ) -> ironloom_core::BoxFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            if request.selection != self.selection {
+                return Err(AdapterError::Interrupted);
+            }
+            ironloom_models::engines::runtime::EngineAuthority::inference(
+                self.inner.as_ref(),
+                request,
+                resident,
+            )
+            .await
+        })
+    }
+    fn unload<'a>(
+        &'a self,
+        resident: &'a Residency,
+    ) -> ironloom_core::BoxFuture<'a, Result<(), AdapterError>> {
+        ironloom_models::engines::runtime::EngineAuthority::unload(self.inner.as_ref(), resident)
+    }
+    fn spawn_helper<'a>(
+        &'a self,
+        request: &'a EngineLoadRequest,
+        resident: ironloom_core::ResidentModelId,
+        launch: ironloom_models::engines::runtime::HelperLaunch,
+    ) -> ironloom_core::BoxFuture<
+        'a,
+        Result<ironloom_models::engines::runtime::OwnedHelper, AdapterError>,
+    > {
+        ironloom_models::engines::runtime::EngineAuthority::spawn_helper(
+            self.inner.as_ref(),
+            request,
+            resident,
+            launch,
+        )
+    }
+    fn helper_connection<'a>(
+        &'a self,
+        process: &'a ironloom_core::ActorId,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> ironloom_core::BoxFuture<'a, Result<(), AdapterError>> {
+        ironloom_models::engines::runtime::EngineAuthority::helper_connection(
+            self.inner.as_ref(),
+            process,
+            local,
+            remote,
+        )
+    }
+    fn helper_stopped(
+        &self,
+        process: ironloom_core::ActorId,
+    ) -> ironloom_core::BoxFuture<'_, Result<(), AdapterError>> {
+        ironloom_models::engines::runtime::EngineAuthority::helper_stopped(
+            self.inner.as_ref(),
+            process,
+        )
+    }
+    fn resources(
+        &self,
+        engine: EngineIdentity,
+    ) -> ironloom_core::BoxFuture<'_, Result<Vec<DeviceResourceObservation>, AdapterError>> {
+        ironloom_models::engines::runtime::EngineAuthority::resources(self.inner.as_ref(), engine)
+    }
+}
+
+#[tokio::test]
+async fn authorized_provider_facades_reuse_one_owned_helper_without_changing_transport_or_active_request()
+ {
+    use ironloom_models::{
+        engines::{Engine, runtime::LocalEngine},
+        providers::Provider,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (root, driver, first_load, artifact) = fixture();
+    let first_authority = Arc::new(Authority {
+        artifact: artifact.clone(),
+        allowed: AtomicBool::new(true),
+    });
+    let engine = LocalEngine::new(
+        Arc::new(driver),
+        Arc::new(SelectedAuthority {
+            inner: first_authority.clone(),
+            selection: first_load.selection.clone(),
+        }),
+    );
+    let first_resident = engine
+        .load(first_load.clone(), vec![reservation()])
+        .await
+        .unwrap();
+    let original_helper = std::fs::read(root.path().join("owned-process.json")).unwrap();
+    let mut second_selection = (*first_load.selection).clone();
+    second_selection.provider = ironloom_core::ActorId::new("another-local-provider").unwrap();
+    second_selection.profile_id =
+        ironloom_core::ModelProfileId::new("another-local-profile").unwrap();
+    let second_selection = ModelSelection::new(second_selection).unwrap();
+    let second_authority = Arc::new(Authority {
+        artifact,
+        allowed: AtomicBool::new(true),
+    });
+    let second = engine.with_authority(Arc::new(SelectedAuthority {
+        inner: second_authority.clone(),
+        selection: second_selection.clone(),
+    }));
+    let second_load = EngineLoadRequest::new(EngineLoadRequestData {
+        selection: second_selection.clone(),
+        options: first_load.options.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        second
+            .load(second_load, vec![reservation()])
+            .await
+            .unwrap()
+            .resident_id,
+        first_resident.resident_id
+    );
+    std::fs::write(root.path().join(HOLD_COMPLETION), b"hold").unwrap();
+    let mut first_output = engine.stream(request()).await.unwrap();
+    while first_output.recv().await.unwrap().kind != StreamKind::TextDelta {}
+    let mut second_request = (*request()).clone();
+    second_request.inference_id = InferenceId::new("other-provider-request").unwrap();
+    second_request.selection = second_selection;
+    let second_request = InferenceRequest::new(second_request).unwrap();
+    assert!(second.stream(second_request.clone()).await.is_err());
+    assert!(
+        second
+            .cancel(second_request.inference_id.clone())
+            .await
+            .is_err(),
+        "a rejected second request cannot cancel the first active request"
+    );
+    assert_eq!(
+        engine
+            .owned_execution(&first_resident.resident_id)
+            .await
+            .unwrap()
+            .active,
+        Some(vec![request().inference_id.clone()])
+    );
+    assert!(
+        engine.stream(second_request.clone()).await.is_err(),
+        "another facade cannot borrow the original provider authority"
+    );
+    std::fs::remove_file(root.path().join(HOLD_COMPLETION)).unwrap();
+    while first_output.recv().await.is_some() {}
+    first_authority.allowed.store(false, Ordering::SeqCst);
+    let mut output = second.stream(second_request.clone()).await.unwrap();
+    let mut completed = false;
+    while let Some(event) = output.recv().await {
+        assert_eq!(
+            event.inference_id.as_ref(),
+            Some(&second_request.inference_id)
+        );
+        completed |= event.kind == StreamKind::Completed;
+    }
+    assert!(completed);
+    assert!(engine.stream(request()).await.is_err());
+    assert_eq!(
+        std::fs::read(root.path().join("owned-process.json")).unwrap(),
+        original_helper,
+        "same original helper generation, identity, endpoint and key path must be retained"
+    );
+    second
+        .unload(first_resident.resident_id.clone())
+        .await
+        .unwrap();
 }
 
 fn gguf(shards: u16) -> Vec<u8> {

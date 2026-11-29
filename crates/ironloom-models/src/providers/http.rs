@@ -189,6 +189,22 @@ impl HttpProvider {
             active: Arc::default(),
         })
     }
+    /// Binds one already-authorized local request identity to the same owned helper transport.
+    /// Remote provider identities remain fixed. The client, credentials and active cancellation
+    /// state are shared with the original helper generation; this never creates a connection pool.
+    pub(crate) fn local_request_provider(&self, provider: ActorId) -> Result<Self, AdapterError> {
+        if self.endpoint.billing != BillingMode::LocalEstimate {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut endpoint = self.endpoint.clone();
+        endpoint.provider = provider;
+        Ok(Self {
+            endpoint,
+            client: self.client.clone(),
+            credentials: self.credentials.clone(),
+            active: self.active.clone(),
+        })
+    }
     /// Returns declared capabilities without an inference probe.
     pub fn capabilities(&self) -> &Capabilities {
         &self.endpoint.capabilities
@@ -962,6 +978,19 @@ mod account_tests {
                 reasoning_efforts: vec!["high".into()],
                 stream_usage: false,
             },
+        }
+    }
+    #[test]
+    fn local_request_facade_never_rebinds_remote_provider_identity() {
+        for billing in [BillingMode::Account, BillingMode::ApiKey] {
+            let mut selected = endpoint();
+            selected.billing = billing;
+            let provider = HttpProvider::new(selected, Arc::new(NoResolution)).unwrap();
+            assert!(matches!(
+                provider.local_request_provider(ActorId::new("other").unwrap()),
+                Err(AdapterError::Unsupported)
+            ));
+            assert_eq!(provider.endpoint.provider.as_str(), "openai");
         }
     }
     #[test]

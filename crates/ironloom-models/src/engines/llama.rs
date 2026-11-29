@@ -540,6 +540,7 @@ impl Provider for LlamaKernel {
             } else {
                 providers.tools.clone()
             };
+            let provider = provider.local_request_provider(request.selection.provider.clone())?;
             provider.check(&request)?;
             let mut facts = inner.facts.lock().await;
             if facts.stopped
