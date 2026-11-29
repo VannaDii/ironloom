@@ -54,6 +54,9 @@ class _ValidationSettingsState extends State<ValidationSettings> {
             'Validation is not configured. Select a reviewer and the checks required by this project. Missing settings do not mean no checks.',
           ),
         const Text(
+          'Changes here are drafts until Save validation settings succeeds.',
+        ),
+        const Text(
           'These requirements do not grant merge or delivery permission. Commands must keep source read-only and place generated output in the allowed artifact area.',
         ),
         if (roles.isEmpty)
