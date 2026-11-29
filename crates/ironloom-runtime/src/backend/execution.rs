@@ -408,7 +408,11 @@ impl FactoryBackend {
             || request.selection.engine != profile.engine
             || request.selection.reasoning_effort != configured.reasoning_effort
             || request.controls != profile.generation_controls
-            || !self.infrastructure.providers.contains(&profile.provider)
+            || if profile.engine.is_some() {
+                !self.infrastructure.providers.contains(&profile.provider)
+            } else {
+                !self.remote_profile_available(profile, &current.endpoints)
+            }
             || match &local_selection {
                 Some(local) => {
                     request.selection != local.selection

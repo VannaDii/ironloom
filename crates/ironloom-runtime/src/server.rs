@@ -193,7 +193,8 @@ async fn serve_selected(
             },
         )
         .await
-        .map_err(|_| StartupError)?,
+        .map_err(|_| StartupError)?
+        .with_remote_http(),
     );
     let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
     // Validate now; the source constructor receives these exact bounds at adapter composition.

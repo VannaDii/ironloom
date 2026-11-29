@@ -93,6 +93,7 @@ pub struct FactoryBackend {
     authority: Arc<dyn Authority>,
     installation: ActorId,
     infrastructure: BackendInfrastructure,
+    remote_http: bool,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
     local_resources: Option<Arc<LocalResources>>,
     #[cfg(target_os = "linux")]
@@ -125,11 +126,19 @@ impl FactoryBackend {
             authority,
             installation,
             infrastructure,
+            remote_http: false,
             reader_shutdown: tokio::sync::watch::channel(false).0,
             local_resources: None,
             #[cfg(target_os = "linux")]
             command_runner: None,
         })
+    }
+    /// Binds the compiled HTTP adapter for explicitly configured remote profiles only.
+    /// Availability still requires a supported matching endpoint, billing and credential reference;
+    /// this neither registers bare provider IDs nor chooses a model, endpoint or credential.
+    pub fn with_remote_http(mut self) -> Self {
+        self.remote_http = true;
+        self
     }
     /// Binds trusted containment executables; construction performs no capability probe or launch.
     #[cfg(target_os = "linux")]
@@ -231,7 +240,7 @@ impl FactoryBackend {
             let adapter = if let Some(engine) = &profile.engine {
                 self.infrastructure.engines.contains(engine)
             } else {
-                self.infrastructure.providers.contains(&profile.provider)
+                self.remote_profile_available(profile, endpoints)
             };
             if !adapter {
                 continue;

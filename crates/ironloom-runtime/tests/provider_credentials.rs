@@ -413,6 +413,8 @@ async fn remote_composition_cases(fixture: &mut Fixture) {
         "remote-live",
         "remote-denied",
         "remote-changed",
+        "remote-missing-endpoint",
+        "remote-missing-credential",
         "remote-deleted-credential",
         "remote-expired",
         "remote-foreign-fence",
@@ -492,6 +494,31 @@ async fn remote_composition_cases(fixture: &mut Fixture) {
                     )
                     .await
                     .unwrap();
+            }
+            "remote-missing-endpoint" | "remote-missing-credential" => {
+                let changes = if name == "remote-missing-endpoint" {
+                    json!({"endpoints":[]})
+                } else {
+                    let mut models = case.models.clone();
+                    models[0]["credential_id"] = serde_json::Value::Null;
+                    json!({"models":models})
+                };
+                let updated = fixture
+                    .backend
+                    .configure(
+                        fixture.session.clone(),
+                        serde_json::from_value(json!({
+                            "command_id":format!("change-{name}"),"project_id":case.project,
+                            "expected_revision":case.revision,"changes":changes
+                        }))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    !updated.execution_ready,
+                    "installed HTTP adapter cannot supply missing explicit configuration"
+                );
             }
             "remote-expired" => {
                 // The admitted request retains the original fence; only its real DB deadline expires.
@@ -645,7 +672,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
             grants.clone(),
             BackendInfrastructure {
                 node_id: node.clone(),
-                providers: BTreeSet::from([id("fixture")]),
+                providers: BTreeSet::new(),
                 engines: vec![],
                 devices: vec![],
                 sandbox_available: true,
@@ -653,7 +680,8 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
             },
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .with_remote_http(),
     );
     let credential=backend.credential(session.clone(),serde_json::from_value(json!({"command_id":"create-provider-credential","credential_id":null,"expected_revision":"0","operation":"create",
         "label":"fixture-provider","secret":{"type":"token","value":"inert fixture secret; never sent to a provider"},"grantee":null,"permissions":[],"revoke":false})).unwrap()).await.unwrap().unwrap().credential_id.clone();
