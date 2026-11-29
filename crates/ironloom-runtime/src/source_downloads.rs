@@ -34,6 +34,14 @@ struct DownloadReceipt {
 pub trait SourceCatalog: FileCatalog {
     /// Browses the exact selected source with account-bound continuation; no inference is used.
     fn search(&self, query: SourceQuery) -> BoxFuture<'_, Result<SourcePage, AdapterError>>;
+    /// Reads an exact pinned card for metadata assessment. Unsupported adapters fail closed.
+    fn card(
+        &self,
+        _repository: ActorId,
+        _revision: ActorId,
+    ) -> BoxFuture<'_, Result<ModelCard, AdapterError>> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
     /// Resolves only the explicitly selected repository/revision; no latest revision substitution.
     fn metadata(
         &self,
@@ -42,6 +50,13 @@ pub trait SourceCatalog: FileCatalog {
     ) -> BoxFuture<'_, Result<ModelSource, AdapterError>>;
 }
 impl SourceCatalog for HubHttp {
+    fn card(
+        &self,
+        repository: ActorId,
+        revision: ActorId,
+    ) -> BoxFuture<'_, Result<ModelCard, AdapterError>> {
+        Box::pin(self.card_at(repository, revision))
+    }
     fn search(&self, query: SourceQuery) -> BoxFuture<'_, Result<SourcePage, AdapterError>> {
         Box::pin(HubHttp::search(self, query))
     }
