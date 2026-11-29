@@ -177,18 +177,99 @@ impl FactoryBackend {
             }
         })
     }
+    /// Reconciles only the original retained Git effect, even after claim expiry/uncertainty.
+    /// It never creates a directory/branch, retries checkout, renews a lease or grants new dispatch.
+    /// Missing, initializing, locked or falsely registered work retains its pending ownership.
+    pub fn reconcile_assignment_workspace<'a>(
+        &'a self,
+        claim: &'a DispatchLease,
+        worker: &'a WorkerId,
+    ) -> BoxFuture<'a, Result<(), ServiceError>> {
+        Box::pin(async move {
+            let run = stored_run(
+                self.store
+                    .get("assignment", &actor(claim.assignment_id.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Unavailable)?,
+                &claim.assignment_id,
+            )?;
+            self.workspace_worker_authority(claim, worker, &run).await?;
+            let scope = actor(&format!("project-git:{}", run.project_id.as_str()))?;
+            let request = serde_json::json!({"assignment":run.assignment_id,"worker":worker,"fence":claim.fence,"observation_only":true});
+            let mut batch = self.workspace_batch(&run, &scope, &request).await?;
+            batch
+                .require_mutation_observer(claim)
+                .await
+                .map_err(database)?;
+            self.workspace_worker_authority(claim, worker, &run).await?;
+            let record = batch
+                .get(WORKSPACE_KIND, &actor(run.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?;
+            if record.project.as_ref() != Some(&run.project_id)
+                || record.assignment.as_ref() != Some(&run.assignment_id)
+            {
+                return Err(ServiceError::Unavailable);
+            }
+            let binding: AssignmentWorkspace = read(record.body)?;
+            let mutation = actor(&format!("workspace-{}", run.assignment_id.as_str()))?;
+            let original = self
+                .store
+                .mutation(&mutation)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?;
+            if binding.project_id != run.project_id
+                || binding.assignment_id != run.assignment_id
+                || binding.owner_node != claim.node_id
+                || binding.mutation_fence != claim.fence
+                || binding.branch.as_str() != format!("assignment/{}", run.assignment_id.as_str())
+                || original.assignment_id != run.assignment_id
+                || original.fence != claim.fence
+                || original.operation.as_str() != CREATE_WORKSPACE
+                || original.body != value(&binding)?
+                || original.state == MutationState::NotApplied
+            {
+                return Err(ServiceError::Conflict);
+            }
+            Workspace::attach(
+                &self.infrastructure.projects_root,
+                &run.project_id,
+                &run.assignment_id,
+                &binding.base_revision,
+            )
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+            batch
+                .observe_mutation(claim, &mutation, MutationState::Applied)
+                .await
+                .map_err(database)?;
+            (*batch).commit(&value(&binding)?).await.map_err(database)?;
+            Ok(())
+        })
+    }
     async fn workspace_authority(
         &self,
         claim: &DispatchLease,
         worker: &WorkerId,
         run: &AssignmentRun,
     ) -> Result<(), ServiceError> {
-        self.role_authority(claim, run).await?;
         if run.pause_requested
             || !matches!(run.state, ExecutionState::Queued | ExecutionState::Running)
         {
             return Err(ServiceError::Conflict);
         }
+        self.workspace_worker_authority(claim, worker, run).await
+    }
+    async fn workspace_worker_authority(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        run: &AssignmentRun,
+    ) -> Result<(), ServiceError> {
+        self.role_authority(claim, run).await?;
         let record = self
             .store
             .get("role_worker", &actor(worker.as_str())?)

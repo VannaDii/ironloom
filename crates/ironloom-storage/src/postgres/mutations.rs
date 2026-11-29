@@ -99,6 +99,19 @@ impl Batch {
             .bind(id.as_str()).bind(claim.assignment_id.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?).bind(operation.as_str()).bind(body).execute(&mut *self.tx).await?;
         Ok(true)
     }
+    /// Locks the exact retained owner/fence for observation only, including expired/uncertain claims.
+    /// This never permits new dispatch, lease renewal, mutation preparation or path acquisition.
+    pub async fn require_mutation_observer(
+        &mut self,
+        claim: &DispatchLease,
+    ) -> Result<(), DatabaseError> {
+        let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.dispatch WHERE assignment_id=$1 AND project_id=$2 AND owner_node_id=$3 AND claim_node_id=$3 AND claim_instance=$4 AND fence=$5 AND state='claimed' FOR UPDATE)")
+            .bind(claim.assignment_id.as_str()).bind(claim.project_id.as_str()).bind(claim.node_id.as_str()).bind(claim.instance.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?).fetch_one(&mut *self.tx).await?;
+        if !owned {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
+    }
     /// Records this exact owner's observation even after expiry; expiry never proves an effect ended.
     /// Only an observed terminal state permits the existing affected-path ledger to be released.
     pub async fn observe_mutation(
@@ -107,11 +120,7 @@ impl Batch {
         id: &ActorId,
         next: MutationState,
     ) -> Result<(), DatabaseError> {
-        let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.dispatch WHERE assignment_id=$1 AND project_id=$2 AND owner_node_id=$3 AND claim_instance=$4 AND fence=$5 AND state='claimed' FOR UPDATE)")
-            .bind(claim.assignment_id.as_str()).bind(claim.project_id.as_str()).bind(claim.node_id.as_str()).bind(claim.instance.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?).fetch_one(&mut *self.tx).await?;
-        if !owned {
-            return Err(DatabaseError::Conflict);
-        }
+        self.require_mutation_observer(claim).await?;
         let previous: String = sqlx::query_scalar("SELECT state FROM ironloom.external_mutations WHERE mutation_id=$1 AND assignment_id=$2 AND fence=$3 FOR UPDATE")
             .bind(id.as_str()).bind(claim.assignment_id.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?).fetch_optional(&mut *self.tx).await?.ok_or(DatabaseError::Conflict)?;
         if !MutationState::decode(&previous)?.permits(next) {

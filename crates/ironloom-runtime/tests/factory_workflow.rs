@@ -2050,6 +2050,116 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
     )
     .await
     .unwrap();
+    protocol_claim = Box::pin(async {
+        let mut recovering_claim = protocol_claim.clone();
+        recovering_claim = store
+            .renew_claim(&recovering_claim, std::time::Duration::from_millis(50))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        store.uncertain_claim(&recovering_claim).await.unwrap();
+        assert!(
+            matches!(
+                backend
+                    .assignment_workspace(&recovering_claim, &root_worker)
+                    .await,
+                Err(ServiceError::Conflict)
+            ),
+            "expired ownership must never create or dispatch Git work"
+        );
+        let Operation::Write(mut blocked) = store
+            .begin(
+                &alice.session.operator_id,
+                &CommandId::new("reconcile-before-workspace-observation").unwrap(),
+                &json!({"reconcile":true}),
+                &id("workspace-reconcile-fixture"),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh reconciliation")
+        };
+        assert!(
+            blocked
+                .reconcile_claim(&recovering_claim, true)
+                .await
+                .is_err(),
+            "pending Git ownership must block claim reuse"
+        );
+        drop(blocked);
+        let lock_status = tokio::process::Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(&repository)
+            .args(["worktree", "lock", "--reason", "initializing"])
+            .arg(interrupted_workspace.root())
+            .status()
+            .await
+            .unwrap();
+        assert!(lock_status.success());
+        assert!(matches!(
+            backend
+                .reconcile_assignment_workspace(&recovering_claim, &root_worker)
+                .await,
+            Err(ServiceError::Unavailable)
+        ));
+        assert_eq!(
+            store
+                .mutation(&recovered_mutation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ironloom_storage::postgres::mutations::MutationState::Pending
+        );
+        assert!(
+            tokio::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(&repository)
+                .args(["worktree", "unlock"])
+                .arg(interrupted_workspace.root())
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        backend
+            .reconcile_assignment_workspace(&recovering_claim, &root_worker)
+            .await
+            .unwrap();
+        let Operation::Write(mut recovered) = store
+            .begin(
+                &alice.session.operator_id,
+                &CommandId::new("reconcile-after-workspace-observation").unwrap(),
+                &json!({"reconcile":true}),
+                &id("workspace-reconcile-fixture"),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh reconciliation")
+        };
+        recovered
+            .reconcile_claim(&recovering_claim, true)
+            .await
+            .unwrap();
+        (*recovered)
+            .commit(&json!({"requeued":true}))
+            .await
+            .unwrap();
+        let original_fence = recovering_claim.fence;
+        recovering_claim = store
+            .claim_next(
+                &node,
+                &id("protocol-after-workspace-recovery"),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(recovering_claim.fence > original_fence);
+        recovering_claim
+    })
+    .await;
     let recovered_workspace = backend
         .assignment_workspace(&protocol_claim, &root_worker)
         .await

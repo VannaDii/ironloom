@@ -147,6 +147,51 @@ impl Workspace {
         {
             return Err(WorkspaceError);
         }
+        let git_dir = success(git(&root, &["rev-parse", "--absolute-git-dir"]).await?)?;
+        let git_dir = PathBuf::from(
+            String::from_utf8(git_dir)
+                .map_err(|_| WorkspaceError)?
+                .trim(),
+        );
+        let git_dir = tokio::fs::canonicalize(git_dir)
+            .await
+            .map_err(|_| WorkspaceError)?;
+        let registered = tokio::fs::canonicalize(repository.join(".git/worktrees"))
+            .await
+            .map_err(|_| WorkspaceError)?;
+        if git_dir.parent() != Some(registered.as_path()) {
+            return Err(WorkspaceError);
+        }
+        // Git's initializing/retention lock must never be cleared or treated as a completed checkout.
+        match tokio::fs::symlink_metadata(git_dir.join("locked")).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(WorkspaceError),
+        }
+        let pointer = root.join(".git");
+        let metadata = tokio::fs::symlink_metadata(&pointer)
+            .await
+            .map_err(|_| WorkspaceError)?;
+        if !metadata.is_file() || metadata.is_symlink() {
+            return Err(WorkspaceError);
+        }
+        let backlink = tokio::fs::read_to_string(git_dir.join("gitdir"))
+            .await
+            .map_err(|_| WorkspaceError)?;
+        let backlink = PathBuf::from(backlink.trim());
+        let backlink = if backlink.is_absolute() {
+            backlink
+        } else {
+            git_dir.join(backlink)
+        };
+        if tokio::fs::canonicalize(backlink)
+            .await
+            .map_err(|_| WorkspaceError)?
+            != tokio::fs::canonicalize(&pointer)
+                .await
+                .map_err(|_| WorkspaceError)?
+        {
+            return Err(WorkspaceError);
+        }
         let current = success(git(&root, &["symbolic-ref", "--short", "HEAD"]).await?)?;
         if String::from_utf8(current)
             .map_err(|_| WorkspaceError)?
@@ -224,6 +269,7 @@ fn command(root: &Path) -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
+            "--no-optional-locks",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
@@ -333,6 +379,79 @@ mod tests {
         tokio::fs::write(first.root().join("retained.txt"), b"uncommitted work")
             .await
             .unwrap();
+        let registered_root = temporary.path().join("registered-original");
+        run(
+            &repository,
+            &[
+                "worktree",
+                "move",
+                first.root().to_str().unwrap(),
+                registered_root.to_str().unwrap(),
+            ],
+        )
+        .await;
+        tokio::fs::create_dir(first.root()).await.unwrap();
+        tokio::fs::copy(registered_root.join(".git"), first.root().join(".git"))
+            .await
+            .unwrap();
+        assert!(
+            Workspace::attach(
+                temporary.path(),
+                &project,
+                &assignment,
+                &ActorId::new(base.trim()).unwrap()
+            )
+            .await
+            .is_err(),
+            "an unregistered copied pointer must not share the original index"
+        );
+        assert_eq!(
+            tokio::fs::read(registered_root.join("retained.txt"))
+                .await
+                .unwrap(),
+            b"uncommitted work"
+        );
+        tokio::fs::remove_file(first.root().join(".git"))
+            .await
+            .unwrap();
+        tokio::fs::remove_dir(first.root()).await.unwrap();
+        run(
+            &repository,
+            &[
+                "worktree",
+                "move",
+                registered_root.to_str().unwrap(),
+                first.root().to_str().unwrap(),
+            ],
+        )
+        .await;
+        run(
+            &repository,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "initializing",
+                first.root().to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(
+            Workspace::attach(
+                temporary.path(),
+                &project,
+                &assignment,
+                &ActorId::new(base.trim()).unwrap()
+            )
+            .await
+            .is_err(),
+            "an initializing/uncertain checkout stays unavailable"
+        );
+        run(
+            &repository,
+            &["worktree", "unlock", first.root().to_str().unwrap()],
+        )
+        .await;
         let second = Workspace::open(
             temporary.path(),
             &project,
