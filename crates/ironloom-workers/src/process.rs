@@ -12,7 +12,6 @@ use std::time::Duration;
 
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
-const OBSERVATION_INTERVAL: Duration = Duration::from_millis(20);
 /// Kernel identity captured from an original newly spawned child before releasing its command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Identity {
@@ -95,32 +94,101 @@ pub fn child_identity(
     }
     Ok(observed)
 }
-/// Waits for disappearance of one previously captured original kernel process.
-/// A live, malformed, inaccessible or replaced PID remains uncertain; this never signals it.
-pub async fn wait_gone(
-    expected: &Identity,
-    deadline: Duration,
-) -> Result<(), super::sandbox::SandboxError> {
-    if expected.pid == 0 || expected.pid > i32::MAX as u32 || expected.start.get() == 0 {
+/// Retained original kernel handle, captured before releasing a blocked payload.
+/// Exit-readable alone is insufficient: only actual reaping hangup permits final absence checking.
+pub struct ExitObservation {
+    identity: Identity,
+    fd: std::os::fd::OwnedFd,
+}
+
+/// Captures one original process handle between matching boot/start observations.
+/// Missing, replaced or inaccessible identity fails closed; this never adopts a vanished process.
+pub fn observe_exit(expected: &Identity) -> Result<ExitObservation, super::sandbox::SandboxError> {
+    Ok(ExitObservation {
+        identity: expected.clone(),
+        fd: notification_handle(expected)?,
+    })
+}
+
+impl ExitObservation {
+    /// Original identity associated with this retained kernel handle.
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// Waits once for actual reaping, then verifies original boot and process absence once.
+    /// The blocking wait owns its descriptor and deadline even if its async caller disappears.
+    /// Timeout, interruption, kernel error or missing final proof returns uncertainty without retry.
+    pub async fn wait_gone(self, deadline: Duration) -> Result<(), super::sandbox::SandboxError> {
+        let expires = std::time::Instant::now()
+            .checked_add(deadline)
+            .ok_or(super::sandbox::SandboxError)?;
+        tokio::task::spawn_blocking(move || {
+            let remaining = expires
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or(super::sandbox::SandboxError)?;
+            let events = kernel_notification(self.fd, rustix::event::PollFlags::HUP, remaining)?;
+            if !events.contains(rustix::event::PollFlags::HUP) {
+                return Err(super::sandbox::SandboxError);
+            }
+            verify_gone(&self.identity)
+        })
+        .await
+        .map_err(|_| super::sandbox::SandboxError)?
+    }
+}
+
+/// Performs one fail-closed absence observation in the original boot; this never waits or signals.
+/// Reconciliation callers must additionally retain their original process-view and ownership checks.
+pub fn verify_gone(expected: &Identity) -> Result<(), super::sandbox::SandboxError> {
+    if expected.pid == 0
+        || expected.pid > i32::MAX as u32
+        || expected.start.get() == 0
+        || boot_identity()? != expected.boot
+    {
         return Err(super::sandbox::SandboxError);
     }
-    tokio::time::timeout(deadline, async {
-        loop {
-            match std::fs::read_to_string(format!("/proc/{}/stat", expected.pid)) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Ok(stat) => {
-                    if boot_identity()? != expected.boot || start_ticks(&stat)? != expected.start {
-                        return Err(super::sandbox::SandboxError);
-                    }
-                }
-                Err(_) => return Err(super::sandbox::SandboxError),
-            }
-            tokio::time::sleep(OBSERVATION_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_| super::sandbox::SandboxError)?
+    match std::fs::read_to_string(format!("/proc/{}/stat", expected.pid)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(super::sandbox::SandboxError),
+    }
 }
+
+fn notification_handle(
+    expected: &Identity,
+) -> Result<std::os::fd::OwnedFd, super::sandbox::SandboxError> {
+    if identity(expected.pid)? != *expected {
+        return Err(super::sandbox::SandboxError);
+    }
+    let pid =
+        rustix::process::Pid::from_raw(expected.pid as i32).ok_or(super::sandbox::SandboxError)?;
+    let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK)
+        .map_err(|_| super::sandbox::SandboxError)?;
+    if identity(expected.pid)? != *expected {
+        return Err(super::sandbox::SandboxError);
+    }
+    Ok(fd)
+}
+
+fn kernel_notification(
+    fd: std::os::fd::OwnedFd,
+    flags: rustix::event::PollFlags,
+    deadline: Duration,
+) -> Result<rustix::event::PollFlags, super::sandbox::SandboxError> {
+    let timeout =
+        rustix::event::Timespec::try_from(deadline).map_err(|_| super::sandbox::SandboxError)?;
+    let mut fds = [rustix::event::PollFd::new(&fd, flags)];
+    let count =
+        rustix::event::poll(&mut fds, Some(&timeout)).map_err(|_| super::sandbox::SandboxError)?;
+    let events = fds[0].revents();
+    if count != 1
+        || events.intersects(rustix::event::PollFlags::ERR | rustix::event::PollFlags::NVAL)
+    {
+        return Err(super::sandbox::SandboxError);
+    }
+    Ok(events)
+}
+
 /// Stops only the original child process group after matching boot, start and group identity.
 /// A matching process exit is reaped; uncertainty is returned without signalling another PID.
 pub async fn stop(
@@ -163,41 +231,6 @@ mod tests {
         }
     }
 
-    fn notification_handle(
-        expected: &Identity,
-    ) -> Result<std::os::fd::OwnedFd, super::super::sandbox::SandboxError> {
-        if identity(expected.pid)? != *expected {
-            return Err(super::super::sandbox::SandboxError);
-        }
-        let pid = rustix::process::Pid::from_raw(expected.pid as i32)
-            .ok_or(super::super::sandbox::SandboxError)?;
-        let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK)
-            .map_err(|_| super::super::sandbox::SandboxError)?;
-        if identity(expected.pid)? != *expected {
-            return Err(super::super::sandbox::SandboxError);
-        }
-        Ok(fd)
-    }
-
-    fn kernel_notification(
-        fd: std::os::fd::OwnedFd,
-        flags: rustix::event::PollFlags,
-        deadline: Duration,
-    ) -> Result<rustix::event::PollFlags, super::super::sandbox::SandboxError> {
-        let timeout = rustix::event::Timespec::try_from(deadline)
-            .map_err(|_| super::super::sandbox::SandboxError)?;
-        let mut fds = [rustix::event::PollFd::new(&fd, flags)];
-        let count = rustix::event::poll(&mut fds, Some(&timeout))
-            .map_err(|_| super::super::sandbox::SandboxError)?;
-        let events = fds[0].revents();
-        if count != 1
-            || events.intersects(rustix::event::PollFlags::ERR | rustix::event::PollFlags::NVAL)
-        {
-            return Err(super::super::sandbox::SandboxError);
-        }
-        Ok(events)
-    }
-
     fn blocked_child() -> OwnedTestChild {
         use std::process::{Command, Stdio};
         OwnedTestChild(
@@ -216,8 +249,8 @@ mod tests {
         use rustix::event::PollFlags;
         let mut child = blocked_child();
         let original = identity(child.0.id()).unwrap();
-        let fd = notification_handle(&original).unwrap();
-        let exit_fd = fd.try_clone().unwrap();
+        let observation = observe_exit(&original).unwrap();
+        let exit_fd = observation.fd.try_clone().unwrap();
         drop(child.0.stdin.take());
         // A separate one-shot kernel notification witnesses exit without a status query.
         let exit = tokio::task::spawn_blocking(move || {
@@ -232,9 +265,7 @@ mod tests {
             assert_eq!(child.0.wait().unwrap().code(), Some(7));
         }
         // The closure owns the descriptor, and its single kernel wait has its own deadline.
-        let mut terminal = tokio::task::spawn_blocking(move || {
-            kernel_notification(fd, PollFlags::HUP, EXIT_TEST_DEADLINE)
-        });
+        let mut terminal = tokio::spawn(observation.wait_gone(EXIT_TEST_DEADLINE));
         if !reap_before_wait {
             assert!(
                 tokio::time::timeout(UNREAPED_TEST_WINDOW, &mut terminal)
@@ -243,7 +274,7 @@ mod tests {
             );
             assert_eq!(child.0.wait().unwrap().code(), Some(7));
         }
-        assert!(terminal.await.unwrap().unwrap().contains(PollFlags::HUP));
+        terminal.await.unwrap().unwrap();
         assert_eq!(boot_identity().unwrap(), original.boot);
         assert_eq!(
             std::fs::read_to_string(format!("/proc/{}/stat", original.pid))
@@ -269,18 +300,9 @@ mod tests {
         let original = identity(child.0.id()).unwrap();
         let mut wrong = original.clone();
         wrong.start = Counter::new(original.start.get() + 1);
-        assert!(notification_handle(&wrong).is_err());
-        let fd = notification_handle(&original).unwrap();
-        assert!(
-            tokio::task::spawn_blocking(move || kernel_notification(
-                fd,
-                rustix::event::PollFlags::HUP,
-                UNREAPED_TEST_WINDOW
-            ))
-            .await
-            .unwrap()
-            .is_err()
-        );
+        assert!(observe_exit(&wrong).is_err());
+        let observation = observe_exit(&original).unwrap();
+        assert!(observation.wait_gone(UNREAPED_TEST_WINDOW).await.is_err());
         assert_eq!(identity(original.pid).unwrap(), original);
     }
 

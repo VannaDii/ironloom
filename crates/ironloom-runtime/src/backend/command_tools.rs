@@ -302,6 +302,9 @@ impl FactoryBackend {
                 Err(ServiceError::Unavailable)
             };
         }
+        let namespace_exit = pending
+            .take_namespace_exit(&namespace)
+            .map_err(|_| ServiceError::Unavailable)?;
         self.monitor_role_command(
             CommandExecution {
                 claim: claim.clone(),
@@ -312,7 +315,7 @@ impl FactoryBackend {
             },
             pending.into_child(),
             identity,
-            namespace,
+            namespace_exit,
             proposal,
         )
         .await
@@ -398,7 +401,7 @@ impl FactoryBackend {
         execution: CommandExecution,
         child: tokio::process::Child,
         identity: process::Identity,
-        namespace: process::Identity,
+        namespace: process::ExitObservation,
         proposal: CommandProposal,
     ) -> Result<CommandOutcome, ServiceError> {
         let (sink, chunks) = output::channel();
