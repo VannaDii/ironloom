@@ -311,7 +311,7 @@ impl FactoryBackend {
             commands::ConversationChange {
                 dispatch: Some(commands::DispatchCommit {
                     changes,
-                    session: run.origin_session.clone(),
+                    session: Some(run.origin_session.clone()),
                     released: Some(released),
                     claim: None,
                 }),

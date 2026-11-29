@@ -20,7 +20,8 @@ pub(super) struct DispatchCommit {
     /// Complete affected scopes; append once after all owning writes.
     pub changes: Vec<ironloom_storage::postgres::changes::ChangeInput>,
     /// Actual existing command/origin session to recheck after feed-head waits.
-    pub session: AuthenticatedSession,
+    /// Only the confirmed-control service observation omits it; human/new work requires Some.
+    pub session: Option<AuthenticatedSession>,
     /// Exact owner for a still-claimed state transition, rechecked after feed-head waits.
     pub claim: Option<ironloom_storage::postgres::dispatch::DispatchLease>,
     /// Actual locked lease released in this transaction, if any.
@@ -132,7 +133,7 @@ impl FactoryBackend {
             ConversationChange {
                 dispatch: Some(DispatchCommit {
                     changes,
-                    session: session.clone(),
+                    session: Some(session.clone()),
                     released: None,
                     claim: None,
                 }),
@@ -267,10 +268,11 @@ impl FactoryBackend {
                 .append_changes(&dispatch.changes)
                 .await
                 .map_err(database)?;
-            if !batch
-                .session_active_for(&dispatch.session.session_id, &dispatch.session.operator_id)
-                .await
-                .map_err(database)?
+            if let Some(session) = &dispatch.session
+                && !batch
+                    .session_active_for(&session.session_id, &session.operator_id)
+                    .await
+                    .map_err(database)?
             {
                 return Err(ServiceError::Authentication(
                     AuthenticationError::Unauthenticated,

@@ -119,7 +119,9 @@ impl FactoryBackend {
             ConversationChange {
                 dispatch: Some(commands::DispatchCommit {
                     changes,
-                    session: run.origin_session.clone(),
+                    // Accepted confirmed-control observation is independent of origin logout.
+                    // Original control identity, live fence/deadline and full quiescence remain required.
+                    session: None,
                     released: Some(released),
                     claim: None,
                 }),
