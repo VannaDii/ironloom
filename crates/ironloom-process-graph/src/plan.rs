@@ -80,6 +80,21 @@ pub fn validate_integrations(
 pub fn content_hash(plan: &PlanRevision) -> Result<ActorId, ValidationErrors> {
     let mut hash = Sha256::new();
     hash.update(PLAN_DIGEST_DOMAIN);
+    match (&plan.git_identity, plan.git_identity_revision) {
+        (Some(identity), Some(revision)) => {
+            hash.update([1]);
+            text(&mut hash, &identity.name);
+            text(&mut hash, &identity.email);
+            hash.update(revision.get().to_be_bytes());
+        }
+        (None, None) => hash.update([0]),
+        _ => {
+            return Err(ValidationErrors::field(
+                "git_identity_revision",
+                "git_identity_pair_required",
+            ));
+        }
+    }
     text(&mut hash, plan.plan_id.as_str());
     hash.update(plan.revision.get().to_be_bytes());
     text(&mut hash, plan.project_id.as_str());
@@ -175,6 +190,8 @@ mod tests {
     use ironloom_core::*;
     fn plan() -> PlanRevision {
         PlanRevision::new(PlanRevisionData {
+            git_identity: None,
+            git_identity_revision: None,
             integration_order: vec![],
             tasks: vec![],
             validation: None,

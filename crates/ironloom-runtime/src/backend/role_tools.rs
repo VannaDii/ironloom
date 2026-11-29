@@ -1229,6 +1229,8 @@ impl FactoryBackend {
                 match binding {
                     Ok(integration_order) => {
                 let mut draft = PlanRevisionData {
+            git_identity: None,
+            git_identity_revision: None,
                     validation: None,
                     validation_revision: None,
                     tasks,

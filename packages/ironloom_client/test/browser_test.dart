@@ -126,6 +126,10 @@ void main() {
     );
     expect(
       () => FactorySetup(
+        gitIdentity: GitIdentity(
+          name: "Fixture Author",
+          email: "fixture@example.invalid",
+        ),
         lessonHandling: LessonHandling.projectOnly,
         deliveryConfirmed: false,
         publishBranch: true,
