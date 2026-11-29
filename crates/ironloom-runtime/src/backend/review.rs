@@ -7,7 +7,8 @@ use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use sha2::{Digest, Sha256};
 
 const REVIEW_KIND: &str = "assignment_review";
-const REVIEW_WORKER_KIND: &str = "review_worker";
+/// Original service-created reviewer context marker, shared only by runtime siblings.
+pub(super) const REVIEW_WORKER_KIND: &str = "review_worker";
 
 /// One service-created independent reviewer and its exact immutable review target.
 /// This handle never authorizes source edits or replaces human/GitHub delivery permissions.
