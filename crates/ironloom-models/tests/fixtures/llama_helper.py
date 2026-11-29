@@ -59,4 +59,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(120)
         final = {'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 2, 'completion_tokens': 1}}
         self.wfile.write(('data: ' + json.dumps(final) + '\n\ndata: [DONE]\n\n').encode())
-http.server.HTTPServer(('127.0.0.1', args.port), Handler).serve_forever()
+http.server.HTTPServer.allow_reuse_address = True
+server = http.server.HTTPServer(('127.0.0.1', args.port), Handler)
+server.timeout = 0.02
+while not pathlib.Path('close-listener').exists():
+    server.handle_request()
+server.server_close()
+pathlib.Path('listener-closed').touch()
+# Retain the original process identity after relinquishing the endpoint.
+while True:
+    time.sleep(0.02)

@@ -932,3 +932,114 @@ async fn captured_full_engine_mismatch_never_starts_or_attaches_a_helper() {
     assert!(!root.path().join("helper.pid").exists());
     assert!(!root.path().join("generation-requested").exists());
 }
+
+async fn wait_fixture_file(root: &std::path::Path, name: &str) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !root.join(name).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+fn foreign_listener(root: &std::path::Path) -> tokio::net::TcpListener {
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(root.join("owned-process.json")).unwrap()).unwrap();
+    let endpoint = url::Url::parse(record["endpoint"].as_str().unwrap()).unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket
+        .bind((std::net::Ipv4Addr::LOCALHOST, endpoint.port().unwrap()).into())
+        .unwrap();
+    socket.listen(8).unwrap()
+}
+async fn foreign_connection_bytes(listener: tokio::net::TcpListener) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![0; 8192];
+        let count = connection.read(&mut bytes).await.unwrap();
+        bytes.truncate(count);
+        bytes
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn live_unbound_helper_never_sends_http_bytes_to_a_foreign_listener() {
+    let (root, driver, load, artifact) = fixture();
+    std::fs::write(root.path().join("hold-startup"), []).unwrap();
+    let task = tokio::spawn(async move {
+        driver
+            .load(
+                &load,
+                artifact,
+                ironloom_core::ResidentModelId::new("resident").unwrap(),
+            )
+            .await
+    });
+    wait_fixture_file(root.path(), "helper.pid").await;
+    let listener = foreign_listener(root.path());
+    // The original captured child is still alive, but has never bound its endpoint.
+    let pid = std::fs::read_to_string(root.path().join("helper.pid")).unwrap();
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    let bytes = foreign_connection_bytes(listener).await;
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        bytes.is_empty(),
+        "foreign listener received HTTP bytes before ownership admission"
+    );
+    assert!(!root.path().join("generation-requested").exists());
+}
+
+#[tokio::test]
+async fn reconnect_never_sends_http_bytes_to_a_replacement_listener_while_helper_lives() {
+    let source = "exact verified source before endpoint replacement";
+    let (root, driver, load, artifact) = template_fixture(source, None, None);
+    std::fs::write(
+        root.path().join("helper-props.json"),
+        serde_json::to_vec(&props(source, None)).unwrap(),
+    )
+    .unwrap();
+    let kernel = driver
+        .load(
+            &load,
+            artifact,
+            ironloom_core::ResidentModelId::new("resident").unwrap(),
+        )
+        .await
+        .unwrap();
+    std::fs::write(root.path().join("close-listener"), []).unwrap();
+    wait_fixture_file(root.path(), "listener-closed").await;
+    assert!(kernel.state().await.unwrap().alive);
+    let listener = foreign_listener(root.path());
+    let observation = tokio::spawn(foreign_connection_bytes(listener));
+    // HTTP/1.0 fixture responses close their connections: this must reconnect, not borrow a pool.
+    let mut output = kernel.stream(inference(Some("high"), false)).await.unwrap();
+    let bytes = observation.await.unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut completed = false;
+        while let Some(event) = output.recv().await {
+            completed |= event.kind == StreamKind::Completed;
+        }
+        completed
+    })
+    .await
+    .unwrap();
+    kernel.stop().await.unwrap();
+    assert!(
+        bytes.is_empty(),
+        "replacement listener received HTTP bytes on reconnect"
+    );
+    assert!(!completed);
+    assert!(!root.path().join("generation-requested").exists());
+}
