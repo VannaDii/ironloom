@@ -358,6 +358,95 @@ impl FactoryBackend {
         Ok(())
     }
 
+    /// Observes only the exact original saved commit after interrupted persistence. This never
+    /// stages, creates a commit, updates a ref, repairs a worktree or infers failure from absence.
+    /// Physical observation may be retained after delivery authority expires; it grants no current
+    /// result eligibility. Call `require_assignment_source_commit` separately before later use.
+    pub async fn reconcile_assignment_source_commit(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        review: &AssignmentReviewResult,
+        paths: &[String],
+        message: &str,
+    ) -> Result<(), ServiceError> {
+        let request = CommitRequest {
+            worker: worker.clone(),
+            review: review.clone(),
+            paths: paths.to_vec(),
+            message: message.into(),
+        };
+        let id = commit_key(claim, &request)?;
+        let run = stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        if run.project_id != claim.project_id {
+            return Err(ServiceError::Conflict);
+        }
+        let mut batch = self
+            .workspace_batch(
+                &run,
+                &actor(&format!("conversation:{}", run.conversation_id.as_str()))?,
+                &serde_json::json!({"source_commit_observation":id}),
+            )
+            .await?;
+        batch
+            .lock_source_commit_scope(&workspaces::workspace_scope(&run.project_id)?)
+            .await
+            .map_err(database)?;
+        batch
+            .require_mutation_observer(claim)
+            .await
+            .map_err(database)?;
+        let saved = batch
+            .get(COMMIT_KIND, &id)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let revision = saved.revision;
+        let mut record = commit_record(saved, claim, &request)?;
+        batch
+            .require_source_commit_observer(
+                claim,
+                review.target().content().freeze_revision,
+                &id,
+                &record.inputs()?,
+            )
+            .await
+            .map_err(database)?;
+        let workspace = self
+            .observe_assignment_workspace(&mut batch, claim, &run)
+            .await?;
+        let native = workspace
+            .observe_frozen_commit(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
+            .await
+            .map_err(commit_error)?;
+        let result = AssignmentSourceCommit {
+            operation: id.clone(),
+            request,
+            native,
+        };
+        if record.result.as_ref().is_some_and(|saved| saved != &result) {
+            return Err(ServiceError::Conflict);
+        }
+        record.result = Some(result);
+        batch
+            .observe_mutation(claim, &id, MutationState::Applied)
+            .await
+            .map_err(database)?;
+        put_commit(&mut batch, claim, &id, Some(revision), &record).await?;
+        (*batch)
+            .commit(&serde_json::json!({"source_commit":id,"observed":true}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+
     /// Rechecks the original saved commit and exact current task/content/review authority. Local
     /// commit existence never implies publication, merge, deployment or continued approval.
     pub async fn require_assignment_source_commit(

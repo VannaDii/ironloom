@@ -1793,6 +1793,30 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
             assert!(record.1.body["result"].is_null());
             assert!(!record.1.body["staged"].is_null());
             assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+            assert!(
+                fixture
+                    .backend
+                    .reconcile_assignment_source_commit(
+                        &case.claim,
+                        &worker,
+                        &review,
+                        &["inspected.txt".into()],
+                        "feat: owned exact commit"
+                    )
+                    .await
+                    .is_err(),
+                "staged-only state is not an observed completed commit"
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .mutation(&record.0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ironloom_storage::postgres::mutations::MutationState::Uncertain
+            );
             let index = commit_git(root, &["ls-files", "--stage", "-z"]).await;
             assert!(
                 fixture
@@ -1837,5 +1861,148 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
             assert_ne!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
         }
     }
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; exact native observation after failed persistence"]
+async fn source_commit_recovery_observes_original_result_after_expiry_without_reexecution() {
+    let fixture = Fixture::open().await;
+    let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "recovered-commit")).await;
+    let root = case.source.parent().unwrap();
+    let initial = commit_git(root, &["rev-parse", "HEAD"]).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            (*fixture.admin.connect_options())
+                .clone()
+                .database(&fixture.name),
+        )
+        .await
+        .unwrap();
+    // Fail only the database persistence AFTER the original native commit/ref effect. The staged
+    // record and immutable journal already exist; no positive native outcome is fabricated.
+    sqlx::raw_sql("CREATE FUNCTION ironloom.reject_commit_result() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind='assignment_source_commit' AND NEW.body->'result' <> 'null'::jsonb THEN RAISE EXCEPTION 'fixture interrupted commit persistence'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_commit_result BEFORE UPDATE ON ironloom.records FOR EACH ROW EXECUTE FUNCTION ironloom.reject_commit_result();")
+        .execute(&pool).await.unwrap();
+    assert!(
+        fixture
+            .backend
+            .clone()
+            .commit_assignment_source(
+                case.claim.clone(),
+                worker.clone(),
+                review.clone(),
+                vec!["inspected.txt".into()],
+                "feat: observed original commit".into()
+            )
+            .await
+            .is_err()
+    );
+    let head = commit_git(root, &["rev-parse", "HEAD"]).await;
+    assert_ne!(
+        head, initial,
+        "the original native commit actually completed before persistence failed"
+    );
+    let mut records = fixture
+        .store
+        .assignment_records(
+            "assignment_source_commit",
+            &case.claim.assignment_id,
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let (key, record) = records.pop().unwrap();
+    assert!(record.body["result"].is_null());
+    assert!(!record.body["staged"].is_null());
+    assert_eq!(
+        fixture.store.mutation(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::mutations::MutationState::Uncertain
+    );
+    sqlx::raw_sql("DROP TRIGGER reject_commit_result ON ironloom.records; DROP FUNCTION ironloom.reject_commit_result();")
+        .execute(&pool).await.unwrap();
+    let expired = fixture
+        .store
+        .renew_claim(&case.claim, Duration::from_millis(20))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let now: String = sqlx::query_scalar(
+                "SELECT floor(extract(epoch from clock_timestamp())*1000)::text",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if now.parse::<u64>().unwrap() > expired.expires_at_ms.get() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.grants.0.store(true, Ordering::SeqCst);
+    let mut forged = case.claim.clone();
+    forged.fence = Counter::new(forged.fence.get() + 1);
+    assert!(
+        fixture
+            .backend
+            .reconcile_assignment_source_commit(
+                &forged,
+                &worker,
+                &review,
+                &["inspected.txt".into()],
+                "feat: observed original commit"
+            )
+            .await
+            .is_err()
+    );
+    fixture
+        .backend
+        .reconcile_assignment_source_commit(
+            &case.claim,
+            &worker,
+            &review,
+            &["inspected.txt".into()],
+            "feat: observed original commit",
+        )
+        .await
+        .unwrap();
+    let recovered = fixture
+        .store
+        .get("assignment_source_commit", &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = serde_json::from_value(recovered.body["result"].clone()).unwrap();
+    assert_eq!(
+        fixture.store.mutation(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::mutations::MutationState::Applied
+    );
+    assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+    assert!(
+        fixture
+            .backend
+            .require_assignment_source_commit(&case.claim, &worker, &result)
+            .await
+            .is_err(),
+        "physical recovery must not restore current delivery authority"
+    );
+    fixture
+        .backend
+        .reconcile_assignment_source_commit(
+            &case.claim,
+            &worker,
+            &review,
+            &["inspected.txt".into()],
+            "feat: observed original commit",
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+    pool.close().await;
     fixture.close().await;
 }

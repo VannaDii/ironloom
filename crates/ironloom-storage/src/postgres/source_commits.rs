@@ -53,6 +53,30 @@ impl Batch {
             .bind(SOURCE_COMMIT_OPERATION).bind(expected).execute(&mut *self.tx).await?;
         Ok(true)
     }
+    /// Locks and verifies only the exact original metadata journal for native observation.
+    /// Expiry never grants dispatch or proves a negative result; a confirmed exact native result
+    /// must still be observed before the caller records Applied.
+    pub async fn require_source_commit_observer(
+        &mut self,
+        claim: &DispatchLease,
+        freeze_revision: u64,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), DatabaseError> {
+        self.require_mutation_observer(claim).await?;
+        let expected = body(freeze_revision, inputs)?;
+        let original = sqlx::query("SELECT assignment_id,fence,operation,state,body FROM ironloom.external_mutations WHERE mutation_id=$1 FOR UPDATE")
+            .bind(id.as_str()).fetch_optional(&mut *self.tx).await?.ok_or(DatabaseError::Conflict)?;
+        matches_original(&original, claim, &expected)?;
+        if !matches!(
+            original.get::<String, _>("state").as_str(),
+            "pending" | "uncertain" | "applied"
+        ) {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Rechecks the exact pending original metadata operation and frozen source before continuation.
     /// Only that verified journal is excluded from drain. Ordinary validation and resume exclude none.
     /// An uncertain, foreign, changed or expired operation never gains continuation permission.
