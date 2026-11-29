@@ -484,7 +484,31 @@ impl FactoryBackend {
                     .map_err(|_| ServiceError::Unavailable)??;
                 return Ok(RoleStep::Progress);
             }
-            let intent = self.role_call_intent(&claim, &run, &dialog, &call).await?;
+            let intent = Box::pin(self.role_call_intent(&claim, &run, &dialog, &call)).await?;
+            #[cfg(target_os = "linux")]
+            if matches!(
+                &intent.effect,
+                Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. }
+            ) {
+                return self
+                    .apply_integration_effect(claim, run, dialog, call, intent)
+                    .await;
+            }
+            self.apply_workflow_effect(claim, run, dialog, call, intent, remaining)
+                .await
+        })
+    }
+    // Prepared workflow effects do not inflate the preceding request/intent poll frame.
+    fn apply_workflow_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        run: AssignmentRun,
+        mut dialog: RoleDialog,
+        call: ToolInvocation,
+        intent: CallIntent,
+        remaining: usize,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        Box::pin(async move {
             match &intent.effect {
                 Effect::Question(question) => {
                     let record = self
@@ -804,6 +828,39 @@ impl FactoryBackend {
                     .await?;
                 }
                 #[cfg(target_os = "linux")]
+                Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. } => {
+                    return Err(ServiceError::Conflict);
+                }
+                Effect::Complete(summary) => {
+                    self.role_tool_result(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        format!("Task report: {summary}. Assignment gates and delivery are separate; all remaining tool calls must be resolved."),
+                        (remaining == 1).then_some(summary),
+                    )
+                    .await?;
+                    if remaining == 1 {
+                        return Ok(RoleStep::Completed(summary.clone()));
+                    }
+                }
+            }
+            Ok(RoleStep::Progress)
+        })
+    }
+    // Git execution has an owned poll frame separate from role request/intent preparation.
+    #[cfg(target_os = "linux")]
+    fn apply_integration_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        run: AssignmentRun,
+        mut dialog: RoleDialog,
+        call: ToolInvocation,
+        intent: CallIntent,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        Box::pin(async move {
+            let content = match intent.effect {
                 Effect::IntegrateSource { round, message } => {
                     if dialog
                         .call_contexts
@@ -818,26 +875,17 @@ impl FactoryBackend {
                         claim.clone(),
                         dialog.worker_id.clone(),
                         target.clone(),
-                        message.clone(),
+                        message,
                     ))
                     .await?;
-                    self.require_assignment_integration_materialization(
+                    Box::pin(self.require_assignment_integration_materialization(
                         &claim,
                         &dialog.worker_id,
                         &result,
-                    )
+                    ))
                     .await?;
-                    self.role_tool_result(
-                        &claim,
-                        &run,
-                        &mut dialog,
-                        &call,
-                        serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?,
-                        None,
-                    )
-                    .await?;
+                    serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
                 }
-                #[cfg(target_os = "linux")]
                 Effect::FinalizeIntegration {
                     round,
                     paths,
@@ -859,37 +907,22 @@ impl FactoryBackend {
                         dialog.worker_id.clone(),
                         materialized.clone(),
                         round.review().clone(),
-                        paths.clone(),
-                        message.clone(),
+                        paths,
+                        message,
                     ))
                     .await?;
-                    self.require_assignment_integration_result(&claim, &dialog.worker_id, &result)
-                        .await?;
-                    self.role_tool_result(
+                    Box::pin(self.require_assignment_integration_result(
                         &claim,
-                        &run,
-                        &mut dialog,
-                        &call,
-                        serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?,
-                        None,
-                    )
+                        &dialog.worker_id,
+                        &result,
+                    ))
                     .await?;
+                    serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
                 }
-                Effect::Complete(summary) => {
-                    self.role_tool_result(
-                        &claim,
-                        &run,
-                        &mut dialog,
-                        &call,
-                        format!("Task report: {summary}. Assignment gates and delivery are separate; all remaining tool calls must be resolved."),
-                        (remaining == 1).then_some(summary),
-                    )
-                    .await?;
-                    if remaining == 1 {
-                        return Ok(RoleStep::Completed(summary.clone()));
-                    }
-                }
-            }
+                _ => return Err(ServiceError::Conflict),
+            };
+            self.role_tool_result(&claim, &run, &mut dialog, &call, content, None)
+                .await?;
             Ok(RoleStep::Progress)
         })
     }
