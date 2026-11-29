@@ -422,6 +422,9 @@ impl FactoryBackend {
             if refreshed.expires_at_ms.get() <= guard.database_time_ms().await.map_err(database)? {
                 return Err(reconnect_required());
             }
+            // Grant checks may outlast the captured session or dispatch lease. Recheck the
+            // owning current database state after every external await, before releasing material.
+            guard.require_active().await.map_err(database)?;
             Ok(())
         }
         .await;
