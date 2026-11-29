@@ -814,15 +814,13 @@ impl FactoryBackend {
                         return Err(ServiceError::Conflict);
                     }
                     let target = round.integration_target().ok_or(ServiceError::Conflict)?;
-                    let result = self
-                        .clone()
-                        .materialize_assignment_integration(
-                            claim.clone(),
-                            dialog.worker_id.clone(),
-                            target.clone(),
-                            message.clone(),
-                        )
-                        .await?;
+                    let result = Box::pin(self.clone().materialize_assignment_integration(
+                        claim.clone(),
+                        dialog.worker_id.clone(),
+                        target.clone(),
+                        message.clone(),
+                    ))
+                    .await?;
                     self.require_assignment_integration_materialization(
                         &claim,
                         &dialog.worker_id,
@@ -856,17 +854,15 @@ impl FactoryBackend {
                     let materialized = round
                         .integration_materialization()
                         .ok_or(ServiceError::Conflict)?;
-                    let result = self
-                        .clone()
-                        .finalize_assignment_integration(
-                            claim.clone(),
-                            dialog.worker_id.clone(),
-                            materialized.clone(),
-                            round.review().clone(),
-                            paths.clone(),
-                            message.clone(),
-                        )
-                        .await?;
+                    let result = Box::pin(self.clone().finalize_assignment_integration(
+                        claim.clone(),
+                        dialog.worker_id.clone(),
+                        materialized.clone(),
+                        round.review().clone(),
+                        paths.clone(),
+                        message.clone(),
+                    ))
+                    .await?;
                     self.require_assignment_integration_result(&claim, &dialog.worker_id, &result)
                         .await?;
                     self.role_tool_result(
