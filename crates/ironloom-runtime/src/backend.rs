@@ -43,6 +43,7 @@ mod native_support;
 pub use native_support::native_turn_metadata;
 mod projects;
 mod source_access;
+mod model_files;
 pub use source_access::SourceAccessBinding;
 /// Trusted current execution bindings supplied by runtime/adapter composition, never browser claims.
 #[derive(Clone)]
