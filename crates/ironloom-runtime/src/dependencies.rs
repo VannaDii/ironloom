@@ -273,7 +273,13 @@ impl DependencyServices {
             let endpoint = format!("http://{LOOPBACK}:{port}/");
             version(&config.openfga_bin, OPENFGA_VERSION, false).await?;
             let already_ready = fga_ready(&endpoint, Some(&material.openfga_token)).await;
-            if !already_ready {
+            if !already_ready
+                && previous_running(state_ref, ManagedService::OpenFga, material).await?
+            {
+                // A live recovered FGA may need to reconnect after PostgreSQL restarts.
+                // Wait for the same authenticated service; never launch a second process.
+                wait_fga(&endpoint, Some(&material.openfga_token)).await?;
+            } else if !already_ready {
                 if !state_ref.is_owner() {
                     return Err(DependencyError);
                 }
@@ -558,23 +564,31 @@ async fn wait_fga(endpoint: &str, token: Option<&str>) -> Result<(), DependencyE
     .await
     .map_err(|_| DependencyError)
 }
+async fn previous_running(
+    state: &ManagedState,
+    service: ManagedService,
+    material: &ManagedMaterial,
+) -> Result<bool, DependencyError> {
+    let Some(previous) = state.process(service)? else {
+        return Ok(false);
+    };
+    if previous.generation != material.generation {
+        return Err(DependencyError);
+    }
+    Ok(process::identity(previous.pid)
+        .await?
+        .is_some_and(|identity| identity == previous.identity))
+}
 async fn require_previous_stopped(
     state: &ManagedState,
     service: ManagedService,
     material: &ManagedMaterial,
 ) -> Result<(), DependencyError> {
-    if let Some(previous) = state.process(service)? {
-        if previous.generation != material.generation {
-            return Err(DependencyError);
-        }
-        if process::identity(previous.pid)
-            .await?
-            .is_some_and(|identity| identity == previous.identity)
-        {
-            return Err(DependencyError);
-        }
+    if previous_running(state, service, material).await? {
+        Err(DependencyError)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 async fn record_child(
     state: &ManagedState,
