@@ -1720,3 +1720,6 @@ pub mod native;
 
 /// Authorized source and verified-inventory file metadata transport.
 pub mod model_files;
+
+/// Selected external or owned native PostgreSQL/OpenFGA lifecycle.
+pub mod dependencies;

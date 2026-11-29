@@ -388,3 +388,6 @@ pub mod postgres;
 
 /// Authenticated encryption for private credentials and single-use login state.
 pub mod secrets;
+
+/// Private managed dependency records and process lifetime ownership.
+pub mod managed;
