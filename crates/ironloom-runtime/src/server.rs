@@ -3,11 +3,10 @@ use crate::{
     authentication::{AuthenticationBackend, OidcConnection},
     authorization::LiveAuthority,
     backend::{BackendInfrastructure, FactoryBackend},
+    dependencies::{DependencyMode, DependencyServices},
     http::auth::{AuthTransport, router},
 };
-use ironloom_core::{
-    ActorId, DATABASE_URL_ENV as DATABASE_ENV, OPENFGA_TOKEN_ENV, OPENFGA_URL_ENV as OPENFGA_ENV,
-};
+use ironloom_core::{ActorId, DATABASE_URL_ENV as DATABASE_ENV, OPENFGA_DATABASE_URL_ENV};
 use ironloom_policy::live::OpenFga;
 use ironloom_service::factory::SecretInput;
 use ironloom_storage::{postgres::Store, secrets::SecretCipher};
@@ -54,32 +53,107 @@ fn connections() -> Result<BTreeMap<ActorId, OidcConnection>, StartupError> {
     }
     Ok(result)
 }
+fn initialization_configuration(
+    values: &BTreeMap<String, String>,
+) -> Result<
+    (
+        ironloom_config::infrastructure::DependencyConfiguration,
+        DependencyMode,
+    ),
+    StartupError,
+> {
+    // Database-only container initialization keeps its existing minimal external inputs. Native
+    // initialization additionally owns selected managed authorization storage, never a fallback.
+    if !values.contains_key(DATABASE_ENV) || values.contains_key(OPENFGA_DATABASE_URL_ENV) {
+        Ok((
+            ironloom_config::infrastructure::dependency_configuration(values)
+                .map_err(|_| StartupError)?,
+            DependencyMode::Initialize,
+        ))
+    } else {
+        Ok((
+            ironloom_config::infrastructure::database_initialization_configuration(values)
+                .map_err(|_| StartupError)?,
+            DependencyMode::InitializeDatabase,
+        ))
+    }
+}
 /// Explicit fresh-schema initialization on the selected PostgreSQL connection only.
-/// Existing installations are rejected; normal `serve` never invokes this operation.
+/// Native managed dependencies initialize only through this command; existing schemas are rejected.
 pub async fn initialize_selected_database() -> Result<(), StartupError> {
-    let store = Store::connect(&required(DATABASE_ENV)?)
+    let values = std::env::vars().collect();
+    let token = required(ironloom_config::IRONLOOM_INSTALLER_TOKEN_ENV)?;
+    let (configuration, mode) = initialization_configuration(&values)?;
+    let dependencies = DependencyServices::open(&configuration, mode)
         .await
         .map_err(|_| StartupError)?;
-    let token = required(ironloom_config::IRONLOOM_INSTALLER_TOKEN_ENV)?;
-    let installation = ActorId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| StartupError)?;
-    let result = store
-        .initialize(&installation, token.as_bytes())
-        .await
-        .map_err(|_| StartupError);
-    store.close().await;
-    result
+    let result = async {
+        let store = Store::connect(dependencies.database_url())
+            .await
+            .map_err(|_| StartupError)?;
+        let installation =
+            ActorId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| StartupError)?;
+        let result = store
+            .initialize(&installation, token.as_bytes())
+            .await
+            .map_err(|_| StartupError);
+        store.close().await;
+        result
+    }
+    .await;
+    let shutdown = dependencies.shutdown().await.map_err(|_| StartupError);
+    result.and(shutdown)
 }
 /// Starts the authenticated service against the selected existing installation.
-/// Role execution, source adapters and operator assets are composed into this router as they land.
+/// Existing managed dependencies may start or attach; Serve never initializes storage or falls back.
 pub async fn serve(bind: &str) -> Result<(), StartupError> {
-    use base64::Engine;
-    let store = Store::connect(&required(DATABASE_ENV)?)
+    let values = std::env::vars().collect();
+    let node =
+        ironloom_config::infrastructure::node_configuration(&values).map_err(|_| StartupError)?;
+    let configuration = ironloom_config::infrastructure::dependency_configuration(&values)
+        .map_err(|_| StartupError)?;
+    let private = [
+        configuration.state_root.as_deref(),
+        configuration.managed_root.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    ironloom_storage::roots::validate_private_roots(
+        &private,
+        &[
+            std::path::Path::new(&node.roots.projects),
+            std::path::Path::new(&node.roots.models),
+        ],
+    )
+    .map_err(|_| StartupError)?;
+    let dependencies = DependencyServices::open(&configuration, DependencyMode::Serve)
         .await
         .map_err(|_| StartupError)?;
+    let result = async {
+        let store = Store::connect(dependencies.database_url())
+            .await
+            .map_err(|_| StartupError)?;
+        let result = serve_selected(bind, &store, &dependencies, node).await;
+        // Inner transport/background tasks and their pool clones have dropped before native shutdown.
+        store.close().await;
+        result
+    }
+    .await;
+    let shutdown = dependencies.shutdown().await.map_err(|_| StartupError);
+    result.and(shutdown)
+}
+async fn serve_selected(
+    bind: &str,
+    store: &Store,
+    dependencies: &DependencyServices,
+    node: ironloom_config::infrastructure::NodeConfiguration,
+) -> Result<(), StartupError> {
+    use base64::Engine;
     store.installation().await.map_err(|_| StartupError)?;
     let client = OpenFga::new(
-        required(OPENFGA_ENV)?,
-        std::env::var(OPENFGA_TOKEN_ENV).ok(),
+        dependencies.openfga_url().ok_or(StartupError)?.to_owned(),
+        dependencies.openfga_token().map(str::to_owned),
     )
     .map_err(|_| StartupError)?;
     let authority = Arc::new(
@@ -104,8 +178,6 @@ pub async fn serve(bind: &str) -> Result<(), StartupError> {
         .map_err(|_| StartupError)?,
     );
     let public_url = required(ironloom_config::IRONLOOM_PUBLIC_URL_ENV)?;
-    let node = ironloom_config::infrastructure::node_configuration(&std::env::vars().collect())
-        .map_err(|_| StartupError)?;
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
@@ -166,7 +238,6 @@ pub async fn serve(bind: &str) -> Result<(), StartupError> {
         .map_err(|_| StartupError);
     maintenance.abort();
     let _ = maintenance.await;
-    store.close().await;
     result
 }
 async fn shutdown() {
@@ -183,5 +254,50 @@ async fn shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn external_database_initializer_keeps_minimal_inputs_and_invalid_explicit_values_fail() {
+        let mut values = BTreeMap::from([(
+            DATABASE_ENV.to_owned(),
+            "postgres://operator@localhost/application".to_owned(),
+        )]);
+        let (selected, mode) = initialization_configuration(&values).unwrap();
+        assert!(mode == DependencyMode::InitializeDatabase);
+        assert!(selected.openfga_url.is_none());
+        assert!(selected.state_root.is_none());
+        assert!(selected.config_key.is_none());
+        values.insert(DATABASE_ENV.to_owned(), String::new());
+        assert!(initialization_configuration(&values).is_err());
+        values.insert(
+            DATABASE_ENV.to_owned(),
+            "https://localhost/database".to_owned(),
+        );
+        assert!(initialization_configuration(&values).is_err());
+    }
+    #[test]
+    fn native_initializer_requires_explicit_private_configuration_without_node_or_worker_roots() {
+        let mut values = BTreeMap::new();
+        assert!(initialization_configuration(&values).is_err());
+        values.insert(
+            ironloom_config::IRONLOOM_STATE_ROOT_ENV.to_owned(),
+            "/private/service".to_owned(),
+        );
+        values.insert(
+            ironloom_config::infrastructure::MANAGED_DATABASE_ROOT_ENV.to_owned(),
+            "/private/database".to_owned(),
+        );
+        values.insert(
+            ironloom_config::IRONLOOM_CONFIG_KEY_ENV.to_owned(),
+            "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=".to_owned(),
+        );
+        let (selected, mode) = initialization_configuration(&values).unwrap();
+        assert!(mode == DependencyMode::Initialize);
+        assert!(selected.database_url.is_none());
+        assert!(selected.openfga_url.is_none());
     }
 }

@@ -391,3 +391,6 @@ pub mod secrets;
 
 /// Private managed dependency records and process lifetime ownership.
 pub mod managed;
+
+/// Infrastructure root separation before opening private managed state.
+pub mod roots;
