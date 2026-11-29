@@ -250,6 +250,7 @@ impl FactoryBackend {
             Ok(())
         })
     }
+    /// Rechecks current original assignment, worker and human authority before workspace changes.
     pub(super) async fn workspace_authority(
         &self,
         claim: &DispatchLease,
@@ -290,6 +291,7 @@ impl FactoryBackend {
         )
         .await
     }
+    /// Starts an owned project-Git operation under the existing installation scope lock.
     pub(super) async fn workspace_batch(
         &self,
         run: &AssignmentRun,
