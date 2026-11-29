@@ -234,6 +234,7 @@ impl FactoryBackend {
             role_id: binding.role_id.clone(),
             dispatch_fence: binding.claim.fence,
             helper: None,
+            dispatched_inferences: Vec::new(),
         };
         let key = origin.key().map_err(ServiceError::Validation)?;
         if let Some(existing) = context
@@ -403,6 +404,14 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         let mut context = self.checked_engine_context(binding).await?;
+        if context
+            .catalog
+            .loads
+            .iter()
+            .any(|load| load.dispatched_inferences.contains(&request.inference_id))
+        {
+            return Err(ServiceError::Conflict);
+        }
         let original = context
             .transaction
             .inference_record(&request.inference_id)
@@ -480,11 +489,15 @@ impl FactoryBackend {
                 now,
             )
             .map_err(|_| ServiceError::Conflict)?;
-        let catalog = ResourceCatalog::new(ResourceCatalogData {
-            ledger,
-            loads: context.catalog.loads.clone(),
-        })
-        .map_err(ServiceError::Validation)?;
+        let mut loads = context.catalog.loads.clone();
+        loads
+            .iter_mut()
+            .find(|load| load.resident_id == admission.resident_id)
+            .ok_or(ServiceError::Conflict)?
+            .dispatched_inferences
+            .push(request.inference_id.clone());
+        let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
+            .map_err(ServiceError::Validation)?;
         context
             .transaction
             .save(context.previous, &value(&catalog)?)

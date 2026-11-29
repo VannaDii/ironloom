@@ -48,6 +48,9 @@ pub(super) struct LoadRecord {
     pub dispatch_fence: Counter,
     /// Original private helper lifecycle, retained even if its caller loses authorization.
     pub helper: Option<HelperProcess>,
+    /// Once-only physical dispatch identities, retained after completion and stopped residency.
+    /// Removing an active-use protection never permits the same invocation to execute again.
+    pub dispatched_inferences: Vec<InferenceId>,
 }
 /// Durable private helper execution phase; uncertainty never proves a process stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -103,11 +106,19 @@ impl Validate for ResourceCatalogData {
             return Err(invalid_catalog());
         }
         let mut ids = BTreeSet::new();
+        let mut dispatched = BTreeSet::new();
         for load in &self.loads {
             if !ids.insert(&load.resident_id)
                 || load.dispatch_fence.get() == 0
                 || load.weights.is_empty()
                 || load.weights.iter().collect::<BTreeSet<_>>().len() != load.weights.len()
+            {
+                return Err(invalid_catalog());
+            }
+            if load
+                .dispatched_inferences
+                .iter()
+                .any(|id| !dispatched.insert(id))
             {
                 return Err(invalid_catalog());
             }
@@ -126,6 +137,13 @@ impl Validate for ResourceCatalogData {
                 .find(|resident| resident.resident_id == load.resident_id)
                 .ok_or_else(invalid_catalog)?;
             if resident.key != load.key()? {
+                return Err(invalid_catalog());
+            }
+            if resident
+                .active
+                .iter()
+                .any(|id| !load.dispatched_inferences.contains(id))
+            {
                 return Err(invalid_catalog());
             }
             if resident.helper_id.as_ref() != load.helper.as_ref().map(|helper| &helper.id) {
