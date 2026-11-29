@@ -1808,7 +1808,8 @@ async fn resource_owner_subprocess() {
         .unwrap()
         .unwrap();
     let handoff = json!({
-        "database":database.database,"node":fixture.node,
+        "database":database.database,"node":fixture.node,"session":fixture.session,
+        "device":binding.load.selection.devices[0],"capabilities":driver.capabilities,
         "root":fixture.root.path(),"engine":fixture.profile["engine"],
         "resident":admission.resident_id,"requests":*requests.lock().unwrap()
     });
@@ -1915,21 +1916,45 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
         .unwrap(),
     );
     let root = std::path::PathBuf::from(handoff["root"].as_str().unwrap());
-    let backend = FactoryBackend::new(
-        store.clone(),
-        auth.clone(),
-        grants,
-        BackendInfrastructure {
-            node_id: decode(handoff["node"].clone()),
-            providers: BTreeSet::from([id("scripted")]),
-            engines: vec![decode(handoff["engine"].clone())],
-            devices: vec![],
-            sandbox_available: true,
-            projects_root: root.join("projects"),
-        },
-    )
-    .await
-    .unwrap();
+    let session: AuthenticatedSession = decode(handoff["session"].clone());
+    let device: DeviceIdentity = decode(handoff["device"].clone());
+    let mut observed = (*device).clone();
+    observed.reconciled = false;
+    // Captured before recovery, with a node timestamp far beyond the database clock.
+    // A timestamp comparison must never make this stale cached snapshot authoritative.
+    let snapshot = |observed_at_ms: u64| {
+        LocalResources::new(root.join("models"),vec![decode(handoff["capabilities"].clone())],vec![DeviceView {
+        identity:DeviceIdentity::new(observed.clone()).unwrap(),
+        address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},
+        resources:decode(json!({"device_id":device.device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":observed_at_ms.to_string()}))
+    }],vec![PoolPolicy {device_id:device.device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(2),observation_max_age_ms:Counter::new(120_000)}],Counter::new(PROCESS_OWNER_LEASE_MS)).unwrap()
+    };
+    let captured_time = resource_database_time(&store).await;
+    let future_observation_ms = captured_time + FUTURE_NODE_SKEW_MS;
+    let stale_resources = snapshot(captured_time);
+    let resources = snapshot(future_observation_ms);
+    let native_host = device.host_id.clone();
+    let backend = Arc::new(
+        FactoryBackend::new(
+            store.clone(),
+            auth.clone(),
+            grants,
+            BackendInfrastructure {
+                node_id: decode(handoff["node"].clone()),
+                providers: BTreeSet::from([id("scripted")]),
+                engines: vec![decode(handoff["engine"].clone())],
+                devices: vec![device],
+                sandbox_available: true,
+                projects_root: root.join("projects"),
+            },
+        )
+        .await
+        .unwrap()
+        .with_local_resources(Arc::new(resources)),
+    );
+    let stale_backend = (*backend)
+        .clone()
+        .with_local_resources(Arc::new(stale_resources));
     let original = catalog_state(&store).await;
     let resident: ResidentModelId = decode(handoff["resident"].clone());
     let load = original.1["loads"][0].clone();
@@ -1989,8 +2014,44 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
         );
         save_resource_fixture(&store, &original.1).await;
     }
-    backend.reconcile_engine_residencies().await.unwrap();
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        native_host,
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    let refreshing_backend = backend.clone();
+    let refreshing_session = session.clone();
+    let refreshing_devices = devices.clone();
+    let refreshing = tokio::spawn(async move {
+        refreshing_backend
+            .refresh_resource_catalog(&refreshing_session, &refreshing_devices)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    // The authorized refresh captured the old revision, then blocked in the existing observer.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        backend.reconcile_engine_residencies(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let stopped = catalog_state(&store).await;
+    reader.release.add_permits(1);
+    assert!(
+        matches!(refreshing.await.unwrap(), Err(ServiceError::Conflict)),
+        "an observation spanning recovery must fail its original revision check"
+    );
+    assert_eq!(
+        catalog_state(&store).await,
+        stopped,
+        "rejected in-flight metadata cannot overwrite recovered stop or unknown pressure"
+    );
     assert_eq!(resident_row(&stopped.1, &resident)["state"], "stopped");
     assert_eq!(stopped.1["ledger"]["reservations"], json!([]));
     assert_eq!(stopped.1["ledger"]["pools"][0]["used_bytes"], Value::Null);
@@ -2012,6 +2073,66 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
         stopped,
         "confirmed recovery is idempotent"
     );
+    assert!(
+        resource_database_time(&store).await < future_observation_ms,
+        "the pre-recovery node timestamp must still lie beyond actual invalidation"
+    );
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while resource_database_time(&store).await <= future_observation_ms {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Let the real DB clock catch up so the old future-time rejection cannot mask stale replay.
+    backend.reconcile_resource_catalog(&session).await.unwrap();
+    assert_eq!(
+        catalog_state(&store).await.1["ledger"]["pools"],
+        stopped.1["ledger"]["pools"]
+    );
+    stale_backend
+        .reconcile_resource_catalog(&session)
+        .await
+        .unwrap();
+    let cached = catalog_state(&store).await;
+    assert_eq!(
+        cached.1["ledger"]["pools"], stopped.1["ledger"]["pools"],
+        "old future-skewed cached pressure cannot restore any invalidated usage, total or observation time"
+    );
+    assert_eq!(cached.1["loads"], stopped.1["loads"]);
+    assert_eq!(reader.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let receipt_before = resource_database_time(&store).await;
+    reader.release.add_permits(1);
+    backend
+        .refresh_resource_catalog(&session, &devices)
+        .await
+        .unwrap();
+    let receipt_after = resource_database_time(&store).await;
+    let fresh = catalog_state(&store).await;
+    let pressure = &fresh.1["ledger"]["pools"][0];
+    assert_eq!(pressure["used_bytes"], "0");
+    assert_eq!(
+        pressure["external_used_bytes"],
+        Value::Null,
+        "scripted native metadata does not invent external attribution"
+    );
+    assert_eq!(
+        pressure["total_bytes"],
+        SCRIPTED_REFRESH_TOTAL_BYTES.to_string()
+    );
+    let receipt = pressure["observed_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        (receipt_before..=receipt_after).contains(&receipt),
+        "freshness uses the database receipt, not the node clock"
+    );
+    assert!(receipt > future_observation_ms);
+    assert_eq!(fresh.1["loads"], stopped.1["loads"]);
+    assert_eq!(reader.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    drop(stale_backend);
     drop(backend);
     drop(auth);
     drop(store);
@@ -2021,4 +2142,41 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
         .await
         .unwrap();
     admin.close().await;
+}
+
+const FUTURE_NODE_SKEW_MS: u64 = 5_000;
+const SCRIPTED_REFRESH_TOTAL_BYTES: u64 = 1024 * 1024;
+struct ScriptedRefreshRead {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl Default for ScriptedRefreshRead {
+    fn default() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+impl ironloom_models::devices::native::ProbeRunner for ScriptedRefreshRead {
+    fn read(
+        &self,
+        probe: ironloom_models::devices::native::Probe,
+    ) -> BoxFuture<'_, Result<Vec<u8>, ironloom_models::providers::AdapterError>> {
+        Box::pin(async move {
+            assert_eq!(probe, ironloom_models::devices::native::Probe::Nvidia);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            Ok(b"fixture-uuid, 1, 0\n".to_vec())
+        })
+    }
+}
+async fn resource_database_time(store: &Store) -> u64 {
+    let mut transaction = store.resource_observation().await.unwrap();
+    let time = transaction.database_time_ms().await.unwrap();
+    transaction.commit().await.unwrap();
+    time
 }
