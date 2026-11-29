@@ -58,6 +58,7 @@ impl Authority for Grants {
 struct Catalog {
     source: ModelSource,
     file: DownloadFile,
+    cancel: Option<(ModelSource, DownloadFile)>,
 }
 impl FileCatalog for Catalog {
     fn files<'a>(
@@ -65,6 +66,11 @@ impl FileCatalog for Catalog {
         source: &'a ModelSource,
     ) -> BoxFuture<'a, Result<Vec<DownloadFile>, AdapterError>> {
         Box::pin(async move {
+            if let Some((expected, file)) = &self.cancel
+                && source == expected
+            {
+                return Ok(vec![file.clone()]);
+            }
             if source != &self.source {
                 return Err(AdapterError::Interrupted);
             }
@@ -146,11 +152,11 @@ async fn fresh_binding_preserves_owned_writer_cancel_and_verified_publication() 
     )
     .await
     .unwrap();
-    let session = login.session;
+    let session = login.session.clone();
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
-            auth,
+            auth.clone(),
             grants.clone(),
             BackendInfrastructure {
                 node_id: NodeId::new("transfer-node").unwrap(),
@@ -210,6 +216,7 @@ async fn fresh_binding_preserves_owned_writer_cancel_and_verified_publication() 
         })
     };
     let catalog = Arc::new(Catalog {
+        cancel: None,
         source: source.clone(),
         file: DownloadFile {
             format: DownloadFormat::File,
@@ -337,6 +344,7 @@ async fn fresh_binding_preserves_owned_writer_cancel_and_verified_publication() 
         })
     };
     let catalog = Arc::new(Catalog {
+        cancel: None,
         source: cancel_source,
         file: DownloadFile {
             format: DownloadFormat::File,
@@ -426,7 +434,305 @@ async fn fresh_binding_preserves_owned_writer_cancel_and_verified_publication() 
             .unwrap()
             .is_none()
     );
+    composed_download_route(&store, backend.clone(), auth, &login, grants.clone()).await;
     backend.configure(session.clone(),serde_json::from_value(json!({"command_id":"source-config-new-revision","project_id":null,"expected_revision":"2","changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}})).unwrap()).await.unwrap();
     assert!(transfer.cancel().await.is_err());
     assert!(cancel.cancel().await.is_err());
+}
+
+struct RouteCatalogs {
+    catalog: Arc<Catalog>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl ironloom_runtime::source_downloads::SourceCatalogs for RouteCatalogs {
+    fn catalog(
+        &self,
+        access: ironloom_runtime::backend::SourceAccessBinding,
+    ) -> Result<Arc<dyn ironloom_runtime::source_downloads::SourceCatalog>, AdapterError> {
+        if access.hub.id() != self.catalog.source.host.as_str() {
+            return Err(AdapterError::Unsupported);
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.catalog.clone())
+    }
+}
+impl ironloom_runtime::source_downloads::SourceCatalog for Catalog {
+    fn search(
+        &self,
+        query: ironloom_models::factory::SourceQuery,
+    ) -> BoxFuture<'_, Result<ironloom_models::factory::SourcePage, AdapterError>> {
+        Box::pin(async move {
+            if query.host.as_ref() != Some(&self.source.host) {
+                return Err(AdapterError::Unsupported);
+            }
+            Ok(serde_json::from_value(json!({"models":[{
+                "repository_id":ROUTE_REPOSITORY,"model_id":ROUTE_REPOSITORY,"source":self.source,
+                "architecture":null,"format":null,"quantization":null,"weight_bytes":null,"context_tokens":null
+            }],"next_after":null})).unwrap())
+        })
+    }
+    fn metadata(
+        &self,
+        repository: ActorId,
+        revision: ActorId,
+    ) -> BoxFuture<'_, Result<ModelSource, AdapterError>> {
+        Box::pin(async move {
+            if repository.as_str() != ROUTE_REPOSITORY {
+                return Err(AdapterError::Unsupported);
+            }
+            if let Some((source, _)) = &self.cancel
+                && source.revision == revision
+            {
+                return Ok(source.clone());
+            }
+            if revision != self.source.revision {
+                return Err(AdapterError::Unsupported);
+            }
+            Ok(self.source.clone())
+        })
+    }
+}
+const ROUTE_REPOSITORY: &str = "modelscope:misleading-repository-text";
+const ROUTE_CANCEL_REVISION: &str = "route-cancel-revision";
+async fn composed_download_route(
+    store: &Store,
+    backend: Arc<FactoryBackend>,
+    authentication: Arc<AuthenticationBackend>,
+    login: &ironloom_runtime::authentication::SessionGrant,
+    grants: Arc<Grants>,
+) {
+    let payload = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let payload_address = payload.local_addr().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let writer = {
+        let started = started.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = payload.accept().await.unwrap();
+            read_headers(&mut socket).await;
+            started.notify_one();
+            release.notified().await;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(BODY).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), payload.accept())
+                    .await
+                    .is_err(),
+                "replay opened another writer"
+            );
+        })
+    };
+    let source: ModelSource = serde_json::from_value(json!({"publisher":"publisher","host":"huggingface","repository_url":"https://huggingface.co/publisher/model","revision":"route-pinned-revision","checksum":null,"access":"accessible","license":null})).unwrap();
+    let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_address = stalled_listener.local_addr().unwrap();
+    let stalled_started = Arc::new(Notify::new());
+    let stalled_closed = Arc::new(Notify::new());
+    let stalled = {
+        let started = stalled_started.clone();
+        let closed = stalled_closed.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = stalled_listener.accept().await.unwrap();
+            read_headers(&mut socket).await;
+            started.notify_one();
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            closed.notify_one();
+        })
+    };
+    let cancel_source = ModelSource::new(ironloom_models::factory::ModelSourceData {
+        revision: id(ROUTE_CANCEL_REVISION),
+        ..(*source).clone()
+    })
+    .unwrap();
+    let catalogs = Arc::new(RouteCatalogs {
+        catalog: Arc::new(Catalog {
+            cancel: Some((
+                cancel_source,
+                DownloadFile {
+                    format: DownloadFormat::File,
+                    path: "stalled.bin".into(),
+                    url: format!("http://{stalled_address}/synthetic")
+                        .parse()
+                        .unwrap(),
+                    bytes: None,
+                    sha256: None,
+                },
+            )),
+            source,
+            file: DownloadFile {
+                format: DownloadFormat::File,
+                path: "route.bin".into(),
+                url: format!("http://{payload_address}/synthetic")
+                    .parse()
+                    .unwrap(),
+                bytes: Some(BODY.len() as u64),
+                sha256: None,
+            },
+        }),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let downloads = Arc::new(
+        ironloom_runtime::source_downloads::SourceDownloads::new(
+            store.clone(),
+            backend.clone(),
+            root.path().into(),
+            DownloadLimits {
+                per_file_bytes: LIMIT_BYTES,
+                transfer_bytes: LIMIT_BYTES,
+            },
+            catalogs.clone(),
+        )
+        .unwrap(),
+    );
+    let app = ironloom_runtime::http::factory::router(
+        ironloom_runtime::http::factory::FactoryTransport::new(
+            backend.clone(),
+            ironloom_runtime::http::auth::AuthTransport::new(authentication, "http://localhost/")
+                .unwrap(),
+        )
+        .with_downloads(downloads),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "http://{}/api/v1/models/downloads",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let http = reqwest::Client::new();
+    let cookie = format!("ironloom_session={}", login.cookie_token());
+    let csrf = login.csrf_token().to_owned();
+    let search = base.replace("/downloads", "/search");
+    let query = json!({"query":"synthetic","publisher":null,"host":null,"after":null,"limit":"10"});
+    let response = http
+        .post(&search)
+        .header("cookie", &cookie)
+        .header("x-ironloom-csrf", &csrf)
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let page: ironloom_models::factory::SourcePage = response.json().await.unwrap();
+    assert_eq!(page.models.len(), 1);
+    assert_eq!(page.models[0].source.host.as_str(), "huggingface");
+    assert_eq!(page.models[0].repository_id.as_str(), ROUTE_REPOSITORY);
+    assert_eq!(catalogs.calls.load(Ordering::SeqCst), 1);
+    catalogs.calls.store(0, Ordering::SeqCst);
+    let command = json!({"command_id":"route-start","project_id":null,"host":"huggingface","repository_id":ROUTE_REPOSITORY,"revision":"route-pinned-revision","download_id":null,"operation":"start"});
+    let post = |body: serde_json::Value| {
+        http.post(&base)
+            .header("cookie", &cookie)
+            .header("x-ironloom-csrf", &csrf)
+            .json(&body)
+    };
+    grants.0.store(false, Ordering::SeqCst);
+    assert_eq!(
+        http.post(&search)
+            .header("cookie", &cookie)
+            .header("x-ironloom-csrf", &csrf)
+            .json(&query)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(post(command.clone()).send().await.unwrap().status(), 403);
+    assert_eq!(catalogs.calls.load(Ordering::SeqCst), 0);
+    grants.0.store(true, Ordering::SeqCst);
+    // The ordinary fresh POST must expose its durable ID while payload I/O is still held.
+    let response = tokio::time::timeout(WAIT, post(command.clone()).send())
+        .await
+        .expect("fresh Start must return before the held payload completes")
+        .unwrap();
+    tokio::time::timeout(WAIT, started.notified())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let pending: ironloom_models::factory::DownloadProgress = response.json().await.unwrap();
+    assert!(!pending.terminated);
+    assert_eq!(pending.source.host.as_str(), "huggingface");
+    assert_eq!(pending.repository_id.as_str(), ROUTE_REPOSITORY);
+    let mut altered = command.clone();
+    altered["revision"] = json!("different-revision");
+    assert_eq!(post(altered).send().await.unwrap().status(), 409);
+    let mut foreign_host = command.clone();
+    foreign_host["host"] = json!("modelscope");
+    assert_eq!(post(foreign_host).send().await.unwrap().status(), 403);
+    assert_eq!(catalogs.calls.load(Ordering::SeqCst), 1);
+    release.notify_one();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let response = http
+                .get(format!("{base}/{}", pending.download_id.as_str()))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let progress: ironloom_models::factory::DownloadProgress =
+                response.json().await.unwrap();
+            if progress.terminated {
+                assert_eq!(progress.received_bytes.get(), BODY.len() as u64);
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(post(command).send().await.unwrap().status(), 200);
+    assert_eq!(catalogs.calls.load(Ordering::SeqCst), 1);
+    grants.0.store(false, Ordering::SeqCst);
+    assert_eq!(
+        http.get(format!("{base}/{}", pending.download_id.as_str()))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    grants.0.store(true, Ordering::SeqCst);
+    writer.await.unwrap();
+    let start_cancel = json!({"command_id":"route-stalled-start","project_id":null,"host":"huggingface","repository_id":ROUTE_REPOSITORY,"revision":ROUTE_CANCEL_REVISION,"download_id":null,"operation":"start"});
+    let response = tokio::time::timeout(WAIT, post(start_cancel.clone()).send())
+        .await
+        .expect("fresh Start must expose cancellation before payload completion")
+        .unwrap();
+    tokio::time::timeout(WAIT, stalled_started.notified())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let active: ironloom_models::factory::DownloadProgress = response.json().await.unwrap();
+    assert!(!active.terminated);
+    let cancel = json!({"command_id":"route-cancel","project_id":null,"host":"huggingface","repository_id":ROUTE_REPOSITORY,"revision":ROUTE_CANCEL_REVISION,"download_id":active.download_id,"operation":"cancel"});
+    grants.0.store(false, Ordering::SeqCst);
+    assert_eq!(post(cancel.clone()).send().await.unwrap().status(), 403);
+    grants.0.store(true, Ordering::SeqCst);
+    let response = post(cancel.clone()).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let stopped: ironloom_models::factory::DownloadProgress = response.json().await.unwrap();
+    assert!(stopped.cancel_requested && stopped.terminated);
+    tokio::time::timeout(WAIT, stalled_closed.notified())
+        .await
+        .unwrap();
+    stalled.await.unwrap();
+    assert_eq!(post(cancel).send().await.unwrap().status(), 200);
+    assert_eq!(catalogs.calls.load(Ordering::SeqCst), 2);
+    server.abort();
+    let _ = server.await;
 }

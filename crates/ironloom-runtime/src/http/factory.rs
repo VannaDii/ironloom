@@ -20,11 +20,27 @@ const MAX_COMMAND_BODY: usize = 1024 * 1024;
 pub struct FactoryTransport {
     backend: Arc<FactoryBackend>,
     auth: AuthTransport,
+    downloads: Option<Arc<crate::source_downloads::SourceDownloads>>,
+    catalogs: Arc<dyn crate::source_downloads::SourceCatalogs>,
 }
 impl FactoryTransport {
     /// Binds existing service state and authentication without creating an alternate identity store.
     pub fn new(backend: Arc<FactoryBackend>, auth: AuthTransport) -> Self {
-        Self { backend, auth }
+        Self {
+            backend,
+            auth,
+            downloads: None,
+            catalogs: Arc::new(crate::source_downloads::OfficialSourceCatalogs),
+        }
+    }
+    /// Binds the service-owned original download adapters; the transport makes no admission decisions.
+    pub fn with_downloads(
+        mut self,
+        downloads: Arc<crate::source_downloads::SourceDownloads>,
+    ) -> Self {
+        self.catalogs = downloads.catalogs();
+        self.downloads = Some(downloads);
+        self
     }
 }
 /// Builds currently implemented routes relative to the configured deployment base.
@@ -32,6 +48,9 @@ pub fn router(state: FactoryTransport) -> Router {
     Router::new()
         .route("/api/v1/projects", get(projects))
         .route("/api/v1/models/files", get(model_files))
+        .route("/api/v1/models/search", axum::routing::post(source_search))
+        .route("/api/v1/models/downloads", axum::routing::post(download))
+        .route("/api/v1/models/downloads/{id}", get(download_status))
         .route("/api/v1/credentials", get(credentials).post(credential))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
@@ -56,6 +75,71 @@ pub fn router(state: FactoryTransport) -> Router {
             },
         ))
         .with_state(state)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceParameters {
+    project_id: Option<ProjectId>,
+}
+async fn source_search(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Query(parameters): Query<SourceParameters>,
+    bytes: Bytes,
+) -> Result<Json<ironloom_models::factory::SourcePage>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let query = body(&headers, &bytes)?;
+    state
+        .backend
+        .source_search_with(
+            session,
+            parameters.project_id,
+            query,
+            state.catalogs.as_ref(),
+        )
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn download(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<ironloom_models::factory::DownloadProgress>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let request = body(&headers, &bytes)?;
+    state
+        .downloads
+        .ok_or(HttpError(ServiceError::Unavailable))?
+        .download(session, request)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn download_status(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(id): Path<ActorId>,
+) -> Result<Json<ironloom_models::factory::DownloadProgress>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .download_status(session, id)
+        .await
+        .map(Json)
+        .map_err(HttpError)
 }
 async fn credentials(
     State(state): State<FactoryTransport>,
