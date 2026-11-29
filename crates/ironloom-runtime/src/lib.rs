@@ -1717,3 +1717,6 @@ pub mod backend;
 
 /// Durable native transport and shared-service callback composition.
 pub mod native;
+
+/// Authorized source and verified-inventory file metadata transport.
+pub mod model_files;

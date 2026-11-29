@@ -31,6 +31,7 @@ impl FactoryTransport {
 pub fn router(state: FactoryTransport) -> Router {
     Router::new()
         .route("/api/v1/projects", get(projects))
+        .route("/api/v1/models/files", get(model_files))
         .route("/api/v1/credentials", get(credentials).post(credential))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
@@ -409,6 +410,45 @@ async fn history(
     state
         .backend
         .history(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelFilesParameters {
+    project_id: Option<ProjectId>,
+    inventory_id: Option<ActorId>,
+    host: Option<ActorId>,
+    repository_id: Option<ActorId>,
+    revision: Option<ActorId>,
+    after: Option<ActorId>,
+    limit: Counter,
+}
+async fn model_files(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Query(query): Query<ModelFilesParameters>,
+) -> Result<Json<ModelFilesPage>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let query = ModelFilesQuery::new(ModelFilesQueryData {
+        project_id: query.project_id,
+        inventory_id: query.inventory_id,
+        host: query.host,
+        repository_id: query.repository_id,
+        revision: query.revision,
+        after: query.after,
+        limit: query.limit,
+    })
+    .map_err(|error| HttpError(ServiceError::Validation(error)))?;
+    state
+        .backend
+        .model_files(session, query)
         .await
         .map(Json)
         .map_err(HttpError)
