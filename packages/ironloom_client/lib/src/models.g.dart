@@ -4108,6 +4108,105 @@ final class PlanTask implements WireModel {
   };
 }
 
+final class PlanIntegrationSelection implements WireModel {
+  factory PlanIntegrationSelection({
+    required AssignmentId sourceAssignment,
+    required WorkItemId taskId,
+  }) => PlanIntegrationSelection.fromJson({
+    'source_assignment': _json(sourceAssignment),
+    'task_id': _json(taskId),
+  });
+  PlanIntegrationSelection._(this.sourceAssignment, this.taskId);
+  factory PlanIntegrationSelection.fromJson(Object? json) {
+    final r = _Reader(json, ["source_assignment", "task_id"]);
+    final value = PlanIntegrationSelection._(
+      r.read('source_assignment', AssignmentId.fromJson),
+      r.read('task_id', WorkItemId.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final AssignmentId sourceAssignment;
+  final WorkItemId taskId;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'source_assignment': _json(sourceAssignment),
+    'task_id': _json(taskId),
+  };
+}
+
+final class PlanIntegration implements WireModel {
+  factory PlanIntegration({
+    required AssignmentId sourceAssignment,
+    required ActorId sourceStartRevision,
+    required PlanId sourcePlanId,
+    required Counter sourcePlanRevision,
+    required ActorId sourcePlanHash,
+    required WorkItemId taskId,
+  }) => PlanIntegration.fromJson({
+    'source_assignment': _json(sourceAssignment),
+    'source_start_revision': _json(sourceStartRevision),
+    'source_plan_id': _json(sourcePlanId),
+    'source_plan_revision': _json(sourcePlanRevision),
+    'source_plan_hash': _json(sourcePlanHash),
+    'task_id': _json(taskId),
+  });
+  PlanIntegration._(
+    this.sourceAssignment,
+    this.sourceStartRevision,
+    this.sourcePlanId,
+    this.sourcePlanRevision,
+    this.sourcePlanHash,
+    this.taskId,
+  );
+  factory PlanIntegration.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "source_assignment",
+      "source_start_revision",
+      "source_plan_id",
+      "source_plan_revision",
+      "source_plan_hash",
+      "task_id",
+    ]);
+    final value = PlanIntegration._(
+      r.read('source_assignment', AssignmentId.fromJson),
+      r.read('source_start_revision', ActorId.fromJson),
+      r.read('source_plan_id', PlanId.fromJson),
+      r.read('source_plan_revision', Counter.fromJson),
+      r.read('source_plan_hash', ActorId.fromJson),
+      r.read('task_id', WorkItemId.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final AssignmentId sourceAssignment;
+  final ActorId sourceStartRevision;
+  final PlanId sourcePlanId;
+  final Counter sourcePlanRevision;
+  final ActorId sourcePlanHash;
+  final WorkItemId taskId;
+  @override
+  void validate() {
+    _positive('source_plan_revision', sourcePlanRevision);
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'source_assignment': _json(sourceAssignment),
+    'source_start_revision': _json(sourceStartRevision),
+    'source_plan_id': _json(sourcePlanId),
+    'source_plan_revision': _json(sourcePlanRevision),
+    'source_plan_hash': _json(sourcePlanHash),
+    'task_id': _json(taskId),
+  };
+}
+
 final class PlanRevision implements WireModel {
   factory PlanRevision({
     ProjectValidation? validation,
@@ -4117,6 +4216,7 @@ final class PlanRevision implements WireModel {
     required ProjectId projectId,
     required String scope,
     required List<PlanTask> tasks,
+    required List<PlanIntegration> integrationOrder,
     required List<String> assumptions,
     required List<String> acceptanceCriteria,
     required ActorId contentHash,
@@ -4130,6 +4230,7 @@ final class PlanRevision implements WireModel {
     'project_id': _json(projectId),
     'scope': _json(scope),
     'tasks': _json(tasks),
+    'integration_order': _json(integrationOrder),
     'assumptions': _json(assumptions),
     'acceptance_criteria': _json(acceptanceCriteria),
     'content_hash': _json(contentHash),
@@ -4144,6 +4245,7 @@ final class PlanRevision implements WireModel {
     this.projectId,
     this.scope,
     this.tasks,
+    this.integrationOrder,
     this.assumptions,
     this.acceptanceCriteria,
     this.contentHash,
@@ -4159,6 +4261,7 @@ final class PlanRevision implements WireModel {
       "project_id",
       "scope",
       "tasks",
+      "integration_order",
       "assumptions",
       "acceptance_criteria",
       "content_hash",
@@ -4173,6 +4276,7 @@ final class PlanRevision implements WireModel {
       r.read('project_id', ProjectId.fromJson),
       r.read('scope', _string),
       r.read('tasks', (v) => _list(v, PlanTask.fromJson)),
+      r.read('integration_order', (v) => _list(v, PlanIntegration.fromJson)),
       r.read('assumptions', (v) => _list(v, _string)),
       r.read('acceptance_criteria', (v) => _list(v, _string)),
       r.read('content_hash', ActorId.fromJson),
@@ -4189,6 +4293,7 @@ final class PlanRevision implements WireModel {
   final ProjectId projectId;
   final String scope;
   final List<PlanTask> tasks;
+  final List<PlanIntegration> integrationOrder;
   final List<String> assumptions;
   final List<String> acceptanceCriteria;
   final ActorId contentHash;
@@ -4208,6 +4313,7 @@ final class PlanRevision implements WireModel {
     'project_id': _json(projectId),
     'scope': _json(scope),
     'tasks': _json(tasks),
+    'integration_order': _json(integrationOrder),
     'assumptions': _json(assumptions),
     'acceptance_criteria': _json(acceptanceCriteria),
     'content_hash': _json(contentHash),

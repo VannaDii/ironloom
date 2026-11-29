@@ -73,6 +73,10 @@ fn rust_and_dart_shared_decode_fixtures() {
             "device_observation" => {
                 check::<ironloom_models::factory::DeviceResourceObservation>(case)
             }
+            "plan_integration_selection" => {
+                check::<ironloom_process_graph::factory::PlanIntegrationSelection>(case)
+            }
+            "plan_integration" => check::<ironloom_process_graph::factory::PlanIntegration>(case),
             "plan_task" => check::<ironloom_process_graph::factory::PlanTask>(case),
             "plan_revision" => check::<ironloom_process_graph::factory::PlanRevision>(case),
             "review_decision" => check::<

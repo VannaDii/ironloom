@@ -270,6 +270,8 @@ void _validateModel(WireModel model) {
         if (!dependencies.add(dependency.value))
           _fail('depends_on', 'duplicate_dependency');
       }
+    case PlanIntegration v:
+      _positive('source_plan_revision', v.sourcePlanRevision);
     case PlanRevision v:
       if ((v.validation != null) != (v.validationRevision != null))
         _fail('validation_revision', 'validation_pair_required');
@@ -278,6 +280,13 @@ void _validateModel(WireModel model) {
       _positive('revision', v.revision);
       _required('scope', v.scope);
       _planTasks(v.tasks);
+      final sources = <String>{};
+      for (final step in v.integrationOrder) {
+        if (!sources.add(step.sourceAssignment.value))
+          _fail('integration_order', 'duplicate_source');
+        if (!v.tasks.any((task) => task.taskId.value == step.taskId.value))
+          _fail('integration_order', 'unknown_task');
+      }
       if (v.acceptanceCriteria.isEmpty) {
         _fail('acceptance_criteria', 'required');
       }

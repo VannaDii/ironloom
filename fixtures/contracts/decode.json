@@ -6707,7 +6707,8 @@
           "reviewer_role_id": "custom-review"
         },
         "validation_revision": "3",
-        "tasks": []
+        "tasks": [],
+        "integration_order": []
       },
       "expected_errors": []
     },
@@ -6741,7 +6742,8 @@
           "reviewer_role_id": "custom-review"
         },
         "validation_revision": null,
-        "tasks": []
+        "tasks": [],
+        "integration_order": []
       },
       "expected_errors": [
         {
@@ -6767,7 +6769,8 @@
         "allowed_permissions": [],
         "validation": null,
         "validation_revision": "3",
-        "tasks": []
+        "tasks": [],
+        "integration_order": []
       },
       "expected_errors": [
         {
@@ -6806,7 +6809,8 @@
           "reviewer_role_id": "custom-review"
         },
         "validation_revision": "0",
-        "tasks": []
+        "tasks": [],
+        "integration_order": []
       },
       "expected_errors": [
         {
@@ -6832,7 +6836,8 @@
         "allowed_permissions": [],
         "validation": null,
         "validation_revision": null,
-        "tasks": []
+        "tasks": [],
+        "integration_order": []
       },
       "expected_errors": []
     },
@@ -7132,7 +7137,8 @@
               "implement"
             ]
           }
-        ]
+        ],
+        "integration_order": []
       },
       "expected_errors": []
     },
@@ -7187,7 +7193,8 @@
             "write_directories": [],
             "depends_on": []
           }
-        ]
+        ],
+        "integration_order": []
       },
       "expected_errors": [
         {
@@ -7239,7 +7246,8 @@
               "missing"
             ]
           }
-        ]
+        ],
+        "integration_order": []
       },
       "expected_errors": [
         {
@@ -7303,7 +7311,8 @@
               "implement"
             ]
           }
-        ]
+        ],
+        "integration_order": []
       },
       "expected_errors": [
         {
@@ -7342,7 +7351,8 @@
           "reviewer_role_id": "custom-review"
         },
         "validation_revision": "3",
-        "tasks": null
+        "tasks": null,
+        "integration_order": []
       },
       "expected_errors": [
         {
@@ -7380,11 +7390,545 @@
           ],
           "reviewer_role_id": "custom-review"
         },
-        "validation_revision": "3"
+        "validation_revision": "3",
+        "integration_order": []
       },
       "expected_errors": [
         {
           "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "bound-exact-source-and-destination-task",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_integration_selection",
+      "name": "planner-source-and-task-only",
+      "input": {
+        "source_assignment": "source-a",
+        "task_id": "implement"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-missing-source_assignment",
+      "input": {
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-missing-source_start_revision",
+      "input": {
+        "source_assignment": "source-a",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-missing-source_plan_id",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-missing-source_plan_revision",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-missing-source_plan_hash",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "task_id": "implement"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-missing-task_id",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash"
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-zero-revision",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "0",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement"
+      },
+      "expected_errors": [
+        {
+          "field": "source_plan_revision",
+          "code": "must_be_positive"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-rejects-destination_assignment",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement",
+        "destination_assignment": "invented"
+      },
+      "expected_errors": [
+        {
+          "field": "destination_assignment",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-rejects-ref",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement",
+        "ref": "invented"
+      },
+      "expected_errors": [
+        {
+          "field": "ref",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_integration",
+      "name": "source-binding-rejects-worker_id",
+      "input": {
+        "source_assignment": "source-a",
+        "source_start_revision": "source-start",
+        "source_plan_id": "source-plan",
+        "source_plan_revision": "2",
+        "source_plan_hash": "source-plan-hash",
+        "task_id": "implement",
+        "worker_id": "invented"
+      },
+      "expected_errors": [
+        {
+          "field": "worker_id",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "approved-exact-integration-order",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          },
+          {
+            "task_id": "test",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [],
+            "write_directories": [],
+            "depends_on": [
+              "implement"
+            ]
+          }
+        ],
+        "integration_order": [
+          {
+            "source_assignment": "source-a",
+            "source_start_revision": "source-start",
+            "source_plan_id": "source-plan",
+            "source_plan_revision": "2",
+            "source_plan_hash": "source-plan-hash",
+            "task_id": "implement"
+          }
+        ]
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "plan_revision",
+      "name": "integration-rejects-duplicate-source",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          },
+          {
+            "task_id": "test",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [],
+            "write_directories": [],
+            "depends_on": [
+              "implement"
+            ]
+          }
+        ],
+        "integration_order": [
+          {
+            "source_assignment": "source-a",
+            "source_start_revision": "source-start",
+            "source_plan_id": "source-plan",
+            "source_plan_revision": "2",
+            "source_plan_hash": "source-plan-hash",
+            "task_id": "implement"
+          },
+          {
+            "source_assignment": "source-a",
+            "source_start_revision": "source-start",
+            "source_plan_id": "source-plan",
+            "source_plan_revision": "2",
+            "source_plan_hash": "source-plan-hash",
+            "task_id": "implement"
+          }
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "integration_order",
+          "code": "duplicate_source"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "integration-requires-actual-destination-task",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          },
+          {
+            "task_id": "test",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [],
+            "write_directories": [],
+            "depends_on": [
+              "implement"
+            ]
+          }
+        ],
+        "integration_order": [
+          {
+            "source_assignment": "source-a",
+            "source_start_revision": "source-start",
+            "source_plan_id": "source-plan",
+            "source_plan_revision": "2",
+            "source_plan_hash": "source-plan-hash",
+            "task_id": "missing"
+          }
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "integration_order",
+          "code": "unknown_task"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-requires-explicit-integration-order",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          },
+          {
+            "task_id": "test",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [],
+            "write_directories": [],
+            "depends_on": [
+              "implement"
+            ]
+          }
+        ]
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "plan_revision",
+      "name": "plan-rejects-null-integration-order",
+      "input": {
+        "plan_id": "policy-plan",
+        "revision": "1",
+        "project_id": "project",
+        "scope": "Exact selected work",
+        "assumptions": [],
+        "acceptance_criteria": [
+          "Current exact checks"
+        ],
+        "content_hash": "service-hash",
+        "model_assignments": [],
+        "allowed_permissions": [],
+        "validation": {
+          "required_gates": [
+            {
+              "gate_id": "tests",
+              "argv": [
+                "check",
+                "",
+                "line\nbreak"
+              ],
+              "timeout_ms": "1000"
+            }
+          ],
+          "reviewer_role_id": "custom-review"
+        },
+        "validation_revision": "3",
+        "tasks": [
+          {
+            "task_id": "implement",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [
+              "src/change.rs"
+            ],
+            "write_directories": [],
+            "depends_on": []
+          },
+          {
+            "task_id": "test",
+            "role_id": "custom-implementor",
+            "brief": "Change exactly src/change.rs",
+            "write_files": [],
+            "write_directories": [],
+            "depends_on": [
+              "implement"
+            ]
+          }
+        ],
+        "integration_order": null
+      },
+      "expected_errors": [
+        {
+          "field": "integration_order",
           "code": "invalid_structure"
         }
       ]

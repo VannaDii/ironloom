@@ -51,6 +51,9 @@ void main() {
                 },
                 'cursor': {'conversation_id': 'c', 'sequence': '0'},
                 'revision': '1',
+                'active_assignment_id': 'destination-assignment',
+                'execution_state': 'waiting_for_human',
+                'pause_requested': false,
                 'pending_questions': [],
                 'plan': {
                   'plan_id': 'plan',
@@ -73,6 +76,24 @@ void main() {
                       'write_files': [],
                       'write_directories': ['test'],
                       'depends_on': ['implement'],
+                    },
+                  ],
+                  'integration_order': [
+                    {
+                      'source_assignment': 'source-a',
+                      'source_start_revision': 'exact-start-a',
+                      'source_plan_id': 'source-plan-a',
+                      'source_plan_revision': '2',
+                      'source_plan_hash': 'approved-source-hash-a',
+                      'task_id': 'implement',
+                    },
+                    {
+                      'source_assignment': 'source-b',
+                      'source_start_revision': 'exact-start-b',
+                      'source_plan_id': 'source-plan-b',
+                      'source_plan_revision': '3',
+                      'source_plan_hash': 'approved-source-hash-b',
+                      'task_id': 'test',
                     },
                   ],
                   'assumptions': [],
@@ -129,6 +150,38 @@ void main() {
       expect(find.text('Writable files: ["src/change.dart"]'), findsOneWidget);
       expect(find.text('Writable directories: ["test"]'), findsOneWidget);
       expect(find.text('Depends on: ["implement"]'), findsOneWidget);
+      expect(
+        find.text('Integration destination: destination-assignment'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Integration 1 · source source-a · task implement'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Integration 2 · source source-b · task test'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Source starting revision: exact-start-a'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Source starting revision: exact-start-b'),
+        findsOneWidget,
+      );
+      expect(
+        find.text(
+          'Source plan: source-plan-a · revision 2 · hash approved-source-hash-a',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text(
+          'Source plan: source-plan-b · revision 3 · hash approved-source-hash-b',
+        ),
+        findsOneWidget,
+      );
       expect(find.text('Reviewer role: custom-review'), findsOneWidget);
       expect(
         find.text(jsonEncode(['check', '', 'line\nbreak'])),
