@@ -219,7 +219,7 @@ impl FactoryBackend {
             || request.selection.quantization.is_some()
             || request.selection.checkpoint_hash.is_some()
             || !request.selection.devices.is_empty()
-            || !self.infrastructure.providers.contains(&profile.provider)
+            || !self.remote_profile_available(profile, &current.endpoints)
             || current
                 .endpoints
                 .iter()
