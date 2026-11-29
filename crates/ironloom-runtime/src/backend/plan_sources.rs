@@ -43,7 +43,7 @@ impl FactoryBackend {
         let check = AuthorityCheck::new(AuthorityCheckData {
             operator_id: destination.operator_id.clone(),
             worker_id: worker.cloned(),
-            assignment_id: Some(destination.assignment_id.clone()),
+            assignment_id: worker.map(|_| destination.assignment_id.clone()),
             resource: Resource::new(ResourceData {
                 kind: ResourceKind::Assignment,
                 id: actor(source.as_str())?,
