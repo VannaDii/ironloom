@@ -54,3 +54,6 @@ mod placement;
 
 /// Metadata-only requirements from exact selected verified inventory files.
 pub mod requirements;
+
+/// Exact compiled template-interpreter identities without capability probing.
+pub mod templates;

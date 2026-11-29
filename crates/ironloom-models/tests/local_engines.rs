@@ -62,7 +62,7 @@ fn fixture() -> (tempfile::TempDir, LlamaDriver, EngineLoadRequest, Artifact) {
         template: None,
         requirements,
         tools: CapabilitySupport::Supported,
-        reasoning_efforts: vec![],
+        reasoning_efforts: None,
     };
     let authority = std::sync::Arc::new(Authority {
         artifact: artifact.clone(),
@@ -612,4 +612,31 @@ async fn explicit_cuda_placement_masks_exact_uuid_in_inert_helper_and_rejects_mi
     assert!(kernel.state().await.unwrap().alive);
     kernel.stop().await.unwrap();
     assert!(!kernel.state().await.unwrap().alive);
+}
+
+#[tokio::test]
+async fn selected_effort_requires_known_matching_facts_before_helper_side_effects() {
+    let (root, driver, load, artifact) = fixture();
+    let mut changed = (*load).clone();
+    let mut selection = (*changed.selection).clone();
+    selection.reasoning_effort = Some(ironloom_core::ActorId::new("high").unwrap());
+    changed.selection = ModelSelection::new(selection).unwrap();
+    let load = EngineLoadRequest::new(changed).unwrap();
+    for efforts in [None, Some(vec![]), Some(vec!["low".into()])] {
+        let mut rejected = artifact.clone();
+        rejected.reasoning_efforts = efforts;
+        // A nonexistent root would fail later with Unavailable; Unsupported proves
+        // selection is rejected before filesystem reads or owned helper startup.
+        rejected.root = root.path().join("missing-installation");
+        assert!(matches!(
+            driver
+                .load(
+                    &load,
+                    rejected,
+                    ironloom_core::ResidentModelId::new("resident").unwrap()
+                )
+                .await,
+            Err(AdapterError::Unsupported)
+        ));
+    }
 }

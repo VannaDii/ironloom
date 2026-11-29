@@ -2,6 +2,7 @@
 use super::*;
 mod authority;
 mod state;
+mod templates;
 pub use authority::EngineLoadAdmission;
 use ironloom_core::validation::ValidationErrors;
 use ironloom_models::{

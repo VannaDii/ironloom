@@ -39,8 +39,8 @@ pub struct Artifact {
     pub requirements: EngineRequirements,
     /// Whether this model/template has known tool-call formatting support.
     pub tools: CapabilitySupport,
-    /// Explicit effort labels supported by this model/template; empty means no effort control.
-    pub reasoning_efforts: Vec<String>,
+    /// Exact template effort labels; absent is unknown, present empty means no effort control.
+    pub reasoning_efforts: Option<Vec<String>>,
 }
 /// Exact helper launch assembled only after verified-file and central residency admission.
 /// Command arguments and the credential path are protected service data, never browser/log data.

@@ -98,7 +98,7 @@ mod tests {
             }),
             requirements: decode(br#"{"compatibility":"supported","reason":"fixture"}"#).unwrap(),
             tools: crate::factory::CapabilitySupport::Unsupported,
-            reasoning_efforts: vec![],
+            reasoning_efforts: None,
         };
         assert!(matches!(
             helper(&request, &artifact),

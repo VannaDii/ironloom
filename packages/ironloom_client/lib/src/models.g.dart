@@ -2903,6 +2903,65 @@ final class SourceQuery implements WireModel {
   };
 }
 
+final class TemplateCapabilities implements WireModel {
+  factory TemplateCapabilities({
+    required ActorId templateSha256,
+    required EngineIdentity engine,
+    required ActorId interpreter,
+    required CapabilitySupport tools,
+    List<ActorId>? reasoningEfforts,
+  }) => TemplateCapabilities.fromJson({
+    'template_sha256': _json(templateSha256),
+    'engine': _json(engine),
+    'interpreter': _json(interpreter),
+    'tools': _json(tools),
+    'reasoning_efforts': _json(reasoningEfforts),
+  });
+  TemplateCapabilities._(
+    this.templateSha256,
+    this.engine,
+    this.interpreter,
+    this.tools,
+    this.reasoningEfforts,
+  );
+  factory TemplateCapabilities.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "template_sha256",
+      "engine",
+      "interpreter",
+      "tools",
+      "reasoning_efforts",
+    ]);
+    final value = TemplateCapabilities._(
+      r.read('template_sha256', ActorId.fromJson),
+      r.read('engine', EngineIdentity.fromJson),
+      r.read('interpreter', ActorId.fromJson),
+      r.read('tools', CapabilitySupport.fromJson),
+      r.optional('reasoning_efforts', (v) => _list(v, ActorId.fromJson)),
+    );
+    value.validate();
+    return value;
+  }
+  final ActorId templateSha256;
+  final EngineIdentity engine;
+  final ActorId interpreter;
+  final CapabilitySupport tools;
+  final List<ActorId>? reasoningEfforts;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'template_sha256': _json(templateSha256),
+    'engine': _json(engine),
+    'interpreter': _json(interpreter),
+    'tools': _json(tools),
+    'reasoning_efforts': _json(reasoningEfforts),
+  };
+}
+
 final class ModelCard implements WireModel {
   factory ModelCard({
     required ActorId repositoryId,
@@ -2913,6 +2972,7 @@ final class ModelCard implements WireModel {
     ActorId? quantization,
     Counter? weightBytes,
     Counter? contextTokens,
+    TemplateCapabilities? templateCapabilities,
   }) => ModelCard.fromJson({
     'repository_id': _json(repositoryId),
     'model_id': _json(modelId),
@@ -2922,6 +2982,7 @@ final class ModelCard implements WireModel {
     'quantization': _json(quantization),
     'weight_bytes': _json(weightBytes),
     'context_tokens': _json(contextTokens),
+    'template_capabilities': _json(templateCapabilities),
   });
   ModelCard._(
     this.repositoryId,
@@ -2932,6 +2993,7 @@ final class ModelCard implements WireModel {
     this.quantization,
     this.weightBytes,
     this.contextTokens,
+    this.templateCapabilities,
   );
   factory ModelCard.fromJson(Object? json) {
     final r = _Reader(json, [
@@ -2943,6 +3005,7 @@ final class ModelCard implements WireModel {
       "quantization",
       "weight_bytes",
       "context_tokens",
+      "template_capabilities",
     ]);
     final value = ModelCard._(
       r.read('repository_id', ActorId.fromJson),
@@ -2953,6 +3016,7 @@ final class ModelCard implements WireModel {
       r.optional('quantization', ActorId.fromJson),
       r.optional('weight_bytes', Counter.fromJson),
       r.optional('context_tokens', Counter.fromJson),
+      r.optional('template_capabilities', TemplateCapabilities.fromJson),
     );
     value.validate();
     return value;
@@ -2965,6 +3029,7 @@ final class ModelCard implements WireModel {
   final ActorId? quantization;
   final Counter? weightBytes;
   final Counter? contextTokens;
+  final TemplateCapabilities? templateCapabilities;
   @override
   void validate() {
     _validateModel(this);
@@ -2980,6 +3045,7 @@ final class ModelCard implements WireModel {
     'quantization': _json(quantization),
     'weight_bytes': _json(weightBytes),
     'context_tokens': _json(contextTokens),
+    'template_capabilities': _json(templateCapabilities),
   };
 }
 

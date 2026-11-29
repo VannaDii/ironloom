@@ -623,6 +623,32 @@ SourceQuery, SourceQueryData {
 }
 }
 ironloom_core::contract! {
+/// Static formatting facts for one exact template and interpreter, not model ability or qualification.
+TemplateCapabilities, TemplateCapabilitiesData {
+    /// SHA-256 of the exact effective template content; source revision alone is insufficient.
+    template_sha256: ActorId,
+    /// Exact engine build and configuration to which these facts apply.
+    engine: EngineIdentity,
+    /// Explicit template interpreter/build identity; never inferred from a model family.
+    interpreter: ActorId,
+    /// Known tool-call formatting support of this exact template/interpreter pair.
+    tools: CapabilitySupport,
+    /// Unknown when absent; an empty list explicitly means no supported effort controls.
+    reasoning_efforts: Option<Vec<ActorId>>,
+} |value| {
+    let digest = value.template_sha256.as_str();
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ValidationErrors::field("template_sha256", "invalid_sha256"));
+    }
+    if let Some(efforts) = &value.reasoning_efforts
+        && efforts.iter().collect::<std::collections::BTreeSet<_>>().len() != efforts.len()
+    {
+        return Err(ValidationErrors::field("reasoning_efforts", "duplicate_effort"));
+    }
+    Ok(())
+}
+}
+ironloom_core::contract! {
 /// Validated factory record.
 ModelCard, ModelCardData {
     /// Stable source repository identity used by metadata/download operations.
@@ -641,6 +667,8 @@ ModelCard, ModelCardData {
     weight_bytes: Option<Counter>,
     /// Source-declared context bound when known; not backend qualification.
     context_tokens: Option<Counter>,
+    /// Optional exact-template formatting facts; absence never authorizes tools or effort controls.
+    template_capabilities: Option<TemplateCapabilities>,
 } |value| {
     let _ = value;
     Ok(())

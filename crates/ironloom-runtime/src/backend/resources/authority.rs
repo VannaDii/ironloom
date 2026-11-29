@@ -4,7 +4,7 @@ use super::*;
 use crate::backend::{assignments::stored_run, model_files::InventoryFiles};
 use ironloom_core::{ReservationId, ResidentModelId};
 use ironloom_models::engines::runtime::Artifact;
-use ironloom_models::factory::{CapabilitySupport, Compatibility};
+use ironloom_models::factory::Compatibility;
 use ironloom_models::factory::{
     DeviceIdentityData, EngineRequirements, ModelCard, ModelFileMetadata,
 };
@@ -148,6 +148,19 @@ impl FactoryBackend {
         if !canonical.starts_with(configured) || !canonical.is_dir() {
             return Err(ServiceError::Unavailable);
         }
+        let (tools, reasoning_efforts) = super::templates::selected(
+            &canonical,
+            template.as_deref(),
+            &context.files,
+            &context.model,
+            context
+                .load
+                .selection
+                .engine
+                .as_ref()
+                .ok_or(ServiceError::Unavailable)?,
+        )
+        .await?;
         Ok(Artifact {
             root: canonical,
             native_device: Some(placement),
@@ -155,8 +168,8 @@ impl FactoryBackend {
             tokenizer,
             template,
             requirements,
-            tools: CapabilitySupport::Unknown,
-            reasoning_efforts: vec![],
+            tools,
+            reasoning_efforts,
         })
     }
     /// Atomically reserves complete selected-driver demand before any load side effect.
