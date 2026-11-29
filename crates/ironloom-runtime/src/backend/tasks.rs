@@ -270,13 +270,6 @@ impl FactoryBackend {
             {
                 return Err(ServiceError::Conflict);
             }
-            self.require_worker(
-                &run.operator_id,
-                worker,
-                &run.assignment_id,
-                &run.project_id,
-            )
-            .await?;
         }
         Ok(context)
     }
@@ -314,6 +307,34 @@ impl FactoryBackend {
         )
         .await?;
         Ok(context)
+    }
+    /// Reopens the same staged registration under live original authority without requiring its yet-uncreated worker grant.
+    pub(super) async fn require_task_registration_retry(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &ApprovedTaskContext,
+    ) -> Result<(), ServiceError> {
+        let mut batch = self
+            .workspace_batch(
+                run,
+                &actor(&format!("conversation:{}", run.conversation_id.as_str()))?,
+                &serde_json::json!({"task_registration":expected.worker}),
+            )
+            .await?;
+        batch.lock_configuration().await.map_err(database)?;
+        if self
+            .require_assignment_task_registration(&mut batch, claim, &expected.worker)
+            .await?
+            != *expected
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch
+            .commit(&serde_json::json!({"worker_id":expected.worker}))
+            .await
+            .map_err(database)?;
+        Ok(())
     }
     /// Uses the existing conversation transaction before admitting a task's new model request.
     pub(super) async fn require_task_request(
