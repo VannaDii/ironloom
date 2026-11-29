@@ -500,15 +500,7 @@ impl Workspace {
         let actual = self
             .commit_git(&["cat-file", "commit", commit.as_str()])
             .await?;
-        let expected = expected_commit_body(staged).replacen(
-            &format!("parent {}\n", staged.original.parent.as_str()),
-            &format!(
-                "parent {}\nparent {}\n",
-                staged.original.parent.as_str(),
-                merge.source.as_str()
-            ),
-            1,
-        );
+        let expected = expected_merge_body(merge);
         if !actual.status.success() || actual.stdout != expected.as_bytes() {
             return Err(CommitError::Changed.into());
         }
@@ -519,6 +511,43 @@ impl Workspace {
             tree: staged.tree.clone(),
             source_digest: staged.original.source_digest.clone(),
         })
+    }
+    /// Verifies immutable original two-parent commit bytes for later ordered-step provenance.
+    /// This never claims a current source digest, current review, live old claim or delivery grant.
+    pub async fn verify_merge_commit_object(
+        &self,
+        original: &MergeFinalization,
+        staged: &StagedMerge,
+        expected: &MergeCommit,
+    ) -> Result<(), MergeError> {
+        if original.original != staged.staged.original
+            || original.source != staged.source
+            || expected.destination != staged.staged.original.parent
+            || expected.source != staged.source
+            || expected.tree != staged.staged.tree
+            || expected.source_digest != staged.staged.original.source_digest
+            || !object_id(expected.commit.as_str())
+        {
+            return Err(CommitError::Changed.into());
+        }
+        let object = self
+            .git_hash(&[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{}^{{commit}}", expected.commit.as_str()),
+            ])
+            .await?;
+        if object != expected.commit {
+            return Err(CommitError::Changed.into());
+        }
+        let actual = self
+            .commit_git(&["cat-file", "commit", object.as_str()])
+            .await?;
+        if !actual.status.success() || actual.stdout != expected_merge_body(staged).as_bytes() {
+            return Err(CommitError::Changed.into());
+        }
+        Ok(())
     }
     async fn require_merge_original(&self, original: &MergePreparation) -> Result<(), MergeError> {
         if !object_id(original.source.as_str()) {
@@ -544,6 +573,19 @@ impl Workspace {
         Ok(())
     }
 }
+fn expected_merge_body(merge: &StagedMerge) -> String {
+    let staged = &merge.staged;
+    expected_commit_body(staged).replacen(
+        &format!("parent {}\n", staged.original.parent.as_str()),
+        &format!(
+            "parent {}\nparent {}\n",
+            staged.original.parent.as_str(),
+            merge.source.as_str()
+        ),
+        1,
+    )
+}
+
 fn object_id(value: &str) -> bool {
     GIT_OBJECT_LENGTHS.contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -740,6 +782,31 @@ mod tests {
             committed
         );
         assert_eq!(oid(workspace.root()).await, *committed.commit());
+        tokio::fs::write(
+            workspace.root().join("unrelated.txt"),
+            "later uncommitted work",
+        )
+        .await
+        .unwrap();
+        assert!(workspace.observe_frozen_merge(&staged).await.is_err());
+        workspace
+            .verify_merge_commit_object(&finalization, &staged, &committed)
+            .await
+            .unwrap();
+        let mut wrong = committed.clone();
+        wrong.source = parent;
+        assert!(
+            workspace
+                .verify_merge_commit_object(&finalization, &staged, &wrong)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::fs::read(workspace.root().join("unrelated.txt"))
+                .await
+                .unwrap(),
+            b"later uncommitted work"
+        );
     }
     #[tokio::test]
     async fn native_conflict_requires_explicit_scoped_repair_before_reviewed_finalization() {

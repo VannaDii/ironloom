@@ -285,11 +285,13 @@ impl Workspace {
     /// revive an expired source claim or authorize result use; the runtime supplies that authority.
     pub async fn verify_source_commit_object(
         &self,
+        original: &CommitPreparation,
         staged: &StagedCommit,
         expected: &SourceCommit,
     ) -> Result<(), CommitError> {
         validate_original(&staged.original)?;
-        if expected.parent != staged.original.parent
+        if original != &staged.original
+            || expected.parent != staged.original.parent
             || expected.tree != staged.tree
             || expected.source_digest != staged.original.source_digest
         {
@@ -601,15 +603,24 @@ mod tests {
         let current = workspace.source_digest().await.unwrap();
         assert!(workspace.observe_frozen_commit(&staged).await.is_err());
         workspace
-            .verify_source_commit_object(&staged, &committed)
+            .verify_source_commit_object(&original, &staged, &committed)
             .await
             .unwrap();
         assert_eq!(workspace.source_digest().await.unwrap(), current);
+        let mut wrong_original = original.clone();
+        wrong_original.message.push_str(" changed original");
+        assert_eq!(
+            workspace
+                .verify_source_commit_object(&wrong_original, &staged, &committed)
+                .await
+                .unwrap_err(),
+            CommitError::Changed
+        );
         let mut wrong = committed.clone();
         wrong.source_digest = current;
         assert_eq!(
             workspace
-                .verify_source_commit_object(&staged, &wrong)
+                .verify_source_commit_object(&original, &staged, &wrong)
                 .await
                 .unwrap_err(),
             CommitError::Changed
