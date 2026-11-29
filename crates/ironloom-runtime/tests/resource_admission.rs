@@ -1206,6 +1206,182 @@ fn scripted_driver(binding: &EngineRequestBinding) -> Arc<ScriptDriver> {
         kernel: Arc::new(ScriptKernel::default()),
     })
 }
+
+#[cfg(target_os = "linux")]
+struct ScriptInstallation {
+    driver: Arc<ScriptDriver>,
+    complete: bool,
+}
+#[cfg(target_os = "linux")]
+impl ironloom_runtime::local_engines::LocalEngineInstallation for ScriptInstallation {
+    fn capabilities(&self) -> EngineCapabilities {
+        self.driver.capabilities.clone()
+    }
+    fn requirements(
+        &self,
+        artifact: &ironloom_models::engines::runtime::Artifact,
+    ) -> Result<EngineRequirements, ironloom_models::providers::AdapterError> {
+        Ok(if self.complete {
+            requirements()
+        } else {
+            artifact.requirements.clone()
+        })
+    }
+    fn driver(
+        &self,
+        _: Arc<dyn ironloom_models::engines::runtime::EngineAuthority>,
+    ) -> Result<
+        Arc<dyn ironloom_models::engines::runtime::Driver>,
+        ironloom_models::providers::AdapterError,
+    > {
+        Ok(self.driver.clone())
+    }
+    fn helper(&self) -> Option<ironloom_runtime::backend::EngineHelperPolicy> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; configured local routing uses only a scripted kernel"]
+async fn configured_local_role_reuses_only_its_original_physical_handle() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    const WAIT: Duration = Duration::from_secs(5);
+    const CONTEXT: &str = "4096";
+    const BRIEF: &str = "Synthetic local role preparation";
+    let (mut fixture, database) = fresh_fixture(60_000).await;
+    let binding = fixture.case("physical-first", CONTEXT).await;
+    let driver = scripted_driver(&binding);
+    let baseline = fixture.state().await;
+    let missing = LocalEngineOwners::new(vec![]).unwrap();
+    assert!(
+        missing
+            .prepare_role(
+                fixture.backend.clone(),
+                binding.claim.clone(),
+                binding.worker_id.clone(),
+                binding.role_id.clone(),
+                BRIEF
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, baseline);
+    let unknown = LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+        driver: driver.clone(),
+        complete: false,
+    })])
+    .unwrap();
+    assert!(
+        unknown
+            .prepare_role(
+                fixture.backend.clone(),
+                binding.claim.clone(),
+                binding.worker_id.clone(),
+                binding.role_id.clone(),
+                BRIEF
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture.state().await,
+        baseline,
+        "unknown demand must not reserve or enter a driver"
+    );
+    assert_eq!(driver.entered.available_permits(), 0);
+    let installation = Arc::new(ScriptInstallation {
+        driver: driver.clone(),
+        complete: true,
+    });
+    let owners = Arc::new(LocalEngineOwners::new(vec![installation.clone()]).unwrap());
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    driver.release.add_permits(1);
+    let first = owners
+        .prepare_role(
+            fixture.backend.clone(),
+            binding.claim.clone(),
+            binding.worker_id.clone(),
+            binding.role_id.clone(),
+            BRIEF,
+        )
+        .await
+        .unwrap();
+    assert_eq!(driver.entered.available_permits(), 1);
+    let ready = fixture.state().await;
+    let reconstructed = LocalEngineOwners::new(vec![installation]).unwrap();
+    assert!(
+        reconstructed
+            .prepare_role(
+                fixture.backend.clone(),
+                binding.claim.clone(),
+                binding.worker_id.clone(),
+                binding.role_id.clone(),
+                BRIEF
+            )
+            .await
+            .is_err(),
+        "Ready metadata cannot recreate a missing physical handle"
+    );
+    assert_eq!(fixture.state().await, ready);
+    let second = fixture.case("physical-second", CONTEXT).await;
+    let task = fixture
+        .backend
+        .clone()
+        .start_configured_assignment(second.claim.clone());
+    tokio::time::timeout(WAIT, async {
+        while driver.kernel.requests.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        driver.entered.available_permits(),
+        1,
+        "the configured role must reuse one physical load"
+    );
+    let request = driver.kernel.requests.lock().unwrap()[0].clone();
+    assert_eq!(request.assignment_id, second.claim.assignment_id);
+    assert_ne!(request.worker_id, binding.worker_id);
+    let call = json!({"tool_call_id":"physical-complete","name":"workflow","arguments":{"action":"complete","summary":"Scripted local role result"}});
+    let sender = driver.kernel.outputs.lock().unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .clone();
+    sender.send(decode(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"tool_call_id":"physical-complete","kind":"tool_ready","text":call.to_string(),"usage":null,"state":null}))).await.unwrap();
+    driver
+        .kernel
+        .finish(Some(ironloom_workers::factory::StreamKind::Completed))
+        .await;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AssignmentProgress::RoleWorkFinished(_)
+    ));
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+    assert!(
+        fixture.state().await.1["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    drop(first);
+    drop(owners);
+    drop(reconstructed);
+    drop(unknown);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
 fn owned_fixture_engine(
     fixture: &Fixture,
     binding: &EngineRequestBinding,

@@ -35,7 +35,7 @@ impl FactoryBackend {
         claim: DispatchLease,
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
     ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
-        self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }))
+        self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }), false)
     }
 
     /// Runs the configured role scheduler using explicit remote adapters and the original session.
@@ -50,6 +50,7 @@ impl FactoryBackend {
         self.start_assignment_with(
             claim,
             Box::pin(async move { backend.assignment_remote_providers(&captured).await }),
+            true,
         )
     }
 
@@ -57,6 +58,7 @@ impl FactoryBackend {
         self: Arc<Self>,
         claim: DispatchLease,
         providers: ProviderPreparation,
+        configured: bool,
     ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
         tokio::spawn(async move {
             let mut lease = claim.clone();
@@ -83,9 +85,14 @@ impl FactoryBackend {
                     return Ok(AssignmentProgress::Controlled);
                 }
                 let worker = stack.last().cloned().ok_or(ServiceError::Unavailable)?;
-                let decision = self
-                    .clone()
-                    .advance_role(claim.clone(), worker, providers.clone());
+                let decision = self.clone().advance_role_with(
+                    claim.clone(),
+                    worker,
+                    roles::RoleProviders {
+                        adapters: providers.clone(),
+                        configured,
+                    },
+                );
                 // Renewal can wait for a dispatch row held by this inline decision.
                 // Keep both futures polled, and drop the pending renewal before handling
                 // a decision that may have released its claim for a human wait.

@@ -48,6 +48,37 @@ pub struct EngineLoadAdmission {
     pub reservations: Vec<ResourceReservation>,
 }
 impl FactoryBackend {
+    /// Returns the exact currently bound driver manifest without starting a device or model.
+    pub(crate) async fn engine_driver_capabilities(
+        &self,
+        binding: &EngineRequestBinding,
+    ) -> Result<EngineCapabilities, ServiceError> {
+        let context = self.checked_engine_context(binding).await?;
+        let capabilities = context.capabilities.clone();
+        context.transaction.commit().await.map_err(database)?;
+        Ok(capabilities)
+    }
+
+    /// Only original Loading authority may construct a new physical handle. Missing Ready handles
+    /// require owner reconciliation; they never authorize a duplicate kernel load.
+    pub(crate) async fn engine_original_loading(
+        &self,
+        binding: &EngineRequestBinding,
+        admission: &EngineLoadAdmission,
+    ) -> Result<(), ServiceError> {
+        self.engine_load_owned(binding, admission).await?;
+        let context = self.checked_engine_context(binding).await?;
+        let loading = context.catalog.ledger.residents.iter().any(|resident| {
+            resident.resident_id == admission.resident_id
+                && resident.state == ResidentState::Loading
+        });
+        context.transaction.commit().await.map_err(database)?;
+        if loading {
+            Ok(())
+        } else {
+            Err(ServiceError::Unavailable)
+        }
+    }
     /// Prepares the actual claimed role dialog and original worker grants before local loading.
     /// No inference identity is invented and no model, process or device is started by this method.
     pub async fn prepare_role_engine(

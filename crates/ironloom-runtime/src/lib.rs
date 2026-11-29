@@ -158,3 +158,7 @@ pub mod source_transfers;
 
 /// Service-owned local engine maintenance and stream completion, separate from viewer delivery.
 pub mod engine_lifetimes;
+
+/// Original physical local engine routing over central resource authority.
+#[cfg(target_os = "linux")]
+pub mod local_engines;

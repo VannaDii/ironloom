@@ -60,6 +60,22 @@ impl FactoryBackend {
         worker: WorkerId,
         providers: BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>>,
     ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        self.advance_role_with(
+            claim,
+            worker,
+            roles::RoleProviders {
+                adapters: providers,
+                configured: false,
+            },
+        )
+    }
+
+    pub(super) fn advance_role_with(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        providers: roles::RoleProviders,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
         Box::pin(async move {
             let record = self
                 .store
@@ -107,7 +123,13 @@ impl FactoryBackend {
             let Some(call) = pending.into_iter().next() else {
                 return self
                     .clone()
-                    .start_role_response(claim, worker, dialog.role_id, brief.into(), providers)
+                    .start_role_response_with(
+                        claim,
+                        worker,
+                        dialog.role_id,
+                        brief.into(),
+                        providers,
+                    )
                     .await
                     .map_err(|_| ServiceError::Unavailable)?
                     .map(RoleStep::Response);
