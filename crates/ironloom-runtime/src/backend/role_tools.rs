@@ -53,6 +53,17 @@ enum Effect {
         paths: Vec<String>,
         message: String,
     },
+    #[cfg(target_os = "linux")]
+    IntegrateSource {
+        round: Box<AssignmentDecisionRound>,
+        message: String,
+    },
+    #[cfg(target_os = "linux")]
+    FinalizeIntegration {
+        round: Box<AssignmentDecisionRound>,
+        paths: Vec<String>,
+        message: String,
+    },
     Task {
         task_id: WorkItemId,
         context: Option<Box<tasks::ApprovedTaskContext>>,
@@ -89,9 +100,23 @@ impl validation::Validate for CallIntent {
             #[cfg(target_os = "linux")]
             Effect::CommitSource {round, paths, message} => {
                 validation::Validate::validate(round.as_ref())?;
-                round.worker() == &self.worker && round.review().target().content().content.assignment_id == self.assignment
+                round.is_source_commit() && round.worker() == &self.worker && round.review().target().content().content.assignment_id == self.assignment
                     && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| matches!(&*action,WorkflowAction::CommitSource {paths: original,message: text} if original == paths && text == message))
             }
+            #[cfg(target_os="linux")]
+            Effect::IntegrateSource {round,message} => {
+                validation::Validate::validate(round.as_ref())?;
+                round.worker()==&self.worker && round.integration_target().is_some()
+                    && round.review().target().content().content.assignment_id==self.assignment
+                    && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| matches!(&*action,WorkflowAction::IntegrateSource {message:text} if text==message))
+            },
+            #[cfg(target_os="linux")]
+            Effect::FinalizeIntegration {round,paths,message} => {
+                validation::Validate::validate(round.as_ref())?;
+                round.worker()==&self.worker && round.integration_materialization().is_some()
+                    && round.review().target().content().content.assignment_id==self.assignment
+                    && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| matches!(&*action,WorkflowAction::FinalizeIntegration {paths:original,message:text} if original==paths && text==message))
+            },
             Effect::Task {task_id, context} => {
                 if let Some(context) = context { validation::Validate::validate(context.as_ref())?; }
                 context.as_ref().is_none_or(|context| &context.task.task_id == task_id)
@@ -420,6 +445,27 @@ impl FactoryBackend {
                 &run.project_id,
             )
             .await?;
+            #[cfg(target_os = "linux")]
+            if call.name.as_str() == ironloom_supervisor::workspace_tools::FILE_TOOL
+                && dialog
+                    .call_contexts
+                    .get(&call.tool_call_id)
+                    .is_some_and(|context| {
+                        context
+                            .commit_round
+                            .as_ref()
+                            .is_some_and(|round| !round.is_integration_repair())
+                    })
+                && decode::<ironloom_supervisor::workspace_tools::FileProposal>(
+                    &serde_json::to_vec(&call.arguments).map_err(|_| ServiceError::Unavailable)?,
+                )
+                .map_err(ServiceError::Validation)?
+                .writes()
+            {
+                self.role_tool_result_value(&claim,&run,&mut dialog,&call,ToolResult::new(ToolResultData {tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,
+                    content:"Source changes require a separately prepared materialization-bound repair decision; this original Git decision permits inspection only.".into()}).map_err(ServiceError::Validation)?,None).await?;
+                return Ok(RoleStep::Progress);
+            }
             if call.name.as_str() == ironloom_supervisor::workspace_tools::FILE_TOOL {
                 self.clone()
                     .start_role_file(claim, run, dialog, call)
@@ -432,12 +478,28 @@ impl FactoryBackend {
                 && dialog
                     .call_contexts
                     .get(&call.tool_call_id)
-                    .is_some_and(|context| context.commit_round.is_some())
+                    .is_some_and(|context| {
+                        context
+                            .commit_round
+                            .as_ref()
+                            .is_some_and(|round| !round.is_integration_repair())
+                    })
             {
-                self.role_tool_result_value(&claim,&run,&mut dialog,&call,ToolResult::new(ToolResultData {
-                    tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,
-                    content:"Arbitrary commands are not part of this reviewed source-commit decision.".into(),
-                }).map_err(ServiceError::Validation)?,None).await?;
+                self.role_tool_result_value(
+                    &claim,
+                    &run,
+                    &mut dialog,
+                    &call,
+                    ToolResult::new(ToolResultData {
+                        tool_call_id: call.tool_call_id.clone(),
+                        status: ToolResultStatus::Failed,
+                        content: "Arbitrary commands are not part of this reviewed Git decision."
+                            .into(),
+                    })
+                    .map_err(ServiceError::Validation)?,
+                    None,
+                )
+                .await?;
                 return Ok(RoleStep::Progress);
             }
             #[cfg(target_os = "linux")]
@@ -448,7 +510,31 @@ impl FactoryBackend {
                     .map_err(|_| ServiceError::Unavailable)??;
                 return Ok(RoleStep::Progress);
             }
-            let intent = self.role_call_intent(&claim, &run, &dialog, &call).await?;
+            let intent = Box::pin(self.role_call_intent(&claim, &run, &dialog, &call)).await?;
+            #[cfg(target_os = "linux")]
+            if matches!(
+                &intent.effect,
+                Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. }
+            ) {
+                return self
+                    .apply_integration_effect(claim, run, dialog, call, intent)
+                    .await;
+            }
+            self.apply_workflow_effect(claim, run, dialog, call, intent, remaining)
+                .await
+        })
+    }
+    // Prepared workflow effects do not inflate the preceding request/intent poll frame.
+    fn apply_workflow_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        run: AssignmentRun,
+        mut dialog: RoleDialog,
+        call: ToolInvocation,
+        intent: CallIntent,
+        remaining: usize,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        Box::pin(async move {
             match &intent.effect {
                 Effect::Question(question) => {
                     let record = self
@@ -767,6 +853,10 @@ impl FactoryBackend {
                     )
                     .await?;
                 }
+                #[cfg(target_os = "linux")]
+                Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. } => {
+                    return Err(ServiceError::Conflict);
+                }
                 Effect::Complete(summary) => {
                     self.role_tool_result(
                         &claim,
@@ -784,6 +874,225 @@ impl FactoryBackend {
             }
             Ok(RoleStep::Progress)
         })
+    }
+    // Git execution has an owned poll frame separate from role request/intent preparation.
+    #[cfg(target_os = "linux")]
+    fn apply_integration_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        run: AssignmentRun,
+        mut dialog: RoleDialog,
+        call: ToolInvocation,
+        intent: CallIntent,
+    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        Box::pin(async move {
+            let content = match intent.effect {
+                Effect::IntegrateSource { round, message } => {
+                    if dialog
+                        .call_contexts
+                        .get(&call.tool_call_id)
+                        .and_then(|context| context.commit_round.as_deref())
+                        != Some(round.as_ref())
+                    {
+                        return Err(ServiceError::Conflict);
+                    }
+                    let target = round.integration_target().ok_or(ServiceError::Conflict)?;
+                    let result =
+                        match Box::pin(self.clone().materialize_assignment_integration_effect(
+                            claim.clone(),
+                            dialog.worker_id.clone(),
+                            target.clone(),
+                            message,
+                            call.tool_call_id.clone(),
+                        ))
+                        .await?
+                        {
+                            integration_order::IntegrationEffect::Applied(result) => result,
+                            integration_order::IntegrationEffect::Rejected => {
+                                self.reject_original_integration(&claim, &run, &mut dialog, &call)
+                                    .await?;
+                                return Ok(RoleStep::Progress);
+                            }
+                        };
+                    Box::pin(self.require_assignment_integration_materialization(
+                        &claim,
+                        &dialog.worker_id,
+                        &result,
+                    ))
+                    .await?;
+                    serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
+                }
+                Effect::FinalizeIntegration {
+                    round,
+                    paths,
+                    message,
+                } => {
+                    if dialog
+                        .call_contexts
+                        .get(&call.tool_call_id)
+                        .and_then(|context| context.commit_round.as_deref())
+                        != Some(round.as_ref())
+                    {
+                        return Err(ServiceError::Conflict);
+                    }
+                    let materialized = round
+                        .integration_materialization()
+                        .ok_or(ServiceError::Conflict)?;
+                    let result =
+                        match Box::pin(self.clone().finalize_assignment_integration_effect(
+                            claim.clone(),
+                            dialog.worker_id.clone(),
+                            materialized.clone(),
+                            round.review().clone(),
+                            (paths, message),
+                            call.tool_call_id.clone(),
+                        ))
+                        .await?
+                        {
+                            integration_order::IntegrationEffect::Applied(result) => result,
+                            integration_order::IntegrationEffect::Rejected => {
+                                self.reject_original_integration(&claim, &run, &mut dialog, &call)
+                                    .await?;
+                                return Ok(RoleStep::Progress);
+                            }
+                        };
+                    Box::pin(self.require_assignment_integration_result(
+                        &claim,
+                        &dialog.worker_id,
+                        &result,
+                    ))
+                    .await?;
+                    serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
+                }
+                _ => return Err(ServiceError::Conflict),
+            };
+            self.role_tool_result(&claim, &run, &mut dialog, &call, content, None)
+                .await?;
+            Ok(RoleStep::Progress)
+        })
+    }
+    /// Requires the immutable actual integration call to remain unresolved under admission locks.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn require_unresolved_integration_call(
+        &self,
+        batch: &mut ironloom_storage::postgres::Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        call: &ToolCallId,
+    ) -> Result<(), ServiceError> {
+        let row = batch
+            .get(
+                ROLE_CALL,
+                &actor(&format!("{}:{}", worker.as_str(), call.as_str()))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(row.body)?;
+        let saved = batch
+            .get("role_dialog", &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let dialog: RoleDialog = read(saved.body)?;
+        if intent.worker != *worker
+            || intent.assignment != claim.assignment_id
+            || intent.invocation.tool_call_id != *call
+            || row.assignment.as_ref() != Some(&claim.assignment_id)
+            || dialog.worker_id != *worker
+            || dialog.assignment_id != claim.assignment_id
+            || row.project != saved.project
+            || row.assignment != saved.assignment
+            || !matches!(
+                intent.effect,
+                Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. }
+            )
+            || !roles::pending_role_calls(&dialog).contains(&intent.invocation)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn require_integration_rejection(
+        &self,
+        batch: &mut ironloom_storage::postgres::Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        call: &ToolInvocation,
+    ) -> Result<(), ServiceError> {
+        self.require_unresolved_integration_call(
+            batch,
+            claim,
+            &dialog.worker_id,
+            &call.tool_call_id,
+        )
+        .await?;
+        let row = batch
+            .get(
+                ROLE_CALL,
+                &actor(&format!(
+                    "{}:{}",
+                    dialog.worker_id.as_str(),
+                    call.tool_call_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let intent: CallIntent = read(row.body)?;
+        if intent.invocation != *call || row.project.as_ref() != Some(&run.project_id) {
+            return Err(ServiceError::Conflict);
+        }
+        let unadmitted = match intent.effect {
+            Effect::IntegrateSource { round, .. } => {
+                self.integration_effect_unadmitted_in_batch(
+                    batch,
+                    claim,
+                    &dialog.worker_id,
+                    round.integration_target().ok_or(ServiceError::Conflict)?,
+                    None,
+                )
+                .await?
+            }
+            Effect::FinalizeIntegration {
+                round,
+                paths,
+                message,
+            } => {
+                let materialized = round
+                    .integration_materialization()
+                    .ok_or(ServiceError::Conflict)?;
+                self.integration_effect_unadmitted_in_batch(
+                    batch,
+                    claim,
+                    &dialog.worker_id,
+                    materialized.target(),
+                    Some((materialized, round.review(), &paths, &message)),
+                )
+                .await?
+            }
+            _ => return Err(ServiceError::Conflict),
+        };
+        if !unadmitted {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    async fn reject_original_integration(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &mut RoleDialog,
+        call: &ToolInvocation,
+    ) -> Result<(), ServiceError> {
+        self.role_tool_result_checked(claim,run,dialog,call,(ToolResult::new(ToolResultData {
+            tool_call_id:call.tool_call_id.clone(),status:ToolResultStatus::Failed,
+            content:"The original integration target became obsolete before admission; prepare a new explicitly reviewed decision.".into(),
+        }).map_err(ServiceError::Validation)?,None),true).await
     }
     /// Requires the exact actual original Review call and its immutable service-bound target.
     /// Historical target capture never grants current review eligibility or retargets this call.
@@ -913,11 +1222,27 @@ impl FactoryBackend {
                 model_assignments,
                 allowed_permissions,
                 tasks,
+                integration_order,
             } => {
+                let original = dialog
+                    .call_contexts
+                    .get(&call.tool_call_id)
+                    .ok_or(ServiceError::Conflict)?;
+                let binding = self
+                    .bind_plan_sources(
+                        run,
+                        &dialog.worker_id,
+                        &original.integration_sources,
+                        integration_order,
+                    )
+                    .await;
+                match binding {
+                    Ok(integration_order) => {
                 let mut draft = PlanRevisionData {
                     validation: None,
                     validation_revision: None,
                     tasks,
+                    integration_order,
                     plan_id: match &snapshot.plan {
                         Some(plan) => plan.plan_id.clone(),
                         None => PlanId::new(uuid::Uuid::new_v4().to_string())
@@ -944,6 +1269,10 @@ impl FactoryBackend {
                 )
                 .map_err(ServiceError::Validation)?;
                 Effect::Plan(PlanRevision::new(draft).map_err(ServiceError::Validation)?)
+                    },
+                    Err(ServiceError::Conflict | ServiceError::ApprovalRequired) => Effect::Denied("The selected integration source is no longer the exact source visible to this original response; request a new planning decision.".into()),
+                    Err(error) => return Err(error),
+                }
             }
             WorkflowAction::Delegate {
                 role_id,
@@ -1001,8 +1330,36 @@ impl FactoryBackend {
                 #[cfg(target_os = "linux")]
                 {
                     match dialog.call_contexts.get(&call.tool_call_id).and_then(|context|context.commit_round.clone()) {
-                    Some(round) => Effect::CommitSource { round, paths, message },
-                    None => Effect::Denied("A controlled source commit requires an explicit original reviewed decision round.".into()),
+                    Some(round) if round.is_source_commit() => Effect::CommitSource { round, paths, message },
+                    _ => Effect::Denied("A controlled source commit requires an explicit original reviewed decision round.".into()),
+                }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (paths, message);
+                    return Err(ServiceError::Unavailable);
+                }
+            }
+            WorkflowAction::IntegrateSource { message } => {
+                #[cfg(target_os = "linux")]
+                {
+                    match dialog.call_contexts.get(&call.tool_call_id).and_then(|context|context.commit_round.clone()) {
+                    Some(round) if round.integration_target().is_some()=>Effect::IntegrateSource {round,message},
+                    _=>Effect::Denied("Ordered source integration requires its exact original prepared integration round.".into()),
+                }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = message;
+                    return Err(ServiceError::Unavailable);
+                }
+            }
+            WorkflowAction::FinalizeIntegration { paths, message } => {
+                #[cfg(target_os = "linux")]
+                {
+                    match dialog.call_contexts.get(&call.tool_call_id).and_then(|context|context.commit_round.clone()) {
+                    Some(round) if round.integration_materialization().is_some()=>Effect::FinalizeIntegration {round,paths,message},
+                    _=>Effect::Denied("Integration finalization requires its exact original materialization and fresh reviewed round.".into()),
                 }
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -1023,14 +1380,19 @@ impl FactoryBackend {
                 Effect::Question(_)
                     | Effect::Complete(_)
                     | Effect::CommitSource { .. }
+                    | Effect::IntegrateSource { .. }
+                    | Effect::FinalizeIntegration { .. }
                     | Effect::Denied(_)
             ) {
-            Effect::Denied("This reviewed commit round permits source inspection, an operator question, controlled commit or completion; source changes and delegation require their own approved decision.".into())
+            Effect::Denied("This reviewed Git round permits source inspection, an operator question, its prepared Git operation or completion; source changes and delegation require their own approved decision.".into())
         } else {
             effect
         };
         #[cfg(target_os = "linux")]
-        let effect = if let Effect::CommitSource { round, .. } = &effect {
+        let effect = if let Effect::CommitSource { round, .. }
+        | Effect::IntegrateSource { round, .. }
+        | Effect::FinalizeIntegration { round, .. } = &effect
+        {
             match self.require_assignment_commit_round(claim, round).await {
                 Ok(()) => effect,
                 Err(ServiceError::ApprovalRequired | ServiceError::Conflict) => Effect::Denied("The original commit decision target is obsolete; prepare a new explicitly reviewed decision.".into()),
@@ -1079,7 +1441,10 @@ impl FactoryBackend {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                if let Effect::CommitSource { round, .. } = &intent.effect {
+                if let Effect::CommitSource { round, .. }
+                | Effect::IntegrateSource { round, .. }
+                | Effect::FinalizeIntegration { round, .. } = &intent.effect
+                {
                     self.require_commit_round_record(&mut batch, claim, round)
                         .await?;
                     self.require_validation_record(
@@ -1343,6 +1708,20 @@ impl FactoryBackend {
         result: ToolResult,
         summary: Option<&String>,
     ) -> Result<(), ServiceError> {
+        self.role_tool_result_checked(claim, run, dialog, call, (result, summary), false)
+            .await
+    }
+
+    async fn role_tool_result_checked(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        dialog: &mut RoleDialog,
+        call: &ToolInvocation,
+        outcome: (ToolResult, Option<&String>),
+        integration_rejection: bool,
+    ) -> Result<(), ServiceError> {
+        let (result, summary) = outcome;
         if result.tool_call_id != call.tool_call_id {
             return Err(ServiceError::Conflict);
         }
@@ -1373,9 +1752,24 @@ impl FactoryBackend {
         let Operation::Write(mut batch) = operation else {
             return Ok(());
         };
+        if integration_rejection {
+            batch
+                .lock_source_commit_scope(&workspaces::workspace_scope(&run.project_id)?)
+                .await
+                .map_err(database)?;
+        }
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, run).await?;
+        #[cfg(target_os = "linux")]
+        if integration_rejection {
+            self.require_integration_rejection(&mut batch, claim, run, dialog, call)
+                .await?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if integration_rejection {
+            return Err(ServiceError::Unavailable);
+        }
         let snapshot = conversations::stored_snapshot(
             batch
                 .get("conversation", &actor(run.conversation_id.as_str())?)
@@ -1451,7 +1845,7 @@ impl FactoryBackend {
                     .get(&call.tool_call_id)
                     .and_then(|context| context.commit_round.as_deref())
                     .ok_or(ServiceError::Conflict)?;
-                self.require_commit_round_record(&mut batch, claim, round)
+                self.require_decision_round_identity(&mut batch, claim, round)
                     .await?;
                 if previous.project.as_ref() != Some(&run.project_id)
                     || previous.assignment.as_ref() != Some(&run.assignment_id)

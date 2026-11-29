@@ -340,6 +340,27 @@ impl FactoryBackend {
         if pending.first().copied() != Some(call) {
             return Err(ServiceError::Conflict);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(round) = current
+            .call_contexts
+            .get(&call.tool_call_id)
+            .and_then(|context| context.commit_round.as_deref())
+        {
+            let writes = if call.name.as_str() == ironloom_supervisor::commands::COMMAND_TOOL {
+                true
+            } else {
+                ironloom_supervisor::workspace_tools::action(call)
+                    .map_err(ServiceError::Validation)?
+                    .writes()
+            };
+            if writes {
+                if !round.is_integration_repair() {
+                    return Err(ServiceError::ApprovalRequired);
+                }
+                self.require_commit_round_record(batch, claim, round)
+                    .await?;
+            }
+        }
         let (global, local) = self.configuration_records(Some(&run.project_id)).await?;
         let live = self
             .effective_configuration(

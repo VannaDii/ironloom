@@ -69,6 +69,12 @@ mod integration;
 #[cfg(target_os = "linux")]
 pub use integration::AssignmentSourceCommit;
 #[cfg(target_os = "linux")]
+mod integration_order;
+#[cfg(target_os = "linux")]
+pub use integration_order::{
+    AssignmentIntegrationMaterialization, AssignmentIntegrationResult, AssignmentIntegrationTarget,
+};
+#[cfg(target_os = "linux")]
 mod review;
 #[cfg(target_os = "linux")]
 pub use review::{AssignmentReview, AssignmentReviewResult};
@@ -91,6 +97,7 @@ pub use resources::EngineHelperPolicy;
 pub use resources::{
     EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy,
 };
+mod plan_sources;
 mod role_frontier;
 mod role_tools;
 mod roles;

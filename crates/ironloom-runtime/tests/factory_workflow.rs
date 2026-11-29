@@ -319,7 +319,7 @@ impl ironloom_models::providers::Provider for ScriptedWorkflow {
                         json!({"action":"ask","text":"Which exact scope?","choices":["small"],"allow_multiple":false,"allow_text":true})
                     }
                     1 => {
-                        json!({"action":"plan","scope":"Implement the selected small scope","assumptions":[],"tasks":[{"task_id":"focused-child","role_id":"product-manager","brief":"Independent child context","write_files":["tool-one.txt","tool-two.txt"],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Scripted role flow passes"],"model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})
+                        json!({"action":"plan","scope":"Implement the selected small scope","assumptions":[],"integration_order":[],"tasks":[{"task_id":"focused-child","role_id":"product-manager","brief":"Independent child context","write_files":["tool-one.txt","tool-two.txt"],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Scripted role flow passes"],"model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})
                     }
                     2 => {
                         json!({"action":"delegate_task","task_id":"focused-child"})
@@ -1706,7 +1706,7 @@ async fn workflow_fixture() {
     assert_eq!(configured.validation_revision, Some(configured.revision));
     let draft_plan: ironloom_process_graph::factory::PlanRevision = serde_json::from_value(json!({
         "plan_id":"exact-work-plan","revision":"1","project_id":project,"scope":"The exact scoped work.",
-        "assumptions":[],"tasks":[],"acceptance_criteria":["The scripted workflow passes."],"content_hash":"untrusted-draft-hash",
+        "assumptions":[],"integration_order":[],"tasks":[],"acceptance_criteria":["The scripted workflow passes."],"content_hash":"untrusted-draft-hash",
         "model_assignments":["fixture-profile"],"allowed_permissions":["workspace.read:v1"]
     })).unwrap();
     backend
@@ -3070,7 +3070,7 @@ async fn validation_policy_fixture(
         .unwrap()
         .unwrap();
     let plan_worker = WorkerId::new("stale-policy-root").unwrap();
-    let plan_arguments = json!({"action":"plan","scope":"Inspect exact requirements","assumptions":[],"tasks":[],"acceptance_criteria":["Old policy epochs cannot approve"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
+    let plan_arguments = json!({"action":"plan","scope":"Inspect exact requirements","assumptions":[],"integration_order":[],"tasks":[],"acceptance_criteria":["Old policy epochs cannot approve"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
     let plan_provider = |call| {
         BTreeMap::from([(
             id("fixture"),
@@ -3309,7 +3309,7 @@ async fn validation_policy_fixture(
         .await
         .unwrap()
         .unwrap();
-    let draft=serde_json::from_value(json!({"plan_id":"policy-plan","revision":"1","project_id":project,"scope":"Write one explicitly owned file","assumptions":[],"tasks":[{"task_id":"policy-write","role_id":"product-manager","brief":"Policy-bound file mutation","write_files":["policy-owned.txt"],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Only current policy authorizes source mutation"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})).unwrap();
+    let draft=serde_json::from_value(json!({"plan_id":"policy-plan","revision":"1","project_id":project,"scope":"Write one explicitly owned file","assumptions":[],"integration_order":[],"tasks":[{"task_id":"policy-write","role_id":"product-manager","brief":"Policy-bound file mutation","write_files":["policy-owned.txt"],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Only current policy authorizes source mutation"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})).unwrap();
     backend.publish_plan(&claim, draft).await.unwrap();
     let snapshot = backend
         .snapshot(
@@ -3556,7 +3556,7 @@ async fn unknown_policy_replan_fixture(
         Some(&claim.assignment_id)
     );
     let worker = WorkerId::new("unknown-policy-root").unwrap();
-    let args = json!({"action":"plan","scope":"Exact settings-bound work","assumptions":[],"tasks":[],"acceptance_criteria":["Current requirements are visible"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
+    let args = json!({"action":"plan","scope":"Exact settings-bound work","assumptions":[],"integration_order":[],"tasks":[],"acceptance_criteria":["Current requirements are visible"],"model_assignments":["fixture-profile"],"allowed_permissions":[]});
     let provider = |call| {
         BTreeMap::from([(
             id("fixture"),
@@ -3807,7 +3807,7 @@ async fn approved_task_fixture(
         let second_brief = format!("Dependent verification for revision {revision}");
         let plan = serde_json::from_value(json!({"plan_id":"task-plan", "revision":revision.to_string(),
             "project_id":project, "scope":"Exact task dependency dispatch", "assumptions":[],
-            "tasks":[{"task_id":"first", "role_id":"product-manager", "brief":first_brief,
+            "integration_order":[],"tasks":[{"task_id":"first", "role_id":"product-manager", "brief":first_brief,
                 "write_files":["task-owned.txt"], "write_directories":[], "depends_on":[]},
                 {"task_id":"second", "role_id":"product-manager", "brief":second_brief,
                 "write_files":[], "write_directories":[], "depends_on":["first"]}],

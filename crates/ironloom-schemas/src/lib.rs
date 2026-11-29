@@ -252,6 +252,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_process_graph::factory::PlanTask>(
             "crates/ironloom-process-graph/schemas/plan-task.schema.json",
         )?,
+        schema::<ironloom_process_graph::factory::PlanIntegrationSelection>(
+            "crates/ironloom-process-graph/schemas/plan-integration-selection.schema.json",
+        )?,
+        schema::<ironloom_process_graph::factory::PlanIntegration>(
+            "crates/ironloom-process-graph/schemas/plan-integration.schema.json",
+        )?,
         schema::<ironloom_process_graph::factory::PlanRevision>(
             "crates/ironloom-process-graph/schemas/plan-revision.schema.json",
         )?,

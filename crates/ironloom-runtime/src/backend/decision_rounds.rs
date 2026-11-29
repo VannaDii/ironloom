@@ -7,11 +7,25 @@ use roles::RoleDialog;
 const ROUND_KIND: &str = "assignment_decision_round";
 const ROUND_ARCHIVE_KIND: &str = "assignment_decision_history";
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "target",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum DecisionPurpose {
+    SourceCommit,
+    IntegrateSource(Box<AssignmentIntegrationTarget>),
+    FinalizeIntegration(Box<AssignmentIntegrationMaterialization>),
+    IntegrationRepair(Box<AssignmentIntegrationMaterialization>),
+}
 /// One service-created decision after actual task completion and current independent approval.
 /// This is an immutable request target, never a source-write or delivery grant.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssignmentDecisionRound {
+    purpose: DecisionPurpose,
     number: Counter,
     task: tasks::ApprovedTaskContext,
     review: AssignmentReviewResult,
@@ -20,6 +34,30 @@ pub struct AssignmentDecisionRound {
     prior_outcome: RoleOutcome,
 }
 impl AssignmentDecisionRound {
+    /// Exact prepared materialization target, available only to runtime siblings.
+    pub(super) fn integration_target(&self) -> Option<&AssignmentIntegrationTarget> {
+        match &self.purpose {
+            DecisionPurpose::IntegrateSource(target) => Some(target),
+            _ => None,
+        }
+    }
+    /// Exact previously observed materialization for this finalization decision.
+    pub(super) fn integration_materialization(
+        &self,
+    ) -> Option<&AssignmentIntegrationMaterialization> {
+        match &self.purpose {
+            DecisionPurpose::FinalizeIntegration(target) => Some(target),
+            _ => None,
+        }
+    }
+    /// Whether this round permits the original single-parent source commit operation.
+    pub(super) fn is_source_commit(&self) -> bool {
+        matches!(self.purpose, DecisionPurpose::SourceCommit)
+    }
+    /// Whether this exact materialization-bound round permits current approved repair tools.
+    pub(super) fn is_integration_repair(&self) -> bool {
+        matches!(self.purpose, DecisionPurpose::IntegrationRepair(_))
+    }
     /// Monotonic decision number for this original actual worker.
     pub fn number(&self) -> Counter {
         self.number
@@ -52,7 +90,19 @@ impl validation::Validate for AssignmentDecisionRound {
             Counter::new(self.prior_outcome_revision),
         )?;
         validation::Validate::validate(&self.task)?;
-        if self.prior_outcome.worker_id != self.task.worker
+        let exact_purpose = match &self.purpose {
+            DecisionPurpose::SourceCommit => true,
+            DecisionPurpose::IntegrateSource(target) => {
+                target.worker() == &self.task.worker && target.review() == &self.review
+            }
+            DecisionPurpose::FinalizeIntegration(materialized)
+            | DecisionPurpose::IntegrationRepair(materialized) => {
+                materialized.target().worker() == &self.task.worker
+                    && materialized.target().review().target().plan() == self.review.target().plan()
+            }
+        };
+        if !exact_purpose
+            || self.prior_outcome.worker_id != self.task.worker
             || self.prior_outcome.role_id != self.task.task.role_id
             || self.task.plan != *self.review.target().plan()
             || self.review.decision() != ReviewDecision::Approve
@@ -80,20 +130,109 @@ impl FactoryBackend {
         worker: &WorkerId,
         review: &AssignmentReviewResult,
     ) -> Result<AssignmentDecisionRound, ServiceError> {
-        let root = review.target().root();
-        self.require_assignment_review_result(claim, root, review)
+        self.prepare_assignment_decision_round(claim, worker, review, DecisionPurpose::SourceCommit)
+            .await
+    }
+    /// Prepares a genuine decision on one immutable ordered source target, without merging.
+    pub async fn prepare_assignment_integration_round(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        target: &AssignmentIntegrationTarget,
+    ) -> Result<AssignmentDecisionRound, ServiceError> {
+        self.require_assignment_integration_target(claim, worker, target)
             .await?;
+        self.prepare_assignment_decision_round(
+            claim,
+            worker,
+            target.review(),
+            DecisionPurpose::IntegrateSource(Box::new(target.clone())),
+        )
+        .await
+    }
+    /// Prepares finalization only for an actual materialization and fresh combined review.
+    /// This does not prepare repair work or grant publication authority.
+    pub async fn prepare_assignment_integration_finalization_round(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        materialized: &AssignmentIntegrationMaterialization,
+        review: &AssignmentReviewResult,
+    ) -> Result<AssignmentDecisionRound, ServiceError> {
+        self.require_assignment_integration_materialization(claim, worker, materialized)
+            .await?;
+        self.prepare_assignment_decision_round(
+            claim,
+            worker,
+            review,
+            DecisionPurpose::FinalizeIntegration(Box::new(materialized.clone())),
+        )
+        .await
+    }
+    /// Prepares one explicit scoped repair decision on an observed materialization, preserving
+    /// prior completion. This never loops repair or expands the approved task's paths/permissions.
+    pub async fn prepare_assignment_integration_repair_round(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        materialized: &AssignmentIntegrationMaterialization,
+    ) -> Result<AssignmentDecisionRound, ServiceError> {
+        self.require_assignment_integration_materialization(claim, worker, materialized)
+            .await?;
+        self.prepare_assignment_decision_round(
+            claim,
+            worker,
+            materialized.target().review(),
+            DecisionPurpose::IntegrationRepair(Box::new(materialized.clone())),
+        )
+        .await
+    }
+    async fn prepare_assignment_decision_round(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        review: &AssignmentReviewResult,
+        purpose: DecisionPurpose,
+    ) -> Result<AssignmentDecisionRound, ServiceError> {
+        let root = review.target().root();
+        if !matches!(purpose, DecisionPurpose::IntegrationRepair(_)) {
+            self.require_assignment_review_result(claim, root, review)
+                .await?;
+        }
         if review.decision() != ReviewDecision::Approve {
             return Err(ServiceError::ApprovalRequired);
         }
-        let (mut batch, run) = self
-            .review_gate_batch(claim, root, review.target().gates())
-            .await?;
+        let (mut batch, run) = if matches!(purpose, DecisionPurpose::IntegrationRepair(_)) {
+            let mut batch = self.commit_batch(claim, worker).await?;
+            let run = assignments::stored_run(
+                batch
+                    .get("assignment", &actor(claim.assignment_id.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Unavailable)?,
+                &claim.assignment_id,
+            )?;
+            if let DecisionPurpose::IntegrationRepair(materialized) = &purpose {
+                self.require_integration_materialization_record(
+                    &mut batch,
+                    claim,
+                    worker,
+                    materialized,
+                )
+                .await?;
+            }
+            (batch, run)
+        } else {
+            self.review_gate_batch(claim, root, review.target().gates())
+                .await?
+        };
         let task = self
             .require_current_assignment_task(&mut batch, claim, worker)
             .await?;
-        self.require_assignment_review_record(&mut batch, claim, root, review)
-            .await?;
+        if !matches!(purpose, DecisionPurpose::IntegrationRepair(_)) {
+            self.require_assignment_review_record(&mut batch, claim, root, review)
+                .await?;
+        }
         if task.plan != *review.target().plan() {
             return Err(ServiceError::ApprovalRequired);
         }
@@ -139,9 +278,15 @@ impl FactoryBackend {
             if previous.prior_outcome_revision == outcome.revision {
                 if previous.task == task
                     && previous.review == *review
+                    && previous.purpose == purpose
                     && previous.prior_complete == prior_complete
                 {
                     return Ok(previous.clone());
+                }
+                if previous.is_integration_repair() {
+                    // Resolved edit calls are not a new task completion. The actual repair worker
+                    // must report a fresh Complete before another Git/repair decision can begin.
+                    return Err(ServiceError::Conflict);
                 }
                 // A new explicit round may follow an actually resolved old response, but
                 // cannot replace an unobserved/pending decision or retry uncertain work.
@@ -168,6 +313,7 @@ impl FactoryBackend {
             .map_or(Some(1), |round| round.number.get().checked_add(1))
             .ok_or(ServiceError::Conflict)?;
         let round = AssignmentDecisionRound {
+            purpose,
             number: Counter::new(number),
             task,
             review: review.clone(),
@@ -211,6 +357,34 @@ impl FactoryBackend {
         claim: &DispatchLease,
         expected: &AssignmentDecisionRound,
     ) -> Result<(), ServiceError> {
+        if let DecisionPurpose::IntegrationRepair(materialized) = &expected.purpose {
+            self.require_assignment_integration_materialization(
+                claim,
+                expected.worker(),
+                materialized,
+            )
+            .await?;
+            let mut batch = self.commit_batch(claim, expected.worker()).await?;
+            return self
+                .require_commit_round_record(&mut batch, claim, expected)
+                .await;
+        }
+        match &expected.purpose {
+            DecisionPurpose::SourceCommit => {}
+            DecisionPurpose::IntegrateSource(target) => {
+                self.require_assignment_integration_target(claim, expected.worker(), target)
+                    .await?
+            }
+            DecisionPurpose::FinalizeIntegration(materialized)
+            | DecisionPurpose::IntegrationRepair(materialized) => {
+                self.require_assignment_integration_materialization(
+                    claim,
+                    expected.worker(),
+                    materialized,
+                )
+                .await?
+            }
+        }
         self.require_assignment_review_result(
             claim,
             expected.review.target().root(),
@@ -259,12 +433,19 @@ impl FactoryBackend {
         claim: &DispatchLease,
         expected: &AssignmentDecisionRound,
     ) -> Result<(), ServiceError> {
-        if self
-            .require_current_assignment_task(batch, claim, expected.worker())
-            .await?
-            != expected.task
-        {
-            return Err(ServiceError::Conflict);
+        self.require_decision_round_identity(batch, claim, expected)
+            .await?;
+        self.require_round_source_view(batch, claim, expected)
+            .await?;
+        if let DecisionPurpose::IntegrationRepair(materialized) = &expected.purpose {
+            return self
+                .require_integration_materialization_record(
+                    batch,
+                    claim,
+                    expected.worker(),
+                    materialized,
+                )
+                .await;
         }
         self.require_assignment_review_record(
             batch,
@@ -273,6 +454,23 @@ impl FactoryBackend {
             &expected.review,
         )
         .await?;
+        Ok(())
+    }
+    /// Observes only the exact original round under its current task and owner. It grants no new
+    /// effect or target eligibility; a Complete summary after admitted integration stays history.
+    pub(super) async fn require_decision_round_identity(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &AssignmentDecisionRound,
+    ) -> Result<(), ServiceError> {
+        if self
+            .require_current_assignment_task(batch, claim, expected.worker())
+            .await?
+            != expected.task
+        {
+            return Err(ServiceError::Conflict);
+        }
         let key = actor(expected.worker().as_str())?;
         let row = batch
             .get(ROUND_KIND, &key)
@@ -295,6 +493,76 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         Ok(())
+    }
+    async fn require_round_source_view(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        round: &AssignmentDecisionRound,
+    ) -> Result<(), ServiceError> {
+        let source = match &round.purpose {
+            DecisionPurpose::SourceCommit => return Ok(()),
+            DecisionPurpose::IntegrateSource(target) => target.source_assignment(),
+            DecisionPurpose::FinalizeIntegration(materialized)
+            | DecisionPurpose::IntegrationRepair(materialized) => {
+                materialized.target().source_assignment()
+            }
+        };
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        let check = AuthorityCheck::new(AuthorityCheckData {
+            operator_id: run.operator_id,
+            worker_id: Some(round.worker().clone()),
+            assignment_id: Some(claim.assignment_id.clone()),
+            resource: Resource::new(ResourceData {
+                kind: ResourceKind::Assignment,
+                id: actor(source.as_str())?,
+                project_id: Some(claim.project_id.clone()),
+            })
+            .map_err(ServiceError::Validation)?,
+            permission: Permission::View,
+            authorization_model: model_revision(),
+        })
+        .map_err(ServiceError::Validation)?;
+        match self.authority.check(check).await {
+            AuthorizationOutcome::Allowed => Ok(()),
+            AuthorizationOutcome::Denied => Err(forbidden()),
+            AuthorizationOutcome::ApprovalRequired => Err(ServiceError::ApprovalRequired),
+            AuthorizationOutcome::Unavailable => Err(ServiceError::Unavailable),
+        }
+    }
+    /// An explicitly prepared source-writing repair makes its old Complete historical until the
+    /// same worker records a genuinely new outcome. Reads only the existing round and outcome CAS.
+    pub(super) async fn assignment_repair_active(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        outcome_revision: u64,
+    ) -> Result<bool, ServiceError> {
+        let Some(saved) = batch
+            .get(ROUND_KIND, &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(false);
+        };
+        if saved.project.as_ref() != Some(&claim.project_id)
+            || saved.assignment.as_ref() != Some(&claim.assignment_id)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let round: AssignmentDecisionRound = read(saved.body)?;
+        if round.worker() != worker {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(round.is_integration_repair() && round.prior_outcome_revision == outcome_revision)
     }
     /// Whether the retained prior outcome is the one explicitly continued by this round.
     pub(super) async fn commit_round_continues(

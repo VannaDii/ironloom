@@ -443,6 +443,26 @@ impl FactoryBackend {
             )
             .await?;
         }
+        if let Some(saved) = batch
+            .get("role_dialog", &actor(request.worker_id.as_str())?)
+            .await
+            .map_err(database)?
+        {
+            let dialog: roles::RoleDialog =
+                serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+            if let Some(original) = dialog
+                .request_context
+                .as_ref()
+                .filter(|context| context.inference == request.inference_id)
+            {
+                self.require_plan_source_snapshot(
+                    &run,
+                    &request.worker_id,
+                    &original.integration_sources,
+                )
+                .await?;
+            }
+        }
         #[cfg(target_os = "linux")]
         if self
             .assignment_commit_round(claim, &request.worker_id)
@@ -464,12 +484,14 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Conflict)?;
             self.require_commit_round_record(&mut batch, claim, original)
                 .await?;
-            self.require_validation_record(
-                &mut batch,
-                claim,
-                &original.review().target().content(),
-            )
-            .await?;
+            if !original.is_integration_repair() {
+                self.require_validation_record(
+                    &mut batch,
+                    claim,
+                    &original.review().target().content(),
+                )
+                .await?;
+            }
         }
         let copy_key = actor(&format!(
             "{}:{}",

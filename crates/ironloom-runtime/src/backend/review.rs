@@ -604,6 +604,52 @@ impl FactoryBackend {
         self.require_review_current(batch, claim, run).await
     }
 
+    /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
+    /// retain their complete source-drain requirement and accept no caller-selected exclusion.
+    pub(super) async fn require_integration_commit_review(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentReviewResult,
+        id: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        let target = &expected.target;
+        if expected.decision != ReviewDecision::Approve
+            || !target.gates.original_claim(claim, &target.root)
+        {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        let saved = batch
+            .get(REVIEW_KIND, &target.key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let record = review_record(saved, run)?;
+        if !record.prepared
+            || record.target != *target
+            || record.result.as_ref().is_none_or(|saved| {
+                saved.eligibility != ReviewEligibility::Current || saved.result != *expected
+            })
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_integration_commit_gates(batch, claim, run, &target.gates, id, inputs)
+            .await?;
+        self.require_review_configuration(batch, run, &target.gates, &target.role)
+            .await?;
+        self.require_readonly_reviewer(batch, run, target).await?;
+        self.require_worker(
+            &run.operator_id,
+            &target.worker,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        self.require_review_current(batch, claim, run).await
+    }
+
     /// Rechecks the immutable saved opinion under an already serialized current target.
     /// The caller must separately establish current gates/content/configuration before this check.
     pub(super) async fn require_assignment_review_record(
