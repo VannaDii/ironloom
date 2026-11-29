@@ -226,14 +226,19 @@ pub struct InferenceCredentials {
     session: ActorId,
 }
 impl Store {
-    /// Holds current configuration, dispatch and request facts before resolving a selected secret.
+    /// Holds the original conversation scope before configuration, dispatch and request facts.
+    /// This shares control/response serialization without creating a command receipt or identity.
     pub async fn inference_credentials(
         &self,
         operator: &OperatorId,
         session: &ActorId,
         inference: &InferenceId,
+        conversation: &ConversationId,
     ) -> Result<InferenceCredentials, DatabaseError> {
         let mut tx = self.pool.begin().await?;
+        // The owning runtime verifies this immutable conversation mapping again under the guard.
+        // Controls and response admission already take this scope before locking any state rows.
+        scope_lock(&mut tx, &format!("conversation:{}", conversation.as_str())).await?;
         scope_lock(&mut tx, ironloom_core::CONFIGURATION_SCOPE).await?;
         let assignment: String = sqlx::query_scalar(
             "SELECT assignment_id FROM ironloom.inference_requests WHERE inference_id=$1",

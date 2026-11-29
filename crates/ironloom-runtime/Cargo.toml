@@ -54,6 +54,7 @@ url.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }
 tempfile.workspace = true
 
