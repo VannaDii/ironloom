@@ -108,7 +108,13 @@ fn private_contained_release_guard_rejects_eof_invalid_and_repeated_input() {
             .unwrap();
         child.stdin.take().unwrap().write_all(input).unwrap();
         let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.success(), admitted);
+        assert_eq!(
+            output.status.success(),
+            admitted,
+            "input {input:?}, status {:?}, stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(marker.exists(), admitted);
         if admitted {
             assert_eq!(std::fs::read(marker).unwrap(), b"admitted");

@@ -648,6 +648,7 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
     let (mut owned_helper, _key_file) = {
         use ironloom_models::engines::runtime::{EngineAuthority, HelperLaunch};
         use ironloom_runtime::backend::{EngineCallbacks, EngineHelperPolicy};
+        use std::os::unix::fs::MetadataExt;
         let key = tempfile::NamedTempFile::new().unwrap();
         let executable = std::path::PathBuf::from("/bin/sleep");
         let digest: [u8; 32] =
@@ -689,9 +690,10 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             ironloom_models::factory::ModelSelection::new(selection).unwrap();
         let changed_request = EngineLoadRequest::new(changed_request).unwrap();
         assert!(callbacks.artifact(&changed_request).await.is_err());
+        let expected_executable = std::fs::metadata(&executable).unwrap();
         let mut command = tokio::process::Command::new(executable);
         command.arg("60").env_clear().current_dir(&artifact.root);
-        let helper = callbacks
+        let mut helper = callbacks
             .spawn_helper(
                 &winner.load,
                 admission.resident_id.clone(),
@@ -703,6 +705,24 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             )
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                assert!(
+                    helper.child.try_wait().unwrap().is_none(),
+                    "owned helper must actually execute the pinned fixture binary"
+                );
+                if let Ok(actual) =
+                    std::fs::metadata(format!("/proc/{}/exe", helper.child.id().unwrap()))
+                    && actual.dev() == expected_executable.dev()
+                    && actual.ino() == expected_executable.ino()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("original pinned helper reached exec");
         let saved = fixture.state().await;
         let load = saved.1["loads"]
             .as_array()
