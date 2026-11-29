@@ -295,10 +295,10 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         let key = integration_key(claim, &expected.task.plan, expected.position)?;
-        if let Some(saved) = batch.get(INTEGRATION_KIND, &key).await.map_err(database)? {
-            if integration_record(saved, claim)?.target != *expected {
-                return Err(ServiceError::Conflict);
-            }
+        if let Some(saved) = batch.get(INTEGRATION_KIND, &key).await.map_err(database)?
+            && integration_record(saved, claim)?.target != *expected
+        {
+            return Err(ServiceError::Conflict);
         }
         if workspace
             .observed_revision()
