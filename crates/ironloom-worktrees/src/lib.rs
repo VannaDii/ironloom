@@ -48,6 +48,9 @@ pub mod lifecycle;
 /// Fixed frozen-source commit operations; runtime retains original authority and journal ownership.
 pub mod commits;
 
+/// Fixed ordered merge preparation, scoped materialization and exact reviewed finalization.
+pub mod merges;
+
 #[cfg(unix)]
 mod content;
 

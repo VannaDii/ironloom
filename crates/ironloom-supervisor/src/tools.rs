@@ -34,6 +34,8 @@ pub enum WorkflowActionData {
         scope: String,
         /// Exact tasks and dependencies presented for human approval.
         tasks: Vec<ironloom_process_graph::factory::PlanTask>,
+        /// Ordered source assignment/task selections; the service binds exact source provenance.
+        integration_order: Vec<ironloom_process_graph::factory::PlanIntegrationSelection>,
         /// Unanswered assumptions retained for the approving human.
         assumptions: Vec<String>,
         /// Observable requirements that guide implementation, validation and review.
@@ -75,6 +77,20 @@ pub enum WorkflowActionData {
         /// Original commit message, retained before native Git effects.
         message: String,
     },
+    /// Materialize the next approved ordered source in a service-prepared exact-target round.
+    /// Destination, source record and parents are derived by the service, never model arguments.
+    IntegrateSource {
+        /// Original intended integration message, retained before native effects.
+        message: String,
+    },
+    /// Finalize an exact saved materialization after real repair and fresh combined gates/review.
+    /// No remote publication or source/parent replacement is authorized by this proposal.
+    FinalizeIntegration {
+        /// Exact approved ordinary paths; ignored files are never force-added.
+        paths: Vec<String>,
+        /// Original final two-parent commit message.
+        message: String,
+    },
     /// Report this role task's outcome; this alone never proves assignment gates or delivery.
     Complete {
         /// Focused outcome passed back to the assigning role.
@@ -92,7 +108,7 @@ pub fn definition() -> Result<ToolDefinition, ValidationErrors> {
     schema["type"] = serde_json::Value::String("object".into());
     ToolDefinition::new(ToolDefinitionData {
         name: ActorId::new(WORKFLOW_TOOL).expect("static tool name"),
-        description: "Ask material questions, propose an exact plan, delegate approved task IDs with exact configured roles and ownership (or read-only planning roles before approval), record an independent exact-target review, commit explicit approved paths only in a service-prepared commit round, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
+        description: "Ask material questions, propose an exact plan, delegate approved task IDs with exact configured roles and ownership (or read-only planning roles before approval), record an independent exact-target review, commit explicit approved paths or integrate the next approved ordered source only in an exact service-prepared round, finalize only after fresh combined validation, or report this task's outcome. All proposals are checked by the service; this tool grants no execution or delivery authority.".into(),
         input_schema: schema,
     })
 }
@@ -133,6 +149,7 @@ impl Validate for WorkflowActionData {
             WorkflowActionData::Plan {
                 scope,
                 tasks,
+                integration_order,
                 assumptions,
                 acceptance_criteria,
                 model_assignments,
@@ -140,6 +157,10 @@ impl Validate for WorkflowActionData {
             } => {
                 required("scope", scope)?;
                 ironloom_process_graph::plan::validate_tasks(tasks)?;
+                ironloom_process_graph::plan::validate_integration_selections(
+                    tasks,
+                    integration_order,
+                )?;
                 if acceptance_criteria.is_empty() {
                     return Err(ValidationErrors::field("acceptance_criteria", "required"));
                 }
@@ -179,11 +200,10 @@ impl Validate for WorkflowActionData {
                 }
             }
             WorkflowActionData::DelegateTask { .. } => {}
-            WorkflowActionData::CommitSource { paths, message } => {
-                required("message", message)?;
-                if message.contains('\0') {
-                    return Err(ValidationErrors::field("message", "invalid_commit_message"));
-                }
+            WorkflowActionData::IntegrateSource { message } => validate_commit_message(message)?,
+            WorkflowActionData::CommitSource { paths, message }
+            | WorkflowActionData::FinalizeIntegration { paths, message } => {
+                validate_commit_message(message)?;
                 if paths.is_empty()
                     || paths
                         .iter()
@@ -207,6 +227,14 @@ impl Validate for WorkflowActionData {
     }
 }
 
+fn validate_commit_message(message: &str) -> Result<(), ValidationErrors> {
+    required("message", message)?;
+    if message.contains('\0') {
+        return Err(ValidationErrors::field("message", "invalid_commit_message"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +248,97 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn bound_integration_construction_and_serde_reject_missing_or_invented_provenance() {
+        use ironloom_process_graph::factory::PlanIntegration;
+        let valid = serde_json::json!({"source_assignment":"source","source_start_revision":"exact-start","source_plan_id":"source-plan","source_plan_revision":"1","source_plan_hash":"source-hash","task_id":"integrate"});
+        let bound: PlanIntegration = serde_json::from_value(valid.clone()).unwrap();
+        assert!(PlanIntegration::new((*bound).clone()).is_ok());
+        for field in ["revision", "missing", "destination"] {
+            let mut invalid = valid.clone();
+            match field {
+                "revision" => invalid["source_plan_revision"] = serde_json::json!("0"),
+                "missing" => {
+                    invalid.as_object_mut().unwrap().remove("source_plan_hash");
+                }
+                _ => invalid["destination_assignment"] = serde_json::json!("other"),
+            }
+            assert!(
+                serde_json::from_value::<PlanIntegration>(invalid).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn integration_selections_reference_real_tasks_without_accepting_refs_or_destination() {
+        let valid = serde_json::json!({"action":"plan","scope":"Integrate approved source", "tasks":[{"task_id":"integrate", "role_id":"implementor", "brief":"Integrate exact source", "write_files":[], "write_directories":["src"], "depends_on":[]}], "integration_order":[{"source_assignment":"source", "task_id":"integrate"}], "assumptions":[], "acceptance_criteria":["Combined checks pass"], "model_assignments":[], "allowed_permissions":[]});
+        assert!(action(&call(valid.clone())).is_ok());
+        for field in ["missing", "duplicate", "task", "destination", "ref"] {
+            let mut invalid = valid.clone();
+            match field {
+                "missing" => {
+                    invalid.as_object_mut().unwrap().remove("integration_order");
+                }
+                "duplicate" => {
+                    let step = invalid["integration_order"][0].clone();
+                    invalid["integration_order"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(step);
+                }
+                "task" => invalid["integration_order"][0]["task_id"] = serde_json::json!("missing"),
+                "destination" => {
+                    invalid["integration_order"][0]["destination_assignment"] =
+                        serde_json::json!("other")
+                }
+                _ => invalid["integration_order"][0]["ref"] = serde_json::json!("arbitrary"),
+            }
+            assert!(action(&call(invalid)).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn ordered_integration_proposals_cannot_supply_targets_refs_or_override_paths() {
+        for valid in [
+            serde_json::json!({"action":"integrate_source","message":"Merge exact approved source"}),
+            serde_json::json!({"action":"finalize_integration","paths":["src/change.rs"],"message":"Merge reviewed combined work"}),
+        ] {
+            let proposal = action(&call(valid.clone())).unwrap();
+            assert!(WorkflowAction::new((*proposal).clone()).is_ok());
+            for field in [
+                "source_assignment",
+                "destination_assignment",
+                "ref",
+                "position",
+                "worker_id",
+                "round",
+                "force",
+            ] {
+                let mut invalid = valid.clone();
+                invalid[field] = serde_json::json!("invented");
+                assert!(action(&call(invalid.clone())).is_err(), "{field}");
+                assert!(
+                    serde_json::from_value::<WorkflowAction>(invalid).is_err(),
+                    "{field}"
+                );
+            }
+            for message in [" ", "message\0suffix"] {
+                let mut invalid = valid.clone();
+                invalid["message"] = serde_json::json!(message);
+                assert!(action(&call(invalid)).is_err());
+            }
+        }
+        for paths in [
+            serde_json::json!([]),
+            serde_json::json!(["../outside"]),
+            serde_json::json!([".ironloom/private"]),
+            serde_json::json!(["src/change.rs", "src/change.rs"]),
+        ] {
+            assert!(action(&call(serde_json::json!({"action":"finalize_integration","paths":paths,"message":"Exact merge"}))).is_err());
+        }
+    }
+
     #[test]
     fn source_commit_is_strict_data_without_authority_or_path_overrides() {
         let valid = serde_json::json!({"action":"commit_source", "paths":["src/change.rs"], "message":"fix: apply reviewed change"});
@@ -275,14 +394,14 @@ mod tests {
                 decode::<PlanTask>(&serde_json::to_vec(&invalid).unwrap()).is_err(),
                 "{field}"
             );
-            let plan = serde_json::json!({"action":"plan", "scope":"Exact work", "tasks":[invalid],
+            let plan = serde_json::json!({"action":"plan", "scope":"Exact work", "integration_order":[], "tasks":[invalid],
                 "assumptions":[], "acceptance_criteria":["Tested"], "model_assignments":[], "allowed_permissions":[]});
             assert!(action(&call(plan)).is_err(), "nested {field}");
         }
         let mut invalid = (*task).clone();
         invalid.brief.clear();
         assert!(PlanTask::new(invalid).is_err());
-        let mut plan = serde_json::json!({"action":"plan", "scope":"Exact work", "tasks":[valid],
+        let mut plan = serde_json::json!({"action":"plan", "scope":"Exact work", "integration_order":[], "tasks":[valid],
             "assumptions":[], "acceptance_criteria":["Tested"], "model_assignments":[], "allowed_permissions":[]});
         assert!(action(&call(plan.clone())).is_ok());
         plan.as_object_mut().unwrap().remove("tasks");

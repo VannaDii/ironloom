@@ -32,31 +32,47 @@ pub enum CommitError {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitPreparation {
-    root: std::path::PathBuf,
-    reference: String,
-    parent: ActorId,
-    original_tree: ActorId,
-    original_index: ActorId,
-    source_digest: ActorId,
-    paths: Vec<String>,
-    message: String,
-    author: Identity,
-    committer: Identity,
+    /// Original canonical assignment root.
+    pub(super) root: std::path::PathBuf,
+    /// Original symbolic assignment reference.
+    pub(super) reference: String,
+    /// Original exact destination parent.
+    pub(super) parent: ActorId,
+    /// Original parent tree.
+    pub(super) original_tree: ActorId,
+    /// Original raw index fingerprint.
+    pub(super) original_index: ActorId,
+    /// Exact inspected working source.
+    pub(super) source_digest: ActorId,
+    /// Explicit approved staging paths.
+    pub(super) paths: Vec<String>,
+    /// Original commit message.
+    pub(super) message: String,
+    /// Explicit captured author identity.
+    pub(super) author: Identity,
+    /// Explicit captured committer identity.
+    pub(super) committer: Identity,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Identity {
-    name: String,
-    email: String,
-    date: String,
+pub(super) struct Identity {
+    /// Explicit configured name.
+    pub(super) name: String,
+    /// Explicit configured email.
+    pub(super) email: String,
+    /// Captured original Git date.
+    pub(super) date: String,
 }
 /// The observed approved index tree, to persist before creating a commit or changing its ref.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StagedCommit {
-    original: CommitPreparation,
-    tree: ActorId,
-    index: ActorId,
+    /// Original immutable commit preparation.
+    pub(super) original: CommitPreparation,
+    /// Observed staged tree.
+    pub(super) tree: ActorId,
+    /// Observed raw index fingerprint.
+    pub(super) index: ActorId,
 }
 /// Exact observed local commit. It does not grant branch publication, merge or deployment permission.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -253,6 +269,54 @@ impl Workspace {
             .map_err(|_| CommitError::Uncertain)
     }
 
+    /// Reads the actual existing assignment head without changing source, index or references.
+    /// A caller must separately validate the service-owned assignment binding and current access.
+    pub async fn observed_revision(&self) -> Result<ActorId, CommitError> {
+        let reference = self.commit_reference().await?;
+        let revision = self.git_hash(&["rev-parse", "--verify", "HEAD"]).await?;
+        if self.commit_reference().await? != reference {
+            return Err(CommitError::Changed);
+        }
+        Ok(revision)
+    }
+
+    /// Verifies an immutable previously observed source commit for separately authorized integration.
+    /// Unlike the original live-workspace guard this does not assert current source/index equality,
+    /// revive an expired source claim or authorize result use; the runtime supplies that authority.
+    pub async fn verify_source_commit_object(
+        &self,
+        original: &CommitPreparation,
+        staged: &StagedCommit,
+        expected: &SourceCommit,
+    ) -> Result<(), CommitError> {
+        validate_original(&staged.original)?;
+        if original != &staged.original
+            || expected.parent != staged.original.parent
+            || expected.tree != staged.tree
+            || expected.source_digest != staged.original.source_digest
+        {
+            return Err(CommitError::Changed);
+        }
+        let object = self
+            .git_hash(&[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{}^{{commit}}", expected.commit.as_str()),
+            ])
+            .await?;
+        if object != expected.commit {
+            return Err(CommitError::Changed);
+        }
+        let actual = self
+            .commit_git(&["cat-file", "commit", object.as_str()])
+            .await?;
+        if !actual.status.success() || actual.stdout != expected_commit_body(staged).as_bytes() {
+            return Err(CommitError::Changed);
+        }
+        Ok(())
+    }
+
     /// Observes an original staged operation without creating objects, restaging or updating refs.
     /// Only the exact recorded parent/tree/message/author/committer and unchanged source/index/ref
     /// establish its completed result. Anything else retains uncertainty; absence never permits retry.
@@ -286,7 +350,8 @@ impl Workspace {
             source_digest: staged.original.source_digest.clone(),
         })
     }
-    async fn check_commit_original(
+    /// Checks exact captured source, original index, parent and assignment reference.
+    pub(super) async fn check_commit_original(
         &self,
         original: &CommitPreparation,
         index: &ActorId,
@@ -306,7 +371,8 @@ impl Workspace {
         }
         Ok(())
     }
-    async fn commit_reference(&self) -> Result<String, CommitError> {
+    /// Requires the existing symbolic assignment reference.
+    pub(super) async fn commit_reference(&self) -> Result<String, CommitError> {
         let result = self
             .commit_git(&["symbolic-ref", "--quiet", "HEAD"])
             .await?;
@@ -316,7 +382,8 @@ impl Workspace {
         }
         Ok(reference)
     }
-    async fn commit_identity(&self, variable: &str) -> Result<Identity, CommitError> {
+    /// Captures an explicitly configured original Git identity and timestamp.
+    pub(super) async fn commit_identity(&self, variable: &str) -> Result<Identity, CommitError> {
         let prefix = if variable == "GIT_AUTHOR_IDENT" {
             "author"
         } else {
@@ -349,7 +416,8 @@ impl Workspace {
             date: date.into(),
         })
     }
-    async fn commit_index(&self) -> Result<ActorId, CommitError> {
+    /// Hashes raw index entries without porcelain diff configuration.
+    pub(super) async fn commit_index(&self) -> Result<ActorId, CommitError> {
         let value = self.commit_git(&["ls-files", "--stage", "-z"]).await?;
         if !value.status.success() {
             return Err(CommitError::Unavailable);
@@ -357,10 +425,12 @@ impl Workspace {
         ActorId::new(hex::encode(Sha256::digest(value.stdout)))
             .map_err(|_| CommitError::Unavailable)
     }
-    async fn git_hash(&self, args: &[&str]) -> Result<ActorId, CommitError> {
+    /// Reads one exact native Git object identity.
+    pub(super) async fn git_hash(&self, args: &[&str]) -> Result<ActorId, CommitError> {
         hash_output(self.commit_git(args).await?)
     }
-    async fn commit_command(&self) -> Result<tokio::process::Command, CommitError> {
+    /// Builds the existing hardened command for fixed native Git phases.
+    pub(super) async fn commit_command(&self) -> Result<tokio::process::Command, CommitError> {
         let mut command = configured_command(self.root())
             .await
             .map_err(|_| CommitError::Unavailable)?;
@@ -372,7 +442,8 @@ impl Workspace {
         ]);
         Ok(command)
     }
-    async fn commit_git(&self, args: &[&str]) -> Result<Output, CommitError> {
+    /// Runs fixed Git arguments with the owning hardened environment.
+    pub(super) async fn commit_git(&self, args: &[&str]) -> Result<Output, CommitError> {
         let mut command = self.commit_command().await?;
         // check-ignore consumes literal filenames and rejects Git's global pathspec-magic flag.
         if args.first() == Some(&"add") {
@@ -423,7 +494,8 @@ fn validate_original(original: &CommitPreparation) -> Result<(), CommitError> {
     }
     Ok(())
 }
-fn expected_commit_body(staged: &StagedCommit) -> String {
+/// Reconstructs exact original single-parent commit bytes for observation only.
+pub(super) fn expected_commit_body(staged: &StagedCommit) -> String {
     let original = &staged.original;
     let mut body = format!(
         "tree {}\nparent {}\nauthor {} <{}> {}\ncommitter {} <{}> {}\n\n{}",
@@ -498,6 +570,63 @@ mod tests {
         .unwrap();
         (root, workspace)
     }
+    #[tokio::test]
+    async fn immutable_source_object_observation_does_not_claim_current_working_source_authority() {
+        let (_temporary, workspace) = workspace().await;
+        tokio::fs::write(
+            workspace.root().join("approved.txt"),
+            "sealed original change",
+        )
+        .await
+        .unwrap();
+        let digest = workspace.source_digest().await.unwrap();
+        let original = workspace
+            .inspect_commit(
+                &digest,
+                &["approved.txt".into()],
+                "Original reviewed source",
+            )
+            .await
+            .unwrap();
+        let staged = workspace.stage_frozen_commit(&original).await.unwrap();
+        let committed = workspace.commit_frozen(&staged).await.unwrap();
+        assert_eq!(
+            workspace.observed_revision().await.unwrap(),
+            *committed.commit()
+        );
+        tokio::fs::write(
+            workspace.root().join("approved.txt"),
+            "later uncommitted work",
+        )
+        .await
+        .unwrap();
+        let current = workspace.source_digest().await.unwrap();
+        assert!(workspace.observe_frozen_commit(&staged).await.is_err());
+        workspace
+            .verify_source_commit_object(&original, &staged, &committed)
+            .await
+            .unwrap();
+        assert_eq!(workspace.source_digest().await.unwrap(), current);
+        let mut wrong_original = original.clone();
+        wrong_original.message.push_str(" changed original");
+        assert_eq!(
+            workspace
+                .verify_source_commit_object(&wrong_original, &staged, &committed)
+                .await
+                .unwrap_err(),
+            CommitError::Changed
+        );
+        let mut wrong = committed.clone();
+        wrong.source_digest = current;
+        assert_eq!(
+            workspace
+                .verify_source_commit_object(&original, &staged, &wrong)
+                .await
+                .unwrap_err(),
+            CommitError::Changed
+        );
+    }
+
     #[tokio::test]
     async fn configured_submodule_diff_cannot_hide_unrelated_staged_gitlink() {
         let (_temporary, workspace) = workspace().await;

@@ -28,6 +28,16 @@ impl FactoryBackend {
         claim: &ironloom_storage::postgres::dispatch::DispatchLease,
         plan: ironloom_process_graph::factory::PlanRevision,
     ) -> Result<CommandReceipt, ServiceError> {
+        let run = stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        self.role_authority(claim, &run).await?;
+        self.require_plan_sources(&run, &plan).await?;
         let mut plan_data = (*plan).clone();
         plan_data.content_hash =
             ironloom_process_graph::plan::content_hash(&plan).map_err(ServiceError::Validation)?;

@@ -632,6 +632,26 @@ class _ChatPageState extends State<ChatPage> {
                             'Depends on: ${jsonEncode(task.dependsOn.map((id) => id.value).toList())}',
                           ),
                         ],
+                        if (state.plan!.integrationOrder.isEmpty)
+                          const Text(
+                            'No cross-assignment integration is proposed.',
+                          ),
+                        if (state.plan!.integrationOrder.isNotEmpty)
+                          Text(
+                            'Integration destination: ${assignment?.value ?? 'unavailable'}',
+                          ),
+                        for (final entry
+                            in state.plan!.integrationOrder.indexed) ...[
+                          Text(
+                            'Integration ${entry.$1 + 1} · source ${entry.$2.sourceAssignment.value} · task ${entry.$2.taskId.value}',
+                          ),
+                          Text(
+                            'Source starting revision: ${entry.$2.sourceStartRevision.value}',
+                          ),
+                          Text(
+                            'Source plan: ${entry.$2.sourcePlanId.value} · revision ${entry.$2.sourcePlanRevision} · hash ${entry.$2.sourcePlanHash.value}',
+                          ),
+                        ],
                         if (state.plan!.assumptions.isNotEmpty)
                           Text(
                             'Assumptions\n${state.plan!.assumptions.join('\n')}',

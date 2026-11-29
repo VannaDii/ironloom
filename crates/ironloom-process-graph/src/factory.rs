@@ -93,6 +93,39 @@ PlanTask, PlanTaskData {
 }
 }
 ironloom_core::contract! {
+/// Planner-selected source assignment and the current assignment's implementing task.
+/// The service binds all source revision and approval facts before saving the original plan intent.
+PlanIntegrationSelection, PlanIntegrationSelectionData {
+    /// Existing source assignment, never an arbitrary repository ref or alternate destination.
+    source_assignment: AssignmentId,
+    /// Plan-local destination implementor task; the service resolves its actual worker.
+    task_id: WorkItemId,
+} |value| {
+    let _ = value;
+    Ok(())
+}
+}
+ironloom_core::contract! {
+/// One exact source integration approved in the destination plan's explicit list order.
+/// These source facts are service-resolved, visible and hashed before human approval.
+PlanIntegration, PlanIntegrationData {
+    /// Existing source assignment in the same project.
+    source_assignment: AssignmentId,
+    /// Original source worktree starting revision.
+    source_start_revision: ActorId,
+    /// Exact approved source plan identity.
+    source_plan_id: PlanId,
+    /// Exact approved source plan revision, never a later resnapshot.
+    source_plan_revision: Counter,
+    /// Canonical approved source plan content hash.
+    source_plan_hash: ActorId,
+    /// Destination plan-local implementor task, resolved to its actual registered worker.
+    task_id: WorkItemId,
+} |value| {
+    positive("source_plan_revision", value.source_plan_revision)
+}
+}
+ironloom_core::contract! {
 /// Validated factory record.
 PlanRevision, PlanRevisionData {
     /// Exact project requirements shown for human approval; None is unknown.
@@ -109,6 +142,8 @@ PlanRevision, PlanRevisionData {
     scope: String,
     /// Explicit approved tasks and their dependencies; no implicit decomposition.
     tasks: Vec<PlanTask>,
+    /// Explicit cross-assignment integration order; the destination is this plan's actual assignment.
+    integration_order: Vec<PlanIntegration>,
     /// Visible unanswered assumptions.
     assumptions: Vec<String>,
     /// Content-specific validation expectations.
@@ -124,6 +159,7 @@ PlanRevision, PlanRevisionData {
     positive("revision", value.revision)?;
     required("scope", &value.scope)?;
     crate::plan::validate_tasks(&value.tasks)?;
+    crate::plan::validate_integrations(&value.tasks, &value.integration_order)?;
     if value.validation.is_some() != value.validation_revision.is_some() {
         return Err(ValidationErrors::field("validation_revision","validation_pair_required"));
     }

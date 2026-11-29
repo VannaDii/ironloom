@@ -146,7 +146,7 @@ async fn case(
         .unwrap()
         .unwrap();
     Box::pin(backend.publish_plan(&original,serde_json::from_value(json!({"plan_id":format!("finalization-{mode}-plan"),"revision":"1","project_id":project,
-        "scope":"Validate actual completed source","assumptions":[],"tasks":[{"task_id":"finalization-write","role_id":"product-manager","brief":"Write the finalization source",
+        "scope":"Validate actual completed source","assumptions":[],"integration_order":[],"tasks":[{"task_id":"finalization-write","role_id":"product-manager","brief":"Write the finalization source",
         "write_files":["finalized.txt"],"write_directories":[],"depends_on":[]}],"acceptance_criteria":["Independent review of actual source"],
         "content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":["workspace.write"]})).unwrap())).await.unwrap();
     let snapshot = backend

@@ -19,6 +19,7 @@ pub(super) struct RoleProviders {
 #[serde(deny_unknown_fields)]
 pub(super) struct RoleDecisionContext {
     pub(super) inference: InferenceId,
+    pub(super) integration_sources: Vec<super::plan_sources::PlanSource>,
     pub(super) plan: Option<ironloom_process_graph::factory::PlanRevision>,
     pub(super) approval: Option<ironloom_process_graph::factory::PlanApproval>,
     #[cfg(target_os = "linux")]
@@ -653,6 +654,7 @@ impl FactoryBackend {
         let snapshot = self.role_snapshot(run).await?;
         let original_plan = snapshot.plan.clone();
         let original_approval = snapshot.approval.clone();
+        let integration_sources = Box::pin(self.plan_sources(run, &dialog.worker_id)).await?;
         #[cfg(target_os = "linux")]
         let commit_round = self
             .assignment_commit_round(claim, &dialog.worker_id)
@@ -662,7 +664,7 @@ impl FactoryBackend {
         if let Some(round) = &commit_round {
             self.require_assignment_commit_round(claim, round).await?;
         }
-        let context = serde_json::json!({"applicable_lessons":lessons,"assignment_answers":answers,"plan":original_plan,"approval":original_approval});
+        let context = serde_json::json!({"applicable_lessons":lessons,"assignment_answers":answers,"plan":original_plan,"approval":original_approval,"integration_sources":integration_sources});
         #[cfg(target_os = "linux")]
         let context = {
             let mut context = context;
@@ -735,6 +737,7 @@ impl FactoryBackend {
         })
         .map_err(ServiceError::Validation)?;
         let context = Box::new(RoleDecisionContext {
+            integration_sources,
             inference: request.inference_id.clone(),
             plan: original_plan,
             approval: original_approval,
@@ -771,6 +774,7 @@ mod decision_context_tests {
     }
     fn context(inference: &str) -> RoleDecisionContext {
         RoleDecisionContext {
+            integration_sources: vec![],
             inference: InferenceId::new(inference).unwrap(),
             plan: None,
             approval: None,
