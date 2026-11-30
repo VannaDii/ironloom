@@ -26,7 +26,7 @@ tokio-stream = "=0.1.19"
 tower-http = { version = "=0.6.11", features = ["fs"] }
 argon2 = "=0.6.0"
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
-nix = { version = "=0.32.0", features = ["fs", "signal", "process", "dir"] }
+nix = { version = "=0.32.0", features = ["fs", "signal", "process", "dir", "inotify", "event", "poll"] }
 rustix = { version = "=1.1.6", features = ["process", "event"] }
 
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
