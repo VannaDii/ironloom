@@ -7,11 +7,11 @@ mod dispatch_cases;
 #[path = "factory_workflow/finalization_cases.rs"]
 mod finalization_cases;
 #[cfg(target_os = "linux")]
-#[path = "factory_workflow/sibling_cases.rs"]
-mod sibling_cases;
-#[cfg(target_os = "linux")]
 #[path = "factory_workflow/finite_repair_cases.rs"]
 mod finite_repair_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/sibling_cases.rs"]
+mod sibling_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -127,13 +127,39 @@ impl SchedulerGate {
     }
 }
 struct FileGrantFixture {
+    invalidations: tokio::sync::watch::Sender<u64>,
     scheduler_gate: Arc<SchedulerGate>,
     authority: Arc<dyn Authority>,
     failure: Arc<std::sync::atomic::AtomicU8>,
     completed_effect: Arc<std::sync::Mutex<Option<ActorId>>>,
     store: Store,
 }
+struct FixtureGrantChange(tokio::sync::watch::Receiver<u64>);
+impl ironloom_policy::live::AuthorityInvalidation for FixtureGrantChange {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
+        Box::pin(async move {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| ironloom_policy::live::AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for FileGrantFixture {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            Box<dyn ironloom_policy::live::AuthorityInvalidation>,
+            ironloom_policy::live::AuthorizationError,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(Box::new(FixtureGrantChange(self.invalidations.subscribe()))
+                as Box<dyn ironloom_policy::live::AuthorityInvalidation>)
+        })
+    }
     fn check(
         &self,
         request: ironloom_policy::factory::AuthorityCheck,
@@ -264,7 +290,11 @@ impl Authority for FileGrantFixture {
         writes: Vec<Relationship>,
         deletes: Vec<Relationship>,
     ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
-        self.authority.write(writes, deletes)
+        Box::pin(async move {
+            self.authority.write(writes, deletes).await?;
+            self.invalidations.send_modify(|revision| *revision += 1);
+            Ok(())
+        })
     }
     fn bootstrap(
         &self,
@@ -2147,6 +2177,7 @@ async fn workflow_fixture() {
     let completed_effect = Arc::new(std::sync::Mutex::new(None));
     let scheduler_gate = SchedulerGate::open().await;
     let file_authority = Arc::new(FileGrantFixture {
+        invalidations: tokio::sync::watch::channel(0).0,
         scheduler_gate: scheduler_gate.clone(),
         authority: authority.clone(),
         failure: file_failure.clone(),

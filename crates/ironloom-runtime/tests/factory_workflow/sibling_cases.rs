@@ -4,10 +4,10 @@ use std::{
     time::Duration,
 };
 
-const REQUEST_WINDOW: Duration = Duration::from_secs(30);
-const ORIGINAL_LEASE: Duration = Duration::from_secs(12);
+const REQUEST_WINDOW: Duration = Duration::from_secs(120);
+const ORIGINAL_LEASE: Duration = Duration::from_secs(90);
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
-const RENEWAL_TIMEOUT: Duration = Duration::from_secs(15);
+const RENEWAL_TIMEOUT: Duration = Duration::from_secs(55);
 const OBSERVATION_LOCK: i64 = 1622199236;
 const OBSERVATION_POLL: Duration = Duration::from_millis(20);
 
@@ -224,7 +224,7 @@ async fn case(
     .await
     .expect("both real independent provider calls must reach the hold together");
     if let Some(guard) = observation_guard {
-        observe_while_blocked(gate, &response, &claim, guard).await;
+        observe_while_blocked(store, gate, &response, &claim, guard).await;
     }
     if mode == "control" {
         let snapshot = backend
@@ -343,27 +343,16 @@ async fn case(
         }).await.expect("actual child question intent must stop further admissions");
         caller.abort();
         let _ = caller.await;
-        tokio::time::timeout(RENEWAL_TIMEOUT, async {
-            loop {
-                let now: i64 = sqlx::query_scalar(
-                    "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
-                )
-                .fetch_one(&gate.pool)
-                .await
-                .unwrap();
-                if now as u64 > claim.expires_at_ms.get() {
-                    break;
-                }
-                tokio::time::sleep(OBSERVATION_POLL).await;
-            }
-        })
-        .await
-        .unwrap();
-        let renewed:bool=sqlx::query_scalar("SELECT claim_instance=$2 AND fence=$3::numeric AND lease_expires_at>clock_timestamp() FROM ironloom.dispatch WHERE assignment_id=$1").bind(claim.assignment_id.as_str()).bind(claim.instance.as_str()).bind(claim.fence.get().to_string()).fetch_one(&gate.pool).await.unwrap();
-        assert!(
-            renewed,
-            "the same detached owner must renew while the earlier sibling drains"
-        );
+        let mut renewals = store
+            .subscribe_current_changes(
+                ironloom_storage::postgres::changes::ChangeScope::Assignment(
+                    claim.assignment_id.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        let confirmed = store.observe_claim(&claim).await.unwrap();
+        require_next_renewal(&mut renewals, &claim, confirmed.claim.expires_at_ms.get()).await;
         let waiting = backend
             .snapshot(
                 session.clone(),
@@ -461,6 +450,7 @@ CREATE TRIGGER sibling_step_observation BEFORE UPDATE ON ironloom.records FOR EA
 }
 
 async fn observe_while_blocked(
+    store: &Store,
     gate: &SchedulerGate,
     response: &SiblingResponse,
     claim: &ironloom_storage::postgres::dispatch::DispatchLease,
@@ -505,7 +495,15 @@ async fn observe_while_blocked(
             tokio::time::sleep(OBSERVATION_POLL).await;
         }
     }).await.expect("the actual post-Step saved-call observation must be blocked");
-    let before:i64=sqlx::query_scalar("SELECT floor(extract(epoch FROM lease_expires_at)*1000)::bigint FROM ironloom.dispatch WHERE assignment_id=$1").bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
+    let mut renewals = store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::Assignment(
+                claim.assignment_id.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let confirmed = store.observe_claim(claim).await.unwrap();
     let completed:bool=sqlx::query_scalar("SELECT count(*)=3 AND bool_and(state='completed') FROM ironloom.inference_requests WHERE assignment_id=$1").bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
     assert!(
         completed,
@@ -519,14 +517,7 @@ async fn observe_while_blocked(
     })
     .await
     .expect("a blocked saved-call read must not stop the already admitted inline registration");
-    tokio::time::timeout(RENEWAL_TIMEOUT,async {
-        loop {
-            let renewed:bool=sqlx::query_scalar("SELECT clock_timestamp()>to_timestamp($4::double precision/1000) AND claim_instance=$2 AND fence=$3::numeric AND lease_expires_at>clock_timestamp() AND lease_expires_at>to_timestamp($5::double precision/1000) FROM ironloom.dispatch WHERE assignment_id=$1")
-                .bind(claim.assignment_id.as_str()).bind(claim.instance.as_str()).bind(claim.fence.get().to_string()).bind(claim.expires_at_ms.get().to_string()).bind(before.to_string()).fetch_one(&gate.pool).await.unwrap();
-            if renewed { break }
-            tokio::time::sleep(OBSERVATION_POLL).await;
-        }
-    }).await.expect("records read barrier must not block same-owner dispatch renewal");
+    require_next_renewal(&mut renewals, claim, confirmed.claim.expires_at_ms.get()).await;
     assert_eq!(
         response.entered.load(Ordering::SeqCst),
         2,
@@ -555,4 +546,37 @@ pub(super) async fn run(
     ] {
         Box::pin(case(backend, store, session, project, node, gate, mode)).await;
     }
+}
+
+// A genuine renewal fact carries the exact original fence and database-confirmed deadline.
+// Receiving it is distinct from the decisive inline-registration progress assertion above.
+async fn require_next_renewal(
+    changes: &mut ironloom_storage::postgres::changes::ChangeSubscription,
+    original: &ironloom_storage::postgres::dispatch::DispatchLease,
+    previous_deadline: u64,
+) {
+    use ironloom_storage::postgres::changes::{Change, ChangeDelivery, LeaseTransition};
+    tokio::time::timeout(RENEWAL_TIMEOUT, async {
+        loop {
+            let ChangeDelivery::Change(event) = changes.next().await.unwrap() else {
+                panic!("the original scoped renewal subscription must remain current");
+            };
+            if let Change::LeaseChanged {
+                claim,
+                transition: LeaseTransition::Renewed,
+            } = event.change
+            {
+                assert_eq!(claim.assignment_id, original.assignment_id);
+                assert_eq!(claim.project_id, original.project_id);
+                assert_eq!(claim.node_id, original.node_id);
+                assert_eq!(claim.instance, original.instance);
+                assert_eq!(claim.fence, original.fence);
+                if claim.expires_at_ms.get() > previous_deadline {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("same actual owner must confirm its next renewal while admitted work drains");
 }

@@ -112,13 +112,27 @@ impl FactoryBackend {
                         result = &mut maintenance => result.and(Err(ServiceError::Unavailable)),
                     }
                 }?;
-                let dispatch = roles::RoleProviders { adapters: providers, configured };
-                match self.run_role_frontier(&claim, &root.worker, &dispatch, &owner, &run).await? {
+                let dispatch = roles::RoleProviders {
+                    adapters: providers,
+                    configured,
+                };
+                match self
+                    .run_role_frontier(&claim, &root.worker, &dispatch, &owner, &run)
+                    .await?
+                {
                     role_frontier::FrontierResult::Boundary(progress) => Ok(progress),
                     role_frontier::FrontierResult::Completed(summary) => {
                         if finalize {
                             #[cfg(target_os = "linux")]
-                            return self.finalize_assignment_handoff(&claim, &root.worker, &summary, dispatch, &owner).await;
+                            return self
+                                .finalize_assignment_handoff(
+                                    &claim,
+                                    &root.worker,
+                                    &summary,
+                                    dispatch,
+                                    &owner,
+                                )
+                                .await;
                             #[cfg(not(target_os = "linux"))]
                             return Err(ServiceError::Unavailable);
                         }

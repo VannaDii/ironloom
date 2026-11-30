@@ -1,12 +1,12 @@
 //! One owned active frontier over existing dialogs and delegation records, never another queue.
 use super::*;
 use assignments::{AssignmentRun, stored_run};
-use owner_control::{OwnedControl, OwnerWake};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use ironloom_models::factory::ToolResultStatus;
 use ironloom_queue::factory::ExecutionState;
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use ironloom_supervisor::tools::WorkflowActionData;
+use owner_control::{OwnedControl, OwnerWake};
 use roles::{RoleDialog, RoleProviders};
 
 #[derive(Default)]
@@ -81,9 +81,10 @@ impl FactoryBackend {
                         continue;
                     }
                     Some(Stop::WaitIntent { worker, call }) => {
+                        owner.require_active()?;
                         // The first attempted wait may have rolled back because another actual
                         // request/process was still running. Retry only that SAME saved intent,
-                        // after every owned sibling future has been polled to its observation.
+                        // after every owned sibling reaches its actual observation.
                         self.push_frontier_work(
                             &mut jobs,
                             &mut running,
@@ -144,7 +145,7 @@ impl FactoryBackend {
                     }
                 }
             }
-            // Read-only scheduling observations share the poll frontier with owned work.
+            // Read-only scheduling observations advance alongside the existing owned work.
             // A blocked catalog/pool read must not prevent a sibling from completing its
             // actual request or releasing the very transaction the observation needs.
             let event = {
@@ -162,6 +163,10 @@ impl FactoryBackend {
             };
             let (work, result) = match event {
                 Event::Observed(Ok(Observation::Work(work, wait))) => {
+                    if let Err(error) = owner.require_active() {
+                        stop = Some(Stop::Error(error));
+                        continue;
+                    }
                     if wait {
                         let Some(call) = work.call.clone() else {
                             stop = Some(Stop::Error(ServiceError::Conflict));
@@ -199,11 +204,15 @@ impl FactoryBackend {
                     continue;
                 }
                 Event::Wake(OwnerWake::Stop) => {
-                    stop = Some(Stop::Error(ServiceError::Conflict));
+                    if !matches!(stop, Some(Stop::Human | Stop::Resources | Stop::Control)) {
+                        stop = Some(Stop::Error(ServiceError::Conflict));
+                    }
                     continue;
                 }
                 Event::Wake(OwnerWake::Expired(expired)) => {
-                    stop = Some(Stop::Error(ServiceError::Conflict));
+                    if !matches!(stop, Some(Stop::Human | Stop::Resources | Stop::Control)) {
+                        stop = Some(Stop::Error(ServiceError::Conflict));
+                    }
                     let store = self.store.clone();
                     jobs.push(Box::pin(async move {
                         let _ = store.expire_claim(&expired).await;
@@ -455,10 +464,20 @@ impl FactoryBackend {
         }
         Ok(Admission::Blocked)
     }
-    async fn frontier_boundary(&self, claim: &DispatchLease, original: &AssignmentRun) -> Result<Option<Stop>, ServiceError> {
+    async fn frontier_boundary(
+        &self,
+        claim: &DispatchLease,
+        original: &AssignmentRun,
+    ) -> Result<Option<Stop>, ServiceError> {
         // An actual invalidation can supersede this pure observation even if an older grant
         // read is held. Session metadata must not wait for a conversation or external read.
-        if self.store.session_valid_for(&original.origin_session.session_id, &original.operator_id).await.map_err(database)?.is_none() {
+        if self
+            .store
+            .session_valid_for(&original.origin_session.session_id, &original.operator_id)
+            .await
+            .map_err(database)?
+            .is_none()
+        {
             return Err(forbidden());
         }
         let run = stored_run(
@@ -469,7 +488,10 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &claim.assignment_id,
         )?;
-        if run.owner_node != claim.node_id || run.project_id != claim.project_id || run.origin_session != original.origin_session {
+        if run.owner_node != claim.node_id
+            || run.project_id != claim.project_id
+            || run.origin_session != original.origin_session
+        {
             return Err(ServiceError::Conflict);
         }
         if run.pause_requested
