@@ -675,6 +675,30 @@ impl FactoryBackend {
                     .await
                     .map_err(database)?;
                 batch.audit(None,"credential.changed",&serde_json::json!({"credential_id":id,"revision":state.revision,"operation":request.operation,"grantee":request.grantee,"permissions":request.permissions,"revoke":request.revoke})).await.map_err(database)?;
+                batch
+                    .append_changes(&[ChangeInput {
+                        scope: self.configuration_change_scope(None)?,
+                        change: Change::StateChanged {},
+                    }])
+                    .await
+                    .map_err(database)?;
+                if request.operation != CredentialOperation::Create {
+                    self.require(
+                        &session.operator_id,
+                        resource(&id)?,
+                        required_operation(&request.operation),
+                    )
+                    .await?;
+                }
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Authentication(
+                        AuthenticationError::Unauthenticated,
+                    ));
+                }
                 (*batch)
                     .commit(&serde_json::json!({"credential_id":id}))
                     .await

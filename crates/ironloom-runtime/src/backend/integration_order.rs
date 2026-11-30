@@ -769,6 +769,33 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         put_integration(&mut batch, claim, &key, None, &record).await?;
+        batch
+            .append_changes(&[ChangeInput {
+                scope: ChangeScope::Assignment(claim.assignment_id.clone()),
+                change: Change::StateChanged {},
+            }])
+            .await
+            .map_err(database)?;
+        if let Some(call) = call {
+            self.require_unresolved_integration_call(&mut batch, claim, worker, call)
+                .await?;
+        }
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != target.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.workspace_authority(claim, worker, &run).await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active_for(&run.origin_session.session_id, &run.operator_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
         (*batch)
             .commit(&serde_json::json!({"integration":key,"prepared":true}))
             .await
