@@ -9,11 +9,11 @@ mod finalization_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finite_repair_cases.rs"]
 mod finite_repair_cases;
-#[path = "factory_workflow/projection_cases.rs"]
-mod projection_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/node_dispatch_cases.rs"]
 mod node_dispatch_cases;
+#[path = "factory_workflow/projection_cases.rs"]
+mod projection_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/sibling_cases.rs"]
 mod sibling_cases;

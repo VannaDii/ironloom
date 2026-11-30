@@ -165,6 +165,7 @@ impl FactoryBackend {
                 .unwrap_or(EngineLoadOptionsData {
                     draft: None,
                     cache: None,
+                    memory_allowance_bytes: None,
                     context_tokens: query.context_tokens,
                     concurrency: query.concurrency,
                     accelerators: Vec::new(),
