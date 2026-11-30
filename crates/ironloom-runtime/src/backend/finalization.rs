@@ -702,6 +702,7 @@ pub(super) struct RepairContext {
     cycle: Box<RepairCycle>,
     worker: WorkerId,
     prior_outcome_revision: u64,
+    continuation: FinalizationOwner,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -718,6 +719,17 @@ struct RepairCycle {
 struct RepairState {
     cycle: RepairCycle,
     participants: BTreeMap<WorkerId, u64>,
+    continuation: FinalizationOwner,
+    human_waits: BTreeMap<QuestionId, RepairHumanWait>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairHumanWait {
+    released: FinalizationOwner,
+    released_deadline: Counter,
+    worker: WorkerId,
+    call: ToolCallId,
+    answer: Option<AnswerId>,
 }
 fn repair_key(assignment: &AssignmentId) -> Result<ActorId, ServiceError> {
     actor(&format!("repair:{}", assignment.as_str()))
@@ -729,6 +741,360 @@ impl RepairContext {
     }
 }
 impl FactoryBackend {
+    /// Records only the original repair Question's genuinely quiescent claim yield.
+    pub(super) async fn record_repair_question_yield(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        question: &ironloom_workers::factory::PendingQuestion,
+        origin: Option<&PlanRoleOrigin>,
+        released: &DispatchLease,
+    ) -> Result<(), ServiceError> {
+        let key = repair_key(&claim.assignment_id)?;
+        let Some(row) = batch.get(FINALIZATION_KIND, &key).await.map_err(database)? else {
+            return Ok(());
+        };
+        let mut state: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        let mut active = false;
+        for (worker, revision) in &state.participants {
+            if batch
+                .get("role_outcome", &actor(worker.as_str())?)
+                .await
+                .map_err(database)?
+                .is_some_and(|outcome| outcome.revision == *revision)
+            {
+                active = true;
+            }
+        }
+        if !active {
+            return Ok(());
+        }
+        let origin = origin.ok_or(ServiceError::Conflict)?;
+        let context = self
+            .repair_question_context(batch, run, origin, question)
+            .await?;
+        // yield_suspended_claim already checked every execution ledger under the dispatch lock.
+        // Never infer this transition merely from an expired deadline or a later empty ledger.
+        self.require_repair_context_after_yield(batch, claim, &context, &state)
+            .await?;
+        if released.assignment_id != claim.assignment_id
+            || released.instance != claim.instance
+            || released.fence != claim.fence
+            || state.human_waits.contains_key(&question.question_id)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        state.human_waits.insert(
+            question.question_id.clone(),
+            RepairHumanWait {
+                released: state.continuation.clone(),
+                released_deadline: released.expires_at_ms,
+                worker: origin.worker.clone(),
+                call: origin.tool_call.clone(),
+                answer: None,
+            },
+        );
+        batch
+            .put(
+                FINALIZATION_KIND,
+                &key,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                Some(row.revision),
+                &value(&state)?,
+            )
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    async fn require_repair_context_after_yield(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        context: &RepairContext,
+        state: &RepairState,
+    ) -> Result<(), ServiceError> {
+        if !state.continuation.matches(claim, &state.cycle.owner.root)
+            || context.continuation != state.continuation
+            || *context.cycle != state.cycle
+            || state.participants.get(&context.worker) != Some(&context.prior_outcome_revision)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let outcome = batch
+            .get("role_outcome", &actor(context.worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if outcome.revision != context.prior_outcome_revision {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+    /// Links an actual public answer to its exact yielded repair Question in the same transaction.
+    pub(super) async fn record_repair_answer(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        question: &QuestionId,
+        answer: &AnswerId,
+    ) -> Result<(), ServiceError> {
+        let key = repair_key(&run.assignment_id)?;
+        let Some(row) = batch.get(FINALIZATION_KIND, &key).await.map_err(database)? else {
+            return Ok(());
+        };
+        let mut state: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        let Some(wait) = state.human_waits.get_mut(question) else {
+            return Ok(());
+        };
+        if wait.answer.is_some() {
+            return Err(ServiceError::Conflict);
+        }
+        wait.answer = Some(answer.clone());
+        batch
+            .put(
+                FINALIZATION_KIND,
+                &key,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                Some(row.revision),
+                &value(&state)?,
+            )
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    /// Adopts only a genuinely yielded, answered repair under a fresh current claim.
+    /// Immutable feedback, original contexts, task mapping and consumed ordinal are never rebound.
+    pub(super) async fn prepare_repair_continuation(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+    ) -> Result<(), ServiceError> {
+        let key = repair_key(&claim.assignment_id)?;
+        let Some(row) = self
+            .store
+            .get(FINALIZATION_KIND, &key)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(());
+        };
+        let original: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        if original
+            .continuation
+            .matches(claim, &original.cycle.owner.root)
+        {
+            return Ok(());
+        }
+        // Completed repair state remains historical; it cannot grant another continuation.
+        let mut active = false;
+        for (participant, revision) in &original.participants {
+            if self
+                .store
+                .get("role_outcome", &actor(participant.as_str())?)
+                .await
+                .map_err(database)?
+                .is_some_and(|outcome| outcome.revision == *revision)
+            {
+                active = true;
+            }
+        }
+        if !active {
+            return Ok(());
+        }
+        let (mut batch, run) = self
+            .finalization_batch(claim, &original.cycle.owner.root)
+            .await?;
+        let row = batch
+            .get(FINALIZATION_KIND, &key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let mut state: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        if state.continuation.matches(claim, &state.cycle.owner.root) {
+            return Ok(());
+        }
+        if !state.participants.contains_key(worker)
+            || state.continuation.assignment != claim.assignment_id
+            || state.continuation.project != claim.project_id
+            || state.continuation.node != claim.node_id
+            || state.continuation.fence >= claim.fence
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let snapshot = conversations::stored_snapshot(
+            batch
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?,
+            &run.conversation_id,
+        )?;
+        if !snapshot.pending_questions.is_empty()
+            || run.pause_requested
+            || !matches!(
+                run.state,
+                ironloom_queue::factory::ExecutionState::Queued
+                    | ironloom_queue::factory::ExecutionState::Running
+            )
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_finalization_plan(&mut batch, &run, &state.cycle.plan, &state.cycle.approval)
+            .await?;
+        let mut answered = false;
+        for (question_id, wait) in &state.human_waits {
+            if wait.released != state.continuation {
+                continue;
+            }
+            answered = true;
+            let answer_id = wait.answer.as_ref().ok_or(ServiceError::Conflict)?;
+            let question: ironloom_workers::factory::PendingQuestion = read(
+                batch
+                    .get("question", &actor(question_id.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Conflict)?
+                    .body,
+            )?;
+            let answer: ironloom_storage::factory::RememberedAnswer = read(
+                batch
+                    .get("remembered_answer", &actor(answer_id.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Conflict)?
+                    .body,
+            )?;
+            if wait.released_deadline.get() == 0
+                || question.question_id != *question_id
+                || question.resolved_by.as_ref() != Some(answer_id)
+                || question.assignment_id != run.assignment_id
+                || question.conversation_id != run.conversation_id
+                || question.turn_id != run.turn_id
+                || answer.answer_id != *answer_id
+                || answer.assignment_id.as_ref() != Some(&run.assignment_id)
+                || answer.project_id != run.project_id
+                || answer.question != question.text
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
+        if !answered || !batch.claim_quiescent(claim).await.map_err(database)? {
+            return Err(ServiceError::Conflict);
+        }
+        for participant in state.participants.keys() {
+            let allowed = state
+                .human_waits
+                .values()
+                .filter(|wait| &wait.worker == participant && wait.answer.is_some())
+                .map(|wait| wait.call.clone())
+                .collect();
+            self.require_repair_resume_dialog(&mut batch, &run, participant, &allowed)
+                .await?;
+            if participant != &state.cycle.owner.root {
+                let task = self
+                    .require_current_assignment_task(&mut batch, claim, participant)
+                    .await?;
+                if task.plan != state.cycle.plan {
+                    return Err(ServiceError::ApprovalRequired);
+                }
+            }
+        }
+        // Old mutable-source metadata is still fenced to the yielded owner. Explicitly establish
+        // and resume a NEW drained freeze token; no old validation/review result is adopted.
+        let frozen = batch.freeze_source(claim).await.map_err(database)?;
+        if !frozen.drained {
+            return Err(ServiceError::Conflict);
+        }
+        batch
+            .resume_source(claim, frozen.revision)
+            .await
+            .map_err(database)?;
+        state.continuation.instance = claim.instance.clone();
+        state.continuation.fence = claim.fence;
+        batch
+            .put(
+                FINALIZATION_KIND,
+                &key,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                Some(row.revision),
+                &value(&state)?,
+            )
+            .await
+            .map_err(database)?;
+        let changes = batch
+            .dispatch_changes(&claim.assignment_id)
+            .await
+            .map_err(database)?;
+        batch.append_changes(&changes).await.map_err(database)?;
+        // Event-head locking precedes every final current authority/session/deadline check.
+        self.require_finalization_plan(&mut batch, &run, &state.cycle.plan, &state.cycle.approval)
+            .await?;
+        for participant in state.participants.keys() {
+            self.workspace_authority(claim, participant, &run).await?;
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active_for(&run.origin_session.session_id, &run.operator_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        (*batch)
+            .commit(&serde_json::json!({"repair_continuation":claim.fence}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    /// Permits delivery of only an exact original answered Question, never an old side effect.
+    pub(super) async fn require_repair_question_answer(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        call: &ToolCallId,
+        question: &ironloom_workers::factory::PendingQuestion,
+    ) -> Result<(), ServiceError> {
+        let state: RepairState = serde_json::from_value(
+            batch
+                .get(FINALIZATION_KIND, &repair_key(&claim.assignment_id)?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?
+                .body,
+        )
+        .map_err(|_| ServiceError::Unavailable)?;
+        let wait = state
+            .human_waits
+            .get(&question.question_id)
+            .ok_or(ServiceError::Conflict)?;
+        if !state.continuation.matches(claim, &state.cycle.owner.root)
+            || wait.worker != *worker
+            || wait.call != *call
+            || wait.answer != question.resolved_by
+            || wait.answer.is_none()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?,
+            &claim.assignment_id,
+        )?;
+        self.require_finalization_plan(batch, &run, &state.cycle.plan, &state.cycle.approval)
+            .await
+    }
     /// Whether an exact saved outcome is historical during a selected finite repair.
     pub(super) async fn finite_repair_active(
         &self,
@@ -776,6 +1142,7 @@ impl FactoryBackend {
                 serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
             if state.cycle.owner == record.owner && state.cycle.feedback == *feedback {
                 let expected = RepairContext {
+                    continuation: state.continuation,
                     cycle: Box::new(state.cycle),
                     worker: root.clone(),
                     prior_outcome_revision: record.owner.outcome_revision,
@@ -849,6 +1216,8 @@ impl FactoryBackend {
             prior_complete: record.complete.clone(),
         };
         let state = RepairState {
+            continuation: cycle.owner.clone(),
+            human_waits: BTreeMap::new(),
             cycle,
             participants: BTreeMap::from([(root.clone(), outcome.revision)]),
         };
@@ -924,6 +1293,7 @@ impl FactoryBackend {
             return Ok(None);
         }
         let context = RepairContext {
+            continuation: state.continuation,
             cycle: Box::new(state.cycle),
             worker: worker.clone(),
             prior_outcome_revision: *revision,
@@ -950,7 +1320,7 @@ impl FactoryBackend {
         expected: &RepairContext,
     ) -> Result<(), ServiceError> {
         let owner = &expected.cycle.owner;
-        if !owner.matches(claim, &owner.root) {
+        if !expected.continuation.matches(claim, &owner.root) {
             return Err(ServiceError::Conflict);
         }
         batch.require_dispatch(claim).await.map_err(database)?;
@@ -971,7 +1341,8 @@ impl FactoryBackend {
             .ok_or(ServiceError::Conflict)?;
         let state: RepairState =
             serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
-        if state.cycle != *expected.cycle
+        if state.continuation != expected.continuation
+            || state.cycle != *expected.cycle
             || state.participants.get(&expected.worker) != Some(&expected.prior_outcome_revision)
         {
             return Err(ServiceError::Conflict);

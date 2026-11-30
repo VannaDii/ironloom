@@ -91,7 +91,30 @@ impl ironloom_models::providers::Provider for RepairResponse {
                 })
             };
             let root = request.worker_id.as_str().ends_with("-root");
-            let call = if request.worker_id.as_str().starts_with("review-") {
+            let question_mode =
+                matches!(self.mode, "repair-root-question" | "repair-task-question");
+            let ask = repaired
+                && question_mode
+                && ((root && self.mode == "repair-root-question")
+                    || (!root && self.mode == "repair-task-question"));
+            if ask && call_done("finite-repair-question") {
+                assert!(
+                    request.messages.iter().any(|message| message
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id.as_str()
+                            == "finite-repair-question"
+                            && result.content == "Keep the approved scope")),
+                    "the same worker must receive the exact actual human answer"
+                );
+            }
+            let call = if ask && !call_done("finite-repair-question") {
+                PolicyCall {
+                    call: "finite-repair-question",
+                    name: "workflow",
+                    arguments: json!({"action":"ask", "text":"Confirm the scoped repair", "choices":[], "allow_multiple":false, "allow_text":true}),
+                }
+            } else if request.worker_id.as_str().starts_with("review-") {
                 let changes = self.mode == "repair-review"
                     && self.reviews.fetch_add(1, Ordering::SeqCst) == 0;
                 PolicyCall {
@@ -132,7 +155,7 @@ impl ironloom_models::providers::Provider for RepairResponse {
                     PolicyCall {
                         call: written,
                         name: "files",
-                        arguments: json!({"action":"write","path":"finalized.txt","contents":if repaired && matches!(self.mode, "repair-success" | "repair-review") {"repaired"} else {"broken"}}),
+                        arguments: json!({"action":"write","path":"finalized.txt","contents":if repaired && matches!(self.mode, "repair-success" | "repair-review" | "repair-root-question" | "repair-task-question") {"repaired"} else {"broken"}}),
                     }
                 } else {
                     PolicyCall {
@@ -242,7 +265,7 @@ async fn case(
     let plan = snapshot.plan.as_ref().unwrap();
     Box::pin(backend.command(session.clone(),serde_json::from_value(json!({"command_id":format!("finite-{mode}-approve"),"project_id":project,"expected_revision":snapshot.revision,
         "action":{"type":"approve","data":{"plan":{"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash,"approved_by":session.operator_id}}}})).unwrap())).await.unwrap();
-    let claim = store
+    let mut claim = store
         .claim_next(
             node,
             &id("finite-owned"),
@@ -367,8 +390,93 @@ async fn case(
         }
         response.release.notify_one();
     }
-    let progress = running.await.unwrap().unwrap();
-    let success = matches!(mode, "repair-success" | "repair-review");
+    let mut progress = running.await.unwrap().unwrap();
+    let question_mode = matches!(mode, "repair-root-question" | "repair-task-question");
+    if question_mode {
+        assert!(matches!(progress, AssignmentProgress::WaitingForHuman));
+        assert!(
+            store.observe_claim(&claim).await.is_err(),
+            "the original owner must actually yield"
+        );
+        let snapshot = backend
+            .snapshot(
+                session.clone(),
+                conversation.session.conversation_id.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.pending_questions.len(), 1);
+        let question = &snapshot.pending_questions[0];
+        let before = store
+            .get(
+                "assignment_finalization",
+                &id(&format!("repair:{}", claim.assignment_id.as_str())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.body["cycle"]["ordinal"], "1");
+        assert_eq!(
+            before.body["continuation"]["fence"],
+            serde_json::to_value(claim.fence).unwrap()
+        );
+        assert_eq!(
+            before.body["human_waits"][question.question_id.as_str()]["released"]["fence"],
+            serde_json::to_value(claim.fence).unwrap()
+        );
+        let answer: Command = serde_json::from_value(json!({"command_id":format!("finite-{mode}-answer"),"project_id":project,"expected_revision":snapshot.revision,
+            "action":{"type":"answer","data":{"question_id":question.question_id,"turn_id":question.turn_id,"item_id":question.item_id,"expected_revision":question.revision,"choices":[],"text":"Keep the approved scope"}}})).unwrap();
+        backend
+            .command(session.clone(), answer.clone())
+            .await
+            .unwrap();
+        backend.command(session.clone(), answer).await.unwrap();
+        let fresh = store
+            .claim_next(
+                node,
+                &id("finite-answer-owner"),
+                std::time::Duration::from_secs(90),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.assignment_id, claim.assignment_id);
+        assert!(fresh.fence > claim.fence);
+        assert!(
+            store
+                .renew_claim(&claim, std::time::Duration::from_secs(90))
+                .await
+                .is_err(),
+            "old owner cannot renew the fresh fence"
+        );
+        let reconstructed = restart.backend(store, node).await;
+        progress = Arc::new(reconstructed)
+            .start_assignment_finalization(fresh.clone(), providers.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let after = store
+            .get(
+                "assignment_finalization",
+                &id(&format!("repair:{}", claim.assignment_id.as_str())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.body["cycle"], before.body["cycle"],
+            "the feedback and consumed allowance remain immutable"
+        );
+        assert_eq!(
+            after.body["continuation"]["fence"],
+            serde_json::to_value(fresh.fence).unwrap()
+        );
+        claim = fresh;
+    }
+    let success = matches!(
+        mode,
+        "repair-success" | "repair-review" | "repair-root-question" | "repair-task-question"
+    );
     if success {
         assert!(
             matches!(progress,AssignmentProgress::Finalization(result) if matches!(*result,AssignmentFinalization::ReadyForIntegration(_)))
@@ -469,7 +577,7 @@ async fn case(
         }
         assert_eq!(
             response.attempts.load(Ordering::SeqCst),
-            if mode == "repair-review" {
+            if mode == "repair-review" || question_mode {
                 10
             } else if success {
                 9
@@ -542,6 +650,30 @@ pub(super) async fn run(
         "repair-obsolete",
         "repair-complete-obsolete",
     ] {
+        Box::pin(case(
+            &backend, store, session, project, node, &restart, mode,
+        ))
+        .await;
+    }
+}
+
+/// Uses the same real fixture and policy path for root and selected-task human waits.
+pub(super) async fn run_questions(
+    backend: &FactoryBackend,
+    store: &Store,
+    session: &AuthenticatedSession,
+    project: &ProjectId,
+    node: &NodeId,
+    mut restart: Restart,
+) {
+    let temporary = tempfile::tempdir().unwrap();
+    let helper = temporary.path().join("question-scripted-child");
+    command_cases::prepare_scripted_helper(&helper).await;
+    restart.helper = helper.clone();
+    let backend = backend.clone().with_command_runner(Arc::new(
+        ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
+    ));
+    for mode in ["repair-root-question", "repair-task-question"] {
         Box::pin(case(
             &backend, store, session, project, node, &restart, mode,
         ))

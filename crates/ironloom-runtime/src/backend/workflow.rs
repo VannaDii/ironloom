@@ -21,6 +21,24 @@ impl FactoryBackend {
         self.publish_human_wait(claim, HumanWait::Question(question), None)
             .await
     }
+    /// Publishes the original role Question with its exact producer for repair continuation.
+    pub(super) async fn publish_role_question(
+        &self,
+        claim: &ironloom_storage::postgres::dispatch::DispatchLease,
+        question: ironloom_workers::factory::PendingQuestion,
+        worker: &WorkerId,
+        call: &ToolCallId,
+    ) -> Result<CommandReceipt, ServiceError> {
+        self.publish_human_wait(
+            claim,
+            HumanWait::Question(question),
+            Some(PlanRoleOrigin {
+                worker: worker.clone(),
+                tool_call: call.clone(),
+            }),
+        )
+        .await
+    }
     /// Publishes an exact plan revision with a service-computed hash, invalidating prior approval.
     /// Scope/model/permission judgment stays with configured role instructions and the approving human.
     pub async fn publish_plan(
@@ -174,6 +192,11 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         let mut next = (*snapshot).clone();
+        #[cfg(target_os = "linux")]
+        let repair_question = match &wait {
+            HumanWait::Question(question) => Some(question.clone()),
+            _ => None,
+        };
         match wait {
             HumanWait::Question(question) => {
                 batch
@@ -279,6 +302,18 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         let released = batch.yield_suspended_claim(claim).await.map_err(database)?;
+        #[cfg(target_os = "linux")]
+        if let Some(question) = &repair_question {
+            self.record_repair_question_yield(
+                &mut batch,
+                claim,
+                &run,
+                question,
+                origin.as_ref(),
+                &released,
+            )
+            .await?;
+        }
         let previous = run.revision;
         run.revision = Counter::new(
             previous
@@ -548,6 +583,14 @@ impl FactoryBackend {
                 }
                 let mut resolved = (**question).clone();
                 resolved.resolved_by = Some(remembered.answer_id.clone());
+                #[cfg(target_os = "linux")]
+                self.record_repair_answer(
+                    &mut batch,
+                    &run,
+                    &question.question_id,
+                    &remembered.answer_id,
+                )
+                .await?;
                 resolved.revision = Counter::new(
                     question
                         .revision
