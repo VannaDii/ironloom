@@ -7965,6 +7965,43 @@
           "code": "invalid_structure"
         }
       ]
+    },
+    {
+      "contract": "engine_load_options",
+      "name": "memory-allowance-absent",
+      "input": {
+        "context_tokens": "4096",
+        "concurrency": "1",
+        "accelerators": []
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "engine_load_options",
+      "name": "memory-allowance-explicit-total",
+      "input": {
+        "context_tokens": "4096",
+        "concurrency": "1",
+        "accelerators": [],
+        "memory_allowance_bytes": "80"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "engine_load_options",
+      "name": "memory-allowance-zero",
+      "input": {
+        "context_tokens": "4096",
+        "concurrency": "1",
+        "accelerators": [],
+        "memory_allowance_bytes": "0"
+      },
+      "expected_errors": [
+        {
+          "field": "memory_allowance_bytes",
+          "code": "must_be_positive"
+        }
+      ]
     }
   ]
 }

@@ -346,6 +346,14 @@ async fn fresh_fixture_with_policy(
     pool_slots: u64,
     observation_age_ms: u64,
 ) -> (Fixture, FixtureDatabase) {
+    fresh_fixture_with_headroom(owner_lease_ms, pool_slots, observation_age_ms, 0).await
+}
+async fn fresh_fixture_with_headroom(
+    owner_lease_ms: u64,
+    pool_slots: u64,
+    observation_age_ms: u64,
+    headroom_bytes: u64,
+) -> (Fixture, FixtureDatabase) {
     let options = sqlx::postgres::PgConnectOptions::from_str(
         &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
     )
@@ -448,7 +456,7 @@ async fn fresh_fixture_with_policy(
             .as_millis(),
     )
     .unwrap();
-    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(pool_slots),observation_max_age_ms:Counter::new(observation_age_ms)}],Counter::new(owner_lease_ms)).unwrap();
+    let resources=LocalResources::new(models.clone(),vec![capabilities.clone()],vec![DeviceView {identity:DeviceIdentity::new(observed).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},resources:decode(json!({"device_id":device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":timestamp.to_string()}))}],vec![PoolPolicy {device_id:device_id.clone(),headroom_bytes:Counter::new(headroom_bytes),concurrency:Counter::new(pool_slots),observation_max_age_ms:Counter::new(observation_age_ms)}],Counter::new(owner_lease_ms)).unwrap();
     let backend = Arc::new(
         FactoryBackend::new(
             store.clone(),
@@ -3739,5 +3747,109 @@ async fn idle_eviction_fences_reuse_and_retains_capacity_until_stop_after_caller
     assert!(stopped["ledger"]["pools"][0]["used_bytes"].is_null());
     assert!(stopped["ledger"]["pools"][0]["external_used_bytes"].is_null());
     drop((owner, driver));
+    database.cleanup(fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; no engine execution"]
+async fn explicit_allowance_reserves_total_once_with_headroom_and_exact_current_binding() {
+    let (mut fixture, database) = fresh_fixture_with_headroom(120_000, 2, 120_000, 30).await;
+    fixture.profile["local_binding"]["options"]["memory_allowance_bytes"] = json!("81");
+    let oversized = fixture.case("allowance-headroom", "4096").await;
+    let oversized_artifact = fixture.backend.engine_artifact(&oversized).await.unwrap();
+    let empty = fixture.state().await;
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&oversized, &oversized_artifact.requirements)
+            .await
+            .is_err(),
+        "81 bytes plus 30 bytes of headroom exceeds an otherwise empty 110-byte pool"
+    );
+    assert_eq!(fixture.state().await, empty);
+    fixture.profile["local_binding"]["options"]["memory_allowance_bytes"] = json!("80");
+    let binding = fixture.case("allowance-original", "4096").await;
+    let artifact = fixture.backend.engine_artifact(&binding).await.unwrap();
+    assert_eq!(artifact.requirements.total_bytes(), None);
+    assert_eq!(
+        binding.load.options.memory_allowance_bytes,
+        Some(Counter::new(80))
+    );
+    let baseline = fixture.state().await;
+    let mut unsupported = (*artifact.requirements).clone();
+    unsupported.compatibility = Compatibility::Unsupported;
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&binding, &EngineRequirements::new(unsupported).unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, baseline);
+    let admission = fixture
+        .backend
+        .reserve_engine(&binding, &artifact.requirements)
+        .await
+        .unwrap();
+    fixture
+        .backend
+        .engine_load(&binding, &binding.load, &admission.reservations)
+        .await
+        .unwrap();
+    // Synthetic driver observation exercises existing lifecycle accounting without an engine load.
+    let observed: Residency = decode(
+        json!({"resident_id":admission.resident_id,"selection":binding.load.selection,
+        "draft":binding.load.options.draft,"observed_cache_bytes":null,"active_requests":"0",
+        "last_used_at_ms":"1","reserved_bytes":"80"}),
+    );
+    fixture
+        .backend
+        .engine_loaded(&admission, &observed)
+        .await
+        .unwrap();
+    let state = fixture.state().await;
+    assert_eq!(state.1["ledger"]["reservations"][0]["bytes"], json!("80"));
+    assert_eq!(state.1["ledger"]["pools"][0]["headroom_bytes"], json!("30"));
+    assert_eq!(
+        fixture
+            .backend
+            .reserve_engine(&binding, &artifact.requirements)
+            .await
+            .unwrap()
+            .resident_id,
+        admission.resident_id
+    );
+    assert_eq!(
+        fixture.state().await,
+        state,
+        "same original admission is idempotent"
+    );
+    fixture.profile["local_binding"]["options"]["memory_allowance_bytes"] = json!("81");
+    let changed = fixture.case("allowance-changed", "4096").await;
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&changed, &artifact.requirements)
+            .await
+            .is_err(),
+        "a changed allowance cannot borrow the old Ready allocation"
+    );
+    assert_eq!(fixture.state().await, state);
+    let project = binding.claim.project_id.clone();
+    let current = fixture
+        .backend
+        .configuration(fixture.session.clone(), Some(project.clone()))
+        .await
+        .unwrap();
+    fixture.backend.configure(fixture.session.clone(), decode(json!({"command_id":"change-original-allowance","project_id":project,"expected_revision":current.revision,"changes":{"models":[fixture.profile.clone()]}}))).await.unwrap();
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&binding, &artifact.requirements)
+            .await
+            .is_err(),
+        "old binding cannot adopt changed configured allowance"
+    );
+    assert_eq!(fixture.state().await, state);
     database.cleanup(fixture).await;
 }

@@ -77,6 +77,26 @@ void main() {
     await tester.pumpWidget(editor(key, client, binding: binding));
     expect(key.currentState!.binding()!.toJson(), binding.toJson());
     expect(find.text('folder/new\nline.gguf'), findsOneWidget);
+    expect(key.currentState!.binding()!.options.memoryAllowanceBytes, isNull);
+    key
+            .currentState!
+            .fields['Total memory allowance in bytes (optional)']!
+            .text =
+        '80';
+    expect(
+      key.currentState!.binding()!.options.memoryAllowanceBytes?.toJson(),
+      '80',
+    );
+    key
+            .currentState!
+            .fields['Total memory allowance in bytes (optional)']!
+            .text =
+        '0';
+    expect(() => key.currentState!.binding(), throwsA(isA<ValidationErrors>()));
+    key.currentState!.fields['Total memory allowance in bytes (optional)']!
+        .clear();
+    expect(key.currentState!.binding()!.options.memoryAllowanceBytes, isNull);
+
     await tester.enterText(
       find.widgetWithText(TextField, 'Inventory ID'),
       'inventory-B',

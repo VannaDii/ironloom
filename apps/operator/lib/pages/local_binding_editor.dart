@@ -35,6 +35,9 @@ class LocalBindingEditorState extends State<LocalBindingEditor> {
       'Inventory ID': initial?.inventoryId.value,
       'Context tokens': options?.contextTokens.toJson(),
       'Concurrent requests': options?.concurrency.toJson(),
+      'Total memory allowance in bytes (optional)': options
+          ?.memoryAllowanceBytes
+          ?.toJson(),
       'Accelerator IDs': options?.accelerators.map((v) => v.value).join(', '),
       'Draft model ID': options?.draft?.modelId.value,
       'Draft revision': options?.draft?.revision.value,
@@ -96,6 +99,9 @@ class LocalBindingEditorState extends State<LocalBindingEditor> {
       tokenizer: tokenizer,
       template: template,
       options: EngineLoadOptions(
+        memoryAllowanceBytes: count(
+          'Total memory allowance in bytes (optional)',
+        ),
         contextTokens: Counter(text('Context tokens')),
         concurrency: Counter(text('Concurrent requests')),
         accelerators: [
@@ -223,6 +229,10 @@ class LocalBindingEditorState extends State<LocalBindingEditor> {
       fileChoice('Chat template file', template, (value) => template = value),
       field('Context tokens'),
       field('Concurrent requests'),
+      field('Total memory allowance in bytes (optional)'),
+      const Text(
+        'Total reservation for this exact model, engine, files and load settings. Includes weights, draft, cache and overhead. Empty uses complete estimates only. This is not measured fit; pool headroom is separate.',
+      ),
       field('Accelerator IDs'),
       SwitchListTile(
         title: const Text('Use a draft model'),

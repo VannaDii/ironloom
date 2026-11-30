@@ -3297,12 +3297,14 @@ final class ContextCache implements WireModel {
 
 final class EngineLoadOptions implements WireModel {
   factory EngineLoadOptions({
+    Counter? memoryAllowanceBytes,
     DraftModel? draft,
     ContextCache? cache,
     required Counter contextTokens,
     required Counter concurrency,
     required List<ActorId> accelerators,
   }) => EngineLoadOptions.fromJson({
+    'memory_allowance_bytes': _json(memoryAllowanceBytes),
     'draft': _json(draft),
     'cache': _json(cache),
     'context_tokens': _json(contextTokens),
@@ -3310,6 +3312,7 @@ final class EngineLoadOptions implements WireModel {
     'accelerators': _json(accelerators),
   });
   EngineLoadOptions._(
+    this.memoryAllowanceBytes,
     this.draft,
     this.cache,
     this.contextTokens,
@@ -3318,6 +3321,7 @@ final class EngineLoadOptions implements WireModel {
   );
   factory EngineLoadOptions.fromJson(Object? json) {
     final r = _Reader(json, [
+      "memory_allowance_bytes",
       "draft",
       "cache",
       "context_tokens",
@@ -3325,6 +3329,7 @@ final class EngineLoadOptions implements WireModel {
       "accelerators",
     ]);
     final value = EngineLoadOptions._(
+      r.optional('memory_allowance_bytes', Counter.fromJson),
       r.optional('draft', DraftModel.fromJson),
       r.optional('cache', ContextCache.fromJson),
       r.read('context_tokens', Counter.fromJson),
@@ -3334,6 +3339,7 @@ final class EngineLoadOptions implements WireModel {
     value.validate();
     return value;
   }
+  final Counter? memoryAllowanceBytes;
   final DraftModel? draft;
   final ContextCache? cache;
   final Counter contextTokens;
@@ -3348,6 +3354,7 @@ final class EngineLoadOptions implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'memory_allowance_bytes': _json(memoryAllowanceBytes),
     'draft': _json(draft),
     'cache': _json(cache),
     'context_tokens': _json(contextTokens),

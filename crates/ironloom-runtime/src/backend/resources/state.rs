@@ -330,6 +330,13 @@ mod tests {
                 decode(&serde_json::to_vec(&changed).unwrap()).unwrap();
             assert_ne!(key(&changed), expected, "{field}");
         }
+        let mut allowance = serde_json::to_value(&original).unwrap();
+        allowance["options"]["memory_allowance_bytes"] = json!("80");
+        let first: EngineLoadRequest = decode(&serde_json::to_vec(&allowance).unwrap()).unwrap();
+        assert_ne!(key(&first), expected);
+        allowance["options"]["memory_allowance_bytes"] = json!("81");
+        let second: EngineLoadRequest = decode(&serde_json::to_vec(&allowance).unwrap()).unwrap();
+        assert_ne!(key(&first), key(&second));
         let mut cache = serde_json::to_value(&original).unwrap();
         cache["options"]["cache"] = json!({"cache_id":"cache","conversation_id":"conversation","owner":"human","capacity_bytes":"100"});
         let first: EngineLoadRequest = decode(&serde_json::to_vec(&cache).unwrap()).unwrap();
