@@ -4039,6 +4039,9 @@ impl Default for ScriptedRefreshRead {
     }
 }
 impl ironloom_models::devices::native::ProbeRunner for ScriptedRefreshRead {
+    fn configuration_binding(&self, _: ironloom_models::devices::native::Probe) -> ActorId {
+        id("scripted-resource-observer")
+    }
     fn read(
         &self,
         probe: ironloom_models::devices::native::Probe,
@@ -4344,3 +4347,244 @@ async fn explicit_allowance_reserves_total_once_with_headroom_and_exact_current_
 
 #[path = "resource_admission/catalog_events.rs"]
 mod catalog_events;
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; CPU scripted metadata only, no engine execution"]
+async fn registered_observer_fences_late_capture_and_requires_new_publication_without_releasing_capacity()
+ {
+    use ironloom_models::devices::native::{NativeDevices, Probe};
+    const WAIT: Duration = Duration::from_secs(5);
+    let (fixture, database) = fresh_fixture(120_000).await;
+    let request = fixture.case("observer-admission", "4096").await;
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(NativeDevices::new(
+        request.load.selection.devices[0].host_id.clone(),
+        Probe::Nvidia,
+        reader.clone(),
+    ));
+    let owner = Arc::new(
+        fixture
+            .backend
+            .start_resource_observer(&devices, &id("observer-instance"))
+            .await
+            .unwrap(),
+    );
+    let unchanged = fixture.state().await;
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&request, &requirements())
+            .await
+            .is_err(),
+        "registration makes old pressure historical without clearing it"
+    );
+    assert_eq!(fixture.state().await, unchanged);
+    let capture = {
+        let owner = owner.clone();
+        let devices = devices.clone();
+        let backend = fixture.backend.clone();
+        tokio::spawn(async move {
+            backend
+                .refresh_owned_resource_catalog(&owner, &devices)
+                .await
+        })
+    };
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    fixture
+        .store
+        .release_resource_observer(owner.claim())
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, owner.lost()).await.unwrap();
+    let fresh = Arc::new(
+        fixture
+            .backend
+            .start_resource_observer(&devices, &id("replacement-observer-instance"))
+            .await
+            .unwrap(),
+    );
+    assert!(fresh.claim().fence > owner.claim().fence);
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        1,
+        "ownership recovery itself never probes hardware"
+    );
+    reader.release.add_permits(1);
+    assert!(
+        tokio::time::timeout(WAIT, capture)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "original readonly completion cannot publish under the replacement fence"
+    );
+    assert_eq!(fixture.state().await, unchanged);
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&request, &requirements())
+            .await
+            .is_err()
+    );
+    let calls = reader.calls.load(Ordering::SeqCst);
+    assert!(
+        fixture
+            .backend
+            .refresh_resource_catalog(&fixture.session, &devices)
+            .await
+            .is_err(),
+        "registered mode has no unowned fallback"
+    );
+    assert_eq!(reader.calls.load(Ordering::SeqCst), calls);
+    reader.release.add_permits(1);
+    fixture
+        .backend
+        .refresh_owned_resource_catalog(&fresh, &devices)
+        .await
+        .unwrap();
+    let admitted = fixture
+        .backend
+        .reserve_engine(&request, &requirements())
+        .await
+        .unwrap();
+    assert_eq!(admitted.reservations.len(), 1);
+    reader.entered.acquire().await.unwrap().forget(); // Successful current capture's entry.
+    let next_request = fixture.case("observer-next-admission", "2048").await;
+    let selected = request.load.selection.devices[0].clone();
+    let mut selected_identity = (*selected).clone();
+    selected_identity.reconciled = false;
+    let changed_resources=LocalResources::new(fixture.root.path().join("models"),vec![],vec![DeviceView {
+        identity:DeviceIdentity::new(selected_identity).unwrap(),address:NativeAddress::Cuda {uuid:"fixture-uuid".into()},
+        resources:decode(json!({"device_id":selected.device_id,"total_bytes":"110","used_bytes":"0","external_used_bytes":"0","observed_at_ms":"1"})),
+    }],vec![PoolPolicy {device_id:selected.device_id.clone(),headroom_bytes:Counter::new(0),concurrency:Counter::new(3),observation_max_age_ms:Counter::new(120_000)}],Counter::new(120_000)).unwrap();
+    let changed_backend = (*fixture.backend)
+        .clone()
+        .with_local_resources(Arc::new(changed_resources));
+    changed_backend
+        .reconcile_resource_catalog(&fixture.session)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&next_request, &requirements())
+            .await
+            .is_err(),
+        "canonical policy changes make the old publication historical"
+    );
+    let calls = reader.calls.load(Ordering::SeqCst);
+    assert!(
+        fixture
+            .backend
+            .refresh_owned_resource_catalog(&fresh, &devices)
+            .await
+            .is_err(),
+        "the immutable old selection cannot publish against another current policy"
+    );
+    assert_eq!(reader.calls.load(Ordering::SeqCst), calls);
+    fixture
+        .backend
+        .reconcile_resource_catalog(&fixture.session)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&next_request, &requirements())
+            .await
+            .is_err(),
+        "policy A→B→A does not revive historical pressure"
+    );
+    reader.release.add_permits(1);
+    fixture
+        .backend
+        .refresh_owned_resource_catalog(&fresh, &devices)
+        .await
+        .unwrap();
+    reader.entered.acquire().await.unwrap().forget();
+    fixture
+        .backend
+        .reserve_engine(&next_request, &requirements())
+        .await
+        .unwrap();
+    let reserved = fixture.state().await;
+    assert_eq!(
+        reserved.1["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    drop(changed_backend);
+    let held_capture = {
+        let fresh = fresh.clone();
+        let devices = devices.clone();
+        let backend = fixture.backend.clone();
+        tokio::spawn(async move {
+            backend
+                .refresh_owned_resource_catalog(&fresh, &devices)
+                .await
+        })
+    };
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let held_catalog = fixture.store.resource_observation().await.unwrap();
+    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database.database).fetch_all(&database.admin).await.unwrap();
+    assert_eq!(
+        terminated,
+        vec![true],
+        "terminate only this fresh fixture's dedicated listener while durable release is blocked"
+    );
+    tokio::time::timeout(WAIT, fresh.lost()).await.unwrap();
+    reader.release.add_permits(1);
+    assert!(
+        tokio::time::timeout(WAIT, held_capture)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "latched owner loss rejects the original read without waiting for its blocked durable release"
+    );
+    let calls = reader.calls.load(Ordering::SeqCst);
+    assert!(
+        fixture
+            .backend
+            .refresh_owned_resource_catalog(&fresh, &devices)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        calls,
+        "a lost owner starts no future probes"
+    );
+    drop(held_catalog);
+    Arc::try_unwrap(fresh)
+        .ok()
+        .unwrap()
+        .finish(&fixture.backend)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.state().await,
+        reserved,
+        "observer release does not free physical reservations or resident state"
+    );
+    assert!(
+        Arc::try_unwrap(owner)
+            .ok()
+            .unwrap()
+            .finish(&fixture.backend)
+            .await
+            .is_err(),
+        "old handle finish cannot release a replacement fence"
+    );
+    database.cleanup(fixture).await;
+}

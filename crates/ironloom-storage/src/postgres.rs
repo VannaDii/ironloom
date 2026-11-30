@@ -28,6 +28,8 @@ pub mod processes;
 pub mod projects;
 /// Persisted inference identities and confirmed/uncertain execution observations.
 pub mod requests;
+/// Fenced readonly resource-observer ownership for one enrolled physical host.
+pub mod resource_observers;
 /// Atomic canonical resource ownership shared across nodes and engines.
 pub mod resources;
 /// Fixed source-commit metadata journal under an exact drained source freeze.

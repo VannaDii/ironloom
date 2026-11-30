@@ -374,6 +374,14 @@ impl FactoryBackend {
                 .map(|_| selected.device_id.clone()),
         }];
         let demand: Vec<_> = requested.iter().map(|item| item.demand.clone()).collect();
+        for request in &demand {
+            require_current_observer(
+                &mut context.transaction,
+                &context.catalog,
+                &request.device_id,
+            )
+            .await?;
+        }
         if let Err(reason) = context
             .catalog
             .ledger
@@ -802,6 +810,16 @@ impl FactoryBackend {
         )))?;
         if source.binding != context.source_binding || current != binding.configuration_binding {
             return Err(ServiceError::Conflict);
+        }
+        if let Some(demand) = new_demand {
+            for request in demand {
+                require_current_observer(
+                    &mut context.transaction,
+                    &context.catalog,
+                    &request.device_id,
+                )
+                .await?;
+            }
         }
         let now = Counter::new(
             context
@@ -1252,6 +1270,31 @@ impl FactoryBackend {
             expired,
         ))
     }
+}
+
+// Registered hosts never substitute historical pressure or an unowned fallback for a NEW fit.
+async fn require_current_observer(
+    transaction: &mut ResourceTransaction,
+    catalog: &ResourceCatalogData,
+    pool: &DeviceId,
+) -> Result<(), ServiceError> {
+    let hosts = catalog
+        .ledger
+        .devices
+        .iter()
+        .filter(|mapping| mapping.pool_id == *pool)
+        .map(|mapping| mapping.evidence.host_id.clone())
+        .collect::<BTreeSet<_>>();
+    if hosts.is_empty() {
+        return Err(ServiceError::Conflict);
+    }
+    for host in hosts {
+        transaction
+            .resource_observer_current(&host, pool)
+            .await
+            .map_err(database)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

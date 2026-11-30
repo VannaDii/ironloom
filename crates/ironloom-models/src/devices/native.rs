@@ -8,6 +8,7 @@ use crate::{
     providers::AdapterError,
 };
 use ironloom_core::{ActorId, BoxFuture, Counter, DeviceId, HostId};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
@@ -20,7 +21,8 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MIB: u64 = 1024 * 1024;
 /// Explicitly selected platform mechanism; unavailable utilities never trigger a fallback probe.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Probe {
     /// Linux/Alpine NVIDIA metadata utility; hardware execution remains unqualified.
     Nvidia,
@@ -29,6 +31,9 @@ pub enum Probe {
 }
 /// Trusted execution boundary. Tests inject scripted output and never invoke hardware utilities.
 pub trait ProbeRunner: Send + Sync {
+    /// Immutable selected executable/configuration identity; this reads no hardware or file bytes.
+    /// Pressure/result values are not configuration and must not change this binding.
+    fn configuration_binding(&self, probe: Probe) -> ActorId;
     /// Executes only the selected metadata mechanism, without a model load or inference probe.
     fn read(&self, probe: Probe) -> BoxFuture<'_, Result<Vec<u8>, AdapterError>>;
 }
@@ -51,6 +56,22 @@ impl ProcessRunner {
     }
 }
 impl ProbeRunner for ProcessRunner {
+    fn configuration_binding(&self, probe: Probe) -> ActorId {
+        let mut hash = Sha256::new();
+        let (name, path) = match probe {
+            Probe::Nvidia => (b"nvidia".as_slice(), &self.nvidia),
+            Probe::Metal => (b"metal".as_slice(), &self.metal),
+        };
+        hash.update(name);
+        match path {
+            Some(path) => {
+                hash.update([1]);
+                hash.update(path.as_os_str().as_encoded_bytes());
+            }
+            None => hash.update([0]),
+        }
+        ActorId::new(hex::encode(hash.finalize())).expect("hexadecimal configuration digest")
+    }
     fn read(&self, probe: Probe) -> BoxFuture<'_, Result<Vec<u8>, AdapterError>> {
         Box::pin(async move {
             let path = match probe {
@@ -132,24 +153,53 @@ pub struct DeviceView {
     /// Observed pressure only, with unknown external attribution retained as None.
     pub resources: DeviceResourceObservation,
 }
+/// Immutable nonsecret selection for one enrolled host's explicitly installed metadata adapter.
+/// This is a configuration binding, not hardware discovery or qualification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeObserverDescriptor {
+    /// Canonical physical enrollment identity, never a container/node alias.
+    pub host: HostId,
+    /// One explicitly selected mechanism; no discovery fallback.
+    pub probe: Probe,
+    /// Exact runner configuration captured before any metadata read.
+    pub runner_binding: ActorId,
+}
 /// Native metadata adapter selected explicitly by infrastructure/configuration.
 pub struct NativeDevices {
     host: HostId,
     probe: Probe,
     runner: Arc<dyn ProbeRunner>,
+    descriptor: NativeObserverDescriptor,
 }
 impl NativeDevices {
     /// No constructor-side probing. The physical host ID must be supplied by enrollment/configuration.
     pub fn new(host: HostId, probe: Probe, runner: Arc<dyn ProbeRunner>) -> Self {
+        let descriptor = NativeObserverDescriptor {
+            host: host.clone(),
+            probe,
+            runner_binding: runner.configuration_binding(probe),
+        };
         Self {
             host,
             probe,
             runner,
+            descriptor,
         }
+    }
+    /// Returns only the originally selected immutable adapter binding, without a device read.
+    pub fn descriptor(&self) -> &NativeObserverDescriptor {
+        &self.descriptor
     }
     /// Reads selected metadata; tests use a scripted runner. This never qualifies a backend.
     pub async fn observe(&self) -> Result<Vec<DeviceView>, AdapterError> {
+        if self.runner.configuration_binding(self.probe) != self.descriptor.runner_binding {
+            return Err(AdapterError::Unsupported);
+        }
         let bytes = self.runner.read(self.probe).await?;
+        if self.runner.configuration_binding(self.probe) != self.descriptor.runner_binding {
+            return Err(AdapterError::Unsupported);
+        }
         let now = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

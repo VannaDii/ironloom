@@ -5,6 +5,7 @@ use ironloom_storage::postgres::{
         Change, ChangeDelivery, ChangeScope, ChangeSubscription, LeaseTransition, StateChange,
     },
     dispatch::{ClaimObservation, DispatchLease},
+    resource_observers::{ObserverDeadline, ObserverObservation},
 };
 use std::{
     sync::{
@@ -21,24 +22,100 @@ use tokio::{
 
 const OWNER_TTL: Duration = Duration::from_secs(90);
 const RENEW_BEFORE: Duration = Duration::from_secs(45);
+/// The common owner duration; observer acquisition uses this same policy without another timer.
+pub(super) fn observer_ttl() -> Duration {
+    OWNER_TTL
+}
 const CONFIRM_BEFORE: Duration = Duration::from_secs(30);
-type OwnerKey = (AssignmentId, ProjectId, NodeId, ActorId, Counter);
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum OwnerKey {
+    Assignment(AssignmentId, ProjectId, NodeId, ActorId, Counter),
+    Observer(ironloom_core::HostId, NodeId, ActorId, Counter),
+}
+#[derive(Clone)]
+enum LeaseObservation {
+    Assignment(ClaimObservation),
+    Observer(ObserverObservation),
+}
+impl From<ClaimObservation> for LeaseObservation {
+    fn from(value: ClaimObservation) -> Self {
+        Self::Assignment(value)
+    }
+}
+impl From<ObserverObservation> for LeaseObservation {
+    fn from(value: ObserverObservation) -> Self {
+        Self::Observer(value)
+    }
+}
+impl LeaseObservation {
+    fn cursor(&self) -> &ironloom_storage::postgres::changes::ChangeCursor {
+        match self {
+            Self::Assignment(value) => &value.cursor,
+            Self::Observer(value) => &value.cursor,
+        }
+    }
+    fn cursor_mut(&mut self) -> &mut ironloom_storage::postgres::changes::ChangeCursor {
+        match self {
+            Self::Assignment(value) => &mut value.cursor,
+            Self::Observer(value) => &mut value.cursor,
+        }
+    }
+    fn expires(&self) -> Counter {
+        match self {
+            Self::Assignment(value) => value.claim.expires_at_ms,
+            Self::Observer(value) => value.claim.expires_at_ms,
+        }
+    }
+    fn now(&self) -> Counter {
+        match self {
+            Self::Assignment(value) => value.database_now_ms,
+            Self::Observer(value) => value.database_now_ms,
+        }
+    }
+    async fn renew(self, store: &Store) -> Result<Self, ServiceError> {
+        match self {
+            Self::Assignment(value) => Ok(store
+                .renew_claim_observed(&value.claim, OWNER_TTL)
+                .await
+                .map_err(database)?
+                .into()),
+            Self::Observer(value) => Ok(store
+                .renew_resource_observer(&value.claim, OWNER_TTL)
+                .await
+                .map_err(database)?
+                .into()),
+        }
+    }
+    async fn fence_lost(&self, store: &Store) {
+        match self {
+            Self::Assignment(value) => {
+                let _ = store.uncertain_claim(&value.claim).await;
+            }
+            Self::Observer(value) => {
+                let _ = store.release_resource_observer(&value.claim).await;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct OwnerLeases(Arc<Mutex<BTreeMap<OwnerKey, Weak<Owner>>>>);
 #[derive(Clone)]
 struct Deadline {
-    observation: ClaimObservation,
+    observation: LeaseObservation,
     started: Instant,
     expires: Instant,
 }
 impl Deadline {
-    fn new(observation: ClaimObservation, started: Instant) -> Result<Self, ServiceError> {
+    fn new(
+        observation: impl Into<LeaseObservation>,
+        started: Instant,
+    ) -> Result<Self, ServiceError> {
+        let observation = observation.into();
         let remaining = observation
-            .claim
-            .expires_at_ms
+            .expires()
             .get()
-            .saturating_sub(observation.database_now_ms.get());
+            .saturating_sub(observation.now().get());
         let expires = started
             .checked_add(Duration::from_millis(remaining))
             .ok_or(ServiceError::Unavailable)?;
@@ -72,7 +149,7 @@ impl OwnerLeases {
         store: &Store,
         claim: &DispatchLease,
     ) -> Result<OwnerLease, ServiceError> {
-        let key = (
+        let key = OwnerKey::Assignment(
             claim.assignment_id.clone(),
             claim.project_id.clone(),
             claim.node_id.clone(),
@@ -115,7 +192,7 @@ impl OwnerLeases {
         let renewal = tokio::select! {
             biased;
             _=tokio::time::sleep_until(current.expires)=>return Err(ServiceError::Conflict),
-            result=store.renew_claim_observed(&current.observation.claim,OWNER_TTL)=>result.map_err(database)?,
+            result=current.observation.clone().renew(store)=>result?,
         };
         let deadline = Deadline::new(renewal, started)?;
         if Instant::now() >= deadline.cutoff() {
@@ -130,6 +207,82 @@ impl OwnerLeases {
         });
         let task = tokio::spawn(run_owner(store.clone(), owner.clone(), changes));
         *owner.task.lock().await = Some(task);
+        owners.insert(key, Arc::downgrade(&owner));
+        Ok(OwnerLease {
+            owner,
+            finished: false,
+        })
+    }
+    /// Participates only in the exact live host observer; historical captures cannot revive it.
+    pub(super) async fn acquire_observer(
+        &self,
+        store: &Store,
+        claim: &ObserverDeadline,
+    ) -> Result<OwnerLease, ServiceError> {
+        let key = OwnerKey::Observer(
+            claim.host_id.clone(),
+            claim.binding.node_id.clone(),
+            claim.binding.instance.clone(),
+            claim.fence,
+        );
+        let mut owners = self.0.lock().await;
+        owners.retain(|_, owner| owner.strong_count() > 0);
+        if let Some(owner) = owners.get(&key).and_then(Weak::upgrade) {
+            if *owner.lost.borrow()
+                || *owner.stop.borrow()
+                || Instant::now() >= owner.deadline.borrow().cutoff()
+                || owner
+                    .users
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        if count == 0 {
+                            None
+                        } else {
+                            count.checked_add(1)
+                        }
+                    })
+                    .is_err()
+            {
+                return Err(ServiceError::Conflict);
+            }
+            return Ok(OwnerLease {
+                owner,
+                finished: false,
+            });
+        }
+        let changes = store
+            .subscribe_current_changes(ChangeScope::ResourceObserver(claim.host_id.clone()))
+            .await
+            .map_err(database)?;
+        let started = Instant::now();
+        let current = Deadline::new(
+            store
+                .observe_resource_observer(claim)
+                .await
+                .map_err(database)?,
+            started,
+        )?;
+        let started = Instant::now();
+        let renewed = tokio::select! {
+            biased;
+            _=tokio::time::sleep_until(current.expires)=>return Err(ServiceError::Conflict),
+            result=current.observation.clone().renew(store)=>result?,
+        };
+        let deadline = Deadline::new(renewed, started)?;
+        if Instant::now() >= deadline.cutoff() {
+            return Err(ServiceError::Conflict);
+        }
+        let owner = Arc::new(Owner {
+            deadline: watch::channel(deadline).0,
+            lost: watch::channel(false).0,
+            stop: watch::channel(false).0,
+            users: AtomicUsize::new(1),
+            task: Mutex::new(None),
+        });
+        *owner.task.lock().await = Some(tokio::spawn(run_owner(
+            store.clone(),
+            owner.clone(),
+            changes,
+        )));
         owners.insert(key, Arc::downgrade(&owner));
         Ok(OwnerLease {
             owner,
@@ -205,33 +358,50 @@ impl Drop for OwnerLease {
 }
 fn observe_fact(owner: &Owner, event: StateChange) -> Result<bool, ServiceError> {
     let previous = owner.deadline.borrow().clone();
-    if event.cursor.sequence <= previous.observation.cursor.sequence {
+    if event.cursor.scope != previous.observation.cursor().scope {
+        return Err(ServiceError::Conflict);
+    }
+    if event.cursor.sequence <= previous.observation.cursor().sequence {
         return Ok(false);
     }
     let mut next = previous.clone();
-    next.observation.cursor = event.cursor;
-    if let Change::LeaseChanged { claim, transition } = event.change {
-        let original = &previous.observation.claim;
-        if transition != LeaseTransition::Renewed
-            || claim.assignment_id != original.assignment_id
-            || claim.project_id != original.project_id
-            || claim.node_id != original.node_id
-            || claim.instance != original.instance
-            || claim.fence != original.fence
-        {
-            return Err(ServiceError::Conflict);
+    *next.observation.cursor_mut() = event.cursor;
+    match (&mut next.observation, event.change) {
+        (LeaseObservation::Assignment(original), Change::LeaseChanged { claim, transition }) => {
+            if transition != LeaseTransition::Renewed
+                || claim.assignment_id != original.claim.assignment_id
+                || claim.project_id != original.claim.project_id
+                || claim.node_id != original.claim.node_id
+                || claim.instance != original.claim.instance
+                || claim.fence != original.claim.fence
+            {
+                return Err(ServiceError::Conflict);
+            }
+            original.claim.expires_at_ms = claim.expires_at_ms;
         }
-        next.observation.claim.expires_at_ms = claim.expires_at_ms;
-        next = Deadline::new(next.observation, previous.started)?;
-        if Instant::now() >= next.cutoff() {
-            return Err(ServiceError::Conflict);
+        (
+            LeaseObservation::Observer(original),
+            Change::ResourceObserverLease { claim, transition },
+        ) => {
+            if transition != LeaseTransition::Renewed || !claim.same_owner(&original.claim) {
+                return Err(ServiceError::Conflict);
+            }
+            original.claim.expires_at_ms = claim.expires_at_ms;
         }
-        owner.deadline.send_replace(next);
-        return Ok(true);
+        (_, Change::StateChanged {}) => {
+            owner.deadline.send_replace(next);
+            return Ok(false);
+        }
+        _ => return Err(ServiceError::Conflict),
+    }
+    let next = Deadline::new(next.observation, previous.started)?;
+    if Instant::now() >= next.cutoff() {
+        return Err(ServiceError::Conflict);
     }
     owner.deadline.send_replace(next);
-    Ok(false)
+    Ok(true)
 }
+
 async fn run_owner(store: Store, owner: Arc<Owner>, mut changes: ChangeSubscription) {
     let mut stop = owner.stop.subscribe();
     let mut lost = owner.lost.subscribe();
@@ -265,16 +435,10 @@ async fn run_owner(store: Store, owner: Arc<Owner>, mut changes: ChangeSubscript
             }
             Event::Renew => {
                 let store = store.clone();
-                let claim = current.observation.claim;
+                let observation = current.observation;
                 pending = Some(Box::pin(async move {
                     let started = Instant::now();
-                    Deadline::new(
-                        store
-                            .renew_claim_observed(&claim, OWNER_TTL)
-                            .await
-                            .map_err(database)?,
-                        started,
-                    )
+                    Deadline::new(observation.renew(&store).await?, started)
                 }));
             }
             Event::Confirmed(Ok(deadline)) => {
@@ -283,8 +447,8 @@ async fn run_owner(store: Store, owner: Arc<Owner>, mut changes: ChangeSubscript
                     owner.lost.send_replace(true);
                     break;
                 }
-                if deadline.observation.cursor.sequence
-                    >= owner.deadline.borrow().observation.cursor.sequence
+                if deadline.observation.cursor().sequence
+                    >= owner.deadline.borrow().observation.cursor().sequence
                 {
                     owner.deadline.send_replace(deadline);
                 }
@@ -313,7 +477,7 @@ async fn run_owner(store: Store, owner: Arc<Owner>, mut changes: ChangeSubscript
         let current = owner.deadline.borrow().clone();
         tokio::select! {
             _=tokio::time::sleep_until(current.expires)=>{},
-            _=store.uncertain_claim(&current.observation.claim)=>{},
+            _=current.observation.fence_lost(&store)=>{},
         }
     }
 }

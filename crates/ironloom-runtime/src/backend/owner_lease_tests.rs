@@ -187,7 +187,7 @@ async fn owned_result_wait_renews_once_while_sibling_and_caller_handles_end() {
         .acquire(&fixture.store, &fixture.claim)
         .await
         .unwrap();
-    let cursor = first.owner.deadline.borrow().observation.cursor.clone();
+    let cursor = first.owner.deadline.borrow().observation.cursor().clone();
     let mut changes = fixture.store.subscribe_changes(cursor).await.unwrap();
     first.finish().await;
     sqlx::raw_sql("CREATE FUNCTION ironloom.hold_owner_result() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(77123); RETURN NEW; END $$; CREATE TRIGGER hold_owner_result BEFORE UPDATE OF receipt ON ironloom.commands FOR EACH ROW EXECUTE FUNCTION ironloom.hold_owner_result()")
@@ -371,5 +371,96 @@ async fn lost_actual_participant_stops_siblings_but_not_a_dropped_caller_handle(
     assert!(fixture.store.observe_claim(&fixture.claim).await.is_err());
     assert_eq!(fixture.renewals().await.len(), 1);
     drop(watch);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+async fn observer_uses_common_runner_deadline_facts_and_latches_loss_without_dispatch_revival() {
+    use ironloom_storage::postgres::resource_observers::ObserverBinding;
+    let fixture = Fixture::open().await;
+    let binding = ObserverBinding {
+        node_id: fixture.claim.node_id.clone(),
+        instance: actor("observer-instance").unwrap(),
+        configuration: actor("scripted-observer-config").unwrap(),
+        pools: vec![DeviceId::new("pool").unwrap()],
+    };
+    let original = fixture
+        .store
+        .claim_resource_observer(
+            &HostId::new("host").unwrap(),
+            &binding,
+            Duration::from_secs(12),
+        )
+        .await
+        .unwrap()
+        .claim;
+    let manager = OwnerLeases::default();
+    let first = manager
+        .acquire_observer(&fixture.store, &original)
+        .await
+        .unwrap();
+    let second = manager
+        .acquire_observer(&fixture.store, &original)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first.owner, &second.owner));
+    assert!(first.owner.deadline.borrow().expires - Instant::now() > RENEW_BEFORE);
+    let mut updated = first.owner.deadline.subscribe();
+    let renewed = fixture
+        .store
+        .renew_resource_observer(&original, OWNER_TTL)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if updated.borrow_and_update().observation.cursor().sequence >= renewed.cursor.sequence
+            {
+                break;
+            }
+            updated.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    first.require_active().unwrap();
+    fixture
+        .store
+        .release_resource_observer(&original)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first.lost())
+        .await
+        .unwrap();
+    assert!(second.require_active().is_err());
+    assert!(
+        manager
+            .acquire_observer(&fixture.store, &original)
+            .await
+            .is_err()
+    );
+    let fresh = fixture
+        .store
+        .claim_resource_observer(&original.host_id, &binding, OWNER_TTL)
+        .await
+        .unwrap()
+        .claim;
+    assert!(fresh.fence > original.fence);
+    assert!(
+        second.require_active().is_err(),
+        "new host fence cannot revive an old participant"
+    );
+    let replacement = manager
+        .acquire_observer(&fixture.store, &fresh)
+        .await
+        .unwrap();
+    replacement.require_active().unwrap();
+    replacement.finish().await;
+    first.finish().await;
+    second.finish().await;
+    assert!(
+        fixture.store.observe_claim(&fixture.claim).await.is_ok(),
+        "observer loss is not assignment uncertainty or physical allocation release"
+    );
     fixture.close().await;
 }

@@ -1,8 +1,8 @@
 //! Internal committed state changes. Notifications wake readers; durable scoped rows are authoritative.
 use super::{DatabaseError, Store, dispatch::DispatchLease};
 use ironloom_core::{
-    ActorId, AssignmentId, ConversationId, Counter, DeviceId, InstallationId, NodeId, OperatorId,
-    ProjectId,
+    ActorId, AssignmentId, ConversationId, Counter, DeviceId, HostId, InstallationId, NodeId,
+    OperatorId, ProjectId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,6 +50,8 @@ pub enum ChangeScope {
     Installation(InstallationId),
     /// One canonical physical resource pool, not a node or alias view.
     ResourcePool(DeviceId),
+    /// One installation-bound physical host observer, never a node alias.
+    ResourceObserver(HostId),
     /// One original download/inventory identity.
     Download(ActorId),
 }
@@ -106,6 +108,13 @@ pub enum LeaseTransition {
 pub enum Change {
     /// State in this exact aggregate changed; read it only at the actual event/action boundary.
     StateChanged {},
+    /// Exact readonly observer owner deadline; renewals do not invalidate configuration.
+    ResourceObserverLease {
+        /// Original nonsecret observer binding and current database deadline.
+        claim: super::resource_observers::ObserverDeadline,
+        /// Existing lease transition semantics.
+        transition: LeaseTransition,
+    },
     /// Deliver the exact deadline to expiry scheduling without a renewal-driven status query.
     LeaseChanged {
         /// Existing original dispatch identity and deadline.
@@ -130,6 +139,12 @@ impl ChangeInput {
                 || claim.expires_at_ms.get() == 0)
         {
             return Err(DatabaseError::Conflict);
+        }
+        if let Change::ResourceObserverLease { claim, .. } = &self.change {
+            claim.validate()?;
+            if self.scope != ChangeScope::ResourceObserver(claim.host_id.clone()) {
+                return Err(DatabaseError::Conflict);
+            }
         }
         Ok(())
     }
@@ -604,6 +619,55 @@ mod tests {
             serde_json::from_value::<Change>(json!({"kind":"state_changed","private":"extra"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn observer_fact_decode_keeps_exact_host_and_rejects_invalid_owner_metadata() {
+        let value = json!({"kind":"resource_observer_lease","claim":{"installation_id":"installation","host_id":"host","binding":{"node_id":"node","instance":"instance","configuration":"selected","pools":["pool-a","pool-b"]},"fence":"1","expires_at_ms":"1000"},"transition":"renewed"});
+        let change: Change = serde_json::from_value(value.clone()).unwrap();
+        let scope = ChangeScope::ResourceObserver(HostId::new("host").unwrap());
+        ChangeInput {
+            scope: scope.clone(),
+            change: change.clone(),
+        }
+        .validate()
+        .unwrap();
+        assert!(
+            ChangeInput {
+                scope: ChangeScope::ResourceObserver(HostId::new("alias").unwrap()),
+                change
+            }
+            .validate()
+            .is_err()
+        );
+        for field in [
+            "fence",
+            "expiry",
+            "empty",
+            "duplicate",
+            "unsorted",
+            "unknown",
+        ] {
+            let mut invalid = value.clone();
+            match field {
+                "fence" => invalid["claim"]["fence"] = json!("0"),
+                "expiry" => invalid["claim"]["expires_at_ms"] = json!("0"),
+                "empty" => invalid["claim"]["binding"]["pools"] = json!([]),
+                "duplicate" => invalid["claim"]["binding"]["pools"] = json!(["pool-a", "pool-a"]),
+                "unsorted" => invalid["claim"]["binding"]["pools"] = json!(["pool-b", "pool-a"]),
+                "unknown" => invalid["claim"]["private"] = json!("not accepted"),
+                _ => unreachable!(),
+            }
+            assert!(
+                serde_json::from_value::<Change>(invalid).map_or(true, |change| ChangeInput {
+                    scope: scope.clone(),
+                    change
+                }
+                .validate()
+                .is_err()),
+                "{field} must fail the existing decoded fact validation"
+            );
+        }
     }
 
     #[tokio::test]
