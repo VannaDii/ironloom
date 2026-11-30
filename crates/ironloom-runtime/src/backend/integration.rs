@@ -244,17 +244,22 @@ impl FactoryBackend {
         message: String,
     ) -> Result<AssignmentSourceCommit, ServiceError> {
         tokio::spawn(async move {
-            self.commit_source_owned(
-                claim,
-                CommitRequest {
-                    worker,
-                    review,
-                    paths,
-                    message,
-                },
-                None,
-            )
-            .await
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let result = self
+                .commit_source_owned(
+                    claim,
+                    CommitRequest {
+                        worker,
+                        review,
+                        paths,
+                        message,
+                    },
+                    None,
+                    &owner.watch(),
+                )
+                .await;
+            owner.finish().await;
+            result
         })
         .await
         .map_err(|_| ServiceError::Unavailable)?
@@ -279,9 +284,15 @@ impl FactoryBackend {
         let original_claim = claim.clone();
         let original_request = request.clone();
         let result = tokio::spawn(async move {
-            backend
-                .commit_source_owned(original_claim, original_request, Some(call))
-                .await
+            let owner = backend
+                .owner_leases
+                .acquire(&backend.store, &original_claim)
+                .await?;
+            let result = backend
+                .commit_source_owned(original_claim, original_request, Some(call), &owner.watch())
+                .await;
+            owner.finish().await;
+            result
         })
         .await
         .map_err(|_| ServiceError::Unavailable)?;
@@ -355,7 +366,9 @@ impl FactoryBackend {
         claim: DispatchLease,
         request: CommitRequest,
         call: Option<ToolCallId>,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentSourceCommit, ServiceError> {
+        owner.require_active()?;
         if request.review.decision() != ReviewDecision::Approve {
             return Err(ServiceError::ApprovalRequired);
         }
@@ -400,6 +413,10 @@ impl FactoryBackend {
             .await?;
         let original = workspace
             .inspect_commit(
+                task.plan
+                    .git_identity
+                    .as_ref()
+                    .ok_or(ServiceError::ApprovalRequired)?,
                 &content.content.source_digest,
                 &request.paths,
                 &request.message,
@@ -414,6 +431,7 @@ impl FactoryBackend {
             result: None,
         };
         let inputs = record.inputs()?;
+        owner.require_active()?;
         if !batch
             .prepare_source_commit(&claim, content.freeze_revision, &id, &inputs)
             .await
@@ -433,11 +451,12 @@ impl FactoryBackend {
         .await?;
         batch.require_dispatch(&claim).await.map_err(database)?;
         put_commit(&mut batch, &claim, &id, None, &record).await?;
+        owner.require_active()?;
         (*batch)
             .commit(&serde_json::json!({"source_commit":id}))
             .await
             .map_err(database)?;
-        self.continue_source_commit(&claim, &id, &workspace, record)
+        self.continue_source_commit(&claim, &id, &workspace, record, owner)
             .await
     }
 
@@ -447,10 +466,12 @@ impl FactoryBackend {
         id: &ActorId,
         workspace: &Workspace,
         mut record: CommitRecord,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentSourceCommit, ServiceError> {
         let native = async {
             let (mut batch, revision) = self.commit_continuation(claim, id, &record).await?;
             // Pending is already durable. Cancellation of this caller cannot cancel the owned task.
+            owner.require_active()?;
             let staged = workspace
                 .stage_frozen_commit(&record.original)
                 .await
@@ -462,6 +483,7 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
             let (mut batch, revision) = self.commit_continuation(claim, id, &record).await?;
+            owner.require_active()?;
             let observed = workspace
                 .commit_frozen(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
                 .await
@@ -478,6 +500,11 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
             put_commit(&mut batch, claim, id, Some(revision), &record).await?;
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
             (*batch)
                 .commit(&serde_json::json!({"source_commit":id,"applied":true}))
                 .await
@@ -618,10 +645,17 @@ impl FactoryBackend {
                 &serde_json::json!({"source_commit_observation":id}),
             )
             .await?;
-        batch
+        let changed = batch
             .observe_mutation(claim, id, MutationState::Uncertain)
             .await
             .map_err(database)?;
+        if changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         (*batch)
             .commit(&serde_json::json!({"source_commit":id,"uncertain":true}))
             .await
@@ -705,12 +739,22 @@ impl FactoryBackend {
         if record.result.as_ref().is_some_and(|saved| saved != &result) {
             return Err(ServiceError::Conflict);
         }
+        let record_changed = record.result.is_none();
         record.result = Some(result);
-        batch
+        let changed = batch
             .observe_mutation(claim, &id, MutationState::Applied)
             .await
             .map_err(database)?;
-        put_commit(&mut batch, claim, &id, Some(revision), &record).await?;
+        if record_changed {
+            put_commit(&mut batch, claim, &id, Some(revision), &record).await?;
+        }
+        if changed || record_changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         (*batch)
             .commit(&serde_json::json!({"source_commit":id,"observed":true}))
             .await

@@ -71,6 +71,17 @@ impl FactoryBackend {
                         Some(id) => self.synchronize_credential(&id).await,
                         None => Err(ServiceError::Unavailable),
                     }
+                } else if body.get("resource_kind").and_then(Value::as_str)
+                    == Some(projects::ACCESS_KIND)
+                {
+                    match body
+                        .get("resource_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| ProjectId::new(id).ok())
+                    {
+                        Some(project) => self.synchronize_project_access(&project).await,
+                        None => Err(ServiceError::Unavailable),
+                    }
                 } else if body.get("kind").and_then(Value::as_str) == Some("conversation_parent") {
                     self.recover_conversation_grant(&id, body).await
                 } else if body.get("kind").and_then(Value::as_str) == Some("assignment_parent") {

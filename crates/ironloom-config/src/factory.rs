@@ -124,6 +124,8 @@ pub enum LessonHandling {
 ironloom_core::contract! {
 /// Validated factory record.
 FactorySetup, FactorySetupData {
+    /// Required operator-provided attribution for every original product Git operation.
+    git_identity: ironloom_core::git::GitIdentity,
     /// Explicitly saved lesson handling choice.
     lesson_handling: LessonHandling,
     /// Human explicitly confirmed delivery authority.

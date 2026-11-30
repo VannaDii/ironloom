@@ -12,6 +12,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HASH_BUFFER_BYTES: usize = 8192;
+const OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Explicit trusted driver and service-guard executable selection, never obtained from a browser.
 #[derive(Clone)]
@@ -63,11 +64,7 @@ impl FactoryBackend {
                     .ok()
                     .and_then(|helper| helper.child)
                     .and_then(|identity| observed_identity(&identity).ok());
-                let stopped = if let Some(identity) = identity {
-                    process::stop(&mut helper.child, &identity).await.is_ok()
-                } else {
-                    false
-                };
+                let stopped = stop_unreceived_helper(&mut helper.child, identity.as_ref()).await;
                 if stopped {
                     let _ = self
                         .engine_helper_stopped(&admission, &helper.process_id)
@@ -181,8 +178,8 @@ impl FactoryBackend {
             .env_clear()
             .current_dir(&artifact.root)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         for (key, value) in environment {
             if let Some(value) = value {
@@ -220,12 +217,8 @@ impl FactoryBackend {
         }
         .await;
         if let Err(error) = released {
-            let stopped = if let Some(identity) = identity {
-                process::stop(&mut child, &identity).await.is_ok()
-            } else {
-                false
-            };
-            if stopped {
+            let drained = stop_unreceived_helper(&mut child, identity.as_ref()).await;
+            if drained {
                 let _ = self.engine_helper_stopped(admission, &id).await;
             } else {
                 let _ = self.engine_uncertain(admission).await;
@@ -291,11 +284,8 @@ impl FactoryBackend {
         load.helper = Some(helper);
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     async fn helper_snapshot(
@@ -344,11 +334,8 @@ impl FactoryBackend {
             loads,
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     async fn helper_aborted(
@@ -376,11 +363,8 @@ impl FactoryBackend {
             .map_err(|_| ServiceError::Conflict)?;
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     /// Records original helper termination only after its reaped kernel identity has disappeared.
@@ -420,11 +404,8 @@ impl FactoryBackend {
         )?;
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 }
 
@@ -469,4 +450,113 @@ fn observed_identity(identity: &HelperIdentity) -> Result<Identity, ServiceError
         pid: u32::try_from(identity.pid.get()).map_err(|_| ServiceError::Unavailable)?,
         start: identity.start,
     })
+}
+
+// Original sender-closed cleanup, before any pipe ownership has transferred to the driver.
+async fn stop_unreceived_helper(
+    child: &mut tokio::process::Child,
+    identity: Option<&Identity>,
+) -> bool {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // Start both original drains before stop. Dropping a failed/timed-out waiter detaches them;
+    // it never turns missing identity, a reaped child, or an unclosed pipe into release proof.
+    let drain = tokio::spawn(async move {
+        let mut stdout = stdout.ok_or(ServiceError::Unavailable)?;
+        let mut stderr = stderr.ok_or(ServiceError::Unavailable)?;
+        let mut out_sink = tokio::io::sink();
+        let mut err_sink = tokio::io::sink();
+        tokio::try_join!(
+            tokio::io::copy(&mut stdout, &mut out_sink),
+            tokio::io::copy(&mut stderr, &mut err_sink),
+        )
+        .map_err(|_| ServiceError::Unavailable)?;
+        Ok::<_, ServiceError>(())
+    });
+    let stopped = if let Some(identity) = identity {
+        process::stop(child, identity).await.is_ok()
+    } else {
+        false
+    };
+    if !stopped {
+        return false;
+    }
+    tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, drain)
+        .await
+        .is_ok_and(|result| matches!(result, Ok(Ok(()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Poll;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn canceled_helper_transfer_retains_ownership_until_descendant_pipe_eof() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("release.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // No model/engine: the descendant holds BOTH inherited output pipes until explicit release.
+        let mut child = tokio::process::Command::new("/usr/bin/python3")
+            .args(["-c", "import os,socket,sys; pid=os.fork(); c=socket.socket(socket.AF_UNIX) if pid==0 else None; c.connect(sys.argv[1]) if c else None; c.sendall(b'r') if c else None; c.recv(1) if c else sys.stdin.buffer.read(1); os.close(1) if c else None; c.sendall(b'o') if c else None; c.recv(1) if c else None; os._exit(0)"])
+            .arg(&socket).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let original = process::identity(child.id().unwrap()).unwrap();
+        let (mut descendant, _) = listener.accept().await.unwrap();
+        assert_eq!(descendant.read_u8().await.unwrap(), b'r');
+        child.stdin.take().unwrap().write_all(b"x").await.unwrap();
+        // Observe exit without reaping: the real canceled-transfer owner must perform the reap.
+        let pid = original.pid;
+        let exited = tokio::task::spawn_blocking(move || {
+            nix::sys::wait::waitid(
+                nix::sys::wait::Id::Pid(nix::unistd::Pid::from_raw(pid as i32)),
+                nix::sys::wait::WaitPidFlag::WEXITED | nix::sys::wait::WaitPidFlag::WNOWAIT,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(exited, nix::sys::wait::WaitStatus::Exited(_, 0)));
+        let helper = OwnedHelper {
+            child,
+            process_id: actor("canceled-helper").unwrap(),
+            executable_pins: Vec::new(),
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        let mut original_helper = sender.send(helper).err().unwrap();
+        let cleanup = stop_unreceived_helper(&mut original_helper.child, Some(&original));
+        tokio::pin!(cleanup);
+        let first =
+            std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(cleanup.as_mut(), cx)))
+                .await;
+        // Always release the real descendant, including the old-code negative control.
+        descendant.write_all(b"x").await.unwrap();
+        assert_eq!(descendant.read_u8().await.unwrap(), b'o');
+        let second = if first.is_pending() {
+            std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(cleanup.as_mut(), cx)))
+                .await
+        } else {
+            first
+        };
+        descendant.write_all(b"x").await.unwrap();
+        let confirmed = match second {
+            Poll::Ready(value) => value,
+            Poll::Pending => tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, cleanup)
+                .await
+                .unwrap(),
+        };
+        assert!(
+            first.is_pending(),
+            "reaped original child cannot confirm cleanup while inherited pipes remain open"
+        );
+        assert!(
+            second.is_pending(),
+            "stdout EOF alone cannot confirm cleanup while original stderr remains open"
+        );
+        assert!(
+            confirmed,
+            "both original pipe EOFs eventually confirm cleanup"
+        );
+    }
 }

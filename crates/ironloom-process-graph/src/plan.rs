@@ -80,6 +80,21 @@ pub fn validate_integrations(
 pub fn content_hash(plan: &PlanRevision) -> Result<ActorId, ValidationErrors> {
     let mut hash = Sha256::new();
     hash.update(PLAN_DIGEST_DOMAIN);
+    match (&plan.git_identity, plan.git_identity_revision) {
+        (Some(identity), Some(revision)) => {
+            hash.update([1]);
+            text(&mut hash, &identity.name);
+            text(&mut hash, &identity.email);
+            hash.update(revision.get().to_be_bytes());
+        }
+        (None, None) => hash.update([0]),
+        _ => {
+            return Err(ValidationErrors::field(
+                "git_identity_revision",
+                "git_identity_pair_required",
+            ));
+        }
+    }
     text(&mut hash, plan.plan_id.as_str());
     hash.update(plan.revision.get().to_be_bytes());
     text(&mut hash, plan.project_id.as_str());
@@ -175,6 +190,8 @@ mod tests {
     use ironloom_core::*;
     fn plan() -> PlanRevision {
         PlanRevision::new(PlanRevisionData {
+            git_identity: None,
+            git_identity_revision: None,
             integration_order: vec![],
             tasks: vec![],
             validation: None,
@@ -190,6 +207,45 @@ mod tests {
             allowed_permissions: vec![ActorId::new("workspace.read:v1").unwrap()],
         })
         .unwrap()
+    }
+    #[test]
+    fn git_attribution_and_material_revision_are_approval_content() {
+        let unknown = plan();
+        let unknown_hash = content_hash(&unknown).unwrap();
+        let mut selected = (*unknown).clone();
+        selected.git_identity = Some(
+            ironloom_core::git::GitIdentity::new(ironloom_core::git::GitIdentityData {
+                name: "Selected Author".into(),
+                email: "selected@example.invalid".into(),
+            })
+            .unwrap(),
+        );
+        selected.git_identity_revision = Some(Counter::new(2));
+        let selected = PlanRevision::new(selected).unwrap();
+        let selected_hash = content_hash(&selected).unwrap();
+        assert_ne!(unknown_hash, selected_hash);
+        for (name, email, revision) in [
+            ("Changed Author", "selected@example.invalid", 2),
+            ("Selected Author", "changed@example.invalid", 2),
+            ("Selected Author", "selected@example.invalid", 4),
+        ] {
+            let mut changed = (*selected).clone();
+            changed.git_identity = Some(
+                ironloom_core::git::GitIdentity::new(ironloom_core::git::GitIdentityData {
+                    name: name.into(),
+                    email: email.into(),
+                })
+                .unwrap(),
+            );
+            changed.git_identity_revision = Some(Counter::new(revision));
+            assert_ne!(
+                content_hash(&PlanRevision::new(changed).unwrap()).unwrap(),
+                selected_hash
+            );
+        }
+        let mut unpaired = (*selected).clone();
+        unpaired.git_identity_revision = None;
+        assert!(PlanRevision::new(unpaired).is_err());
     }
     fn task(id: &str, dependencies: &[&str]) -> PlanTask {
         PlanTask::new(crate::factory::PlanTaskData {

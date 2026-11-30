@@ -8,8 +8,16 @@ use ironloom_supervisor::response::{CompletedResponse, ResponseAccumulator};
 use ironloom_workers::factory::{StreamKind, WorkerEvent};
 use std::time::Duration;
 
-const RESPONSE_LEASE: Duration = Duration::from_secs(30);
-const RESPONSE_HEARTBEAT: Duration = Duration::from_secs(10);
+const RESPONSE_OBSERVATION_BUFFER: usize = 64;
+
+#[derive(Clone)]
+struct ResponseExecution {
+    claim: DispatchLease,
+    run: AssignmentRun,
+    role: ActorId,
+    request: InferenceRequest,
+    owner: owner_lease::LeaseWatch,
+}
 
 struct ResponseObservation {
     index: u64,
@@ -30,36 +38,74 @@ impl FactoryBackend {
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
     ) -> tokio::task::JoinHandle<Result<CompletedResponse, ServiceError>> {
         tokio::spawn(async move {
-            let provider = providers
-                .get(&request.selection.provider)
-                .ok_or(ServiceError::Unavailable)?;
-            // Only the task that newly prepared this request owns its cleanup. A duplicate
-            // admission failure must never cancel or fence the original active response.
-            self.authorize_response_worker(&claim, &role, &request)
-                .await?;
-            let run = self.prepare_response(&claim, &role, &request).await?;
-            let result = self.drive_response(&claim, &run, &request, provider).await;
-            if result.is_err() {
-                // An admission rejection before preparation creates no uncertain external work.
-                // Once prepared, failure/EOF never supplies stop proof or permission to retry.
-                let uncertain = self
-                    .store
-                    .inference_record(&request.inference_id)
-                    .await
-                    .map(|record| {
-                        record.is_some_and(|record| {
-                            !record.state.terminal()
-                                && record.instance == claim.instance
-                                && record.fence == claim.fence
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let result = async {
+                owner.require_active()?;
+                let provider = providers
+                    .get(&request.selection.provider)
+                    .ok_or(ServiceError::Unavailable)?;
+                // Only the task that newly prepared this request owns its cleanup. A duplicate
+                // admission failure must never cancel or fence the original active response.
+                let original = stored_run(
+                    self.store
+                        .get("assignment", &actor(claim.assignment_id.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .ok_or(ServiceError::Unavailable)?,
+                    &claim.assignment_id,
+                )?;
+                let control =
+                    owner_control::OwnedControl::register(&self, &claim, &original).await?;
+                self.authorize_response_worker(&claim, &role, &request)
+                    .await?;
+                let run = self.prepare_response(&claim, &role, &request).await?;
+                let (finished, completion) = tokio::sync::oneshot::channel::<()>();
+                let (stop, stopped) = tokio::sync::watch::channel(false);
+                let cutoff = self.clone().maintain_response(
+                    ResponseExecution {
+                        claim: claim.clone(),
+                        run: run.clone(),
+                        role: role.clone(),
+                        request: request.clone(),
+                        owner: owner.watch(),
+                    },
+                    provider.clone(),
+                    control,
+                    stop,
+                    completion,
+                );
+                let result = self
+                    .drive_response(&claim, &run, &request, provider, &owner, stopped)
+                    .await;
+                if result.is_err() {
+                    // An admission rejection before preparation creates no uncertain external work.
+                    // Once prepared, failure/EOF never supplies stop proof or permission to retry.
+                    let uncertain = self
+                        .store
+                        .inference_record(&request.inference_id)
+                        .await
+                        .map(|record| {
+                            record.is_some_and(|record| {
+                                !record.state.terminal()
+                                    && record.instance == claim.instance
+                                    && record.fence == claim.fence
+                            })
                         })
-                    })
-                    .unwrap_or(true);
-                if uncertain {
-                    let _ = self.record_response_cancel(&claim, &run, &request).await;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                    let _ = self.store.uncertain_claim(&claim).await;
+                        .unwrap_or(true);
+                    if uncertain {
+                        let _ = tokio::join!(
+                            self.record_response_cancel(&claim, &run, &request),
+                            provider.cancel(request.inference_id.clone())
+                        );
+                        let _ = self.store.uncertain_claim(&claim).await;
+                    }
                 }
+                let _ = finished.send(());
+                let _ = cutoff.await;
+                result
             }
+            .await;
+            owner.finish().await;
             result
         })
     }
@@ -69,75 +115,74 @@ impl FactoryBackend {
         run: &AssignmentRun,
         request: &InferenceRequest,
         provider: &Arc<dyn Provider>,
+        owner: &owner_lease::OwnerLease,
+        mut stopped: tokio::sync::watch::Receiver<bool>,
     ) -> Result<CompletedResponse, ServiceError> {
+        let mut stop = None;
+        // This is a bounded local I/O buffer, not a new durable work queue. Original observation
+        // indices and receipt ordering are unchanged; saturation retains backpressure.
+        let (observations, mut incoming) =
+            tokio::sync::mpsc::channel::<ResponseObservation>(RESPONSE_OBSERVATION_BUFFER);
+        let service = self.clone();
+        let original = claim.clone();
+        let assignment = run.clone();
+        let inference = request.clone();
+        let mut writer = tokio::spawn(async move {
+            while let Some(observation) = incoming.recv().await {
+                service
+                    .response_observation(&original, &assignment, &inference, observation)
+                    .await?;
+            }
+            Ok::<(), ServiceError>(())
+        });
+        let mut writer_result = None;
+        let result=async {
         let mut response = ResponseAccumulator::new(request);
-        let mut lease = claim.clone();
-        let mut heartbeat = tokio::time::interval(RESPONSE_HEARTBEAT);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat.tick().await;
         let deadline = tokio::time::sleep(Duration::from_millis(
             request.controls.max_duration_ms.get(),
         ));
         tokio::pin!(deadline);
-        // Poll opening and maintenance concurrently, including while renewal waits for an
-        // opening credential guard. Drop both scoped futures before recording cancellation:
-        // that releases the opening guard's conversation/dispatch locks first.
-        let opened = {
+        // The independent registered monitor can stop opening even while its credential guard
+        // or an older pure permission observation waits. Dropping opening releases that guard.
+        // Preparation may outlive the shared owner while retaining its dispatch lock.
+        // A newly spawned monitor is not an admission guard; use the existing no-opening
+        // cancellation/uncertainty path if the original owner has already latched loss.
+        let opened = if owner.require_active().is_err() {
+            Ok(None)
+        } else {
             let opening = provider.stream(request.clone());
-            let maintenance = async {
-                loop {
-                    heartbeat.tick().await;
-                    lease = self
-                        .store
-                        .renew_claim(&lease, RESPONSE_LEASE)
-                        .await
-                        .map_err(database)?;
-                    if self.response_cancel_requested(run).await? {
-                        return Ok::<(), ServiceError>(());
-                    }
-                }
-            };
-            tokio::pin!(opening, maintenance);
+            tokio::pin!(opening);
             tokio::select! {
+                biased;
+                _=async {if !*stopped.borrow() {let _=stopped.changed().await;}}=>Ok(None),
+                result=&mut writer=>{writer_result=Some(result);Err(ServiceError::Unavailable)},
                 result = &mut opening => result.map(Some).map_err(|_|ServiceError::Unavailable),
-                result = &mut maintenance => result.map(|()|None),
                 _ = &mut deadline => Ok(None),
             }
         };
         let mut stream = match opened {
             Ok(Some(stream)) => stream,
             Ok(None) => {
-                self.record_response_cancel(claim, run, request).await?;
-                let _ = provider.cancel(request.inference_id.clone()).await;
-                self.response_observation(
-                    claim,
-                    run,
-                    request,
-                    ResponseObservation {
+                stop=Some(self.begin_response_cancel(claim,run,request,provider));
+                observations.send(ResponseObservation {
                         index: 0,
                         state: InferenceState::Uncertain,
                         event: None,
                         message: None,
                         usage: None,
                     },
-                )
-                .await?;
+                ).await.map_err(|_|ServiceError::Unavailable)?;
                 return Err(ServiceError::Unavailable);
             }
             Err(error) => {
-                self.response_observation(
-                    claim,
-                    run,
-                    request,
-                    ResponseObservation {
+                observations.send(ResponseObservation {
                         index: 0,
                         state: InferenceState::Uncertain,
                         event: None,
                         message: None,
                         usage: None,
                     },
-                )
-                .await?;
+                ).await.map_err(|_|ServiceError::Unavailable)?;
                 return Err(error);
             }
         };
@@ -145,62 +190,40 @@ impl FactoryBackend {
         loop {
             let event = tokio::select! {
                 event = stream.recv() => event,
-                _ = heartbeat.tick() => {
-                    match self.store.renew_claim(&lease, RESPONSE_LEASE).await {
-                        Ok(renewed) => lease = renewed,
-                        Err(error) => {
-                            self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                            return Err(database(error));
-                        }
-                    }
-                    if self.response_cancel_requested(run).await? {
-                        self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                    }
+                result=&mut writer=>{writer_result=Some(result);return Err(ServiceError::Unavailable);},
+                _=stopped.changed(), if stop.is_none()=>{
+                    stop=Some(self.begin_response_cancel(claim,run,request,provider));
                     continue;
                 },
                 _ = &mut deadline => {
-                    self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                    self.response_observation(claim, run, request, ResponseObservation { index, state:InferenceState::Uncertain, event:None, message:response.message().map_err(ServiceError::Validation)?, usage:response.usage().cloned() }).await?;
+                    if stop.is_none() {stop=Some(self.begin_response_cancel(claim,run,request,provider));}
+                    observations.send(ResponseObservation { index, state:InferenceState::Uncertain, event:None, message:response.message().map_err(ServiceError::Validation)?, usage:response.usage().cloned() }).await.map_err(|_|ServiceError::Unavailable)?;
                     return Err(ServiceError::Unavailable);
                 }
             };
             let Some(event) = event else {
-                self.response_observation(
-                    claim,
-                    run,
-                    request,
-                    ResponseObservation {
+                observations.send(ResponseObservation {
                         index,
                         state: InferenceState::Uncertain,
                         event: None,
                         message: response.message().map_err(ServiceError::Validation)?,
                         usage: response.usage().cloned(),
                     },
-                )
-                .await?;
+                ).await.map_err(|_|ServiceError::Unavailable)?;
                 return Err(ServiceError::Unavailable);
             };
             let terminal = match response.observe(&event) {
                 Ok(terminal) => terminal,
                 Err(error) => {
-                    self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                    self.response_observation(
-                        claim,
-                        run,
-                        request,
-                        ResponseObservation {
+                    if stop.is_none() {stop=Some(self.begin_response_cancel(claim,run,request,provider));}
+                    observations.send(ResponseObservation {
                             index,
                             state: InferenceState::Uncertain,
                             event: None,
                             message: None,
                             usage: response.usage().cloned(),
                         },
-                    )
-                    .await?;
+                    ).await.map_err(|_|ServiceError::Unavailable)?;
                     return Err(ServiceError::Validation(error));
                 }
             };
@@ -210,24 +233,276 @@ impl FactoryBackend {
                 StreamKind::Failed => InferenceState::Uncertain,
                 _ => InferenceState::Running,
             };
-            self.response_observation(
-                claim,
-                run,
-                request,
-                ResponseObservation {
+            observations.send(ResponseObservation {
                     index,
                     state,
                     event: Some(event),
                     message: response.message().map_err(ServiceError::Validation)?,
                     usage: response.usage().cloned(),
                 },
-            )
-            .await?;
+            ).await.map_err(|_|ServiceError::Unavailable)?;
             index = index.checked_add(1).ok_or(ServiceError::Conflict)?;
             if terminal {
                 return response.finish().map_err(ServiceError::Validation);
             }
         }
+        }.await;
+        drop(observations);
+        // Actual terminal reception alone does not finish the owner: preserve ordered durable
+        // observations first, including while a receipt is held or the HTTP caller has gone.
+        let persisted = match writer_result {
+            Some(result) => result,
+            None => writer.await,
+        }
+        .map_err(|_| ServiceError::Unavailable)
+        .and_then(|result| result);
+        if persisted.is_err() && stop.is_none() {
+            stop = Some(self.begin_response_cancel(claim, run, request, provider));
+        }
+        if let Some(stop) = stop {
+            let _ = stop.await;
+        }
+        persisted?;
+        result
+    }
+    fn maintain_response(
+        self: Arc<Self>,
+        execution: ResponseExecution,
+        provider: Arc<dyn Provider>,
+        mut control: owner_control::OwnedControl,
+        stop: tokio::sync::watch::Sender<bool>,
+        mut completion: tokio::sync::oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        use futures_util::FutureExt;
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(execution.request.controls.max_duration_ms.get());
+            let mut guard: Option<BoxFuture<'static, Result<(), ServiceError>>> = None;
+            let mut dirty = true;
+            let mut cancellation = None;
+            let mut task_lost = false;
+            loop {
+                if dirty && cancellation.is_none() {
+                    dirty = false;
+                    drop(guard.take());
+                    let service = self.clone();
+                    let current = execution.clone();
+                    guard = Some(
+                        async move { service.observe_response_control(&current).await }.boxed(),
+                    );
+                }
+                let stopping = tokio::select! {
+                    result=&mut completion=>{
+                        if result.is_ok() {break;}
+                        task_lost=true;
+                        true
+                    },
+                    _=execution.owner.lost(), if cancellation.is_none()=>true,
+                    _=tokio::time::sleep_until(deadline), if cancellation.is_none()=>true,
+                    wake=control.next(), if cancellation.is_none()=>match wake {
+                        owner_control::OwnerWake::Recheck=>{dirty=true;false},
+                        owner_control::OwnerWake::Stop=>true,
+                        owner_control::OwnerWake::Expired(_)=>true,
+                    },
+                    result=async {match &mut guard {Some(guard)=>guard.await,None=>std::future::pending().await}}=>{guard=None;result.is_err()},
+                };
+                if stopping && cancellation.is_none() {
+                    drop(guard.take());
+                    stop.send_replace(true);
+                    cancellation = Some(self.begin_response_cancel(
+                        &execution.claim,
+                        &execution.run,
+                        &execution.request,
+                        &provider,
+                    ));
+                }
+                if task_lost {
+                    break;
+                }
+            }
+            drop(guard);
+            if let Some(cancellation) = cancellation {
+                let _ = cancellation.await;
+            }
+        })
+    }
+    // These are one-shot observations after an actual invalidation, never admission. Read current
+    // session/control metadata before external authority, without retaining admission locks.
+    async fn observe_response_control(
+        &self,
+        execution: &ResponseExecution,
+    ) -> Result<(), ServiceError> {
+        let ResponseExecution {
+            claim,
+            run: original,
+            role,
+            request,
+            ..
+        } = execution;
+        if self
+            .store
+            .session_valid_for(&original.origin_session.session_id, &original.operator_id)
+            .await
+            .map_err(database)?
+            .is_none()
+        {
+            return Err(forbidden());
+        }
+        let run = stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        if run.project_id != original.project_id
+            || run.owner_node != claim.node_id
+            || run.origin_session != original.origin_session
+            || run.conversation_id != original.conversation_id
+            || run.turn_id != request.turn_id
+            || run.pause_requested
+            || run.state != ExecutionState::Running
+            || !run.next_roles.contains(role)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let snapshot = conversations::stored_snapshot(
+            self.store
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        if snapshot.active_assignment_id.as_ref() != Some(&run.assignment_id)
+            || snapshot.session.active_turn_id.as_ref() != Some(&run.turn_id)
+            || !snapshot.pending_questions.is_empty()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(saved) = self
+            .store
+            .get("role_dialog", &actor(request.worker_id.as_str())?)
+            .await
+            .map_err(database)?
+        {
+            let dialog: roles::RoleDialog = read(saved.body)?;
+            if let Some(context) = dialog
+                .request_context
+                .as_ref()
+                .filter(|context| context.inference == request.inference_id)
+                && (context.plan != snapshot.plan || context.approval != snapshot.approval)
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
+        let (global, local) = self.configuration_records(Some(&run.project_id)).await?;
+        let worker = self
+            .store
+            .get("role_worker", &actor(request.worker_id.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if worker.project.as_ref() != Some(&run.project_id)
+            || worker.assignment.as_ref() != Some(&run.assignment_id)
+            || worker.body
+                != serde_json::json!({"worker_id":request.worker_id,"assignment_id":run.assignment_id,"role_id":role,"profile_id":request.selection.profile_id})
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let (configured, profile) =
+            ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, role)
+                .map_err(ServiceError::Validation)?;
+        let copy = self
+            .store
+            .get(
+                "instruction_copy",
+                &actor(&format!(
+                    "{}:{}",
+                    run.assignment_id.as_str(),
+                    configured.instructions_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let copy: ironloom_process_graph::factory::InstructionCopy = read(copy.body)?;
+        let developer = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
+            .collect::<Vec<_>>();
+        if copy.assignment_id != run.assignment_id
+            || copy.instruction_id != configured.instructions_id
+            || developer.len() != 1
+            || developer[0].text.as_ref() != Some(&copy.content)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.role_authority(claim, &run).await?;
+        self.require_worker(
+            &run.operator_id,
+            &request.worker_id,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        let current = self
+            .effective_configuration(
+                &run.operator_id,
+                Some(&run.project_id),
+                global.as_ref(),
+                local.as_ref(),
+                None,
+            )
+            .await?;
+        let (live_role, live_profile) =
+            ironloom_supervisor::workflow::configured_role(&current.roles, &current.models, role)
+                .map_err(ServiceError::Validation)?;
+        if profile != live_profile
+            || configured.reasoning_effort != live_role.reasoning_effort
+            || request.selection.profile_id != profile.profile_id
+            || request.controls != profile.generation_controls
+        {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(credential) = &request.selection.credential_id {
+            self.require(
+                &run.operator_id,
+                Resource::new(ResourceData {
+                    kind: ResourceKind::Credential,
+                    id: actor(credential.as_str())?,
+                    project_id: None,
+                })
+                .map_err(ServiceError::Validation)?,
+                Permission::UseCredential,
+            )
+            .await?;
+        }
+        self.store.observe_claim(claim).await.map_err(database)?;
+        Ok(())
+    }
+    fn begin_response_cancel(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        request: &InferenceRequest,
+        provider: &Arc<dyn Provider>,
+    ) -> tokio::task::JoinHandle<()> {
+        let service = self.clone();
+        let claim = claim.clone();
+        let run = run.clone();
+        let request = request.clone();
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            // Database persistence cannot delay the real provider stop request. Neither result
+            // alone proves termination; original stream terminal/uncertainty rules still apply.
+            let _ = tokio::join!(
+                service.record_response_cancel(&claim, &run, &request),
+                provider.cancel(request.inference_id.clone())
+            );
+        })
     }
     async fn record_response_cancel(
         &self,
@@ -265,20 +540,6 @@ impl FactoryBackend {
             .map_err(database)?;
         (*batch).commit(&outcome).await.map_err(database)?;
         Ok(())
-    }
-    async fn response_cancel_requested(
-        &self,
-        original: &AssignmentRun,
-    ) -> Result<bool, ServiceError> {
-        let current = stored_run(
-            self.store
-                .get("assignment", &actor(original.assignment_id.as_str())?)
-                .await
-                .map_err(database)?
-                .ok_or(ServiceError::Unavailable)?,
-            &original.assignment_id,
-        )?;
-        Ok(current.state == ExecutionState::CancellationRequested)
     }
     async fn prepare_response(
         &self,
@@ -339,6 +600,48 @@ impl FactoryBackend {
         };
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
+        let (copied_role, _) =
+            ironloom_supervisor::workflow::configured_role(&original.roles, &original.models, role)
+                .map_err(ServiceError::Validation)?;
+        let copy_key = actor(&format!(
+            "{}:{}",
+            original.assignment_id.as_str(),
+            copied_role.instructions_id.as_str()
+        ))?;
+        let copy_record = batch
+            .get("instruction_copy", &copy_key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let copy: ironloom_process_graph::factory::InstructionCopy = read(copy_record.body)?;
+        let developer = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
+            .collect::<Vec<_>>();
+        if copy.assignment_id != original.assignment_id
+            || copy.instruction_id != copied_role.instructions_id
+            || copy_record.project.as_ref() != Some(&original.project_id)
+            || copy_record.assignment.as_ref() != Some(&original.assignment_id)
+            || developer.len() != 1
+            || developer[0].text.as_ref() != Some(&copy.content)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let acknowledged = copy.acknowledged_revision != copy.revision;
+        if acknowledged {
+            // Scope-head acquisition can wait. Append before all current grant/configuration
+            // checks and inference admission, retaining the original transaction and copy.
+            batch
+                .append_changes(&[ironloom_storage::postgres::changes::ChangeInput {
+                    scope: ironloom_storage::postgres::changes::ChangeScope::Assignment(
+                        original.assignment_id.clone(),
+                    ),
+                    change: ironloom_storage::postgres::changes::Change::StateChanged {},
+                }])
+                .await
+                .map_err(database)?;
+        }
         self.require(
             &original.operator_id,
             Resource::new(ResourceData {
@@ -493,32 +796,7 @@ impl FactoryBackend {
                 .await?;
             }
         }
-        let copy_key = actor(&format!(
-            "{}:{}",
-            run.assignment_id.as_str(),
-            configured.instructions_id.as_str()
-        ))?;
-        let copy_record = batch
-            .get("instruction_copy", &copy_key)
-            .await
-            .map_err(database)?
-            .ok_or(ServiceError::Unavailable)?;
-        let copy: ironloom_process_graph::factory::InstructionCopy = read(copy_record.body)?;
-        let developer = request
-            .messages
-            .iter()
-            .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
-            .collect::<Vec<_>>();
-        if copy.assignment_id != run.assignment_id
-            || copy.instruction_id != configured.instructions_id
-            || copy_record.project.as_ref() != Some(&run.project_id)
-            || copy_record.assignment.as_ref() != Some(&run.assignment_id)
-            || developer.len() != 1
-            || developer[0].text.as_ref() != Some(&copy.content)
-        {
-            return Err(ServiceError::Conflict);
-        }
-        if copy.acknowledged_revision != copy.revision {
+        if acknowledged {
             let mut applied = (*copy).clone();
             applied.acknowledged_revision = applied.revision;
             let applied = ironloom_process_graph::factory::InstructionCopy::new(applied)
@@ -613,7 +891,12 @@ impl FactoryBackend {
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {
-                dispatch: None,
+                dispatch: acknowledged.then(|| commands::DispatchCommit {
+                    changes: vec![],
+                    session: Some(original.origin_session.clone()),
+                    claim: Some(claim.clone()),
+                    released: None,
+                }),
                 command_id: command,
                 project_id: run.project_id.clone(),
                 human_interaction: false,
@@ -673,7 +956,7 @@ impl FactoryBackend {
             state
         };
         outcome["state"] = Value::String(state.name().into());
-        batch
+        let changed = batch
             .observe_inference(claim, &request.inference_id, state, Some(&outcome))
             .await
             .map_err(database)?;
@@ -696,6 +979,13 @@ impl FactoryBackend {
             })
             .transpose()
             .map_err(ServiceError::Validation)?;
+        if changed && (state.terminal() || state == InferenceState::Uncertain) {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {

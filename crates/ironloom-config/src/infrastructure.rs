@@ -133,6 +133,8 @@ pub struct DependencyConfiguration {
     pub openfga_token: Option<String>,
     /// Separately owned OpenFGA database or schema when managed against external PostgreSQL.
     pub openfga_database_url: Option<String>,
+    /// Explicit metadata-only connection to the selected OpenFGA database; never an API token.
+    pub openfga_grant_reader_url: Option<String>,
     /// Explicit PostgreSQL persistence root, required only for a managed PostgreSQL service.
     pub managed_root: Option<PathBuf>,
     /// Existing private service-state location, required if either dependency is managed.
@@ -167,7 +169,8 @@ fn selected_dependencies(
     use base64::Engine;
     use ironloom_core::{
         DATABASE_URL_ENV as DATABASE, OPENFGA_DATABASE_URL_ENV as OPENFGA_DATABASE,
-        OPENFGA_TOKEN_ENV as OPENFGA_TOKEN, OPENFGA_URL_ENV as OPENFGA,
+        OPENFGA_GRANT_READER_URL_ENV as GRANT_READER, OPENFGA_TOKEN_ENV as OPENFGA_TOKEN,
+        OPENFGA_URL_ENV as OPENFGA,
     };
     const POSTGRES_BIN: &str = "IRONLOOM_POSTGRES_BIN_DIR";
     const OPENFGA_BIN: &str = "IRONLOOM_OPENFGA_BIN";
@@ -229,6 +232,7 @@ fn selected_dependencies(
             openfga_url: None,
             openfga_token: None,
             openfga_database_url: None,
+            openfga_grant_reader_url: None,
             managed_root: None,
             state_root: None,
             postgres_bin: None,
@@ -291,6 +295,11 @@ fn selected_dependencies(
             None
         },
         openfga_database_url,
+        openfga_grant_reader_url: if include_openfga {
+            endpoint(GRANT_READER, &["postgres", "postgresql"], false)?
+        } else {
+            None
+        },
         managed_root,
         state_root,
         postgres_bin,
@@ -303,6 +312,41 @@ fn selected_dependencies(
 mod dependency_tests {
     use super::*;
     use base64::Engine;
+    #[test]
+    fn grant_reader_is_explicit_redacted_and_unused_by_database_only_initializer() {
+        use ironloom_core::{DATABASE_URL_ENV, OPENFGA_GRANT_READER_URL_ENV, OPENFGA_URL_ENV};
+        let mut values = BTreeMap::from([
+            (
+                DATABASE_URL_ENV.into(),
+                "postgres://app@localhost/application".into(),
+            ),
+            (OPENFGA_URL_ENV.into(), "http://localhost:8080".into()),
+            (
+                OPENFGA_GRANT_READER_URL_ENV.into(),
+                "postgres://reader:private@localhost/grants".into(),
+            ),
+        ]);
+        assert_eq!(
+            dependency_configuration(&values)
+                .unwrap()
+                .openfga_grant_reader_url
+                .as_deref(),
+            Some("postgres://reader:private@localhost/grants")
+        );
+        assert!(
+            database_initialization_configuration(&values)
+                .unwrap()
+                .openfga_grant_reader_url
+                .is_none()
+        );
+        values.insert(
+            OPENFGA_GRANT_READER_URL_ENV.into(),
+            "https://reader:private@localhost/grants".into(),
+        );
+        let error = dependency_configuration(&values).err().unwrap();
+        assert!(!error.to_string().contains("private"));
+        assert!(database_initialization_configuration(&values).is_ok());
+    }
     fn managed() -> BTreeMap<String, String> {
         BTreeMap::from([
             (

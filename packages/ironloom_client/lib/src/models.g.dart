@@ -1490,12 +1490,14 @@ final class SourceAccountBinding implements WireModel {
 
 final class FactorySetup implements WireModel {
   factory FactorySetup({
+    required GitIdentity gitIdentity,
     required LessonHandling lessonHandling,
     required bool deliveryConfirmed,
     required bool publishBranch,
     required bool merge,
     required bool deploy,
   }) => FactorySetup.fromJson({
+    'git_identity': _json(gitIdentity),
     'lesson_handling': _json(lessonHandling),
     'delivery_confirmed': _json(deliveryConfirmed),
     'publish_branch': _json(publishBranch),
@@ -1503,6 +1505,7 @@ final class FactorySetup implements WireModel {
     'deploy': _json(deploy),
   });
   FactorySetup._(
+    this.gitIdentity,
     this.lessonHandling,
     this.deliveryConfirmed,
     this.publishBranch,
@@ -1511,6 +1514,7 @@ final class FactorySetup implements WireModel {
   );
   factory FactorySetup.fromJson(Object? json) {
     final r = _Reader(json, [
+      "git_identity",
       "lesson_handling",
       "delivery_confirmed",
       "publish_branch",
@@ -1518,6 +1522,7 @@ final class FactorySetup implements WireModel {
       "deploy",
     ]);
     final value = FactorySetup._(
+      r.read('git_identity', GitIdentity.fromJson),
       r.read('lesson_handling', LessonHandling.fromJson),
       r.read('delivery_confirmed', _boolean),
       r.read('publish_branch', _boolean),
@@ -1527,6 +1532,7 @@ final class FactorySetup implements WireModel {
     value.validate();
     return value;
   }
+  final GitIdentity gitIdentity;
   final LessonHandling lessonHandling;
   final bool deliveryConfirmed;
   final bool publishBranch;
@@ -1539,6 +1545,7 @@ final class FactorySetup implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'git_identity': _json(gitIdentity),
     'lesson_handling': _json(lessonHandling),
     'delivery_confirmed': _json(deliveryConfirmed),
     'publish_branch': _json(publishBranch),
@@ -3290,12 +3297,14 @@ final class ContextCache implements WireModel {
 
 final class EngineLoadOptions implements WireModel {
   factory EngineLoadOptions({
+    Counter? memoryAllowanceBytes,
     DraftModel? draft,
     ContextCache? cache,
     required Counter contextTokens,
     required Counter concurrency,
     required List<ActorId> accelerators,
   }) => EngineLoadOptions.fromJson({
+    'memory_allowance_bytes': _json(memoryAllowanceBytes),
     'draft': _json(draft),
     'cache': _json(cache),
     'context_tokens': _json(contextTokens),
@@ -3303,6 +3312,7 @@ final class EngineLoadOptions implements WireModel {
     'accelerators': _json(accelerators),
   });
   EngineLoadOptions._(
+    this.memoryAllowanceBytes,
     this.draft,
     this.cache,
     this.contextTokens,
@@ -3311,6 +3321,7 @@ final class EngineLoadOptions implements WireModel {
   );
   factory EngineLoadOptions.fromJson(Object? json) {
     final r = _Reader(json, [
+      "memory_allowance_bytes",
       "draft",
       "cache",
       "context_tokens",
@@ -3318,6 +3329,7 @@ final class EngineLoadOptions implements WireModel {
       "accelerators",
     ]);
     final value = EngineLoadOptions._(
+      r.optional('memory_allowance_bytes', Counter.fromJson),
       r.optional('draft', DraftModel.fromJson),
       r.optional('cache', ContextCache.fromJson),
       r.read('context_tokens', Counter.fromJson),
@@ -3327,6 +3339,7 @@ final class EngineLoadOptions implements WireModel {
     value.validate();
     return value;
   }
+  final Counter? memoryAllowanceBytes;
   final DraftModel? draft;
   final ContextCache? cache;
   final Counter contextTokens;
@@ -3341,6 +3354,7 @@ final class EngineLoadOptions implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'memory_allowance_bytes': _json(memoryAllowanceBytes),
     'draft': _json(draft),
     'cache': _json(cache),
     'context_tokens': _json(contextTokens),
@@ -4222,6 +4236,8 @@ final class PlanIntegration implements WireModel {
 
 final class PlanRevision implements WireModel {
   factory PlanRevision({
+    GitIdentity? gitIdentity,
+    Counter? gitIdentityRevision,
     ProjectValidation? validation,
     Counter? validationRevision,
     required PlanId planId,
@@ -4236,6 +4252,8 @@ final class PlanRevision implements WireModel {
     required List<ModelProfileId> modelAssignments,
     required List<ActorId> allowedPermissions,
   }) => PlanRevision.fromJson({
+    'git_identity': _json(gitIdentity),
+    'git_identity_revision': _json(gitIdentityRevision),
     'validation': _json(validation),
     'validation_revision': _json(validationRevision),
     'plan_id': _json(planId),
@@ -4251,6 +4269,8 @@ final class PlanRevision implements WireModel {
     'allowed_permissions': _json(allowedPermissions),
   });
   PlanRevision._(
+    this.gitIdentity,
+    this.gitIdentityRevision,
     this.validation,
     this.validationRevision,
     this.planId,
@@ -4267,6 +4287,8 @@ final class PlanRevision implements WireModel {
   );
   factory PlanRevision.fromJson(Object? json) {
     final r = _Reader(json, [
+      "git_identity",
+      "git_identity_revision",
       "validation",
       "validation_revision",
       "plan_id",
@@ -4282,6 +4304,8 @@ final class PlanRevision implements WireModel {
       "allowed_permissions",
     ]);
     final value = PlanRevision._(
+      r.optional('git_identity', GitIdentity.fromJson),
+      r.optional('git_identity_revision', Counter.fromJson),
       r.optional('validation', ProjectValidation.fromJson),
       r.optional('validation_revision', Counter.fromJson),
       r.read('plan_id', PlanId.fromJson),
@@ -4299,6 +4323,8 @@ final class PlanRevision implements WireModel {
     value.validate();
     return value;
   }
+  final GitIdentity? gitIdentity;
+  final Counter? gitIdentityRevision;
   final ProjectValidation? validation;
   final Counter? validationRevision;
   final PlanId planId;
@@ -4319,6 +4345,8 @@ final class PlanRevision implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'git_identity': _json(gitIdentity),
+    'git_identity_revision': _json(gitIdentityRevision),
     'validation': _json(validation),
     'validation_revision': _json(validationRevision),
     'plan_id': _json(planId),
@@ -5485,6 +5513,7 @@ final class ConfigurationCommand implements WireModel {
 
 final class ConfigurationSnapshot implements WireModel {
   factory ConfigurationSnapshot({
+    Counter? gitIdentityRevision,
     Counter? validationRevision,
     ProjectValidation? validation,
     ProjectId? projectId,
@@ -5499,6 +5528,7 @@ final class ConfigurationSnapshot implements WireModel {
     required bool executionReady,
     required List<ActorId> unmetPrerequisites,
   }) => ConfigurationSnapshot.fromJson({
+    'git_identity_revision': _json(gitIdentityRevision),
     'validation_revision': _json(validationRevision),
     'validation': _json(validation),
     'project_id': _json(projectId),
@@ -5514,6 +5544,7 @@ final class ConfigurationSnapshot implements WireModel {
     'unmet_prerequisites': _json(unmetPrerequisites),
   });
   ConfigurationSnapshot._(
+    this.gitIdentityRevision,
     this.validationRevision,
     this.validation,
     this.projectId,
@@ -5530,6 +5561,7 @@ final class ConfigurationSnapshot implements WireModel {
   );
   factory ConfigurationSnapshot.fromJson(Object? json) {
     final r = _Reader(json, [
+      "git_identity_revision",
       "validation_revision",
       "validation",
       "project_id",
@@ -5545,6 +5577,7 @@ final class ConfigurationSnapshot implements WireModel {
       "unmet_prerequisites",
     ]);
     final value = ConfigurationSnapshot._(
+      r.optional('git_identity_revision', Counter.fromJson),
       r.optional('validation_revision', Counter.fromJson),
       r.optional('validation', ProjectValidation.fromJson),
       r.optional('project_id', ProjectId.fromJson),
@@ -5562,6 +5595,7 @@ final class ConfigurationSnapshot implements WireModel {
     value.validate();
     return value;
   }
+  final Counter? gitIdentityRevision;
   final Counter? validationRevision;
   final ProjectValidation? validation;
   final ProjectId? projectId;
@@ -5583,6 +5617,7 @@ final class ConfigurationSnapshot implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'git_identity_revision': _json(gitIdentityRevision),
     'validation_revision': _json(validationRevision),
     'validation': _json(validation),
     'project_id': _json(projectId),
@@ -6583,14 +6618,18 @@ final class DownloadCommand implements WireModel {
 final class ModelAssessmentQuery implements WireModel {
   factory ModelAssessmentQuery({
     ProjectId? projectId,
-    required ActorId repositoryId,
-    required ActorId revision,
+    ActorId? inventoryId,
+    ActorId? host,
+    ActorId? repositoryId,
+    ActorId? revision,
     ModelProfileId? profileId,
     EngineIdentity? engine,
     required Counter contextTokens,
     required Counter concurrency,
   }) => ModelAssessmentQuery.fromJson({
     'project_id': _json(projectId),
+    'inventory_id': _json(inventoryId),
+    'host': _json(host),
     'repository_id': _json(repositoryId),
     'revision': _json(revision),
     'profile_id': _json(profileId),
@@ -6600,6 +6639,8 @@ final class ModelAssessmentQuery implements WireModel {
   });
   ModelAssessmentQuery._(
     this.projectId,
+    this.inventoryId,
+    this.host,
     this.repositoryId,
     this.revision,
     this.profileId,
@@ -6610,6 +6651,8 @@ final class ModelAssessmentQuery implements WireModel {
   factory ModelAssessmentQuery.fromJson(Object? json) {
     final r = _Reader(json, [
       "project_id",
+      "inventory_id",
+      "host",
       "repository_id",
       "revision",
       "profile_id",
@@ -6619,8 +6662,10 @@ final class ModelAssessmentQuery implements WireModel {
     ]);
     final value = ModelAssessmentQuery._(
       r.optional('project_id', ProjectId.fromJson),
-      r.read('repository_id', ActorId.fromJson),
-      r.read('revision', ActorId.fromJson),
+      r.optional('inventory_id', ActorId.fromJson),
+      r.optional('host', ActorId.fromJson),
+      r.optional('repository_id', ActorId.fromJson),
+      r.optional('revision', ActorId.fromJson),
       r.optional('profile_id', ModelProfileId.fromJson),
       r.optional('engine', EngineIdentity.fromJson),
       r.read('context_tokens', Counter.fromJson),
@@ -6630,8 +6675,10 @@ final class ModelAssessmentQuery implements WireModel {
     return value;
   }
   final ProjectId? projectId;
-  final ActorId repositoryId;
-  final ActorId revision;
+  final ActorId? inventoryId;
+  final ActorId? host;
+  final ActorId? repositoryId;
+  final ActorId? revision;
   final ModelProfileId? profileId;
   final EngineIdentity? engine;
   final Counter contextTokens;
@@ -6646,6 +6693,8 @@ final class ModelAssessmentQuery implements WireModel {
   @override
   Map<String, Object?> toJson() => {
     'project_id': _json(projectId),
+    'inventory_id': _json(inventoryId),
+    'host': _json(host),
     'repository_id': _json(repositoryId),
     'revision': _json(revision),
     'profile_id': _json(profileId),
@@ -7203,6 +7252,75 @@ final class InstructionCommand implements WireModel {
     'content': _json(content),
     'active_update': _json(activeUpdate),
     'assignments': _json(assignments),
+  };
+}
+
+final class DownloadProjection implements WireModel {
+  factory DownloadProjection({
+    required DownloadProgress progress,
+    required Counter watermark,
+  }) => DownloadProjection.fromJson({
+    'progress': _json(progress),
+    'watermark': _json(watermark),
+  });
+  DownloadProjection._(this.progress, this.watermark);
+  factory DownloadProjection.fromJson(Object? json) {
+    final r = _Reader(json, ["progress", "watermark"]);
+    final value = DownloadProjection._(
+      r.read('progress', DownloadProgress.fromJson),
+      r.read('watermark', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final DownloadProgress progress;
+  final Counter watermark;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'progress': _json(progress),
+    'watermark': _json(watermark),
+  };
+}
+
+final class InstructionCopiesProjection implements WireModel {
+  factory InstructionCopiesProjection({
+    required AssignmentId assignmentId,
+    required List<InstructionCopy> copies,
+    required Counter watermark,
+  }) => InstructionCopiesProjection.fromJson({
+    'assignment_id': _json(assignmentId),
+    'copies': _json(copies),
+    'watermark': _json(watermark),
+  });
+  InstructionCopiesProjection._(this.assignmentId, this.copies, this.watermark);
+  factory InstructionCopiesProjection.fromJson(Object? json) {
+    final r = _Reader(json, ["assignment_id", "copies", "watermark"]);
+    final value = InstructionCopiesProjection._(
+      r.read('assignment_id', AssignmentId.fromJson),
+      r.read('copies', (v) => _list(v, InstructionCopy.fromJson)),
+      r.read('watermark', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final AssignmentId assignmentId;
+  final List<InstructionCopy> copies;
+  final Counter watermark;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'assignment_id': _json(assignmentId),
+    'copies': _json(copies),
+    'watermark': _json(watermark),
   };
 }
 
@@ -7974,6 +8092,30 @@ final class WorkerPaths implements WireModel {
     'write_directories': _json(writeDirectories),
     'artifact_area': _json(artifactArea),
   };
+}
+
+final class GitIdentity implements WireModel {
+  factory GitIdentity({required String name, required String email}) =>
+      GitIdentity.fromJson({'name': _json(name), 'email': _json(email)});
+  GitIdentity._(this.name, this.email);
+  factory GitIdentity.fromJson(Object? json) {
+    final r = _Reader(json, ["name", "email"]);
+    final value = GitIdentity._(
+      r.read('name', _string),
+      r.read('email', _string),
+    );
+    value.validate();
+    return value;
+  }
+  final String name;
+  final String email;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {'name': _json(name), 'email': _json(email)};
 }
 
 final class CommandProposal implements WireModel {

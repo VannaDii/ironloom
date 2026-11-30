@@ -123,7 +123,7 @@
           "description": "Approval only for the exact visible plan, if approved.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated11"
+              "$ref": "#/$defs/Validated12"
             },
             {
               "type": "null"
@@ -134,7 +134,7 @@
           "description": "Current budget independent of plan approval.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated13"
+              "$ref": "#/$defs/Validated14"
             },
             {
               "type": "null"
@@ -167,7 +167,7 @@
           "description": "Unresolved questions as of the same watermark.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated12"
+            "$ref": "#/$defs/Validated13"
           }
         },
         "plan": {
@@ -280,6 +280,25 @@
         "gate_id",
         "argv",
         "timeout_ms"
+      ]
+    },
+    "GitIdentityData": {
+      "description": "Unchecked construction draft for `GitIdentity`; validate before use.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "description": "Explicit attribution email; this does not establish account ownership.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Explicit attribution name; never inferred from the service or host account.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "email"
       ]
     },
     "InferenceId": {
@@ -487,11 +506,33 @@
           "description": "Canonical hash including model assignments and permissions.",
           "$ref": "#/$defs/ActorId"
         },
+        "git_identity": {
+          "description": "Exact installation attribution shown at approval; absent means unknown.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Validated7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "git_identity_revision": {
+          "description": "Installation configuration revision at the last actual attribution change.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "integration_order": {
           "description": "Explicit cross-assignment integration order; the destination is this plan's actual assignment.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated10"
+            "$ref": "#/$defs/Validated11"
           }
         },
         "model_assignments": {
@@ -521,14 +562,14 @@
           "description": "Explicit approved tasks and their dependencies; no implicit decomposition.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated9"
+            "$ref": "#/$defs/Validated10"
           }
         },
         "validation": {
           "description": "Exact project requirements shown for human approval; None is unknown.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated7"
+              "$ref": "#/$defs/Validated8"
             },
             {
               "type": "null"
@@ -636,7 +677,7 @@
           "description": "Exact owner/repository-required gate selections; no additional gates are invented.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Validated8"
+            "$ref": "#/$defs/Validated9"
           }
         },
         "reviewer_role_id": {
@@ -962,17 +1003,21 @@
     },
     "Validated10": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PlanIntegrationData"
+      "$ref": "#/$defs/PlanTaskData"
     },
     "Validated11": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PlanApprovalData"
+      "$ref": "#/$defs/PlanIntegrationData"
     },
     "Validated12": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PendingQuestionData"
+      "$ref": "#/$defs/PlanApprovalData"
     },
     "Validated13": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/PendingQuestionData"
+    },
+    "Validated14": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
       "$ref": "#/$defs/BudgetData"
     },
@@ -998,15 +1043,15 @@
     },
     "Validated7": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/ProjectValidationData"
+      "$ref": "#/$defs/GitIdentityData"
     },
     "Validated8": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/GateSpecData"
+      "$ref": "#/$defs/ProjectValidationData"
     },
     "Validated9": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/PlanTaskData"
+      "$ref": "#/$defs/GateSpecData"
     },
     "WorkItemId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

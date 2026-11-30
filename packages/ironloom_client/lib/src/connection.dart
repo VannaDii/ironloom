@@ -428,6 +428,148 @@ final class IronloomClient {
     DownloadProgress.fromJson,
   );
 
+  /// Streams actual authorized progress snapshots; reconnect explicitly with the last watermark.
+  Stream<DownloadProjection> downloadUpdates(ActorId id, {Counter? after}) =>
+      _projectionEvents(
+        'api/v1/models/downloads/${Uri.encodeComponent(id.value)}/events',
+        'ironloom.download',
+        after,
+        DownloadProjection.fromJson,
+        (value) => value.watermark,
+        (value) => value.progress.downloadId.value == id.value,
+      );
+
+  /// Streams the complete current assignment copy list, including an empty initial snapshot.
+  Stream<InstructionCopiesProjection> instructionCopyUpdates(
+    AssignmentId id, {
+    Counter? after,
+  }) => _projectionEvents(
+    'api/v1/assignments/${Uri.encodeComponent(id.value)}/instructions/events',
+    'ironloom.instructions',
+    after,
+    InstructionCopiesProjection.fromJson,
+    (value) => value.watermark,
+    (value) =>
+        value.assignmentId.value == id.value &&
+        value.copies.every((copy) => copy.assignmentId.value == id.value),
+    maximumFrameBytes: _instructionFrameBound(id),
+  );
+
+  // Preserve the existing copy-list response allowance plus its route-specific
+  // JSON/SSE envelope. Watermarks are canonical unsigned 64-bit decimals.
+  static int _instructionFrameBound(AssignmentId assignment) {
+    const maximumWatermark = '18446744073709551615';
+    final envelope = jsonEncode({
+      'assignment_id': assignment.toJson(),
+      'watermark': maximumWatermark,
+      'copies': <Object?>[],
+    });
+    return maxResponseBytes +
+        utf8
+            .encode(
+              'event: ironloom.instructions\nid: $maximumWatermark\ndata: $envelope\n\n',
+            )
+            .length;
+  }
+
+  Stream<T> _projectionEvents<T>(
+    String path,
+    String name,
+    Counter? after,
+    T Function(Object?) parse,
+    Counter Function(T) watermark,
+    bool Function(T) owns, {
+    int maximumFrameBytes = 1024 * 1024,
+  }) {
+    final abort = Completer<void>();
+    StreamSubscription<SseFrame>? frames;
+    var canceled = false;
+    late StreamController<T> output;
+    output = StreamController<T>(
+      onCancel: () async {
+        canceled = true;
+        if (!abort.isCompleted) abort.complete();
+        await frames?.cancel();
+      },
+      onListen: () async {
+        try {
+          final request =
+              http.AbortableRequest(
+                  'GET',
+                  connection.endpoint(path),
+                  abortTrigger: abort.future,
+                )
+                ..headers.addAll({
+                  ..._headers,
+                  'Accept': 'text/event-stream',
+                  if (after != null) 'Last-Event-ID': after.toJson(),
+                });
+          final response = await httpClient.send(request).timeout(timeout);
+          if (response.statusCode != 200) {
+            final bytes = <int>[];
+            await for (final chunk in response.stream.timeout(timeout)) {
+              if (bytes.length + chunk.length > maxResponseBytes)
+                throw ApiFailure(response.statusCode, null);
+              bytes.addAll(chunk);
+            }
+            ServiceError? error;
+            try {
+              error = decode(utf8.decode(bytes), ServiceError.fromJson);
+            } on Object {
+              /* redacted public errors only */
+            }
+            throw ApiFailure(response.statusCode, error);
+          }
+          if (canceled) {
+            await response.stream.listen((_) {}).cancel();
+            return;
+          }
+          Counter? last;
+          final decoded = decodeSse(
+            response.stream,
+            maximumFrameBytes: maximumFrameBytes,
+          );
+          frames = decoded.listen(
+            (frame) {
+              try {
+                if (frame.event == 'ironloom.error') {
+                  final error = decode(frame.data, ServiceError.fromJson);
+                  throw ApiFailure(_serviceStatus(error), error);
+                }
+                if (frame.event != name) return;
+                final value = parse(jsonDecode(frame.data));
+                final cursor = watermark(value);
+                if (!owns(value) ||
+                    frame.id != cursor.toJson() ||
+                    (after != null && cursor.compareTo(after) < 0))
+                  throw ApiFailure(502, null);
+                if (last != null && cursor.compareTo(last!) <= 0) return;
+                last = cursor;
+                output.add(value);
+              } catch (error, stack) {
+                output.addError(error, stack);
+                unawaited(frames?.cancel());
+                unawaited(output.close());
+              }
+            },
+            onError: (Object error, StackTrace stack) {
+              output.addError(error, stack);
+              unawaited(output.close());
+            },
+            onDone: () {
+              unawaited(output.close());
+            },
+            cancelOnError: true,
+          );
+        } catch (error, stack) {
+          if (!canceled) output.addError(error, stack);
+          unawaited(output.close());
+        }
+      },
+    );
+    return output.stream;
+  }
+
   /// Emits validated events after a durable cursor. The caller owns reconnect policy.
   Stream<ServiceEvent> events(ReplayCursor cursor) async* {
     final request =
@@ -497,70 +639,77 @@ final class SseFrame {
 Stream<SseFrame> decodeSse(
   Stream<List<int>> bytes, {
   int maximumFrameBytes = 1024 * 1024,
-}) async* {
+}) {
   var event = 'message';
   String? id;
   final data = <String>[];
   var size = 0;
-  await for (final line in _boundedLines(bytes, maximumFrameBytes)) {
+  var line = '';
+  var afterCr = false;
+  var first = true;
+  void completedLine(EventSink<SseFrame> sink) {
     size += utf8.encode(line).length;
     if (size > maximumFrameBytes) throw ApiFailure(502, null);
     if (line.isEmpty) {
-      if (data.isNotEmpty) yield SseFrame(event, data.join('\n'), id);
+      if (data.isNotEmpty) sink.add(SseFrame(event, data.join('\n'), id));
       data.clear();
       event = 'message';
       id = null;
       size = 0;
-      continue;
+    } else if (!line.startsWith(':')) {
+      final separator = line.indexOf(':');
+      final field = separator < 0 ? line : line.substring(0, separator);
+      var value = separator < 0 ? '' : line.substring(separator + 1);
+      if (value.startsWith(' ')) value = value.substring(1);
+      switch (field) {
+        case 'event':
+          event = value;
+        case 'id':
+          if (!value.contains('\u0000')) id = value;
+        case 'data':
+          data.add(value);
+      }
     }
-    if (line.startsWith(':')) continue;
-    final separator = line.indexOf(':');
-    final field = separator < 0 ? line : line.substring(0, separator);
-    var value = separator < 0 ? '' : line.substring(separator + 1);
-    if (value.startsWith(' ')) value = value.substring(1);
-    switch (field) {
-      case 'event':
-        event = value;
-      case 'id':
-        if (!value.contains('\u0000')) id = value;
-      case 'data':
-        data.add(value);
-    }
+    line = '';
   }
-  // A partial frame at EOF is not a completed event or successful execution.
-}
 
-Stream<String> _boundedLines(Stream<List<int>> bytes, int maximum) async* {
-  var line = '';
-  var afterCr = false;
-  var first = true;
-  await for (var chunk in bytes.transform(utf8.decoder)) {
-    if (first && chunk.isNotEmpty) {
-      first = false;
-      if (chunk.startsWith('\uFEFF')) chunk = chunk.substring(1);
-    }
-    var start = 0;
-    for (var i = 0; i < chunk.length; i++) {
-      final c = chunk.codeUnitAt(i);
-      if (afterCr) {
-        afterCr = false;
-        if (c == 10) {
-          start = i + 1;
-          continue;
-        }
-      }
-      if (c == 10 || c == 13) {
-        final segment = chunk.substring(start, i);
-        if (line.length + segment.length > maximum) throw ApiFailure(502, null);
-        yield line + segment;
-        line = '';
-        start = i + 1;
-        afterCr = c == 13;
-      }
-    }
-    final segment = chunk.substring(start);
-    if (line.length + segment.length > maximum) throw ApiFailure(502, null);
-    line += segment;
-  }
-  // Discard unterminated data. EOF cannot complete an SSE event.
+  // Synchronous transforms propagate cancellation even while a quiet socket has
+  // no next chunk. An async generator waiting for that chunk cannot do so.
+  return bytes
+      .transform(utf8.decoder)
+      .transform(
+        StreamTransformer<String, SseFrame>.fromHandlers(
+          handleData: (chunk, sink) {
+            if (first && chunk.isNotEmpty) {
+              first = false;
+              if (chunk.startsWith('\uFEFF')) chunk = chunk.substring(1);
+            }
+            var start = 0;
+            for (var i = 0; i < chunk.length; i++) {
+              final c = chunk.codeUnitAt(i);
+              if (afterCr) {
+                afterCr = false;
+                if (c == 10) {
+                  start = i + 1;
+                  continue;
+                }
+              }
+              if (c == 10 || c == 13) {
+                final segment = chunk.substring(start, i);
+                if (line.length + segment.length > maximumFrameBytes)
+                  throw ApiFailure(502, null);
+                line += segment;
+                completedLine(sink);
+                start = i + 1;
+                afterCr = c == 13;
+              }
+            }
+            final segment = chunk.substring(start);
+            if (line.length + segment.length > maximumFrameBytes)
+              throw ApiFailure(502, null);
+            line += segment;
+          },
+          // A partial frame at EOF never becomes a completed event.
+        ),
+      );
 }

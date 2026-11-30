@@ -128,6 +128,10 @@ PlanIntegration, PlanIntegrationData {
 ironloom_core::contract! {
 /// Validated factory record.
 PlanRevision, PlanRevisionData {
+    /// Exact installation attribution shown at approval; absent means unknown.
+    git_identity: Option<ironloom_core::git::GitIdentity>,
+    /// Installation configuration revision at the last actual attribution change.
+    git_identity_revision: Option<Counter>,
     /// Exact project requirements shown for human approval; None is unknown.
     validation: Option<ironloom_gates::factory::ProjectValidation>,
     /// Existing project configuration CAS revision of that material validation selection.
@@ -157,6 +161,10 @@ PlanRevision, PlanRevisionData {
 } |value| {
     let _ = value;
     positive("revision", value.revision)?;
+    if value.git_identity.is_some() != value.git_identity_revision.is_some() {
+        return Err(ValidationErrors::field("git_identity_revision", "git_identity_pair_required"));
+    }
+    if let Some(revision) = value.git_identity_revision { positive("git_identity_revision", revision)?; }
     required("scope", &value.scope)?;
     crate::plan::validate_tasks(&value.tasks)?;
     crate::plan::validate_integrations(&value.tasks, &value.integration_order)?;

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/GitIdentityData",
+  "$defs": {
+    "GitIdentityData": {
+      "description": "Unchecked construction draft for `GitIdentity`; validate before use.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "description": "Explicit attribution email; this does not establish account ownership.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Explicit attribution name; never inferred from the service or host account.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "email"
+      ]
+    }
+  }
+}

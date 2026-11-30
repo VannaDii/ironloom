@@ -258,6 +258,16 @@ impl Workspace {
             Err(WorkspaceError)
         }
     }
+    /// Registers native source notifications before the caller validates or admits frozen work.
+    /// This supplements, and never replaces, admission/result digest and authority checks.
+    /// The absolute deadline bounds the owned native waiter, including caller loss.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn observe_source(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<crate::observation::SourceObservation, WorkspaceError> {
+        crate::observation::SourceObservation::register(self.root.clone(), deadline).await
+    }
     /// The existing shared assignment worktree; every role uses this same directory.
     pub fn root(&self) -> &Path {
         &self.root

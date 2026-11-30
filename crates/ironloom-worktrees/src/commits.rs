@@ -104,9 +104,10 @@ impl SourceCommit {
 impl Workspace {
     /// Reads exact original inputs without staging or modifying source. The runtime must hold its
     /// project Git lock and current frozen task/content/gates/review authority, then journal these inputs.
-    /// Preexisting staged changes and missing repository Git identity remain explicit unavailable inputs.
+    /// Preexisting staged changes remain unavailable; only the supplied product identity selects attribution.
     pub async fn inspect_commit(
         &self,
+        selected_identity: &ironloom_core::git::GitIdentity,
         source_digest: &ActorId,
         paths: &[String],
         message: &str,
@@ -162,6 +163,7 @@ impl Workspace {
                 _ => return Err(CommitError::Unavailable),
             }
         }
+        let identity = self.commit_identity(selected_identity).await?;
         let result = CommitPreparation {
             root: self.root().into(),
             reference,
@@ -171,8 +173,8 @@ impl Workspace {
             source_digest: source_digest.clone(),
             paths: paths.to_vec(),
             message: message.into(),
-            author: self.commit_identity("GIT_AUTHOR_IDENT").await?,
-            committer: self.commit_identity("GIT_COMMITTER_IDENT").await?,
+            author: identity.clone(),
+            committer: identity,
         };
         self.check_commit_original(&result, &result.original_index)
             .await?;
@@ -382,32 +384,28 @@ impl Workspace {
         }
         Ok(reference)
     }
-    /// Captures an explicitly configured original Git identity and timestamp.
-    pub(super) async fn commit_identity(&self, variable: &str) -> Result<Identity, CommitError> {
-        let prefix = if variable == "GIT_AUTHOR_IDENT" {
-            "author"
-        } else {
-            "committer"
-        };
-        // git var can otherwise guess a host user identity; require explicit repository configuration.
-        for field in ["name", "email"] {
-            let specific = format!("{prefix}.{field}");
-            let mut configured = self.commit_git(&["config", "--get", &specific]).await?;
-            if configured.status.code() == Some(1) {
-                configured = self
-                    .commit_git(&["config", "--get", &format!("user.{field}")])
-                    .await?;
-            }
-            if text_output(configured)?.is_empty() {
-                return Err(CommitError::Unavailable);
-            }
+    /// Captures the exact selected identity and an original operation timestamp, without repo fallback.
+    pub(super) async fn commit_identity(
+        &self,
+        selected: &ironloom_core::git::GitIdentity,
+    ) -> Result<Identity, CommitError> {
+        let mut command = self.commit_command().await?;
+        for prefix in ["GIT_AUTHOR", "GIT_COMMITTER"] {
+            command
+                .env(format!("{prefix}_NAME"), &selected.name)
+                .env(format!("{prefix}_EMAIL"), &selected.email);
         }
-        let value = text_output(self.commit_git(&["var", variable]).await?)?;
+        command.args(["var", "GIT_AUTHOR_IDENT"]);
+        let value = text_output(
+            output(command)
+                .await
+                .map_err(|_| CommitError::Unavailable)?,
+        )?;
         let (name_email, date) = value.rsplit_once("> ").ok_or(CommitError::Unavailable)?;
         let (name, email) = name_email
             .rsplit_once(" <")
             .ok_or(CommitError::Unavailable)?;
-        if name.is_empty() || email.is_empty() || date.is_empty() {
+        if name != selected.name || email != selected.email || date.is_empty() {
             return Err(CommitError::Unavailable);
         }
         Ok(Identity {
@@ -518,6 +516,13 @@ pub(super) fn expected_commit_body(staged: &StagedCommit) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture_identity() -> ironloom_core::git::GitIdentity {
+        ironloom_core::git::GitIdentity::new(ironloom_core::git::GitIdentityData {
+            name: "Fixture Author".into(),
+            email: "fixture@example.invalid".into(),
+        })
+        .unwrap()
+    }
     use ironloom_core::{AssignmentId, ProjectId};
     async fn git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
         let mut command = configured_command(root).await.unwrap();
@@ -582,6 +587,7 @@ mod tests {
         let digest = workspace.source_digest().await.unwrap();
         let original = workspace
             .inspect_commit(
+                &fixture_identity(),
                 &digest,
                 &["approved.txt".into()],
                 "Original reviewed source",
@@ -655,6 +661,7 @@ mod tests {
         assert_eq!(
             workspace
                 .inspect_commit(
+                    &fixture_identity(),
                     &digest,
                     &["approved.txt".into()],
                     "fix: approved source only"
@@ -682,6 +689,7 @@ mod tests {
         .await;
         let original = workspace
             .inspect_commit(
+                &fixture_identity(),
                 &digest,
                 &["approved.txt".into()],
                 "fix: approved source only",
@@ -768,6 +776,12 @@ mod tests {
         let (temporary, workspace) = workspace().await;
         let marker = temporary.path().join("must-not-run");
         let repository = temporary.path().join("project/repository");
+        for key in ["author.name", "committer.name"] {
+            git(&repository, &["config", key, "Repository Override"]).await;
+        }
+        for key in ["author.email", "committer.email"] {
+            git(&repository, &["config", key, "override@example.invalid"]).await;
+        }
         let hook = repository.join(".git/hooks/pre-commit");
         tokio::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))
             .await
@@ -816,6 +830,7 @@ mod tests {
         let digest = workspace.source_digest().await.unwrap();
         let original = workspace
             .inspect_commit(
+                &fixture_identity(),
                 &digest,
                 &["approved.txt".into()],
                 "feat: exact approved change",
@@ -823,12 +838,23 @@ mod tests {
             .await
             .unwrap();
         let parent = original.parent.clone();
+        assert_eq!(original.author.name, fixture_identity().name);
+        assert_eq!(original.author.email, fixture_identity().email);
+        assert_eq!(original.author, original.committer);
         let staged = workspace.stage_frozen_commit(&original).await.unwrap();
         assert_eq!(workspace.source_digest().await.unwrap(), digest);
         let committed = workspace.commit_frozen(&staged).await.unwrap();
         assert_eq!(committed.parent(), &parent);
         assert_eq!(committed.source_digest(), &digest);
         assert_ne!(committed.commit(), &parent);
+        assert_eq!(
+            git(
+                workspace.root(),
+                &["show", "-s", "--format=%an <%ae>%n%cn <%ce>", "HEAD"]
+            )
+            .await,
+            b"Fixture Author <fixture@example.invalid>\nFixture Author <fixture@example.invalid>\n"
+        );
         assert_eq!(
             git(workspace.root(), &["show", "HEAD:approved.txt"]).await,
             b"after"
@@ -857,7 +883,12 @@ mod tests {
         );
         assert_eq!(
             workspace
-                .inspect_commit(&digest, &["private.bin".into()], "private")
+                .inspect_commit(
+                    &fixture_identity(),
+                    &digest,
+                    &["private.bin".into()],
+                    "private"
+                )
                 .await
                 .unwrap_err(),
             CommitError::IgnoredPath
@@ -872,6 +903,7 @@ mod tests {
         let digest = workspace.source_digest().await.unwrap();
         let original = workspace
             .inspect_commit(
+                &fixture_identity(),
                 &digest,
                 &["approved.txt".into()],
                 "feat: observed original\n\nExact second paragraph",
@@ -963,7 +995,12 @@ mod tests {
         let head = workspace.git_hash(&["rev-parse", "HEAD"]).await.unwrap();
         assert_eq!(
             workspace
-                .inspect_commit(&digest, &["approved.txt".into()], "approved")
+                .inspect_commit(
+                    &fixture_identity(),
+                    &digest,
+                    &["approved.txt".into()],
+                    "approved"
+                )
                 .await
                 .unwrap_err(),
             CommitError::StagedChanges
@@ -984,20 +1021,29 @@ mod tests {
             .unwrap();
         let digest = workspace.source_digest().await.unwrap();
         git(&repository, &["config", "--unset", "user.email"]).await;
-        assert_eq!(
-            workspace
-                .inspect_commit(&digest, &["approved.txt".into()], "approved")
-                .await
-                .unwrap_err(),
-            CommitError::Unavailable
-        );
+        let selected = workspace
+            .inspect_commit(
+                &fixture_identity(),
+                &digest,
+                &["approved.txt".into()],
+                "approved",
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected.author.email, "fixture@example.invalid");
+        assert_eq!(selected.author, selected.committer);
         git(
             &repository,
             &["config", "user.email", "fixture@example.invalid"],
         )
         .await;
         let original = workspace
-            .inspect_commit(&digest, &["approved.txt".into()], "approved")
+            .inspect_commit(
+                &fixture_identity(),
+                &digest,
+                &["approved.txt".into()],
+                "approved",
+            )
             .await
             .unwrap();
         tokio::fs::write(workspace.root().join("unrelated.txt"), "new drift")
@@ -1013,7 +1059,12 @@ mod tests {
         );
         let current = workspace.source_digest().await.unwrap();
         let original = workspace
-            .inspect_commit(&current, &["approved.txt".into()], "approved")
+            .inspect_commit(
+                &fixture_identity(),
+                &current,
+                &["approved.txt".into()],
+                "approved",
+            )
             .await
             .unwrap();
         let staged = workspace.stage_frozen_commit(&original).await.unwrap();

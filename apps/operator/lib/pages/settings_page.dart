@@ -31,6 +31,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool confirmed = false, publish = false, merge = false, deploy = false;
   String? saved;
   final token = TextEditingController();
+  final gitName = TextEditingController(), gitEmail = TextEditingController();
   @override
   void initState() {
     super.initState();
@@ -45,6 +46,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _read() {
     final setup = widget.settings?.setup;
+    gitName.text = setup?.gitIdentity.name ?? '';
+    gitEmail.text = setup?.gitIdentity.email ?? '';
     handling = setup?.lessonHandling;
     confirmed = setup?.deliveryConfirmed ?? false;
     publish = setup?.publishBranch ?? false;
@@ -55,6 +58,8 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     token.dispose();
+    gitName.dispose();
+    gitEmail.dispose();
     super.dispose();
   }
 
@@ -131,8 +136,23 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         if (widget.project == null)
           Section(
-            'Lessons & delivery',
+            'Git identity, lessons & delivery',
             children: [
+              const Text(
+                'Provide the author and committer identity for product Git operations. Imported history keeps its original attribution.',
+              ),
+              TextField(
+                controller: gitName,
+                decoration: const InputDecoration(
+                  labelText: 'Required Git name',
+                ),
+              ),
+              TextField(
+                controller: gitEmail,
+                decoration: const InputDecoration(
+                  labelText: 'Required Git email',
+                ),
+              ),
               const Text(
                 'Choose how new lessons are shared. Every choice applies lessons immediately in their originating project and assignment.',
               ),
@@ -187,6 +207,10 @@ class _SettingsPageState extends State<SettingsPage> {
                     : () => save(
                         ConfigurationChange(
                           setup: FactorySetup(
+                            gitIdentity: GitIdentity(
+                              name: gitName.text,
+                              email: gitEmail.text,
+                            ),
                             lessonHandling: handling!,
                             deliveryConfirmed: confirmed,
                             publishBranch: publish,

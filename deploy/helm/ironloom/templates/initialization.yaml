@@ -101,8 +101,7 @@ spec:
                 echo 'OpenFGA database is not empty; fresh initialization refused' >&2
                 exit 1
               fi
-      containers:
-        - name: initialize
+        - name: initialize-upstream-schema
           image: {{ .Values.openfga.image | quote }}
           args: [migrate]
           securityContext:
@@ -118,5 +117,26 @@ spec:
                 secretKeyRef:
                   name: {{ include "ironloom.openfgaDatabaseSecret" . }}
                   key: {{ include "ironloom.openfgaDatabaseKey" . }}
+
+      containers:
+        - name: initialize-grant-events
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          args: [initialize-grant-events]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: IRONLOOM_OPENFGA_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.openfgaDatabaseSecret" . }}
+                  key: {{ include "ironloom.openfgaDatabaseKey" . }}
+            - name: IRONLOOM_OPENFGA_GRANT_READER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.grantReaderSecret" . }}
+                  key: {{ include "ironloom.grantReaderKey" . }}
 {{- end }}
 {{- end }}

@@ -1,3 +1,5 @@
+#[path = "downloads/control_cases.rs"]
+mod control_cases;
 use base64::Engine;
 use ironloom_core::*;
 use ironloom_models::{
@@ -13,7 +15,7 @@ use ironloom_models::{
 };
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome},
-    live::{Authority, AuthorizationError, Relationship},
+    live::{Authority, AuthorityInvalidation, AuthorizationError, Relationship},
 };
 use ironloom_runtime::{
     authentication::AuthenticationBackend,
@@ -33,17 +35,42 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
-struct Grants(AtomicBool);
+struct Grants(tokio::sync::watch::Sender<bool>, ReadHold);
+#[derive(Default)]
+struct ReadHold {
+    next: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+struct Invalidations(tokio::sync::watch::Receiver<bool>);
+impl AuthorityInvalidation for Invalidations {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for Grants {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn AuthorityInvalidation>, AuthorizationError>> {
+        Box::pin(async {
+            Ok(Box::new(Invalidations(self.0.subscribe())) as Box<dyn AuthorityInvalidation>)
+        })
+    }
     fn check(&self, _: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async {
-            if self.0.load(Ordering::SeqCst) {
+            if self.1.next.swap(false, Ordering::SeqCst) {
+                self.1.entered.notify_one();
+                self.1.release.notified().await;
+            }
+            if *self.0.borrow() {
                 AuthorizationOutcome::Allowed
             } else {
                 AuthorizationOutcome::Denied
@@ -160,7 +187,10 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
         .initialize(&id("download-fixture"), b"fixture-token")
         .await
         .unwrap();
-    let grants = Arc::new(Grants(AtomicBool::new(true)));
+    let grants = Arc::new(Grants(
+        tokio::sync::watch::channel(true).0,
+        ReadHold::default(),
+    ));
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -545,6 +575,7 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
     );
     assert!(current.reset(attempt.download_id.clone()).await.is_err());
     assert!(original.verified(final_source, vec![file]).await.is_err());
+    control_cases::generation_fence_after_physical_release(&store, &backend, &session).await;
     archive_and_reused_file_publish_measured_counts_before_verification_cutoff(
         &store,
         &backend,
@@ -552,9 +583,9 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
         root.path(),
     )
     .await;
-    grants.0.store(false, Ordering::SeqCst);
+    grants.0.send_replace(false);
     assert!(current.load(attempt.download_id.clone()).await.is_err());
-    grants.0.store(true, Ordering::SeqCst);
+    grants.0.send_replace(true);
     backend.configure(session.clone(),serde_json::from_value(json!({"command_id":"source-config-new-revision","project_id":null,"expected_revision":"2",
         "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}})).unwrap()).await.unwrap();
     assert!(current.load(attempt.download_id.clone()).await.is_err());
@@ -597,6 +628,7 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
             .await
             .is_err()
     );
+    control_cases::run(&store, &backend, &auth, &grants).await;
 }
 
 // Deterministic USTAR+gzip containing only inert weights.bin and config.json, with zero timestamps.
@@ -628,8 +660,21 @@ struct StopAfterVerification {
     inner: Arc<DownloadRuntime>,
     root: PathBuf,
     archive_checkpoints: Arc<std::sync::atomic::AtomicUsize>,
+    before_verified: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 impl DownloadObserver for StopAfterVerification {
+    fn wait(
+        &self,
+        id: ActorId,
+        until: ironloom_models::sources::downloads::DownloadWait,
+    ) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
+        self.inner.wait(id, until)
+    }
     fn load(&self, id: ActorId) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
         self.inner.load(id)
     }
@@ -676,6 +721,11 @@ impl DownloadObserver for StopAfterVerification {
         files: Vec<VerifiedFile>,
     ) -> BoxFuture<'_, Result<(), AdapterError>> {
         Box::pin(async move {
+            let cutoff = self.before_verified.lock().unwrap().take();
+            if let Some((entered, release)) = cutoff {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
             self.inner.verified(source, files).await?;
             Err(AdapterError::Interrupted)
         })
@@ -755,6 +805,7 @@ async fn archive_and_reused_file_publish_measured_counts_before_verification_cut
             inner: inner.clone(),
             root: root.into(),
             archive_checkpoints: archive_checkpoints.clone(),
+            before_verified: std::sync::Mutex::new(None),
         });
         let bytes = if archive {
             bundle.clone()

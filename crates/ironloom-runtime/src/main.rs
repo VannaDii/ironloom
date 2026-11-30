@@ -56,6 +56,27 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some(command @ ("initialize-grant-events" | "check-grant-events")) => {
+            let result = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "grant metadata startup failed".to_owned())
+                .and_then(|runtime| {
+                    runtime
+                        .block_on(async {
+                            if command == "initialize-grant-events" {
+                                ironloom_runtime::server::initialize_grant_events().await
+                            } else {
+                                ironloom_runtime::server::check_grant_events().await
+                            }
+                        })
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(error) = result {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
         Some("external-probe") => {
             let repository = args.next();
             match repository {

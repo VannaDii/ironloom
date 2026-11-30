@@ -1,8 +1,186 @@
 //! Fresh observations ordered by the existing catalog revision, never by two machines' clocks.
 use super::*;
 use ironloom_models::devices::native::{DeviceView, NativeDevices};
+use ironloom_storage::postgres::resource_observers::{ObserverBinding, ObserverDeadline};
+use sha2::{Digest, Sha256};
+
+/// One service-owned readonly observer participant; viewers never acquire or renew this handle.
+pub struct ResourceObserverOwner {
+    claim: ObserverDeadline,
+    lease: super::super::owner_lease::OwnerLease,
+}
+impl ResourceObserverOwner {
+    /// Original immutable owner, not a replacement captured when an operation resumes.
+    pub fn claim(&self) -> &ObserverDeadline {
+        &self.claim
+    }
+    /// Waits for latched owner loss; late captures still have no publication authority.
+    pub async fn lost(&self) {
+        self.lease.lost().await
+    }
+    /// Releases only this exact host fence, after the caller stops starting new readonly captures.
+    pub async fn finish(self, service: &FactoryBackend) -> Result<(), ServiceError> {
+        let result = service
+            .store
+            .release_resource_observer(&self.claim)
+            .await
+            .map_err(database);
+        self.lease.finish().await;
+        result
+    }
+}
 
 impl FactoryBackend {
+    /// Claims this installation's enrolled physical host and selected immutable observer.
+    /// This starts only the common lease runner, never a device capture or polling loop.
+    pub async fn start_resource_observer(
+        &self,
+        devices: &NativeDevices,
+        instance: &ActorId,
+    ) -> Result<ResourceObserverOwner, ServiceError> {
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let (_, catalog) = resource_state(&mut tx).await?;
+        let binding = self.resource_observer_binding(devices, instance, &catalog)?;
+        tx.commit().await.map_err(database)?;
+        let claim = self
+            .store
+            .claim_resource_observer(
+                &devices.descriptor().host,
+                &binding,
+                super::super::owner_lease::observer_ttl(),
+            )
+            .await
+            .map_err(database)?
+            .claim;
+        let lease = self
+            .owner_leases
+            .acquire_observer(&self.store, &claim)
+            .await?;
+        Ok(ResourceObserverOwner { claim, lease })
+    }
+    /// Performs one readonly capture and publishes only under the exact current original fence.
+    /// The caller chooses scheduling separately; this port never retries or substitutes a device.
+    pub async fn refresh_owned_resource_catalog(
+        &self,
+        owner: &ResourceObserverOwner,
+        devices: &NativeDevices,
+    ) -> Result<(), ServiceError> {
+        owner.lease.require_active()?;
+        self.refresh_resource_capture(None, devices, Some(owner))
+            .await
+    }
+    fn resource_observer_binding(
+        &self,
+        devices: &NativeDevices,
+        instance: &ActorId,
+        catalog: &ResourceCatalogData,
+    ) -> Result<ObserverBinding, ServiceError> {
+        let local = self
+            .local_resources
+            .as_ref()
+            .ok_or(ServiceError::Unavailable)?;
+        let host = &devices.descriptor().host;
+        let mut pools = BTreeSet::new();
+        let mut views = Vec::new();
+        for view in &local.devices {
+            if view.placement.device.host_id != *host {
+                return Err(ServiceError::Conflict);
+            }
+            let mapping = catalog
+                .ledger
+                .devices
+                .iter()
+                .find(|mapping| {
+                    mapping.evidence.host_id == *host
+                        && mapping.evidence.view_id == view.placement.device.device_id
+                        && mapping.evidence.hardware_key == view.placement.device.hardware_key
+                        && mapping.evidence.parent_id == view.placement.device.parent_id
+                        && mapping.evidence.scope == view.scope
+                })
+                .ok_or(ServiceError::Conflict)?;
+            pools.insert(mapping.pool_id.clone());
+            views.push(mapping);
+        }
+        for policy in &local.policies {
+            let mapping = views
+                .iter()
+                .find(|mapping| mapping.evidence.view_id == policy.device_id)
+                .ok_or(ServiceError::Conflict)?;
+            let pool = catalog
+                .ledger
+                .pools
+                .iter()
+                .find(|pool| pool.device_id == mapping.pool_id)
+                .ok_or(ServiceError::Conflict)?;
+            if pool.headroom_bytes != policy.headroom_bytes
+                || pool.concurrency != policy.concurrency
+                || pool.max_age_ms != policy.observation_max_age_ms
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
+        let policies = local
+            .policies
+            .iter()
+            .map(|policy| {
+                (
+                    &policy.device_id,
+                    policy.headroom_bytes,
+                    policy.concurrency,
+                    policy.observation_max_age_ms,
+                )
+            })
+            .collect::<Vec<_>>();
+        let configuration = actor(&hex::encode(Sha256::digest(
+            serde_json::to_vec(&(devices.descriptor(), views, policies))
+                .map_err(|_| ServiceError::Unavailable)?,
+        )))?;
+        Ok(ObserverBinding {
+            node_id: self.infrastructure.node_id.clone(),
+            instance: instance.clone(),
+            configuration,
+            pools: pools.into_iter().collect(),
+        })
+    }
+    /// Reads only the immutable selected mapping/policy at an actual composition/capture boundary.
+    /// Successful publication schedules from its real receipt; failures never refresh old pressure.
+    pub(in crate::backend) async fn resource_observer_schedule(
+        &self,
+        devices: &NativeDevices,
+        instance: &ActorId,
+        received: bool,
+    ) -> Result<(ObserverBinding, std::time::Duration), ServiceError> {
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let (_, catalog) = resource_state(&mut tx).await?;
+        let binding = self.resource_observer_binding(devices, instance, &catalog)?;
+        let now = tx.database_time_ms().await.map_err(database)?;
+        let mut delay = None;
+        for id in &binding.pools {
+            let pool = catalog
+                .ledger
+                .pools
+                .iter()
+                .find(|pool| pool.device_id == *id)
+                .ok_or(ServiceError::Conflict)?;
+            let age = pool.max_age_ms.get();
+            if age == 0 {
+                return Err(ServiceError::Conflict);
+            }
+            let millis = if received {
+                pool.observed_at_ms
+                    .get()
+                    .checked_add(age)
+                    .ok_or(ServiceError::Conflict)?
+                    .saturating_sub(now)
+            } else {
+                age
+            };
+            delay = Some(delay.map_or(millis, |previous: u64| previous.min(millis)));
+        }
+        let delay = std::time::Duration::from_millis(delay.ok_or(ServiceError::Unavailable)?);
+        tx.commit().await.map_err(database)?;
+        Ok((binding, delay))
+    }
     /// Captures fresh pressure through the explicitly selected native metadata adapter outside
     /// database locks. Rechecks current management authority and the exact pre-capture catalog
     /// revision before publishing. Concurrent invalidation rejects the capture; node wall-clock
@@ -13,7 +191,8 @@ impl FactoryBackend {
         session: &AuthenticatedSession,
         devices: &NativeDevices,
     ) -> Result<(), ServiceError> {
-        self.refresh_resource_capture(Some(session), devices).await
+        self.refresh_resource_capture(Some(session), devices, None)
+            .await
     }
 
     /// Uses only the service-installed metadata observer; no worker receives configuration Manage.
@@ -23,14 +202,19 @@ impl FactoryBackend {
         &self,
         devices: &NativeDevices,
     ) -> Result<(), ServiceError> {
-        self.refresh_resource_capture(None, devices).await
+        self.refresh_resource_capture(None, devices, None).await
     }
 
     async fn refresh_resource_capture(
         &self,
         session: Option<&AuthenticatedSession>,
         devices: &NativeDevices,
+        owner: Option<&ResourceObserverOwner>,
     ) -> Result<(), ServiceError> {
+        if let Some(owner) = owner {
+            owner.lease.require_active()?;
+        }
+        let claim = owner.map(|owner| &owner.claim);
         let local = self
             .local_resources
             .as_ref()
@@ -50,7 +234,20 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         let mut transaction = self.refresh_transaction(session).await?;
-        let (captured, _) = resource_state(&mut transaction).await?;
+        let (captured, captured_catalog) = resource_state(&mut transaction).await?;
+        transaction
+            .require_resource_capture(&enrollment.host_id, claim)
+            .await
+            .map_err(database)?;
+        if let Some(owner) = claim
+            && self.resource_observer_binding(
+                devices,
+                &owner.binding.instance,
+                &captured_catalog,
+            )? != owner.binding
+        {
+            return Err(ServiceError::Conflict);
+        }
         if captured.is_none() {
             return Err(ServiceError::Unavailable);
         }
@@ -61,6 +258,9 @@ impl FactoryBackend {
             .observe()
             .await
             .map_err(|_| ServiceError::Unavailable)?;
+        if let Some(owner) = owner {
+            owner.lease.require_active()?;
+        }
         if observed.len() != local.devices.len() || observed.is_empty() {
             return Err(ServiceError::Conflict);
         }
@@ -143,10 +343,35 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
+        self.append_resource_catalog(&mut transaction, revision, &next)
+            .await?;
+        if let Some(session) = session {
+            self.require_resource_management(session).await?;
+        }
         transaction
-            .save(revision, &value(&next)?)
+            .require_resource_capture(&enrollment.host_id, claim)
             .await
             .map_err(database)?;
+        if let Some(owner) = claim {
+            if self.resource_observer_binding(devices, &owner.binding.instance, &next)?
+                != owner.binding
+            {
+                return Err(ServiceError::Conflict);
+            }
+            transaction
+                .publish_resource_observer(
+                    owner,
+                    revision
+                        .ok_or(ServiceError::Conflict)?
+                        .checked_add(1)
+                        .ok_or(ServiceError::Conflict)?,
+                )
+                .await
+                .map_err(database)?;
+        }
+        if let Some(owner) = owner {
+            owner.lease.require_active()?;
+        }
         transaction.commit().await.map_err(database)
     }
 

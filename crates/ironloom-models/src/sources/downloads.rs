@@ -19,7 +19,6 @@ use tokio::{
 const PROGRESS_BYTES: u64 = 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 128 * 1024;
 const MAX_REDIRECTS: usize = 8;
-const CANCEL_POLL: Duration = Duration::from_millis(100);
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// Source-declared transfer representation; never guessed from a browser filename.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +30,13 @@ pub enum DownloadFormat {
 }
 /// Reserved compressed transfer cache for a single current bundle; it is not runnable inventory.
 pub const ARCHIVE_FILE: &str = ".source-bundle.tar.gz";
+const ARCHIVE_PART_FILE: &str = ".source-bundle.tar.gz.part";
+
+/// Whether an archive entry aliases this installation's reserved archive cache or transfer scratch.
+/// Only these root-relative paths are reserved; neighboring and nested names remain ordinary files.
+pub fn is_reserved_archive_path(path: &Path) -> bool {
+    path == Path::new(ARCHIVE_FILE) || path == Path::new(ARCHIVE_PART_FILE)
+}
 /// One source-declared file at an immutable repository revision.
 #[derive(Clone, Debug)]
 pub struct DownloadFile {
@@ -58,10 +64,31 @@ pub trait FileCatalog: Send + Sync {
         request: reqwest::RequestBuilder,
     ) -> BoxFuture<'_, Result<reqwest::RequestBuilder, AdapterError>>;
 }
+/// Original writer state awaited through durable change delivery, never timed status reads.
+#[derive(Clone, Copy)]
+pub enum DownloadWait {
+    /// Cancellation or a terminal original writer observation.
+    Cancellation,
+    /// Actual terminal observation of the original writer, independent of lock availability.
+    Termination,
+}
+impl DownloadWait {
+    /// Whether this original state satisfies the requested observation.
+    pub fn matches(self, progress: &DownloadProgress) -> bool {
+        progress.terminated || matches!(self, Self::Cancellation) && progress.cancel_requested
+    }
+}
 /// Service-owned PostgreSQL progress/inventory persistence and live authorization.
 /// Each instance is bound to its attempt's immutable node/root/writer-generation fence; looking up
 /// a newer current writer must never authorize a stale callback. All mutations enforce that fence.
 pub trait DownloadObserver: Send + Sync {
+    /// Registers durable changes before reading current original state, then waits for the requested
+    /// fact or current-authority loss. Reconnect catches up; no periodic status query is permitted.
+    fn wait(
+        &self,
+        id: ActorId,
+        until: DownloadWait,
+    ) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>>;
     /// Loads an existing authorized transfer fenced to this configured writer node/model root.
     /// Other-root ownership must be routed to its owner or rejected, never interpreted as stopped.
     /// An unknown ID never creates a replacement.
@@ -598,7 +625,7 @@ impl FileDownloads {
                 {
                     return self.stopped(progress).await;
                 }
-                if file.path == Path::new(ARCHIVE_FILE) {
+                if is_reserved_archive_path(&file.path) {
                     return Err(AdapterError::Unsupported);
                 }
                 let target = self
@@ -657,6 +684,9 @@ impl FileDownloads {
             true,
             Some(manifest),
         )?;
+        // All physical writes, checkpointing and hashing are complete. The existing verified
+        // callback publishes terminal progress, so release the original lock before that fact.
+        drop(_lock);
         self.observer
             .verified(progress.source.clone(), installed)
             .await?;
@@ -710,13 +740,15 @@ impl FileDownloads {
         token: &mut watch::Receiver<bool>,
         id: &ActorId,
     ) -> Result<(), AdapterError> {
-        loop {
-            if *token.borrow() || self.observer.load(id.clone()).await?.cancel_requested {
-                return Ok(());
-            }
-            tokio::select! {_ = token.changed()=>return Ok(()),_ = tokio::time::sleep(CANCEL_POLL)=>{}}
+        if *token.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = token.changed() => Ok(()),
+            result = self.observer.wait(id.clone(), DownloadWait::Cancellation) => result.map(|_| ()),
         }
     }
+
     async fn cancelled(
         &self,
         progress: DownloadProgress,
@@ -794,6 +826,7 @@ impl DownloadExecutor for FileDownloads {
         Box::pin(async move {
             let current = self.observer.load(id.clone()).await?;
             if current.terminated {
+                let _lock = self.source_lock(&current.source)?;
                 return Ok(current);
             }
             let requested = self.stopped(current).await?;
@@ -804,32 +837,46 @@ impl DownloadExecutor for FileDownloads {
                     job.finished.clone()
                 })
             };
-            if let Some(done) = finished.as_mut() {
-                let _ = tokio::time::timeout(CANCEL_WAIT, async {
-                    while !*done.borrow() {
+            let local_finished = if let Some(done) = finished.as_mut() {
+                tokio::time::timeout(CANCEL_WAIT, async {
+                    loop {
+                        if *done.borrow() {
+                            return true;
+                        }
                         if done.changed().await.is_err() {
-                            break;
+                            return false;
                         }
                     }
                 })
-                .await;
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if local_finished {
+                // The retained original adapter observed its own writer future and physical
+                // cleanup ending, including an error before durable terminal publication.
+                let _lock = self.source_lock(&requested.source)?;
+                let value = self.observer.load(id).await?;
+                return if value.terminated {
+                    Ok(value)
+                } else {
+                    self.cancelled(value).await
+                };
             }
-            let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
-            loop {
-                if let Ok(lock) = self.source_lock(&requested.source) {
-                    drop(lock);
-                    let value = self.observer.load(id.clone()).await?;
-                    return if value.terminated {
-                        Ok(value)
-                    } else {
-                        self.cancelled(value).await
-                    };
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return self.observer.load(id).await;
-                }
-                tokio::time::sleep(CANCEL_POLL).await;
-            }
+            // The terminal fact belongs to this original writer. An available lock or elapsed
+            // deadline alone cannot establish that the original HTTP/file work has stopped.
+            let terminal = match tokio::time::timeout(
+                CANCEL_WAIT,
+                self.observer.wait(id.clone(), DownloadWait::Termination),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => return self.observer.load(id).await,
+            };
+            let _lock = self.source_lock(&requested.source)?;
+            Ok(terminal)
         })
     }
 }

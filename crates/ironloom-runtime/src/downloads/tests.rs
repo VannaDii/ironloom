@@ -321,3 +321,37 @@ fn delayed_totals_do_not_erase_newer_progress_or_invent_a_known_size() {
     assert_eq!(merged.progress.received_bytes.get(), 12);
     assert!(merged.progress.total_bytes.is_none());
 }
+
+#[test]
+fn verified_inventory_cannot_publish_archive_cache_or_its_own_transfer_sidecar() {
+    for name in [".source-bundle.tar.gz", ".source-bundle.tar.gz.part"] {
+        let state = pending();
+        let path = format!("{}/{}", installation_key(&state.attempt.source), name);
+        let file = ironloom_models::sources::downloads::VerifiedFile {
+            path: path.clone().into(),
+            bytes: 3,
+            sha256: "a".repeat(SHA256_HEX_LENGTH),
+            publisher_checksum: false,
+        };
+        assert!(transitions::verify(&state, state.attempt.source.clone(), vec![file]).is_err());
+        let checkpoint = DownloadCheckpoint::new(DownloadCheckpointData {
+            path: path.clone(),
+            bytes: Counter::new(3),
+            sha256: id(&"a".repeat(SHA256_HEX_LENGTH)),
+            publisher_checksum: false,
+        })
+        .unwrap();
+        let checkpoints = BTreeMap::from([(path, checkpoint)]);
+        let manifest = manifest_hash(&checkpoints);
+        let mut saved = serde_json::to_value(&state).unwrap();
+        saved["checkpoints"] = serde_json::to_value(checkpoints).unwrap();
+        saved["verified_manifest"] = json!(manifest);
+        saved["progress"]["source"]["checksum"] = json!(manifest);
+        saved["progress"]["terminated"] = json!(true);
+        saved["progress"]["total_bytes"] = json!("0");
+        assert!(
+            serde_json::from_value::<DownloadState>(saved).is_err(),
+            "{name}"
+        );
+    }
+}

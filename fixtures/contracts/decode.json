@@ -9,9 +9,30 @@
         "delivery_confirmed": true,
         "publish_branch": true,
         "merge": false,
-        "deploy": false
+        "deploy": false,
+        "git_identity": {
+          "name": "Fixture Author",
+          "email": "fixture@example.invalid"
+        }
       },
       "expected_errors": []
+    },
+    {
+      "contract": "factory_setup",
+      "name": "setup-requires-operator-git-identity",
+      "input": {
+        "lesson_handling": "project_only",
+        "delivery_confirmed": true,
+        "publish_branch": true,
+        "merge": false,
+        "deploy": false
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
     },
     {
       "contract": "factory_setup",
@@ -20,7 +41,11 @@
         "delivery_confirmed": true,
         "publish_branch": true,
         "merge": false,
-        "deploy": false
+        "deploy": false,
+        "git_identity": {
+          "name": "Fixture Author",
+          "email": "fixture@example.invalid"
+        }
       },
       "expected_errors": [
         {
@@ -37,7 +62,11 @@
         "delivery_confirmed": false,
         "publish_branch": true,
         "merge": false,
-        "deploy": false
+        "deploy": false,
+        "git_identity": {
+          "name": "Fixture Author",
+          "email": "fixture@example.invalid"
+        }
       },
       "expected_errors": [
         {
@@ -2858,7 +2887,11 @@
             "delivery_confirmed": true,
             "publish_branch": true,
             "merge": false,
-            "deploy": false
+            "deploy": false,
+            "git_identity": {
+              "name": "Fixture Author",
+              "email": "fixture@example.invalid"
+            }
           },
           "roles": null,
           "models": null,
@@ -3367,7 +3400,8 @@
         "profile_id": null,
         "engine": null,
         "context_tokens": "4096",
-        "concurrency": "1"
+        "concurrency": "1",
+        "host": "huggingface"
       },
       "expected_errors": []
     },
@@ -3381,7 +3415,8 @@
         "profile_id": null,
         "engine": null,
         "context_tokens": "0",
-        "concurrency": "1"
+        "concurrency": "1",
+        "host": "huggingface"
       },
       "expected_errors": [
         {
@@ -7930,6 +7965,122 @@
         {
           "field": "integration_order",
           "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "engine_load_options",
+      "name": "memory-allowance-absent",
+      "input": {
+        "context_tokens": "4096",
+        "concurrency": "1",
+        "accelerators": []
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "engine_load_options",
+      "name": "memory-allowance-explicit-total",
+      "input": {
+        "context_tokens": "4096",
+        "concurrency": "1",
+        "accelerators": [],
+        "memory_allowance_bytes": "80"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "engine_load_options",
+      "name": "memory-allowance-zero",
+      "input": {
+        "context_tokens": "4096",
+        "concurrency": "1",
+        "accelerators": [],
+        "memory_allowance_bytes": "0"
+      },
+      "expected_errors": [
+        {
+          "field": "memory_allowance_bytes",
+          "code": "must_be_positive"
+        }
+      ]
+    },
+    {
+      "contract": "model_assessment_query",
+      "name": "inventory-assessment",
+      "input": {
+        "project_id": null,
+        "inventory_id": "inventory",
+        "host": null,
+        "repository_id": null,
+        "revision": null,
+        "profile_id": null,
+        "engine": null,
+        "context_tokens": "4096",
+        "concurrency": "1"
+      },
+      "expected_errors": []
+    },
+    {
+      "contract": "model_assessment_query",
+      "name": "missing-assessment-selector",
+      "input": {
+        "project_id": null,
+        "inventory_id": null,
+        "host": null,
+        "repository_id": null,
+        "revision": null,
+        "profile_id": null,
+        "engine": null,
+        "context_tokens": "4096",
+        "concurrency": "1"
+      },
+      "expected_errors": [
+        {
+          "field": "host",
+          "code": "complete_pinned_source_required"
+        }
+      ]
+    },
+    {
+      "contract": "model_assessment_query",
+      "name": "cross-selector-assessment",
+      "input": {
+        "project_id": null,
+        "inventory_id": "inventory",
+        "host": "huggingface",
+        "repository_id": null,
+        "revision": null,
+        "profile_id": null,
+        "engine": null,
+        "context_tokens": "4096",
+        "concurrency": "1"
+      },
+      "expected_errors": [
+        {
+          "field": "inventory_id",
+          "code": "exclusive_assessment_selector_required"
+        }
+      ]
+    },
+    {
+      "contract": "model_assessment_query",
+      "name": "host-required-for-assessment",
+      "input": {
+        "project_id": null,
+        "inventory_id": null,
+        "host": null,
+        "repository_id": "same",
+        "revision": "exact",
+        "profile_id": null,
+        "engine": null,
+        "context_tokens": "4096",
+        "concurrency": "1"
+      },
+      "expected_errors": [
+        {
+          "field": "host",
+          "code": "complete_pinned_source_required"
         }
       ]
     }

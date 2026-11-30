@@ -7,7 +7,13 @@ use ironloom_runtime::{
     backend::{BackendInfrastructure, FactoryBackend},
 };
 use ironloom_service::factory::*;
-use ironloom_storage::{postgres::Store, secrets::SecretCipher};
+use ironloom_storage::{
+    postgres::{
+        Store,
+        changes::{CHANGE_PAGE_LIMIT, ChangeCursor, ChangeScope},
+    },
+    secrets::SecretCipher,
+};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,11 +67,9 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
     let store = Store::connect(&std::env::var("IRONLOOM_CREDENTIALS_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
+    let installation = ActorId::new(format!("credentials-{}", uuid::Uuid::new_v4())).unwrap();
     store
-        .initialize(
-            &ActorId::new(format!("credentials-{}", uuid::Uuid::new_v4())).unwrap(),
-            b"fixture-token",
-        )
+        .initialize(&installation, b"fixture-token")
         .await
         .unwrap();
     let live = Arc::new(
@@ -136,6 +140,13 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
     )
     .await
     .unwrap();
+    let scope = ChangeScope::Installation(InstallationId::new(installation.as_str()).unwrap());
+    let cursor = ChangeCursor { scope, sequence: 0 };
+    let initial_changes = store
+        .changes(&cursor, CHANGE_PAGE_LIMIT)
+        .await
+        .unwrap()
+        .len();
     let create = request(
         "create-private",
         None,
@@ -151,6 +162,15 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .await,
         Err(ServiceError::Unavailable)
     ));
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        initial_changes + 1,
+        "credential metadata and its event commit even if external grant projection fails"
+    );
     assert!(
         backend
             .credentials(bob.session.clone())
@@ -172,6 +192,15 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        initial_changes + 1,
+        "exact command replay does not publish another credential change"
+    );
     let id = current.credential_id.clone();
     assert_eq!(current.revision.get(), 1);
     assert_eq!(current.owner, alice.session.operator_id);
@@ -388,6 +417,11 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         selected[0].permissions,
         vec![ironloom_policy::factory::Permission::UseCredential]
     );
+    let before_denial = store
+        .changes(&cursor, CHANGE_PAGE_LIMIT)
+        .await
+        .unwrap()
+        .len();
     assert!(matches!(
         restarted
             .credential(
@@ -403,6 +437,15 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .await,
         Err(ServiceError::Authentication(AuthenticationError::Forbidden))
     ));
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        before_denial,
+        "denied replacement has no committed metadata event"
+    );
     let manager = request(
         "share-replace",
         Some(&id),
@@ -429,11 +472,25 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         "replace",
         json!({"secret":{"type":"token","value":"replacement-right"}}),
     );
+    let before_race = store
+        .changes(&cursor, CHANGE_PAGE_LIMIT)
+        .await
+        .unwrap()
+        .len();
     let (left, right) = tokio::join!(
         restarted.credential(bob.session.clone(), left),
         restarted.credential(bob.session.clone(), right)
     );
     assert_ne!(left.is_ok(), right.is_ok());
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        before_race + 1,
+        "only the one accepted replacement emits an event"
+    );
     assert!(matches!(
         left.as_ref().err().or(right.as_ref().err()),
         Some(ServiceError::Conflict)
@@ -497,6 +554,11 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .unwrap()
             .is_empty()
     );
+    let before_delete = store
+        .changes(&cursor, CHANGE_PAGE_LIMIT)
+        .await
+        .unwrap()
+        .len();
     let deletion = request("delete-private", Some(&id), 5, "delete", json!({}));
     assert!(
         restarted
@@ -505,12 +567,29 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .unwrap()
             .is_none()
     );
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        before_delete + 1
+    );
     assert!(
         restarted
             .credential(alice.session.clone(), deletion)
             .await
             .unwrap()
             .is_none()
+    );
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        before_delete + 1,
+        "deletion replay retains its original single notification"
     );
     assert!(
         restarted

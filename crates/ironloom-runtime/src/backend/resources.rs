@@ -2,6 +2,7 @@
 use super::*;
 mod authority;
 mod callbacks;
+mod changes;
 mod eviction;
 #[cfg(target_os = "linux")]
 mod helpers;
@@ -27,6 +28,7 @@ use ironloom_policy::resources::{
     ledger::{PoolRecord, ResourceLedger, ResourceLedgerData},
 };
 use ironloom_storage::postgres::{dispatch::DispatchLease, resources::ResourceTransaction};
+pub use observations::ResourceObserverOwner;
 use state::{ResourceCatalog, ResourceCatalogData};
 
 /// Explicit infrastructure policy for an enabled physical pool; device preferences are not capacity.
@@ -58,6 +60,33 @@ pub struct LocalResources {
     owner_lease_ms: Counter,
 }
 impl LocalResources {
+    /// Returns only already-bound driver metadata; never discovers or probes an engine.
+    pub(super) fn assessment_capabilities(
+        &self,
+        engine: &EngineIdentity,
+    ) -> Option<&EngineCapabilities> {
+        self.engines.iter().find(|item| &item.engine == engine)
+    }
+    /// Retains only the profile’s explicitly enabled device observations, without reserving them.
+    pub(super) fn assessment_devices(
+        &self,
+        profile: &ModelProfileConfiguration,
+        preferences: &[ironloom_config::factory::DevicePreference],
+    ) -> Vec<DeviceResourceObservation> {
+        self.devices
+            .iter()
+            .filter(|item| {
+                profile
+                    .device_bindings
+                    .contains(&item.placement.device.device_id)
+                    && preferences.iter().any(|preference| {
+                        preference.device_id == item.placement.device.device_id
+                            && preference.enabled
+                    })
+            })
+            .map(|item| item.observation.clone())
+            .collect()
+    }
     /// Binds an existing model root, explicitly selected engine/device metadata and resource policy.
     /// Unknown observations stay unknown; no engine/device/default provider is selected here.
     pub fn new(
@@ -260,10 +289,9 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&next)?)
-            .await
-            .map_err(database)?;
+        self.append_resource_catalog(&mut transaction, previous, &next)
+            .await?;
+        self.require_resource_management(session).await?;
         transaction.commit().await.map_err(database)
     }
     async fn resource_management(
@@ -271,14 +299,7 @@ impl FactoryBackend {
         session: &AuthenticatedSession,
     ) -> Result<ResourceTransaction, ServiceError> {
         self.authenticated(session).await?;
-        let management = Resource::new(ResourceData {
-            kind: ResourceKind::Installation,
-            id: self.installation.clone(),
-            project_id: None,
-        })
-        .map_err(ServiceError::Validation)?;
-        self.require(&session.operator_id, management.clone(), Permission::Manage)
-            .await?;
+        self.require_resource_management(session).await?;
         let mut transaction = self
             .store
             .resource_configuration()
@@ -291,9 +312,34 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
-        self.require(&session.operator_id, management, Permission::Manage)
-            .await?;
+        self.require_resource_management(session).await?;
         Ok(transaction)
+    }
+    /// Reads current canonical pool interests; no observation or admission is performed.
+    pub(super) async fn resource_wait_pools(&self) -> Result<Vec<DeviceId>, ServiceError> {
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let (_, catalog) = resource_state(&mut tx).await?;
+        let pools = catalog
+            .ledger
+            .pools
+            .iter()
+            .map(|pool| pool.device_id.clone())
+            .collect();
+        tx.commit().await.map_err(database)?;
+        Ok(pools)
+    }
+    async fn require_resource_management(
+        &self,
+        session: &AuthenticatedSession,
+    ) -> Result<(), ServiceError> {
+        let management = Resource::new(ResourceData {
+            kind: ResourceKind::Installation,
+            id: self.installation.clone(),
+            project_id: None,
+        })
+        .map_err(ServiceError::Validation)?;
+        self.require(&session.operator_id, management, Permission::Manage)
+            .await
     }
 }
 async fn resource_state(

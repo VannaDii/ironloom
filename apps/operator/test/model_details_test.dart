@@ -67,6 +67,8 @@ void main() {
       expect(submitted!['context_tokens'], '1024');
       expect(submitted!['concurrency'], '1');
       expect(submitted!['repository_id'], model.repositoryId.value);
+      expect(submitted!['host'], model.source.host.value);
+      expect(submitted!['inventory_id'], isNull);
       expect(find.textContaining('Estimated memory: Unknown'), findsOneWidget);
       expect(
         find.textContaining('Backend qualification: unqualified'),
@@ -78,6 +80,28 @@ void main() {
       );
       await tester.pump();
       expect(find.textContaining('Estimated memory:'), findsNothing);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ModelAssessment(
+                client: client,
+                model: model,
+                inventoryId: ActorId('installed'),
+                project: ProjectId('p'),
+                configurationRevision: Counter('1'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('Assess configured engines'));
+      await settleHttp(tester);
+      expect(submitted!['inventory_id'], 'installed');
+      expect(submitted!['host'], isNull);
+      expect(submitted!['repository_id'], isNull);
+      expect(submitted!['revision'], isNull);
       await tester.pumpWidget(const SizedBox());
       client.close();
     },

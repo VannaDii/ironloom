@@ -249,6 +249,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
             "crates/ironloom-core/schemas/validation-errors.schema.json",
         )?,
         schema::<ironloom_core::Counter>("crates/ironloom-core/schemas/counter.schema.json")?,
+        schema::<ironloom_core::git::GitIdentity>(
+            "crates/ironloom-core/schemas/git-identity.schema.json",
+        )?,
         schema::<ironloom_process_graph::factory::PlanTask>(
             "crates/ironloom-process-graph/schemas/plan-task.schema.json",
         )?,
@@ -317,6 +320,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         )?,
         schema::<ironloom_models::factory::ModelSource>(
             "crates/ironloom-models/schemas/model-source.schema.json",
+        )?,
+        schema::<ironloom_service::factory::DownloadProjection>(
+            "crates/ironloom-service/schemas/download-projection.schema.json",
+        )?,
+        schema::<ironloom_service::factory::InstructionCopiesProjection>(
+            "crates/ironloom-service/schemas/instruction-copies-projection.schema.json",
         )?,
         schema::<ironloom_models::factory::DownloadProgress>(
             "crates/ironloom-models/schemas/download-progress.schema.json",

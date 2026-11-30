@@ -28,6 +28,18 @@ struct Body {
     frozen: bool,
 }
 impl Batch {
+    /// Reads the serialized source revision before a freeze transition, without creating a token.
+    pub async fn source_freeze_revision(
+        &mut self,
+        claim: &DispatchLease,
+    ) -> Result<Option<u64>, DatabaseError> {
+        self.require_dispatch(claim).await?;
+        Ok(self
+            .source_freeze_record(claim)
+            .await?
+            .map(|(revision, _)| revision))
+    }
+
     /// Stops new source admission immediately, even while old mutations are still draining.
     /// A newer reconciled live claim may establish a new frozen revision only after source drain.
     /// The caller separately establishes current human/worker and plan authority.

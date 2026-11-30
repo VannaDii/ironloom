@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 /// Validated current resource payload; direct decoding uses the same construction checks.
 pub(super) type ResourceCatalog = Validated<ResourceCatalogData>;
 /// Current resource ledger with immutable per-resident selection provenance.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResourceCatalogData {
     /// Current validated capacity and exact execution ownership.
@@ -15,7 +15,7 @@ pub(super) struct ResourceCatalogData {
     pub loads: Vec<LoadRecord>,
 }
 /// Original nonsecret local-load provenance needed to reconcile execution after caller loss.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoadRecord {
     /// Original centrally issued resident identity.
@@ -101,7 +101,7 @@ pub(super) struct ProcessOwner {
     pub domain: ProcessDomain,
 }
 /// Protected current helper record; this is not an operator or transport view.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HelperProcess {
     /// Immutable helper identity bound by the central residency ledger.
@@ -330,6 +330,13 @@ mod tests {
                 decode(&serde_json::to_vec(&changed).unwrap()).unwrap();
             assert_ne!(key(&changed), expected, "{field}");
         }
+        let mut allowance = serde_json::to_value(&original).unwrap();
+        allowance["options"]["memory_allowance_bytes"] = json!("80");
+        let first: EngineLoadRequest = decode(&serde_json::to_vec(&allowance).unwrap()).unwrap();
+        assert_ne!(key(&first), expected);
+        allowance["options"]["memory_allowance_bytes"] = json!("81");
+        let second: EngineLoadRequest = decode(&serde_json::to_vec(&allowance).unwrap()).unwrap();
+        assert_ne!(key(&first), key(&second));
         let mut cache = serde_json::to_value(&original).unwrap();
         cache["options"]["cache"] = json!({"cache_id":"cache","conversation_id":"conversation","owner":"human","capacity_bytes":"100"});
         let first: EngineLoadRequest = decode(&serde_json::to_vec(&cache).unwrap()).unwrap();

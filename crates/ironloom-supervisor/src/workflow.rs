@@ -51,6 +51,8 @@ mod tests {
         let project = ProjectId::new("project").unwrap();
         let operator = OperatorId::new("owner").unwrap();
         let plan = PlanRevision::new(PlanRevisionData {
+            git_identity: None,
+            git_identity_revision: None,
             integration_order: vec![],
             tasks: vec![],
             validation: None,

@@ -274,8 +274,8 @@ impl ironloom_models::engines::runtime::EngineAuthority for Authority {
                 .args(launch.command.as_std().get_args())
                 .env_clear()
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
             command.current_dir(launch.command.as_std().get_current_dir().unwrap());
             for (key, value) in launch.command.as_std().get_envs() {
@@ -779,8 +779,8 @@ async fn killed_service_leaves_durable_identity_and_parent_death_stops_only_its_
     let mut parent = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "fixture_parent_service", "--nocapture"])
         .env("IRONLOOM_FIXTURE_PARENT_ROOT", root.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -1185,12 +1185,25 @@ fn foreign_listener(root: &std::path::Path) -> tokio::net::TcpListener {
     socket.listen(8).unwrap()
 }
 async fn foreign_connection_bytes(listener: tokio::net::TcpListener) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut connection, _) = listener.accept().await.unwrap();
-        let mut bytes = vec![0; 8192];
-        let count = connection.read(&mut bytes).await.unwrap();
-        bytes.truncate(count);
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert!(bytes.len() < 1024);
+            bytes.push(connection.read_u8().await.unwrap());
+        }
+        // A foreign server can successfully answer health but still cannot pass original proof.
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut extra = Vec::new();
+        connection.take(1024).read_to_end(&mut extra).await.unwrap();
+        assert!(
+            extra.is_empty(),
+            "foreign peer received traffic after its public HEAD"
+        );
         bytes
     })
     .await
@@ -1198,9 +1211,10 @@ async fn foreign_connection_bytes(listener: tokio::net::TcpListener) -> Vec<u8> 
 }
 
 #[tokio::test]
-async fn live_unbound_helper_never_sends_http_bytes_to_a_foreign_listener() {
+async fn live_unbound_helper_sends_only_public_head_to_a_foreign_listener() {
     let (root, driver, load, artifact) = fixture();
     std::fs::write(root.path().join("hold-startup"), []).unwrap();
+    std::fs::write(root.path().join("startup-mode"), "early").unwrap();
     let task = tokio::spawn(async move {
         driver
             .load(
@@ -1212,6 +1226,7 @@ async fn live_unbound_helper_never_sends_http_bytes_to_a_foreign_listener() {
     });
     wait_fixture_file(root.path(), "helper.pid").await;
     let listener = foreign_listener(root.path());
+    std::fs::remove_file(root.path().join("hold-startup")).unwrap();
     // The original captured child is still alive, but has never bound its endpoint.
     let pid = std::fs::read_to_string(root.path().join("helper.pid")).unwrap();
     assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
@@ -1226,14 +1241,14 @@ async fn live_unbound_helper_never_sends_http_bytes_to_a_foreign_listener() {
     .await
     .unwrap();
     assert!(
-        bytes.is_empty(),
-        "foreign listener received HTTP bytes before ownership admission"
+        bytes == b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        "foreign listener received data beyond the fixed public handshake"
     );
     assert!(!root.path().join("generation-requested").exists());
 }
 
 #[tokio::test]
-async fn reconnect_never_sends_http_bytes_to_a_replacement_listener_while_helper_lives() {
+async fn reconnect_sends_only_public_head_to_a_replacement_listener_while_helper_lives() {
     let source = "exact verified source before endpoint replacement";
     let (root, driver, load, artifact) = template_fixture(source, None, None);
     std::fs::write(
@@ -1268,9 +1283,99 @@ async fn reconnect_never_sends_http_bytes_to_a_replacement_listener_while_helper
     .unwrap();
     kernel.stop().await.unwrap();
     assert!(
-        bytes.is_empty(),
-        "replacement listener received HTTP bytes on reconnect"
+        bytes == b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        "replacement listener received data beyond the fixed public handshake"
     );
     assert!(!completed);
     assert!(!root.path().join("generation-requested").exists());
+}
+
+#[tokio::test]
+async fn original_output_hint_confirms_once_and_failed_confirmation_never_retries() {
+    for (mode, success) in [("duplicate", true), ("fail-confirmation", false)] {
+        let (root, driver, load, artifact) = fixture();
+        std::fs::write(root.path().join("startup-mode"), mode).unwrap();
+        let result = driver
+            .load(
+                &load,
+                artifact,
+                ironloom_core::ResidentModelId::new("resident").unwrap(),
+            )
+            .await;
+        assert_eq!(result.is_ok(), success, "{mode}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("metadata-requests")).unwrap(),
+            "models\n"
+        );
+        if let Ok(kernel) = result {
+            kernel.stop().await.unwrap();
+        }
+        assert!(!root.path().join("generation-requested").exists());
+    }
+}
+
+#[tokio::test]
+async fn original_output_exit_eof_malformed_or_oversize_never_queries_metadata() {
+    for mode in ["exit", "stdout-eof", "malformed", "oversized"] {
+        let (root, driver, load, artifact) = fixture();
+        std::fs::write(root.path().join("startup-mode"), mode).unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                driver.load(
+                    &load,
+                    artifact,
+                    ironloom_core::ResidentModelId::new("resident").unwrap()
+                )
+            )
+            .await
+            .unwrap()
+            .is_err(),
+            "{mode}"
+        );
+        assert!(!root.path().join("metadata-requests").exists(), "{mode}");
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("owned-process.json")).unwrap())
+                .unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", record["pid"])).exists(),
+            "{mode}"
+        );
+        assert_eq!(record["state"], "stopped", "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn absent_original_hint_never_queries_and_caller_loss_reaps_and_drains() {
+    let (root, driver, load, artifact) = fixture();
+    std::fs::write(root.path().join("startup-mode"), "no-hint").unwrap();
+    let task = tokio::spawn(async move {
+        driver
+            .load(
+                &load,
+                artifact,
+                ironloom_core::ResidentModelId::new("resident").unwrap(),
+            )
+            .await
+    });
+    wait_fixture_file(root.path(), "listener-ready").await;
+    assert!(!root.path().join("metadata-requests").exists());
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let record: Value = serde_json::from_slice(
+                &std::fs::read(root.path().join("owned-process.json")).unwrap(),
+            )
+            .unwrap();
+            if record["state"] == "stopped" {
+                assert!(!std::path::Path::new(&format!("/proc/{}", record["pid"])).exists());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!root.path().join("metadata-requests").exists());
 }

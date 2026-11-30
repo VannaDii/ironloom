@@ -53,3 +53,10 @@ pub mod merges;
 
 #[cfg(unix)]
 mod content;
+
+/// Native notification of changes to an originally observed source tree.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod observation;
+
+/// Original creator-owned repository initialization and read-only native observation.
+pub mod projects;
