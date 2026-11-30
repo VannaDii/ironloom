@@ -11,12 +11,13 @@ String copies(
   String assignment = 'A',
   String? copyAssignment,
   String? id,
+  String content = 'current content',
 }) =>
     'event: ironloom.instructions\nid: ${id ?? cursor}\ndata: ${jsonEncode({
       'assignment_id': assignment,
       'watermark': cursor,
-      'copies': copyAssignment == null ? [] : [
-              {'assignment_id': copyAssignment, 'instruction_id': 'role', 'revision': '1', 'acknowledged_revision': '0', 'content': 'current content'},
+      'copies': copyAssignment == null ? <Object?>[] : <Object?>[
+              {'assignment_id': copyAssignment, 'instruction_id': 'role', 'revision': '1', 'acknowledged_revision': '0', 'content': content},
             ],
     })}\n\n';
 IronloomClient client(String body, {void Function(http.Request)? request}) =>
@@ -99,10 +100,57 @@ void main() {
     await bytes.close();
     api.close();
   });
+  test(
+    'instruction snapshots retain the existing response allowance on reconnect',
+    () async {
+      final empty = jsonDecode(
+        copies(
+          '8',
+          copyAssignment: 'A',
+          content: '',
+        ).split('data: ').last.trim(),
+      ) as Map<String, Object?>;
+      final listOverhead = utf8.encode(jsonEncode(empty['copies'])).length;
+      for (final length in [
+        1100 * 1024,
+        IronloomClient.maxResponseBytes - listOverhead,
+      ]) {
+        final content = 'x' * length;
+        final body = copies('8', copyAssignment: 'A', content: content);
+        final projection = jsonDecode(
+          body.split('data: ').last.trim(),
+        ) as Map<String, Object?>;
+        final api = IronloomClient(
+          ServerConnection(Uri.parse('https://service/')),
+          MockClient(
+            (request) async => http.Response(
+              request.url.path.endsWith('/events')
+                  ? body
+                  : jsonEncode(projection['copies']),
+              200,
+            ),
+          ),
+        );
+        expect(
+          (await api.instructionCopies(AssignmentId('A'))).single.content,
+          content,
+        );
+        final value = await api
+            .instructionCopyUpdates(AssignmentId('A'), after: Counter('7'))
+            .single;
+        expect(value.copies.single.content, content);
+        api.close();
+      }
+    },
+  );
   test('malformed and oversized frames remain bounded with explicit terminal errors', () async {
     for (final body in [
       'event: ironloom.instructions\nid: 0\ndata: {broken}\n\n',
-      'data: ${'x' * (1024 * 1024 + 1)}\n\n',
+      copies(
+        '0',
+        copyAssignment: 'A',
+        content: 'x' * (IronloomClient.maxResponseBytes + 1),
+      ),
     ]) {
       final api = client(body);
       await expectLater(

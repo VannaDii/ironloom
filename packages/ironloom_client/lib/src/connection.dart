@@ -452,7 +452,25 @@ final class IronloomClient {
     (value) =>
         value.assignmentId.value == id.value &&
         value.copies.every((copy) => copy.assignmentId.value == id.value),
+    maximumFrameBytes: _instructionFrameBound(id),
   );
+
+  // Preserve the existing copy-list response allowance plus its route-specific
+  // JSON/SSE envelope. Watermarks are canonical unsigned 64-bit decimals.
+  static int _instructionFrameBound(AssignmentId assignment) {
+    const maximumWatermark = '18446744073709551615';
+    final envelope = jsonEncode({
+      'assignment_id': assignment.toJson(),
+      'watermark': maximumWatermark,
+      'copies': <Object?>[],
+    });
+    return maxResponseBytes +
+        utf8
+            .encode(
+              'event: ironloom.instructions\nid: $maximumWatermark\ndata: $envelope\n\n',
+            )
+            .length;
+  }
 
   Stream<T> _projectionEvents<T>(
     String path,
@@ -460,8 +478,9 @@ final class IronloomClient {
     Counter? after,
     T Function(Object?) parse,
     Counter Function(T) watermark,
-    bool Function(T) owns,
-  ) {
+    bool Function(T) owns, {
+    int maximumFrameBytes = 1024 * 1024,
+  }) {
     final abort = Completer<void>();
     StreamSubscription<SseFrame>? frames;
     var canceled = false;
@@ -506,7 +525,11 @@ final class IronloomClient {
             return;
           }
           Counter? last;
-          frames = decodeSse(response.stream).listen(
+          final decoded = decodeSse(
+            response.stream,
+            maximumFrameBytes: maximumFrameBytes,
+          );
+          frames = decoded.listen(
             (frame) {
               try {
                 if (frame.event == 'ironloom.error') {
