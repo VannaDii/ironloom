@@ -34,6 +34,11 @@ impl FileCatalog for Catalog {
 }
 struct Observer {
     changes: tokio::sync::watch::Sender<u64>,
+    waiting: Notify,
+    loads: std::sync::atomic::AtomicUsize,
+    verify_lock: Mutex<Option<std::path::PathBuf>>,
+    cancel_writes: std::sync::atomic::AtomicUsize,
+    fail_cancel_write: std::sync::atomic::AtomicUsize,
     progress: Mutex<DownloadProgress>,
     verified: Mutex<usize>,
     published: Mutex<Vec<VerifiedFile>>,
@@ -51,6 +56,7 @@ impl DownloadObserver for Observer {
     ) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
         Box::pin(async move {
             let mut changes = self.changes.subscribe();
+            self.waiting.notify_one();
             loop {
                 let current = self.load(id.clone()).await?;
                 if until.matches(&current) {
@@ -65,6 +71,7 @@ impl DownloadObserver for Observer {
     }
     fn load(&self, _: ActorId) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
         Box::pin(async {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(
                 self.load_delay_ms
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -75,6 +82,19 @@ impl DownloadObserver for Observer {
     }
     fn progress(&self, value: DownloadProgress) -> BoxFuture<'_, Result<(), AdapterError>> {
         Box::pin(async move {
+            if value.cancel_requested {
+                let ordinal = self
+                    .cancel_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if ordinal
+                    == self
+                        .fail_cancel_write
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(AdapterError::Unavailable);
+                }
+            }
             let mut current = self.progress.lock().unwrap();
             let mut data = (*value).clone();
             data.cancel_requested |= current.cancel_requested;
@@ -153,6 +173,15 @@ impl DownloadObserver for Observer {
             {
                 return Err(AdapterError::Unavailable);
             }
+            if let Some(path) = self.verify_lock.lock().unwrap().as_ref() {
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap();
+                lock.try_lock()
+                    .expect("original physical writer released before terminal publication");
+            }
             assert!(!files.is_empty());
             *self.published.lock().unwrap() = files;
             *self.verified.lock().unwrap() += 1;
@@ -167,6 +196,11 @@ fn progress(id: &str) -> DownloadProgress {
 fn observer() -> Arc<Observer> {
     Arc::new(Observer {
         changes: tokio::sync::watch::channel(0).0,
+        waiting: Notify::new(),
+        loads: std::sync::atomic::AtomicUsize::new(0),
+        verify_lock: Mutex::new(None),
+        cancel_writes: std::sync::atomic::AtomicUsize::new(0),
+        fail_cancel_write: std::sync::atomic::AtomicUsize::new(0),
         progress: Mutex::new(progress("job")),
         verified: Mutex::new(0),
         published: Mutex::new(Vec::new()),
@@ -931,4 +965,174 @@ async fn refused_archive_resets_only_after_fenced_persistence_and_recovers_under
         std::fs::read(root.path().join(&checkpoint.path)).unwrap(),
         valid
     );
+}
+
+#[tokio::test]
+async fn quiet_original_writer_waits_for_push_without_recurring_status_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let (started, ready) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = [0; 8192];
+        assert!(socket.read(&mut input).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+            .await
+            .unwrap();
+        started.send(()).unwrap();
+        assert_eq!(socket.read(&mut input).await.unwrap(), 0);
+    });
+    let owner = downloader(root.path(), &url, Some(8), None, 16, observer.clone());
+    let transfer = tokio::spawn(async move { owner.transfer(progress("job")).await });
+    ready.await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        observer.waiting.notified(),
+    )
+    .await
+    .expect("quiet writer registered its pushed control wait");
+    // Allow the one initial read to complete; subsequent silence must issue no status reads.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let loads = observer.loads.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(
+        observer.loads.load(std::sync::atomic::Ordering::SeqCst),
+        loads
+    );
+    let mut requested = (*observer.progress.lock().unwrap()).clone();
+    let mut data = (*requested).clone();
+    data.cancel_requested = true;
+    requested = DownloadProgress::new(data).unwrap();
+    observer.progress(requested).await.unwrap();
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), transfer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(stopped.cancel_requested && stopped.terminated);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_terminal_callback_runs_after_original_source_lock_release() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    *observer.verify_lock.lock().unwrap() = Some(root.path().join(format!(
+        ".{}.lock",
+        ironloom_models::sources::downloads::installation_key(&progress("job").source)
+    )));
+    let (url, server) = server(b"abcd", "200 OK", None).await;
+    let result = downloader(root.path(), &url, Some(4), None, 16, observer.clone())
+        .transfer(progress("job"))
+        .await
+        .unwrap();
+    assert!(result.terminated);
+    assert_eq!(*observer.verified.lock().unwrap(), 1);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn absent_original_completion_stays_uncertain_even_with_an_available_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    let other = downloader(
+        root.path(),
+        "http://127.0.0.1:1/file",
+        None,
+        None,
+        16,
+        observer.clone(),
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(7),
+        other.cancel(ActorId::new("job").unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.cancel_requested && !result.terminated);
+    assert_eq!(*observer.verified.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn genuine_local_finish_after_writer_error_can_confirm_pending_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    observer
+        .fail_cancel_write
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let (started, ready) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = [0; 8192];
+        assert!(socket.read(&mut input).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+            .await
+            .unwrap();
+        started.send(()).unwrap();
+        assert_eq!(socket.read(&mut input).await.unwrap(), 0);
+    });
+    let owner = downloader(root.path(), &url, Some(8), None, 16, observer.clone());
+    let writer_owner = owner.clone();
+    let transfer = tokio::spawn(async move { writer_owner.transfer(progress("job")).await });
+    ready.await.unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        owner.cancel(ActorId::new("job").unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.cancel_requested && result.terminated);
+    assert!(
+        transfer.await.unwrap().is_err(),
+        "real original writer failed its terminal precursor write"
+    );
+    assert_eq!(
+        observer
+            .cancel_writes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_original_fact_does_not_bypass_a_currently_held_source_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    let mut data = (*progress("job")).clone();
+    data.terminated = true;
+    observer
+        .progress(DownloadProgress::new(data).unwrap())
+        .await
+        .unwrap();
+    let path = root.path().join(format!(
+        ".{}.lock",
+        ironloom_models::sources::downloads::installation_key(&progress("job").source)
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    lock.try_lock().unwrap();
+    let other = downloader(
+        root.path(),
+        "http://127.0.0.1:1/file",
+        None,
+        None,
+        16,
+        observer.clone(),
+    );
+    assert!(other.cancel(ActorId::new("job").unwrap()).await.is_err());
+    assert!(observer.progress.lock().unwrap().terminated);
 }

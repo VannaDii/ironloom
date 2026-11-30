@@ -819,6 +819,7 @@ impl DownloadExecutor for FileDownloads {
         Box::pin(async move {
             let current = self.observer.load(id.clone()).await?;
             if current.terminated {
+                let _lock = self.source_lock(&current.source)?;
                 return Ok(current);
             }
             let requested = self.stopped(current).await?;
@@ -829,15 +830,32 @@ impl DownloadExecutor for FileDownloads {
                     job.finished.clone()
                 })
             };
-            if let Some(done) = finished.as_mut() {
-                let _ = tokio::time::timeout(CANCEL_WAIT, async {
-                    while !*done.borrow() {
+            let local_finished = if let Some(done) = finished.as_mut() {
+                tokio::time::timeout(CANCEL_WAIT, async {
+                    loop {
+                        if *done.borrow() {
+                            return true;
+                        }
                         if done.changed().await.is_err() {
-                            break;
+                            return false;
                         }
                     }
                 })
-                .await;
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if local_finished {
+                // The retained original adapter observed its own writer future and physical
+                // cleanup ending, including an error before durable terminal publication.
+                let _lock = self.source_lock(&requested.source)?;
+                let value = self.observer.load(id).await?;
+                return if value.terminated {
+                    Ok(value)
+                } else {
+                    self.cancelled(value).await
+                };
             }
             // The terminal fact belongs to this original writer. An available lock or elapsed
             // deadline alone cannot establish that the original HTTP/file work has stopped.

@@ -14,6 +14,7 @@ pub(crate) struct DownloadControl {
 impl DownloadControl {
     pub(crate) async fn next(&mut self) -> Result<(), ServiceError> {
         tokio::select! {
+            biased;
             _ = tokio::time::sleep_until(self.deadline) => Err(ServiceError::Authentication(AuthenticationError::Unauthenticated)),
             result = self.grants.next() => result.map_err(|_| ServiceError::Unavailable),
             (result, _, _) = select_all(self.scopes.iter_mut().map(|scope| Box::pin(scope.next()))) => {

@@ -1,3 +1,5 @@
+#[path = "downloads/control_cases.rs"]
+mod control_cases;
 use base64::Engine;
 use ironloom_core::*;
 use ironloom_models::{
@@ -36,7 +38,13 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-struct Grants(tokio::sync::watch::Sender<bool>);
+struct Grants(tokio::sync::watch::Sender<bool>, ReadHold);
+#[derive(Default)]
+struct ReadHold {
+    next: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 struct Invalidations(tokio::sync::watch::Receiver<bool>);
 impl AuthorityInvalidation for Invalidations {
     fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
@@ -58,6 +66,10 @@ impl Authority for Grants {
     }
     fn check(&self, _: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async {
+            if self.1.next.swap(false, Ordering::SeqCst) {
+                self.1.entered.notify_one();
+                self.1.release.notified().await;
+            }
             if *self.0.borrow() {
                 AuthorizationOutcome::Allowed
             } else {
@@ -175,7 +187,10 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
         .initialize(&id("download-fixture"), b"fixture-token")
         .await
         .unwrap();
-    let grants = Arc::new(Grants(tokio::sync::watch::channel(true).0));
+    let grants = Arc::new(Grants(
+        tokio::sync::watch::channel(true).0,
+        ReadHold::default(),
+    ));
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -560,6 +575,7 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
     );
     assert!(current.reset(attempt.download_id.clone()).await.is_err());
     assert!(original.verified(final_source, vec![file]).await.is_err());
+    control_cases::generation_fence_after_physical_release(&store, &backend, &session).await;
     archive_and_reused_file_publish_measured_counts_before_verification_cutoff(
         &store,
         &backend,
@@ -612,6 +628,7 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
             .await
             .is_err()
     );
+    control_cases::run(&store, &backend, &auth, &grants).await;
 }
 
 // Deterministic USTAR+gzip containing only inert weights.bin and config.json, with zero timestamps.
@@ -643,6 +660,12 @@ struct StopAfterVerification {
     inner: Arc<DownloadRuntime>,
     root: PathBuf,
     archive_checkpoints: Arc<std::sync::atomic::AtomicUsize>,
+    before_verified: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 impl DownloadObserver for StopAfterVerification {
     fn wait(
@@ -698,6 +721,11 @@ impl DownloadObserver for StopAfterVerification {
         files: Vec<VerifiedFile>,
     ) -> BoxFuture<'_, Result<(), AdapterError>> {
         Box::pin(async move {
+            let cutoff = self.before_verified.lock().unwrap().take();
+            if let Some((entered, release)) = cutoff {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
             self.inner.verified(source, files).await?;
             Err(AdapterError::Interrupted)
         })
@@ -777,6 +805,7 @@ async fn archive_and_reused_file_publish_measured_counts_before_verification_cut
             inner: inner.clone(),
             root: root.into(),
             archive_checkpoints: archive_checkpoints.clone(),
+            before_verified: std::sync::Mutex::new(None),
         });
         let bytes = if archive {
             bundle.clone()

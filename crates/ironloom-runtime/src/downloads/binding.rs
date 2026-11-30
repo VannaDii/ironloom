@@ -124,7 +124,14 @@ impl DownloadObserver for DownloadRuntime {
                 .await
                 .map_err(service)?;
             loop {
-                let progress = self.load(id.clone()).await?;
+                // A new actual invalidation supersedes an older read-only authority snapshot.
+                // Keep the known session deadline and invalidations polled even while that read
+                // is blocked on a remote authority or owning database lock.
+                let progress = tokio::select! {
+                    biased;
+                    result = control.next() => { result.map_err(service)?; continue; },
+                    result = self.load(id.clone()) => result?,
+                };
                 if until.matches(&progress) {
                     return Ok(progress);
                 }
