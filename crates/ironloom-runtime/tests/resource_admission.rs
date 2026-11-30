@@ -6,7 +6,7 @@ use ironloom_models::{
 };
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome, Permission},
-    live::{Authority, AuthorizationError, Relationship},
+    live::{Authority, AuthorityInvalidation, AuthorizationError, Relationship},
     resources::identity::{DeviceEvidence, HardwareScope, reconcile},
 };
 use ironloom_runtime::{
@@ -33,13 +33,42 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default)]
 struct Grants {
     deny_human: AtomicBool,
     deny_worker: AtomicBool,
     deny_manage: AtomicBool,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+impl Default for Grants {
+    fn default() -> Self {
+        Self {
+            deny_human: AtomicBool::new(false),
+            deny_worker: AtomicBool::new(false),
+            deny_manage: AtomicBool::new(false),
+            changes: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+struct GrantInvalidation(tokio::sync::watch::Receiver<u64>);
+impl AuthorityInvalidation for GrantInvalidation {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async move {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)
+        })
+    }
 }
 impl Authority for Grants {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn AuthorityInvalidation>, AuthorizationError>> {
+        Box::pin(async move {
+            Ok(Box::new(GrantInvalidation(self.changes.subscribe()))
+                as Box<dyn AuthorityInvalidation>)
+        })
+    }
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
             if request.permission == Permission::Manage && self.deny_manage.load(Ordering::SeqCst) {
@@ -63,7 +92,10 @@ impl Authority for Grants {
         _: Vec<Relationship>,
         _: Vec<Relationship>,
     ) -> BoxFuture<'_, Result<(), AuthorizationError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.changes.send_modify(|revision| *revision += 1);
+            Ok(())
+        })
     }
     fn bootstrap(&self, _: OperatorId) -> BoxFuture<'_, Result<(), AuthorizationError>> {
         Box::pin(async { Ok(()) })
@@ -115,11 +147,23 @@ impl ironloom_models::providers::Provider for LocalRequest {
         >,
     > {
         Box::pin(async move {
+            use ironloom_storage::postgres::changes::{CHANGE_PAGE_LIMIT, ChangeScope};
+            let mut cursors = Vec::new();
+            for scope in [
+                ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap()),
+                ChangeScope::Node(self.binding.claim.node_id.clone()),
+                ChangeScope::Assignment(self.binding.claim.assignment_id.clone()),
+            ] {
+                cursors.push(catalog_events::cursor(&self.store, scope).await);
+            }
             let admission = self
                 .backend
                 .engine_inference(&self.binding, &request, &self.resident)
                 .await
                 .map_err(|_| ironloom_models::providers::AdapterError::Unavailable)?;
+            for cursor in &mut cursors {
+                *cursor = catalog_events::assert_next(&self.store, cursor).await;
+            }
             assert!(
                 self.backend
                     .engine_inference(&self.binding, &request, &self.resident)
@@ -135,6 +179,22 @@ impl ironloom_models::providers::Provider for LocalRequest {
                 .engine_inference_completed(&admission, &request.inference_id)
                 .await
                 .unwrap();
+            for cursor in &mut cursors {
+                *cursor = catalog_events::assert_next(&self.store, cursor).await;
+            }
+            self.backend
+                .engine_inference_completed(&admission, &request.inference_id)
+                .await
+                .unwrap();
+            for cursor in &cursors {
+                assert!(
+                    self.store
+                        .changes(cursor, CHANGE_PAGE_LIMIT)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
             // No completion response event has reached the durable role runner yet.
             // Its inference row is still Running, but this exact kernel request is finished.
             let completed = catalog_state(&self.store).await;
@@ -1106,6 +1166,9 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
             "confirmed original helper stop is idempotent"
         );
     }
+    // The reviewed response owner opens the shared dedicated listener; close that original
+    // store before dropping this fixture's successful disposable database.
+    fixture.store.close().await;
     drop(fixture);
     drop(auth);
     pool.close().await;
@@ -3853,3 +3916,6 @@ async fn explicit_allowance_reserves_total_once_with_headroom_and_exact_current_
     assert_eq!(fixture.state().await, state);
     database.cleanup(fixture).await;
 }
+
+#[path = "resource_admission/catalog_events.rs"]
+mod catalog_events;

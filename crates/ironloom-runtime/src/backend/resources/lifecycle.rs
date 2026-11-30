@@ -38,11 +38,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
     /// Keeps original physical execution protected after its owned stream ends without confirmation.
     /// An ID rejected before dispatch has no execution to mark; confirmed stopped/completed IDs
@@ -68,11 +65,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     /// Returns a renewal cadence derived only from this service's explicit residency lease.
@@ -121,11 +115,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     /// Records an actual owned engine load result before checking whether its caller may use it.
@@ -181,11 +172,8 @@ impl FactoryBackend {
         }
         .map_err(|_| ServiceError::Conflict)?;
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)?;
+        self.commit_resource_catalog(transaction, previous, &catalog)
+            .await?;
         if expired {
             Err(ServiceError::Conflict)
         } else {
@@ -221,11 +209,8 @@ impl FactoryBackend {
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
         let resident = original_resident(&catalog, admission, &self.infrastructure.node_id)?;
         let result = super::authority::allocation(&catalog.ledger, resident)?;
-        transaction
-            .save(previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)?;
+        self.commit_resource_catalog(transaction, previous, &catalog)
+            .await?;
         Ok(result)
     }
 
@@ -244,11 +229,8 @@ impl FactoryBackend {
             .uncertain(&admission.resident_id, &admission.owner)
             .map_err(|_| ServiceError::Conflict)?;
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 }
 

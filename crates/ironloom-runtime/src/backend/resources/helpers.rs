@@ -284,11 +284,8 @@ impl FactoryBackend {
         load.helper = Some(helper);
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     async fn helper_snapshot(
@@ -337,11 +334,8 @@ impl FactoryBackend {
             loads,
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     async fn helper_aborted(
@@ -369,11 +363,8 @@ impl FactoryBackend {
             .map_err(|_| ServiceError::Conflict)?;
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     /// Records original helper termination only after its reaped kernel identity has disappeared.
@@ -413,11 +404,8 @@ impl FactoryBackend {
         )?;
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 }
 

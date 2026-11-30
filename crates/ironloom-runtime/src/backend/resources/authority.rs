@@ -410,12 +410,14 @@ impl FactoryBackend {
         loads.push(origin);
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_engine_resource_catalog(
+            context,
+            binding,
+            &catalog,
+            Some(&demand),
+            result.owner.expires_at_ms,
+        )
+        .await?;
         Ok(EngineReservation::Admitted(result))
     }
     /// Rechecks the exact service-issued reservation set and returns its original resident identity.
@@ -631,12 +633,14 @@ impl FactoryBackend {
             .push(request.inference_id.clone());
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_engine_resource_catalog(
+            context,
+            binding,
+            &catalog,
+            None,
+            admission.owner.expires_at_ms,
+        )
+        .await?;
         Ok(admission)
     }
     /// Admits an idle unload without releasing reservations before actual engine/helper stop.
@@ -702,12 +706,14 @@ impl FactoryBackend {
             loads: context.catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_engine_resource_catalog(
+            context,
+            binding,
+            &catalog,
+            None,
+            admission.owner.expires_at_ms,
+        )
+        .await?;
         Ok(admission)
     }
 
@@ -753,6 +759,72 @@ impl FactoryBackend {
         context.transaction.commit().await.map_err(database)?;
         Ok(observations)
     }
+    async fn commit_engine_resource_catalog(
+        &self,
+        mut context: Context,
+        binding: &EngineRequestBinding,
+        next: &ResourceCatalog,
+        new_demand: Option<&[PoolDemand]>,
+        original_owner_expires: Counter,
+    ) -> Result<(), ServiceError> {
+        self.append_resource_catalog(&mut context.transaction, context.previous, next)
+            .await?;
+        // Keep the original transaction and request. The append can wait after any of the
+        // initial current-grant checks; no new context, request, selection or reservation is made.
+        let run = stored_run(
+            context
+                .transaction
+                .get("assignment", &actor(binding.claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or_else(forbidden)?,
+            &binding.claim.assignment_id,
+        )?;
+        self.role_authority(&binding.claim, &run).await?;
+        self.require_worker(
+            &run.operator_id,
+            &binding.worker_id,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        let source = self
+            .source_access(
+                &binding.session,
+                Some(&run.project_id),
+                &context.model.source.host,
+            )
+            .await?;
+        let (global, project) = self.configuration_records(Some(&run.project_id)).await?;
+        let current = actor(&hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&global, &project, &source.binding, &binding.load))
+                .map_err(|_| ServiceError::Unavailable)?,
+        )))?;
+        if source.binding != context.source_binding || current != binding.configuration_binding {
+            return Err(ServiceError::Conflict);
+        }
+        let now = Counter::new(
+            context
+                .transaction
+                .database_time_ms()
+                .await
+                .map_err(database)?,
+        );
+        if original_owner_expires <= now {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(demand) = new_demand {
+            // The untouched pre-reservation ledger excludes this candidate; its exact demand
+            // must remain eligible at final DB time, without double-counting its staged claims.
+            context
+                .catalog
+                .ledger
+                .check_capacity(demand, now)
+                .map_err(|_| ServiceError::Conflict)?;
+        }
+        context.transaction.commit().await.map_err(database)
+    }
+
     async fn checked_engine_context(
         &self,
         binding: &EngineRequestBinding,
