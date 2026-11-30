@@ -143,11 +143,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(revision, &value(&next)?)
+        self.commit_resource_catalog(transaction, revision, &next)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     async fn refresh_transaction(

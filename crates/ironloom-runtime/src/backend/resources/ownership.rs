@@ -157,11 +157,8 @@ impl FactoryBackend {
             catalog.ledger = super::lifecycle::confirmed_stop(&catalog.ledger, &id, &owner)?;
         }
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
-        transaction
-            .save(current_revision, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, current_revision, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 }
 

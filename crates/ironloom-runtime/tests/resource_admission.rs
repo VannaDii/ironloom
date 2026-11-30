@@ -3741,3 +3741,6 @@ async fn idle_eviction_fences_reuse_and_retains_capacity_until_stop_after_caller
     drop((owner, driver));
     database.cleanup(fixture).await;
 }
+
+#[path = "resource_admission/catalog_events.rs"]
+mod catalog_events;

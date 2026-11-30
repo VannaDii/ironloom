@@ -410,12 +410,8 @@ impl FactoryBackend {
         loads.push(origin);
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_resource_catalog(context.transaction, context.previous, &catalog)
+            .await?;
         Ok(EngineReservation::Admitted(result))
     }
     /// Rechecks the exact service-issued reservation set and returns its original resident identity.
@@ -631,12 +627,8 @@ impl FactoryBackend {
             .push(request.inference_id.clone());
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_resource_catalog(context.transaction, context.previous, &catalog)
+            .await?;
         Ok(admission)
     }
     /// Admits an idle unload without releasing reservations before actual engine/helper stop.
@@ -702,12 +694,8 @@ impl FactoryBackend {
             loads: context.catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_resource_catalog(context.transaction, context.previous, &catalog)
+            .await?;
         Ok(admission)
     }
 

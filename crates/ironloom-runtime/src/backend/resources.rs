@@ -2,6 +2,7 @@
 use super::*;
 mod authority;
 mod callbacks;
+mod changes;
 mod eviction;
 #[cfg(target_os = "linux")]
 mod helpers;
@@ -260,11 +261,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&next)?)
+        self.commit_resource_catalog(transaction, previous, &next)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
     async fn resource_management(
         &self,
