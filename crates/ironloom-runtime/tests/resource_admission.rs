@@ -1691,6 +1691,26 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
     let next = fixture.case("drain-waiting", "2048").await;
     let process = id("drain-original-process");
     let mutation = id("drain-original-mutation");
+    let workspace_mutation = id(&format!("workspace-{}", next.claim.assignment_id.as_str()));
+    let projects_root = fixture.root.path().join("projects");
+    let base = ironloom_worktrees::lifecycle::Workspace::repository_revision(
+        &projects_root,
+        &next.claim.project_id,
+    )
+    .await
+    .unwrap();
+    let binding = ironloom_worktrees::factory::AssignmentWorkspace::new(
+        ironloom_worktrees::factory::AssignmentWorkspaceData {
+            project_id: next.claim.project_id.clone(),
+            assignment_id: next.claim.assignment_id.clone(),
+            owner_node: fixture.node.clone(),
+            branch: BranchName::new(format!("assignment/{}", next.claim.assignment_id.as_str()))
+                .unwrap(),
+            base_revision: base.clone(),
+            mutation_fence: next.claim.fence,
+        },
+    )
+    .unwrap();
     let mut admitted = original_batch(&fixture, "drain-admit-original-ledgers").await;
     admitted
         .prepare_process(
@@ -1720,7 +1740,41 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
         )
         .await
         .unwrap();
+    admitted
+        .prepare_mutation(
+            &next.claim,
+            &workspace_mutation,
+            &id("workspace.create"),
+            &json!(binding),
+        )
+        .await
+        .unwrap();
+    admitted
+        .put(
+            "assignment_workspace",
+            &id(next.claim.assignment_id.as_str()),
+            Some(&next.claim.project_id),
+            Some(&id(next.claim.assignment_id.as_str())),
+            None,
+            &json!(binding),
+        )
+        .await
+        .unwrap();
     admitted.commit(&json!({})).await.unwrap();
+    // Actual Git work applied, but its original outcome transaction was lost.
+    let workspace = ironloom_worktrees::lifecycle::Workspace::open(
+        &projects_root,
+        &next.claim.project_id,
+        &next.claim.assignment_id,
+        &base,
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        workspace.root().join("retained-original.txt"),
+        "retain original workspace bytes",
+    )
+    .unwrap();
     let mut changes = fixture
         .store
         .subscribe_current_changes(ChangeScope::Assignment(next.claim.assignment_id.clone()))
@@ -1756,7 +1810,7 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
     let mut rollback = original_batch(&fixture, "drain-rollback-terminal").await;
     assert!(
         rollback
-            .observe_process(&next.claim, &process, ProcessState::NotStarted)
+            .observe_mutation(&next.claim, &workspace_mutation, MutationState::Applied)
             .await
             .unwrap()
     );
@@ -1769,12 +1823,12 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
     assert_eq!(
         fixture
             .store
-            .process(&process)
+            .mutation(&workspace_mutation)
             .await
             .unwrap()
             .unwrap()
             .state,
-        ProcessState::Prepared
+        MutationState::Pending
     );
     assert!(tokio::time::timeout(BLOCKED, &mut task).await.is_err());
     let mut first_done = original_batch(&fixture, "drain-mutation-not-started").await;
@@ -1813,6 +1867,15 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
         .unwrap();
     last_done.append_changes(&hints).await.unwrap();
     last_done.commit(&json!({})).await.unwrap();
+    assert!(
+        tokio::time::timeout(BLOCKED, &mut task).await.is_err(),
+        "the original pending workspace is now the last blocker"
+    );
+    fixture
+        .backend
+        .reconcile_assignment_workspace(&next.claim, &next.worker_id)
+        .await
+        .unwrap();
     let progress = tokio::time::timeout(WAIT, task)
         .await
         .expect("final committed completion must wake actual drain without another event")
@@ -1830,6 +1893,40 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
         .unwrap();
     assert_eq!(wait.body["released"], true);
     assert!(fixture.store.observe_claim(&next.claim).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(workspace.root().join("retained-original.txt")).unwrap(),
+        "retain original workspace bytes"
+    );
+    let before_replay: String =
+        sqlx::query_scalar("SELECT sequence::text FROM ironloom.change_heads WHERE scope=$1")
+            .bind(
+                serde_json::to_string(&ChangeScope::Assignment(next.claim.assignment_id.clone()))
+                    .unwrap(),
+            )
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    // Historical physical reconciliation does not adopt/revive the now-released claim.
+    assert!(matches!(
+        fixture
+            .backend
+            .reconcile_assignment_workspace(&next.claim, &next.worker_id)
+            .await,
+        Err(ServiceError::Conflict)
+    ));
+    let after_replay: String =
+        sqlx::query_scalar("SELECT sequence::text FROM ironloom.change_heads WHERE scope=$1")
+            .bind(
+                serde_json::to_string(&ChangeScope::Assignment(next.claim.assignment_id.clone()))
+                    .unwrap(),
+            )
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        before_replay, after_replay,
+        "identical historical observation must remain silent"
+    );
     assert!(driver.kernel.requests.lock().unwrap().is_empty());
     assert!(
         driver.kernel.alive.load(Ordering::SeqCst),
