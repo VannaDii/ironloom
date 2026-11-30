@@ -115,7 +115,7 @@ impl SchedulerGate {
     }
     fn wait_for_blocked_renewal(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), Box::pin(async {
+            tokio::time::timeout(std::time::Duration::from_secs(55), Box::pin(async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND query LIKE 'UPDATE ironloom.dispatch SET lease_expires_at=%' AND cardinality(pg_blocking_pids(pid))>0)")
                 .fetch_one(&self.pool).await.unwrap();

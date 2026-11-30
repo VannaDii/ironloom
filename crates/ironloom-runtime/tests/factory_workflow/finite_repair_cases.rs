@@ -266,14 +266,15 @@ async fn case(
     let mut running =
         Arc::new(backend.clone()).start_assignment_finalization(claim.clone(), providers.clone());
     if mode == "repair-complete-obsolete" {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            restart.authority.scheduler_gate.entered.notified(),
-        )
-        .await
-        .unwrap();
-        running.abort();
-        assert!(matches!(running.await,Err(error) if error.is_cancelled()));
+        // Cancel only the waiting delivery future when the real original Complete reaches
+        // its authority barrier. The actual owned assignment remains alive; aborting that
+        // owner would correctly latch Lost and could not be resumed under the same claim.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = restart.authority.scheduler_gate.entered.notified() => {},
+                result = &mut running => panic!("owned completion returned before its barrier: {result:?}"),
+            }
+        }).await.unwrap();
         let initial = backend
             .configuration(session.clone(), Some(project.clone()))
             .await
@@ -298,9 +299,11 @@ async fn case(
             .unwrap();
             assert_ne!(changed.validation_revision, initial.validation_revision);
         }
-        let reconstructed = restart.backend(store, node).await;
-        running =
-            Arc::new(reconstructed).start_assignment_finalization(claim.clone(), providers.clone());
+        assert!(
+            !running.is_finished(),
+            "the original owner survives delivery detachment"
+        );
+        restart.authority.scheduler_gate.release.notify_one();
     }
     if mode == "repair-obsolete" {
         tokio::time::timeout(
