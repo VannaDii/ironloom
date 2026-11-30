@@ -444,7 +444,7 @@ async fn workflow_fixture() {
         .initialize(&installation, b"workflow-fixture-token")
         .await
         .unwrap();
-    let authority = Arc::new(
+    let live_authority = Arc::new(
         LiveAuthority::open(
             store.clone(),
             OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
@@ -452,6 +452,17 @@ async fn workflow_fixture() {
         .await
         .unwrap(),
     );
+    let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let completed_effect = Arc::new(std::sync::Mutex::new(None));
+    let scheduler_gate = SchedulerGate::open().await;
+    let authority = Arc::new(FileGrantFixture {
+        invalidations: tokio::sync::watch::channel(0).0,
+        scheduler_gate: scheduler_gate.clone(),
+        authority: live_authority,
+        failure: file_failure.clone(),
+        completed_effect: completed_effect.clone(),
+        store: store.clone(),
+    });
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -2173,17 +2184,7 @@ async fn workflow_fixture() {
         .unwrap()
         .unwrap();
     // Owned scheduling drives actual questions, exact approval and focused child tool results.
-    let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let completed_effect = Arc::new(std::sync::Mutex::new(None));
-    let scheduler_gate = SchedulerGate::open().await;
-    let file_authority = Arc::new(FileGrantFixture {
-        invalidations: tokio::sync::watch::channel(0).0,
-        scheduler_gate: scheduler_gate.clone(),
-        authority: authority.clone(),
-        failure: file_failure.clone(),
-        completed_effect: completed_effect.clone(),
-        store: store.clone(),
-    });
+    let file_authority = authority.clone();
     let backend = FactoryBackend::new(
         store.clone(),
         auth.clone(),
