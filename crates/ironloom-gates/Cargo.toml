@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
-description = "Ironloom gate runner contracts and command execution."
+description = "Ironloom gate validation policy and result contracts."
 
 [dependencies]
 nix.workspace = true
@@ -14,9 +14,6 @@ ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }
 ironloom-core = { path = "../ironloom-core", version = "0.1.0" }
 schemars.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

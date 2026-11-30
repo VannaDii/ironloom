@@ -1,12 +1,17 @@
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/command_cases.rs"]
 mod command_cases;
+#[path = "factory_workflow/dispatch_cases.rs"]
+mod dispatch_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finalization_cases.rs"]
 mod finalization_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/sibling_cases.rs"]
 mod sibling_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/finite_repair_cases.rs"]
+mod finite_repair_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -745,6 +750,16 @@ async fn workflow_fixture() {
         .await
         .unwrap();
     backend.configure(alice.session.clone(),serde_json::from_value(json!({"command_id":"restore-global-model-selection","project_id":null,"expected_revision":"3","changes":{"roles":config.roles,"models":config.models}})).unwrap()).await.unwrap();
+
+    Box::pin(dispatch_cases::revoked_origin_control(
+        &backend,
+        &store,
+        &auth,
+        &alice.session,
+        &project,
+        &node,
+    ))
+    .await;
 
     let initial = backend
         .create_conversation(
@@ -2834,6 +2849,27 @@ async fn workflow_fixture() {
         async move {
             Box::pin(approved_task_fixture(
                 &backend, &store, &session, &project, &node, &gate,
+            ))
+            .await;
+        }
+    })
+    .await
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    tokio::spawn({
+        let backend = backend.clone();
+        let store = store.clone();
+        let session = alice.session.clone();
+        let project = project.clone();
+        let node = node.clone();
+        let restart = finite_repair_cases::Restart::new(
+            auth.clone(),
+            file_authority.clone(),
+            root.path().into(),
+        );
+        async move {
+            Box::pin(finite_repair_cases::run(
+                &backend, &store, &session, &project, &node, restart,
             ))
             .await;
         }

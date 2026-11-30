@@ -244,26 +244,131 @@ impl FactoryBackend {
         message: String,
     ) -> Result<AssignmentSourceCommit, ServiceError> {
         tokio::spawn(async move {
-            self.commit_source_owned(
-                claim,
-                CommitRequest {
-                    worker,
-                    review,
-                    paths,
-                    message,
-                },
-            )
-            .await
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let result = self
+                .commit_source_owned(
+                    claim,
+                    CommitRequest {
+                        worker,
+                        review,
+                        paths,
+                        message,
+                    },
+                    None,
+                    &owner.watch(),
+                )
+                .await;
+            owner.finish().await;
+            result
         })
         .await
         .map_err(|_| ServiceError::Unavailable)?
+    }
+
+    /// Only the actual saved role effect may classify a positively unadmitted rejection.
+    pub(super) async fn commit_assignment_source_effect(
+        self: Arc<Self>,
+        claim: DispatchLease,
+        worker: WorkerId,
+        review: AssignmentReviewResult,
+        proposal: (Vec<String>, String),
+        call: ToolCallId,
+    ) -> Result<integration_order::IntegrationEffect<AssignmentSourceCommit>, ServiceError> {
+        let request = CommitRequest {
+            worker,
+            review,
+            paths: proposal.0,
+            message: proposal.1,
+        };
+        let backend = self.clone();
+        let original_claim = claim.clone();
+        let original_request = request.clone();
+        let result = tokio::spawn(async move {
+            let owner = backend
+                .owner_leases
+                .acquire(&backend.store, &original_claim)
+                .await?;
+            let result = backend
+                .commit_source_owned(original_claim, original_request, Some(call), &owner.watch())
+                .await;
+            owner.finish().await;
+            result
+        })
+        .await
+        .map_err(|_| ServiceError::Unavailable)?;
+        match result {
+            Ok(result) => Ok(integration_order::IntegrationEffect::Applied(result)),
+            Err(error) => {
+                if matches!(
+                    error,
+                    ServiceError::Conflict | ServiceError::ApprovalRequired
+                ) {
+                    let mut batch = self.commit_batch(&claim, &request.worker).await?;
+                    if self
+                        .source_commit_unadmitted_in_batch(
+                            &mut batch,
+                            &claim,
+                            &request.worker,
+                            &request.review,
+                            (&request.paths, &request.message),
+                        )
+                        .await?
+                    {
+                        return Ok(integration_order::IntegrationEffect::Rejected);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Caller holds conversation/project/config/dispatch through Failed result persistence.
+    pub(super) async fn source_commit_unadmitted_in_batch(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        review: &AssignmentReviewResult,
+        proposal: (&[String], &str),
+    ) -> Result<bool, ServiceError> {
+        let task = self
+            .require_current_assignment_task(batch, claim, worker)
+            .await?;
+        if task.plan != *review.target().plan() {
+            return Err(ServiceError::Conflict);
+        }
+        require_paths(&task, proposal.0)?;
+        let request = CommitRequest {
+            worker: worker.clone(),
+            review: review.clone(),
+            paths: proposal.0.to_vec(),
+            message: proposal.1.to_owned(),
+        };
+        let operation = commit_key(claim, &request)?;
+        if batch
+            .get(COMMIT_KIND, &operation)
+            .await
+            .map_err(database)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .store
+            .mutation(&operation)
+            .await
+            .map_err(database)?
+            .is_none())
     }
 
     async fn commit_source_owned(
         &self,
         claim: DispatchLease,
         request: CommitRequest,
+        call: Option<ToolCallId>,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentSourceCommit, ServiceError> {
+        owner.require_active()?;
         if request.review.decision() != ReviewDecision::Approve {
             return Err(ServiceError::ApprovalRequired);
         }
@@ -278,6 +383,10 @@ impl FactoryBackend {
         )
         .await?;
         let mut batch = self.commit_batch(&claim, &request.worker).await?;
+        if let Some(call) = &call {
+            self.require_unresolved_integration_call(&mut batch, &claim, &request.worker, call)
+                .await?;
+        }
         let task = self
             .require_current_assignment_task(&mut batch, &claim, &request.worker)
             .await?;
@@ -318,6 +427,7 @@ impl FactoryBackend {
             result: None,
         };
         let inputs = record.inputs()?;
+        owner.require_active()?;
         if !batch
             .prepare_source_commit(&claim, content.freeze_revision, &id, &inputs)
             .await
@@ -337,11 +447,12 @@ impl FactoryBackend {
         .await?;
         batch.require_dispatch(&claim).await.map_err(database)?;
         put_commit(&mut batch, &claim, &id, None, &record).await?;
+        owner.require_active()?;
         (*batch)
             .commit(&serde_json::json!({"source_commit":id}))
             .await
             .map_err(database)?;
-        self.continue_source_commit(&claim, &id, &workspace, record)
+        self.continue_source_commit(&claim, &id, &workspace, record, owner)
             .await
     }
 
@@ -351,10 +462,12 @@ impl FactoryBackend {
         id: &ActorId,
         workspace: &Workspace,
         mut record: CommitRecord,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentSourceCommit, ServiceError> {
         let native = async {
             let (mut batch, revision) = self.commit_continuation(claim, id, &record).await?;
             // Pending is already durable. Cancellation of this caller cannot cancel the owned task.
+            owner.require_active()?;
             let staged = workspace
                 .stage_frozen_commit(&record.original)
                 .await
@@ -366,6 +479,7 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
             let (mut batch, revision) = self.commit_continuation(claim, id, &record).await?;
+            owner.require_active()?;
             let observed = workspace
                 .commit_frozen(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
                 .await

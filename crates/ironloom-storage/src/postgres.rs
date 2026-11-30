@@ -10,6 +10,8 @@ const CONNECTIONS: u32 = 16;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNIQUE_VIOLATION: &str = "23505";
 const CREDENTIAL_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM ironloom.credentials WHERE credential_id=$1 AND deleted_at IS NULL)";
+/// Scoped durable changes and shared push subscriptions.
+pub mod changes;
 /// Durable dispatch claims and explicit recovery fencing.
 pub mod dispatch;
 /// Original-writer download callbacks without fabricated commands or enrollment authority.
@@ -128,6 +130,7 @@ pub struct SessionWindow<'a> {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    change_pump: changes::SharedPump,
 }
 impl Store {
     /// Connects only to the configured server; no fallback server or schema is created.
@@ -137,11 +140,14 @@ impl Store {
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect(url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool))
     }
     /// Builds a handle around a runtime-owned pool, useful for disposable functional fixtures.
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            change_pump: Default::default(),
+        }
     }
     /// Returns the installation identity; unavailable/corrupt storage never means first-time setup.
     pub async fn installation(&self) -> Result<(ActorId, Option<OperatorId>, bool), DatabaseError> {
@@ -286,8 +292,18 @@ impl Store {
         method: &str,
         lifetime_seconds: i64,
     ) -> Result<u64, DatabaseError> {
+        let mut tx = self.pool.begin().await?;
         let expiry: i64 = sqlx::query_scalar("INSERT INTO ironloom.sessions (session_id,operator_id,token_hash,csrf_hash,method,expires_at) VALUES ($1,$2,$3,$4,$5,now()+make_interval(secs=>$6::double precision)) RETURNING (extract(epoch FROM expires_at)*1000)::bigint")
-            .bind(session.as_str()).bind(operator.as_str()).bind(digest(token)).bind(digest(csrf)).bind(method).bind(lifetime_seconds as f64).fetch_one(&self.pool).await?;
+            .bind(session.as_str()).bind(operator.as_str()).bind(digest(token)).bind(digest(csrf)).bind(method).bind(lifetime_seconds as f64).fetch_one(&mut *tx).await?;
+        changes::append(
+            &mut tx,
+            &[changes::ChangeInput {
+                scope: changes::ChangeScope::Operator(operator.clone()),
+                change: changes::Change::StateChanged {},
+            }],
+        )
+        .await?;
+        tx.commit().await?;
         u64::try_from(expiry).map_err(|_| DatabaseError::Corrupt)
     }
     /// Resolves an unexpired, unrevoked session with optional CSRF proof for mutations.
@@ -317,13 +333,25 @@ impl Store {
         session: &ActorId,
         operator: &OperatorId,
     ) -> Result<(), DatabaseError> {
-        sqlx::query(
-            "UPDATE ironloom.sessions SET revoked_at=now() WHERE session_id=$1 AND operator_id=$2",
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE ironloom.sessions SET revoked_at=clock_timestamp() WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL",
         )
         .bind(session.as_str())
         .bind(operator.as_str())
-        .execute(&self.pool)
-        .await?;
+        .execute(&mut *tx)
+        .await?.rows_affected();
+        if changed != 0 {
+            changes::append(
+                &mut tx,
+                &[changes::ChangeInput {
+                    scope: changes::ChangeScope::Operator(operator.clone()),
+                    change: changes::Change::StateChanged {},
+                }],
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     /// Atomically consumes bootstrap for one account and retains recoverable grant initialization.
@@ -600,6 +628,18 @@ impl Store {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>now())")
             .bind(session.as_str()).bind(operator.as_str()).fetch_one(&self.pool).await?)
     }
+    /// Reads the actual session's remaining database lifetime once for a conservative local deadline.
+    /// Capture the local start instant before this query; elapsed I/O must consume this lifetime.
+    /// Revocation is separately pushed through the existing Operator scope; no renewal is implied.
+    pub async fn session_valid_for(
+        &self,
+        session: &ActorId,
+        operator: &OperatorId,
+    ) -> Result<Option<Duration>, DatabaseError> {
+        let remaining: Option<i64> = sqlx::query_scalar("SELECT floor(extract(epoch FROM (expires_at-clock_timestamp()))*1000)::bigint FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()")
+            .bind(session.as_str()).bind(operator.as_str()).fetch_optional(&self.pool).await?;
+        Ok(remaining.map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0))))
+    }
     /// Stores encrypted, expiring single-use OIDC state. No code, verifier or nonce is stored plaintext.
     pub async fn save_oidc_attempt(
         &self,
@@ -728,9 +768,10 @@ impl Store {
         .await?;
         Ok(AuthorizationInitialization { tx, body })
     }
-    /// Stops pool clients without stopping a database potentially serving other nodes.
+    /// Stops pool clients and the shared listener without stopping a database serving other nodes.
     pub async fn close(&self) {
         self.pool.close().await;
+        changes::close(&self.change_pump).await;
     }
 }
 /// Result of a globally serialized command identity check.
@@ -1032,6 +1073,7 @@ impl Batch {
         .bind(sequence.to_string())
         .execute(&mut *self.tx)
         .await?;
+        changes::notify_conversation(&mut self.tx, conversation).await?;
         Ok(())
     }
     /// Persists one immutable item content version after this command has appended its event. Turn binding
@@ -1136,7 +1178,16 @@ impl Batch {
         .await?;
         Ok(())
     }
+    /// Appends the complete scope set once, after owning writes and before final authority checks.
+    /// All scope locks remain held for those checks and the original commit; denial rolls back both.
+    pub async fn append_changes(
+        &mut self,
+        changes: &[changes::ChangeInput],
+    ) -> Result<(), DatabaseError> {
+        changes::append(&mut self.tx, changes).await
+    }
     /// Commits durable state and the replayable command outcome together; no dispatch before this.
+    /// Append all changes before final caller-owned authority/session/claim checks, then commit.
     pub async fn commit(mut self, receipt: &Value) -> Result<(), DatabaseError> {
         sqlx::query(
             "UPDATE ironloom.commands SET receipt=$1 WHERE operator_id=$2 AND command_id=$3",

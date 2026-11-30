@@ -17,7 +17,7 @@ const FINALIZATION_KIND: &str = "assignment_finalization";
     deny_unknown_fields
 )]
 pub enum AssignmentFinalization {
-    /// Actual observations require role/operator judgment; this method does not loop repair.
+    /// Actual observations need a role/operator decision when no current repair allowance remains.
     NeedsRoleDecision(FinalizationFeedback),
     /// Current independently approved content is ready for a separate controlled integration step.
     /// Its review token must be rechecked at later use; it never authorizes publication or delivery.
@@ -46,7 +46,7 @@ pub enum FinalizationFeedback {
     /// The configured reviewer explicitly requested changes on its original exact target.
     ChangesRequested(AssignmentReviewResult),
 }
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FinalizationOwner {
     assignment: AssignmentId,
@@ -141,14 +141,12 @@ impl FactoryBackend {
         root: &WorkerId,
         summary: &str,
         providers: roles::RoleProviders,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
     ) -> Result<AssignmentProgress, ServiceError> {
-        let Some((key, mut record)) = self
+        let Some((mut key, mut record)) = self
             .poll_finalization(
                 Box::pin(self.open_finalization(claim, root, summary)),
-                lease,
-                heartbeat,
+                owner,
             )
             .await?
         else {
@@ -165,8 +163,7 @@ impl FactoryBackend {
                     let frozen = self
                         .poll_finalization(
                             Box::pin(self.freeze_assignment_source(claim, root)),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     FinalizationStage::Frozen(frozen.revision)
@@ -175,8 +172,7 @@ impl FactoryBackend {
                     let frozen = self
                         .poll_finalization(
                             Box::pin(self.freeze_assignment_source(claim, root)),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     if frozen.revision != *revision {
@@ -196,8 +192,7 @@ impl FactoryBackend {
                             Box::pin(
                                 self.capture_assignment_validation_content(claim, root, *revision),
                             ),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     FinalizationStage::Captured {
@@ -220,8 +215,7 @@ impl FactoryBackend {
                                 root.clone(),
                                 content,
                             )),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
                     FinalizationStage::Gated(gates)
@@ -235,8 +229,7 @@ impl FactoryBackend {
                         let reviewer = self
                             .poll_finalization(
                                 Box::pin(self.prepare_assignment_review(claim, root, gates)),
-                                lease,
-                                heartbeat,
+                                owner,
                             )
                             .await?;
                         FinalizationStage::Reviewer(reviewer)
@@ -244,7 +237,7 @@ impl FactoryBackend {
                 }
                 FinalizationStage::Reviewer(target) => {
                     let observed = self
-                        .drive_finalization_review(claim, target, &providers, lease, heartbeat)
+                        .drive_finalization_review(claim, target, &providers, owner)
                         .await?;
                     match observed {
                         ReviewProgress::Waiting => return Ok(AssignmentProgress::WaitingForHuman),
@@ -274,8 +267,7 @@ impl FactoryBackend {
                                         root,
                                         &observed.result,
                                     )),
-                                    lease,
-                                    heartbeat,
+                                    owner,
                                 )
                                 .await?;
                                 AssignmentFinalization::ReadyForIntegration(observed.result)
@@ -288,10 +280,44 @@ impl FactoryBackend {
                     if let AssignmentFinalization::ReadyForIntegration(review) = handoff {
                         self.poll_finalization(
                             Box::pin(self.require_assignment_review_result(claim, root, review)),
-                            lease,
-                            heartbeat,
+                            owner,
                         )
                         .await?;
+                    }
+                    if let AssignmentFinalization::NeedsRoleDecision(feedback) = handoff
+                        && self
+                            .poll_finalization(
+                                Box::pin(
+                                    self.prepare_finalization_repair(claim, &record, feedback),
+                                ),
+                                owner,
+                            )
+                            .await?
+                    {
+                        match self
+                            .drive_finalization_repair(claim, root, &providers, owner)
+                            .await?
+                        {
+                            AssignmentProgress::RoleWorkFinished(summary) => {
+                                let Some((next_key, next_record)) = self
+                                    .poll_finalization(
+                                        Box::pin(self.open_finalization(claim, root, &summary)),
+                                        owner,
+                                    )
+                                    .await?
+                                else {
+                                    return Ok(AssignmentProgress::Finalization(Box::new(
+                                        AssignmentFinalization::NeedsRoleDecision(
+                                            FinalizationFeedback::ObsoleteCompletion,
+                                        ),
+                                    )));
+                                };
+                                key = next_key;
+                                record = next_record;
+                                continue;
+                            }
+                            progress => return Ok(progress),
+                        }
                     }
                     return Ok(AssignmentProgress::Finalization(Box::new(handoff.clone())));
                 }
@@ -299,19 +325,78 @@ impl FactoryBackend {
             record = self
                 .poll_finalization(
                     Box::pin(self.save_finalization(claim, &key, &record, next)),
-                    lease,
-                    heartbeat,
+                    owner,
                 )
                 .await?;
+        }
+    }
+    async fn drive_finalization_repair(
+        self: &Arc<Self>,
+        claim: &DispatchLease,
+        root: &WorkerId,
+        providers: &roles::RoleProviders,
+        owner: &owner_lease::OwnerLease,
+    ) -> Result<AssignmentProgress, ServiceError> {
+        let mut stack = vec![root.clone()];
+        loop {
+            if self.reconcile_control_boundary(claim).await?.is_some() {
+                return Ok(AssignmentProgress::Controlled);
+            }
+            let worker = stack.last().cloned().ok_or(ServiceError::Conflict)?;
+            let step = self
+                .poll_finalization(
+                    self.clone().advance_role_with(
+                        claim.clone(),
+                        worker,
+                        roles::RoleProviders {
+                            adapters: providers.adapters.clone(),
+                            configured: providers.configured,
+                        },
+                    ),
+                    owner,
+                )
+                .await;
+            let step = match step {
+                Ok(step) => step,
+                Err(ServiceError::ApprovalRequired) => {
+                    return Ok(AssignmentProgress::Finalization(Box::new(
+                        AssignmentFinalization::NeedsRoleDecision(
+                            FinalizationFeedback::ObsoleteCompletion,
+                        ),
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
+            match step {
+                RoleStep::Waiting => return Ok(AssignmentProgress::WaitingForHuman),
+                RoleStep::Response(response) if response.calls.is_empty() => {
+                    return Err(ServiceError::Conflict);
+                }
+                RoleStep::Response(_) | RoleStep::Progress => {}
+                RoleStep::Delegated(child) => {
+                    if stack.contains(&child) {
+                        return Err(ServiceError::Conflict);
+                    }
+                    stack.push(child);
+                }
+                RoleStep::Completed(summary) => {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Ok(AssignmentProgress::RoleWorkFinished(summary));
+                    }
+                }
+            }
         }
     }
     async fn poll_finalization<T>(
         &self,
         operation: BoxFuture<'_, Result<T, ServiceError>>,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
     ) -> Result<T, ServiceError> {
-        let maintenance = self.maintain_assignment(lease, heartbeat);
+        let maintenance = async {
+            owner.lost().await;
+            Err::<(), ServiceError>(ServiceError::Conflict)
+        };
         tokio::pin!(operation, maintenance);
         tokio::select! {
             biased;
@@ -328,8 +413,7 @@ impl FactoryBackend {
         claim: &DispatchLease,
         target: &AssignmentReview,
         providers: &roles::RoleProviders,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
     ) -> Result<ReviewProgress, ServiceError> {
         let mut stack = vec![target.worker().clone()];
         loop {
@@ -361,8 +445,7 @@ impl FactoryBackend {
                             configured: providers.configured,
                         },
                     ),
-                    lease,
-                    heartbeat,
+                    owner,
                 )
                 .await;
             let step = match step {
@@ -577,7 +660,7 @@ impl FactoryBackend {
         )
         .map_err(ServiceError::Validation)
     }
-    async fn finalization_batch(
+    pub(super) async fn finalization_batch(
         &self,
         claim: &DispatchLease,
         root: &WorkerId,
@@ -609,4 +692,410 @@ enum ReviewProgress {
     Resources,
     Missing,
     Observed(Box<RecordedAssignmentReview>),
+}
+
+// Repair decisions are part of the existing finalization record family. The assignment-wide
+// ordinal survives outcome/plan turnover; it is never derived from a role's prose or tool count.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RepairContext {
+    cycle: Box<RepairCycle>,
+    worker: WorkerId,
+    prior_outcome_revision: u64,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairCycle {
+    owner: FinalizationOwner,
+    plan: ironloom_process_graph::factory::PlanRevision,
+    approval: ironloom_process_graph::factory::PlanApproval,
+    feedback: FinalizationFeedback,
+    ordinal: Counter,
+    prior_complete: ToolCallId,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairState {
+    cycle: RepairCycle,
+    participants: BTreeMap<WorkerId, u64>,
+}
+fn repair_key(assignment: &AssignmentId) -> Result<ActorId, ServiceError> {
+    actor(&format!("repair:{}", assignment.as_str()))
+}
+impl RepairContext {
+    /// Whether this is the original coordinating role rather than one selected repair task.
+    pub(super) fn is_root(&self) -> bool {
+        self.worker == self.cycle.owner.root
+    }
+}
+impl FactoryBackend {
+    /// Whether an exact saved outcome is historical during a selected finite repair.
+    pub(super) async fn finite_repair_active(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        revision: u64,
+    ) -> Result<bool, ServiceError> {
+        let Some(row) = batch
+            .get(FINALIZATION_KIND, &repair_key(&claim.assignment_id)?)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(false);
+        };
+        let state: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        Ok(state.participants.get(worker) == Some(&revision))
+    }
+    async fn prepare_finalization_repair(
+        &self,
+        claim: &DispatchLease,
+        record: &FinalizationRecord,
+        feedback: &FinalizationFeedback,
+    ) -> Result<bool, ServiceError> {
+        let limit = record
+            .plan
+            .validation
+            .as_ref()
+            .and_then(|policy| policy.max_repair_rounds);
+        let Some(limit) = limit else {
+            return Ok(false);
+        };
+        let root = &record.owner.root;
+        let key = repair_key(&claim.assignment_id)?;
+        // A resumed repair no longer has the old frozen source. Observe its exact saved cycle
+        // first, then validate its original current authority under the serialized transaction.
+        let existing = self
+            .store
+            .get(FINALIZATION_KIND, &key)
+            .await
+            .map_err(database)?;
+        if let Some(row) = existing {
+            let state: RepairState =
+                serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+            if state.cycle.owner == record.owner && state.cycle.feedback == *feedback {
+                let expected = RepairContext {
+                    cycle: Box::new(state.cycle),
+                    worker: root.clone(),
+                    prior_outcome_revision: record.owner.outcome_revision,
+                };
+                let (mut batch, _) = self.finalization_batch(claim, root).await?;
+                self.require_repair_context(&mut batch, claim, &expected)
+                    .await?;
+                return Ok(true);
+            }
+        }
+        let gates = match feedback {
+            FinalizationFeedback::RequiredGatesFailed(gates) if !gates.passed() => gates,
+            FinalizationFeedback::ChangesRequested(review) => {
+                self.require_assignment_review_result(claim, root, review)
+                    .await?;
+                review.target().gates()
+            }
+            _ => return Ok(false),
+        };
+        self.require_assignment_gate_results(claim, root, gates)
+            .await?;
+        let (mut batch, run) = self.finalization_batch(claim, root).await?;
+        self.require_finalization_plan(&mut batch, &run, &record.plan, &record.approval)
+            .await?;
+        self.require_validation_record(&mut batch, claim, &gates.content())
+            .await?;
+        if gates.plan() != &record.plan || !gates.original_claim(claim, root) {
+            return Err(ServiceError::Conflict);
+        }
+        let outcome = batch
+            .get("role_outcome", &actor(root.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if outcome.revision != record.owner.outcome_revision {
+            return Err(ServiceError::Conflict);
+        }
+        let saved = batch.get(FINALIZATION_KIND, &key).await.map_err(database)?;
+        let ordinal = match &saved {
+            Some(row) => {
+                let state: RepairState = serde_json::from_value(row.body.clone())
+                    .map_err(|_| ServiceError::Unavailable)?;
+                for (worker, revision) in &state.participants {
+                    if batch
+                        .get("role_outcome", &actor(worker.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .is_none_or(|row| row.revision == *revision)
+                    {
+                        return Err(ServiceError::Conflict);
+                    }
+                }
+                state
+                    .cycle
+                    .ordinal
+                    .get()
+                    .checked_add(1)
+                    .ok_or(ServiceError::Conflict)?
+            }
+            None => 1,
+        };
+        if ordinal > limit.get() {
+            return Ok(false);
+        }
+        let cycle = RepairCycle {
+            owner: record.owner.clone(),
+            plan: record.plan.clone(),
+            approval: record.approval.clone(),
+            feedback: feedback.clone(),
+            ordinal: Counter::new(ordinal),
+            prior_complete: record.complete.clone(),
+        };
+        let state = RepairState {
+            cycle,
+            participants: BTreeMap::from([(root.clone(), outcome.revision)]),
+        };
+        // The exact drained freeze and original authority are checked in the SAME transaction as
+        // consuming this ordinal. Source writes cannot slip between those two state transitions.
+        batch
+            .resume_source(claim, gates.content().freeze_revision)
+            .await
+            .map_err(database)?;
+        batch
+            .put(
+                FINALIZATION_KIND,
+                &key,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                saved.map(|row| row.revision),
+                &value(&state)?,
+            )
+            .await
+            .map_err(database)?;
+        batch
+            .append_changes(&[ChangeInput {
+                scope: ChangeScope::Assignment(claim.assignment_id.clone()),
+                change: Change::StateChanged {},
+            }])
+            .await
+            .map_err(database)?;
+        self.require_finalization_plan(&mut batch, &run, &record.plan, &record.approval)
+            .await?;
+        self.workspace_authority(claim, root, &run).await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active_for(&run.origin_session.session_id, &run.operator_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        (*batch)
+            .commit(&serde_json::json!({"repair_round":ordinal}))
+            .await
+            .map_err(database)?;
+        Ok(true)
+    }
+    /// Captures only an active original feedback decision for an actual participating worker.
+    pub(super) async fn assignment_repair_context(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+    ) -> Result<Option<Box<RepairContext>>, ServiceError> {
+        let Some(row) = self
+            .store
+            .get(FINALIZATION_KIND, &repair_key(&claim.assignment_id)?)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(None);
+        };
+        let state: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        let Some(revision) = state.participants.get(worker) else {
+            return Ok(None);
+        };
+        let Some(outcome) = self
+            .store
+            .get("role_outcome", &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+        else {
+            return Err(ServiceError::Conflict);
+        };
+        if outcome.revision != *revision {
+            return Ok(None);
+        }
+        let context = RepairContext {
+            cycle: Box::new(state.cycle),
+            worker: worker.clone(),
+            prior_outcome_revision: *revision,
+        };
+        let (mut batch, _) = self
+            .finalization_batch(claim, &context.cycle.owner.root)
+            .await?;
+        match self
+            .require_repair_context(&mut batch, claim, &context)
+            .await
+        {
+            Ok(()) => Ok(Some(Box::new(context))),
+            // An obsolete cycle grants no request authority. Its retained Complete remains
+            // historical; the existing finalization boundary separately checks that plan.
+            Err(ServiceError::ApprovalRequired) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    /// Rechecks the immutable original feedback context without granting stale validation eligibility.
+    pub(super) async fn require_repair_context(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &RepairContext,
+    ) -> Result<(), ServiceError> {
+        let owner = &expected.cycle.owner;
+        if !owner.matches(claim, &owner.root) {
+            return Err(ServiceError::Conflict);
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        self.workspace_authority(claim, &expected.worker, &run)
+            .await?;
+        let row = batch
+            .get(FINALIZATION_KIND, &repair_key(&claim.assignment_id)?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let state: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        if state.cycle != *expected.cycle
+            || state.participants.get(&expected.worker) != Some(&expected.prior_outcome_revision)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let outcome = batch
+            .get("role_outcome", &actor(expected.worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if outcome.revision != expected.prior_outcome_revision {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_finalization_plan(batch, &run, &expected.cycle.plan, &expected.cycle.approval)
+            .await?;
+        if expected.worker != owner.root
+            && self
+                .require_current_assignment_task(batch, claim, &expected.worker)
+                .await?
+                .plan
+                != expected.cycle.plan
+        {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        Ok(())
+    }
+    /// Adds only the actual task selected by the root's original feedback-bound response.
+    pub(super) async fn enroll_repair_task(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        root: &RepairContext,
+        task: &tasks::ApprovedTaskContext,
+    ) -> Result<(), ServiceError> {
+        self.require_repair_context(batch, claim, root).await?;
+        if root.worker != root.cycle.owner.root
+            || task.delegator != root.worker
+            || task.plan != root.cycle.plan
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let key = repair_key(&claim.assignment_id)?;
+        let row = batch
+            .get(FINALIZATION_KIND, &key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let mut state: RepairState =
+            serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+        if state.participants.contains_key(&task.worker) {
+            return Ok(());
+        }
+        let outcome = batch
+            .get("role_outcome", &actor(task.worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let dialog: roles::RoleDialog = serde_json::from_value(
+            batch
+                .get("role_dialog", &actor(task.worker.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?
+                .body,
+        )
+        .map_err(|_| ServiceError::Unavailable)?;
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        let summary = outcome
+            .body
+            .get("summary")
+            .and_then(Value::as_str)
+            .ok_or(ServiceError::Conflict)?;
+        self.require_completed_role_call(batch, &run, &dialog, summary)
+            .await?;
+        state
+            .participants
+            .insert(task.worker.clone(), outcome.revision);
+        batch
+            .put(
+                FINALIZATION_KIND,
+                &key,
+                Some(&run.project_id),
+                Some(&actor(run.assignment_id.as_str())?),
+                Some(row.revision),
+                &value(&state)?,
+            )
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+    /// Completion cannot skip a selected task's actual new Complete.
+    pub(super) async fn require_repair_completion(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        context: &RepairContext,
+    ) -> Result<(), ServiceError> {
+        self.require_repair_context(batch, claim, context).await?;
+        if context.worker == context.cycle.owner.root {
+            let row = batch
+                .get(FINALIZATION_KIND, &repair_key(&claim.assignment_id)?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?;
+            let state: RepairState =
+                serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
+            for (worker, revision) in state.participants {
+                if worker != context.worker
+                    && batch
+                        .get("role_outcome", &actor(worker.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .is_none_or(|outcome| outcome.revision == revision)
+                {
+                    return Err(ServiceError::Conflict);
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -1,6 +1,7 @@
 //! One owned active frontier over existing dialogs and delegation records, never another queue.
 use super::*;
-use assignments::stored_run;
+use assignments::{AssignmentRun, stored_run};
+use owner_control::{OwnedControl, OwnerWake};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use ironloom_models::factory::ToolResultStatus;
 use ironloom_queue::factory::ExecutionState;
@@ -44,30 +45,33 @@ enum Observation {
 enum Event {
     Observed(Result<Observation, ServiceError>),
     Step(Work, Result<RoleStep, ServiceError>),
-    Owner(Result<(), ServiceError>),
+    Owner,
+    Wake(OwnerWake),
+    Expired,
 }
 /// A root report remains a handoff; only a persisted boundary may release the original claim.
 pub(super) enum FrontierResult {
     Completed(String),
     Boundary(AssignmentProgress),
 }
-type Running = FuturesUnordered<BoxFuture<'static, (Work, Result<RoleStep, ServiceError>)>>;
+type Running = FuturesUnordered<BoxFuture<'static, Event>>;
 
 impl FactoryBackend {
-    /// Polls all already admitted siblings through stop/drain boundaries under one heartbeat.
+    /// Drives admitted siblings through stop/drain boundaries under their shared original owner.
     pub(super) async fn run_role_frontier(
         self: &Arc<Self>,
         claim: &DispatchLease,
         root: &WorkerId,
         providers: &RoleProviders,
-        lease: &mut DispatchLease,
-        heartbeat: &mut tokio::time::Interval,
+        owner: &owner_lease::OwnerLease,
+        original: &AssignmentRun,
     ) -> Result<FrontierResult, ServiceError> {
+        let mut control = OwnedControl::register(self, claim, original).await?;
         let mut nodes = BTreeMap::from([(root.clone(), Node::default())]);
         let mut running = BTreeSet::new();
         let mut jobs = Running::new();
         let mut stop = None;
-        let mut renewing = true;
+        let mut watching_owner = true;
         let mut observing = true;
         loop {
             if jobs.is_empty() && (stop.is_some() || !observing) {
@@ -144,15 +148,15 @@ impl FactoryBackend {
             // A blocked catalog/pool read must not prevent a sibling from completing its
             // actual request or releasing the very transaction the observation needs.
             let event = {
-                let observation = self.frontier_observation(claim, &nodes, &running);
+                let observation = self.frontier_observation(claim, original, &nodes, &running);
                 tokio::pin!(observation);
                 tokio::select! {
                     biased;
                     next=jobs.next(), if !jobs.is_empty()=>{
-                        let (work,result)=next.ok_or(ServiceError::Unavailable)?;
-                        Event::Step(work,result)
+                        next.ok_or(ServiceError::Unavailable)?
                     },
-                    owner=self.maintain_assignment(lease,heartbeat), if renewing=>Event::Owner(owner),
+                    _=owner.lost(), if watching_owner=>Event::Owner,
+                    wake=control.next()=>Event::Wake(wake),
                     observed=&mut observation, if stop.is_none() && observing=>Event::Observed(observed),
                 }
             };
@@ -183,15 +187,31 @@ impl FactoryBackend {
                     stop = Some(Stop::Error(error));
                     continue;
                 }
-                Event::Owner(owner) => {
-                    renewing = false;
+                Event::Owner => {
+                    watching_owner = false;
                     if !matches!(stop, Some(Stop::Human | Stop::Resources | Stop::Control)) {
-                        stop = Some(Stop::Error(
-                            owner.err().unwrap_or(ServiceError::Unavailable),
-                        ))
+                        stop = Some(Stop::Error(ServiceError::Conflict));
                     }
                     continue;
                 }
+                Event::Wake(OwnerWake::Recheck) => {
+                    observing = true;
+                    continue;
+                }
+                Event::Wake(OwnerWake::Stop) => {
+                    stop = Some(Stop::Error(ServiceError::Conflict));
+                    continue;
+                }
+                Event::Wake(OwnerWake::Expired(expired)) => {
+                    stop = Some(Stop::Error(ServiceError::Conflict));
+                    let store = self.store.clone();
+                    jobs.push(Box::pin(async move {
+                        let _ = store.expire_claim(&expired).await;
+                        Event::Expired
+                    }));
+                    continue;
+                }
+                Event::Expired => continue,
                 Event::Step(work, result) => (work, result),
             };
             observing = true;
@@ -310,16 +330,17 @@ impl FactoryBackend {
                     result = Err(error);
                 }
             }
-            (work, result)
+            Event::Step(work, result)
         }));
     }
     async fn frontier_observation(
         &self,
         claim: &DispatchLease,
+        original: &AssignmentRun,
         nodes: &BTreeMap<WorkerId, Node>,
         running: &BTreeSet<WorkerId>,
     ) -> Result<Observation, ServiceError> {
-        if let Some(boundary) = self.frontier_boundary(claim).await? {
+        if let Some(boundary) = self.frontier_boundary(claim, original).await? {
             return Ok(Observation::Stopped(boundary));
         }
         let mut first = None;
@@ -350,7 +371,7 @@ impl FactoryBackend {
             }
         }
         // Observation can span another controller's transaction; check again at admission.
-        if let Some(boundary) = self.frontier_boundary(claim).await? {
+        if let Some(boundary) = self.frontier_boundary(claim, original).await? {
             return Ok(Observation::Stopped(boundary));
         }
         Ok(first.map_or(Observation::Blocked, |work| Observation::Work(work, false)))
@@ -434,7 +455,12 @@ impl FactoryBackend {
         }
         Ok(Admission::Blocked)
     }
-    async fn frontier_boundary(&self, claim: &DispatchLease) -> Result<Option<Stop>, ServiceError> {
+    async fn frontier_boundary(&self, claim: &DispatchLease, original: &AssignmentRun) -> Result<Option<Stop>, ServiceError> {
+        // An actual invalidation can supersede this pure observation even if an older grant
+        // read is held. Session metadata must not wait for a conversation or external read.
+        if self.store.session_valid_for(&original.origin_session.session_id, &original.operator_id).await.map_err(database)?.is_none() {
+            return Err(forbidden());
+        }
         let run = stored_run(
             self.store
                 .get("assignment", &actor(claim.assignment_id.as_str())?)
@@ -443,7 +469,7 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &claim.assignment_id,
         )?;
-        if run.owner_node != claim.node_id || run.project_id != claim.project_id {
+        if run.owner_node != claim.node_id || run.project_id != claim.project_id || run.origin_session != original.origin_session {
             return Err(ServiceError::Conflict);
         }
         if run.pause_requested
@@ -456,6 +482,7 @@ impl FactoryBackend {
         {
             return Ok(Some(Stop::Control));
         }
+        self.role_authority(claim, &run).await?;
         match run.state {
             ExecutionState::WaitingForHuman => Ok(Some(Stop::Human)),
             ExecutionState::WaitingForResources => Ok(Some(Stop::Resources)),

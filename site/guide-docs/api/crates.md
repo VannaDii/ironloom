@@ -14,7 +14,7 @@ Ironloom keeps crate responsibilities strict so runtime orchestration stays sepa
 | `ironloom-queue` | Durable work item lifecycle contracts. |
 | `ironloom-observability` | Audit and telemetry records. |
 | `ironloom-worktrees` | Local git worktree safety. |
-| `ironloom-gates` | Gate contracts plus allow-listed command execution with timeouts, working directories, environment controls, and captured streams. |
+| `ironloom-gates` | Gate validation policy and result contracts. The runtime owns physical gate execution through the worker process boundary. |
 | `ironloom-workers` | Worker request/response envelopes and the in-process worker registry. |
 | `ironloom-supervisor` | Pure configured-role routing and worker dispatch rules. |
 | `ironloom-github` | GitHub source-of-truth API requests, HTTP transport, and repository, pull request, and check-run projections. |

@@ -17,7 +17,10 @@ use ironloom_service::{
     configuration::{effective_snapshot, merge_overrides},
     factory::*,
 };
-use ironloom_storage::postgres::{Batch, DatabaseError, Operation, Record, Store};
+use ironloom_storage::postgres::{
+    Batch, DatabaseError, Operation, Record, Store,
+    changes::{Change, ChangeInput, ChangeScope},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -54,6 +57,9 @@ pub use source_access::SourceAccessBinding;
 mod command_tools;
 #[cfg(target_os = "linux")]
 mod finalization;
+#[cfg(target_os = "linux")]
+mod owner_control;
+mod owner_lease;
 #[cfg(target_os = "linux")]
 pub use finalization::{AssignmentFinalization, FinalizationFeedback};
 #[cfg(target_os = "linux")]
@@ -136,6 +142,7 @@ pub struct FactoryBackend {
     infrastructure: BackendInfrastructure,
     remote_http: bool,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
+    owner_leases: owner_lease::OwnerLeases,
     local_resources: Option<Arc<LocalResources>>,
     #[cfg(target_os = "linux")]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
@@ -222,6 +229,7 @@ impl FactoryBackend {
             infrastructure,
             remote_http: false,
             reader_shutdown: tokio::sync::watch::channel(false).0,
+            owner_leases: owner_lease::OwnerLeases::default(),
             local_resources: None,
             #[cfg(target_os = "linux")]
             local_engines: std::sync::Weak::new(),
@@ -635,7 +643,7 @@ impl FactoryBackend {
         if request.changes.setup.as_ref().is_some_and(|setup| {
             setup.lesson_handling == ironloom_config::factory::LessonHandling::ShareAcrossProjects
         }) {
-            self.require(&session.operator_id, resource, Permission::Share)
+            self.require(&session.operator_id, resource.clone(), Permission::Share)
                 .await?;
         }
         let key = configuration_key(request.project_id.as_ref())?;
@@ -715,6 +723,50 @@ impl FactoryBackend {
                 Some(&mut batch),
             )
             .await?;
+        if previous.is_some() {
+            batch
+                .put(
+                    CONFIGURATION_KIND,
+                    &key,
+                    request.project_id.as_ref(),
+                    None,
+                    Some(current),
+                    &value(&state)?,
+                )
+                .await
+                .map_err(database)?;
+        } else {
+            batch
+                .insert_record(
+                    CONFIGURATION_KIND,
+                    &key,
+                    request.project_id.as_ref(),
+                    None,
+                    revision,
+                    &value(&state)?,
+                )
+                .await
+                .map_err(database)?;
+        }
+        batch
+            .context_change(CONFIGURATION_KIND, &key, revision)
+            .await
+            .map_err(database)?;
+        batch
+            .audit(
+                request.project_id.as_ref(),
+                "configuration.changed",
+                &serde_json::json!({"revision":revision.to_string()}),
+            )
+            .await
+            .map_err(database)?;
+        batch
+            .append_changes(&[ChangeInput {
+                scope: self.configuration_change_scope(request.project_id.as_ref())?,
+                change: Change::StateChanged {},
+            }])
+            .await
+            .map_err(database)?;
         self.authorize_destination_changes(&session.operator_id, &before, &snapshot)
             .await?;
         if request.project_id.is_none() {
@@ -775,48 +827,41 @@ impl FactoryBackend {
                 }
             }
         }
-        if previous.is_some() {
-            batch
-                .put(
-                    CONFIGURATION_KIND,
-                    &key,
-                    request.project_id.as_ref(),
-                    None,
-                    Some(current),
-                    &value(&state)?,
-                )
-                .await
-                .map_err(database)?;
-        } else {
-            batch
-                .insert_record(
-                    CONFIGURATION_KIND,
-                    &key,
-                    request.project_id.as_ref(),
-                    None,
-                    revision,
-                    &value(&state)?,
-                )
-                .await
-                .map_err(database)?;
+        self.require(&session.operator_id, resource.clone(), Permission::Manage)
+            .await?;
+        if request.changes.setup.as_ref().is_some_and(|setup| {
+            setup.lesson_handling == ironloom_config::factory::LessonHandling::ShareAcrossProjects
+        }) {
+            self.require(&session.operator_id, resource.clone(), Permission::Share)
+                .await?;
         }
-        batch
-            .context_change(CONFIGURATION_KIND, &key, revision)
+        if !batch
+            .session_active(&session.session_id)
             .await
-            .map_err(database)?;
-        batch
-            .audit(
-                request.project_id.as_ref(),
-                "configuration.changed",
-                &serde_json::json!({"revision":revision.to_string()}),
-            )
-            .await
-            .map_err(database)?;
+            .map_err(database)?
+        {
+            return Err(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated,
+            ));
+        }
         (*batch)
             .commit(&value(&snapshot)?)
             .await
             .map_err(database)?;
         Ok(snapshot)
+    }
+    fn configuration_change_scope(
+        &self,
+        project: Option<&ProjectId>,
+    ) -> Result<ChangeScope, ServiceError> {
+        if let Some(project) = project {
+            Ok(ChangeScope::Project(project.clone()))
+        } else {
+            Ok(ChangeScope::Installation(
+                InstallationId::new(self.installation.as_str())
+                    .map_err(|_| ServiceError::Unavailable)?,
+            ))
+        }
     }
     /// Lists currently viewable installation/project templates with stable public identity pagination.
     pub async fn instructions(
@@ -950,6 +995,7 @@ impl FactoryBackend {
             content: request.content.clone(),
         })
         .map_err(ServiceError::Validation)?;
+        let mut changed_assignments = BTreeMap::new();
         for assignment in &request.assignments {
             let record = batch
                 .get("assignment", &actor(assignment.as_str())?)
@@ -1046,6 +1092,7 @@ impl FactoryBackend {
                     ),
                 ));
             }
+            changed_assignments.insert(assignment.clone(), active.project_id);
         }
         if let Some(previous) = previous {
             batch
@@ -1089,6 +1136,48 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         batch.audit(request.project_id.as_ref(),"instruction.changed",&serde_json::json!({"instruction_id":request.instruction_id,"revision":revision.to_string(),"active_update":request.active_update,"assignments":request.assignments})).await.map_err(database)?;
+        let mut changes = vec![ChangeInput {
+            scope: self.configuration_change_scope(request.project_id.as_ref())?,
+            change: Change::StateChanged {},
+        }];
+        changes.extend(
+            changed_assignments
+                .keys()
+                .cloned()
+                .map(|assignment| ChangeInput {
+                    scope: ChangeScope::Assignment(assignment),
+                    change: Change::StateChanged {},
+                }),
+        );
+        batch.append_changes(&changes).await.map_err(database)?;
+        self.require(
+            &session.operator_id,
+            self.resource(request.project_id.as_ref()).await?,
+            Permission::Manage,
+        )
+        .await?;
+        for (assignment, project) in changed_assignments {
+            self.require(
+                &session.operator_id,
+                Resource::new(ResourceData {
+                    kind: ResourceKind::Assignment,
+                    id: actor(assignment.as_str())?,
+                    project_id: Some(project),
+                })
+                .map_err(ServiceError::Validation)?,
+                Permission::Manage,
+            )
+            .await?;
+        }
+        if !batch
+            .session_active(&session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated,
+            ));
+        }
         (*batch)
             .commit(&value(&template)?)
             .await

@@ -63,6 +63,10 @@ openfga:
   url: ""
   existingSecret: ""
   tokenKey: token
+  # Metadata-only reader for the actual grant DB; required for external DB/OpenFGA.
+  grantReader:
+    existingSecret: ""
+    urlKey: grant-reader-url
   database:
     existingSecret: ""
     urlKey: database-url

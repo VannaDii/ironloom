@@ -1,6 +1,6 @@
 //! Bounded continuously drained command output, independent from viewers or a slow event sink.
 use crate::{
-    process::{Identity, stop},
+    process::{ExitObservation, Identity, stop},
     sandbox::SandboxError,
 };
 use std::{process::ExitStatus, time::Duration};
@@ -80,7 +80,7 @@ async fn drain<R: AsyncRead + Unpin>(
 pub async fn monitor(
     mut child: tokio::process::Child,
     identity: Identity,
-    namespace: Identity,
+    namespace: ExitObservation,
     lifetime: Duration,
     mut cancel: watch::Receiver<bool>,
     sink: mpsc::Sender<Chunk>,
@@ -105,7 +105,7 @@ pub async fn monitor(
         let (stdout,stderr)=tokio::time::timeout(DRAIN_TIMEOUT,async {tokio::try_join!(&mut out,&mut err)}).await.map_err(|_|SandboxError)?.map_err(|_|SandboxError)?;
         // Pipe EOF precedes PID-namespace cleanup in the kernel exit path. Observe
         // the original namespace init itself disappearing before declaring quiescence.
-        crate::process::wait_gone(&namespace, DRAIN_TIMEOUT).await?;
+        namespace.wait_gone(DRAIN_TIMEOUT).await?;
         Ok(Outcome {status,timed_out,cancelled,stdout:stdout?,stderr:stderr?})
     }.await;
     if result.is_err() {
@@ -120,7 +120,8 @@ mod tests {
     fn child(script: &str) -> tokio::process::Child {
         let mut command = tokio::process::Command::new("/bin/sh");
         command
-            .args(["-c", script])
+            .args(["-c", &format!("read release; {script}")])
+            .stdin(std::process::Stdio::piped())
             .process_group(0)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -130,8 +131,10 @@ mod tests {
     #[tokio::test]
     async fn slow_or_disconnected_display_never_blocks_both_output_drains() {
         for disconnected in [false, true] {
-            let child = child("head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2");
+            let mut child = child("head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2");
             let id = crate::process::identity(child.id().unwrap()).unwrap();
+            let namespace = crate::process::observe_exit(&id).unwrap();
+            drop(child.stdin.take());
             let (sink, viewer) = channel();
             let viewer = if disconnected {
                 drop(viewer);
@@ -140,7 +143,7 @@ mod tests {
                 Some(viewer)
             };
             let (_control, cancel) = watch::channel(false);
-            let output = monitor(child, id.clone(), id, Duration::from_secs(10), cancel, sink)
+            let output = monitor(child, id, namespace, Duration::from_secs(10), cancel, sink)
                 .await
                 .unwrap();
             assert!(output.status.success());
@@ -155,14 +158,16 @@ mod tests {
     #[tokio::test]
     async fn timeout_and_control_stop_owned_group_then_drain_remaining_output() {
         for cancelled in [false, true] {
-            let child = child("printf start; sleep 30");
+            let mut child = child("printf start; sleep 30");
             let id = crate::process::identity(child.id().unwrap()).unwrap();
+            let namespace = crate::process::observe_exit(&id).unwrap();
+            drop(child.stdin.take());
             let (sink, _viewer) = channel();
             let (_control, cancel) = watch::channel(cancelled);
             let output = monitor(
                 child,
-                id.clone(),
                 id,
+                namespace,
                 Duration::from_millis(20),
                 cancel,
                 sink,

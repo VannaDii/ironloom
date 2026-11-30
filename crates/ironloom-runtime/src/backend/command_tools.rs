@@ -14,9 +14,6 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 const COMMAND_OUTCOME: &str = "command_outcome";
-const CONTROL_INTERVAL: Duration = Duration::from_secs(1);
-const LEASE_INTERVAL: Duration = Duration::from_secs(10);
-const COMMAND_LEASE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +31,7 @@ struct CommandExecution {
     dialog: RoleDialog,
     call: ToolInvocation,
     key: ActorId,
+    owner: owner_lease::LeaseWatch,
 }
 impl FactoryBackend {
     pub(super) fn start_role_command(
@@ -44,37 +42,46 @@ impl FactoryBackend {
         call: ToolInvocation,
     ) -> tokio::task::JoinHandle<Result<(), ServiceError>> {
         tokio::spawn(async move {
-            let mut result = self
-                .clone()
-                .role_command(&claim, &run, &dialog, &call)
-                .await?;
-            // Saved output is an observation, never a permanent permission to deliver it.
-            let mut batch = self.file_batch(&run, &call).await?;
-            if let Err(error) = self
-                .command_authority(&mut batch, &claim, &run, &dialog, &call)
-                .await
-            {
-                if matches!(error, ServiceError::Conflict) {
-                    return Err(error);
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let lease = owner.watch();
+            let result = async {
+                lease.require_active()?;
+                let mut result = self
+                    .clone()
+                    .role_command(&claim, &run, &dialog, &call, &lease)
+                    .await?;
+                // Saved output is an observation, never a permanent permission to deliver it.
+                let mut batch = self.file_batch(&run, &call).await?;
+                if let Err(error) = self
+                    .command_authority(&mut batch, &claim, &run, &dialog, &call)
+                    .await
+                {
+                    if matches!(error, ServiceError::Conflict) {
+                        return Err(error);
+                    }
+                    result =
+                        command_failure(&run, &dialog, &call, file_tools::failure_kind(&error));
                 }
-                result = command_failure(&run, &dialog, &call, file_tools::failure_kind(&error));
+                drop(batch);
+                self.require_worker(
+                    &run.operator_id,
+                    &dialog.worker_id,
+                    &run.assignment_id,
+                    &run.project_id,
+                )
+                .await?;
+                let result = ToolResult::new(ToolResultData {
+                    tool_call_id: call.tool_call_id.clone(),
+                    status: result.status,
+                    content: result.content,
+                })
+                .map_err(ServiceError::Validation)?;
+                self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
+                    .await
             }
-            drop(batch);
-            self.require_worker(
-                &run.operator_id,
-                &dialog.worker_id,
-                &run.assignment_id,
-                &run.project_id,
-            )
-            .await?;
-            let result = ToolResult::new(ToolResultData {
-                tool_call_id: call.tool_call_id.clone(),
-                status: result.status,
-                content: result.content,
-            })
-            .map_err(ServiceError::Validation)?;
-            self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
-                .await
+            .await;
+            owner.finish().await;
+            result
         })
     }
     async fn command_authority(
@@ -91,12 +98,30 @@ impl FactoryBackend {
         let paths = self
             .approved_role_paths(batch, &run, dialog, COMMAND_EXECUTE_PERMISSION)
             .await?;
+        self.require_command_paths(&run, dialog, &paths).await?;
+        // Awaited grants cannot extend the original dispatch lifetime.
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active(&run.origin_session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        Ok(paths)
+    }
+    async fn require_command_paths(
+        &self,
+        run: &AssignmentRun,
+        dialog: &RoleDialog,
+        paths: &ironloom_worktrees::factory::WorkerPaths,
+    ) -> Result<(), ServiceError> {
         for path in paths
             .write_directories
             .iter()
             .chain(paths.write_files.iter())
         {
-            let resource = self.workspace_file_resource(&run, path).await?;
+            let resource = self.workspace_file_resource(run, path).await?;
             match self
                 .authority
                 .check(
@@ -120,9 +145,178 @@ impl FactoryBackend {
                 AuthorizationOutcome::Unavailable => return Err(ServiceError::Unavailable),
             }
         }
-        // Awaited grants cannot extend the original dispatch lifetime.
+        Ok(())
+    }
+    // This is observation only: release metadata locks before permission/credential I/O.
+    // The original native admission and result transactions still run command_authority.
+    async fn observe_command_control(
+        &self,
+        execution: &CommandExecution,
+    ) -> Result<(), ServiceError> {
+        let CommandExecution {
+            claim,
+            run: original,
+            dialog,
+            call,
+            ..
+        } = execution;
+        // A committed stop/session change must not queue behind an output receipt or another
+        // admitted guard holding the conversation scope. These are pure, one-shot observations.
+        if self
+            .store
+            .session_valid_for(&original.origin_session.session_id, &original.operator_id)
+            .await
+            .map_err(database)?
+            .is_none()
+        {
+            return Err(forbidden());
+        }
+        let current = assignments::stored_run(
+            self.store
+                .get("assignment", &actor(original.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &original.assignment_id,
+        )?;
+        if current.origin_session != original.origin_session
+            || current.project_id != original.project_id
+            || current.conversation_id != original.conversation_id
+            || current.turn_id != original.turn_id
+            || current.pause_requested
+            || !matches!(
+                current.state,
+                ironloom_queue::factory::ExecutionState::Queued
+                    | ironloom_queue::factory::ExecutionState::Running
+            )
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.role_authority(claim, &current).await?;
+        self.require_worker(
+            &current.operator_id,
+            &dialog.worker_id,
+            &current.assignment_id,
+            &current.project_id,
+        )
+        .await?;
+        let mut batch = self.file_batch(original, call).await?;
+        batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
-        Ok(paths)
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(original.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &original.assignment_id,
+        )?;
+        if run.project_id != original.project_id
+            || run.conversation_id != original.conversation_id
+            || run.turn_id != original.turn_id
+            || run.origin_session != original.origin_session
+            || run.pause_requested
+            || !run.next_roles.contains(&dialog.role_id)
+            || !matches!(
+                run.state,
+                ironloom_queue::factory::ExecutionState::Queued
+                    | ironloom_queue::factory::ExecutionState::Running
+            )
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let snapshot = conversations::stored_snapshot(
+            batch
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        if snapshot.active_assignment_id.as_ref() != Some(&run.assignment_id)
+            || snapshot.session.active_turn_id.as_ref() != Some(&run.turn_id)
+            || !snapshot.pending_questions.is_empty()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let record = batch
+            .get("role_dialog", &actor(dialog.worker_id.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let current: RoleDialog =
+            serde_json::from_value(record.body).map_err(|_| ServiceError::Unavailable)?;
+        if record.project.as_ref() != Some(&run.project_id)
+            || record.assignment.as_ref() != Some(&run.assignment_id)
+            || current.worker_id != dialog.worker_id
+            || current.assignment_id != run.assignment_id
+            || current.role_id != dialog.role_id
+            || current.revision != dialog.revision
+            || roles::pending_role_calls(&current).first() != Some(call)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(context) = current.call_contexts.get(&call.tool_call_id) {
+            if let Some(repair) = context.repair.as_deref() {
+                self.require_repair_context(&mut batch, claim, repair)
+                    .await?;
+            }
+            if let Some(round) = context.commit_round.as_deref() {
+                if !round.is_integration_repair() {
+                    return Err(ServiceError::ApprovalRequired);
+                }
+                self.require_commit_round_record(&mut batch, claim, round)
+                    .await?;
+            }
+        }
+        let paths = self
+            .approved_role_paths(&mut batch, &run, dialog, COMMAND_EXECUTE_PERMISSION)
+            .await?;
+        let (global, local) = self.configuration_records(Some(&run.project_id)).await?;
+        if !batch
+            .session_active(&run.origin_session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        drop(batch);
+        self.role_authority(claim, &run).await?;
+        self.require_worker(
+            &run.operator_id,
+            &dialog.worker_id,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        self.require_command_paths(&run, dialog, &paths).await?;
+        let live = self
+            .effective_configuration(
+                &run.operator_id,
+                Some(&run.project_id),
+                global.as_ref(),
+                local.as_ref(),
+                None,
+            )
+            .await?;
+        let expected = ironloom_supervisor::workflow::configured_role(
+            &run.roles,
+            &run.models,
+            &dialog.role_id,
+        )
+        .map_err(ServiceError::Validation)?;
+        let current = ironloom_supervisor::workflow::configured_role(
+            &live.roles,
+            &live.models,
+            &dialog.role_id,
+        )
+        .map_err(ServiceError::Validation)?;
+        if expected != current {
+            return Err(ServiceError::Conflict);
+        }
+        self.store.observe_claim(claim).await.map_err(database)?;
+        Ok(())
     }
     async fn role_command(
         self: Arc<Self>,
@@ -130,6 +324,7 @@ impl FactoryBackend {
         run: &AssignmentRun,
         dialog: &RoleDialog,
         call: &ToolInvocation,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<CommandOutcome, ServiceError> {
         let key = actor(&format!(
             "command-{}-{}",
@@ -158,6 +353,7 @@ impl FactoryBackend {
             Ok(proposal) => proposal,
             Err(_) => return Ok(command_failure(run, dialog, call, "invalid_arguments")),
         };
+        let control = owner_control::OwnedControl::register(&self, claim, run).await?;
         let mut batch = self.file_batch(run, call).await?;
         if let Err(error) = self
             .command_authority(&mut batch, claim, run, dialog, call)
@@ -217,6 +413,11 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
+        if let Err(error) = owner.require_active() {
+            self.finish_command(claim, run, call, &key, ProcessState::NotStarted, None)
+                .await?;
+            return Err(error);
+        }
         let mut pending = match runner.prepare(launch).await {
             Ok(pending) => pending,
             Err(_) => {
@@ -268,9 +469,11 @@ impl FactoryBackend {
         (*batch).commit(&body).await.map_err(database)?;
         let released = {
             let mut batch = self.file_batch(run, call).await?;
-            let authority = self
-                .command_authority(&mut batch, claim, run, dialog, call)
-                .await;
+            let authority = tokio::select! {
+                biased;
+                _=owner.lost()=>Err(ServiceError::Conflict),
+                result=self.command_authority(&mut batch,claim,run,dialog,call)=>result.and_then(|paths| {owner.require_active()?;Ok(paths)}),
+            };
             let released = match authority {
                 Ok(_) => owned_process::release_payload(&mut pending).await,
                 Err(error) => Err(error),
@@ -302,6 +505,9 @@ impl FactoryBackend {
                 Err(ServiceError::Unavailable)
             };
         }
+        let namespace_exit = pending
+            .take_namespace_exit(&namespace)
+            .map_err(|_| ServiceError::Unavailable)?;
         self.monitor_role_command(
             CommandExecution {
                 claim: claim.clone(),
@@ -309,11 +515,13 @@ impl FactoryBackend {
                 dialog: dialog.clone(),
                 call: call.clone(),
                 key,
+                owner: owner.clone(),
             },
             pending.into_child(),
             identity,
-            namespace,
+            namespace_exit,
             proposal,
+            control,
         )
         .await
     }
@@ -398,8 +606,9 @@ impl FactoryBackend {
         execution: CommandExecution,
         child: tokio::process::Child,
         identity: process::Identity,
-        namespace: process::Identity,
+        namespace: process::ExitObservation,
         proposal: CommandProposal,
+        control: owner_control::OwnedControl,
     ) -> Result<CommandOutcome, ServiceError> {
         let (sink, chunks) = output::channel();
         let (cancel, cancelled) = watch::channel(false);
@@ -416,6 +625,7 @@ impl FactoryBackend {
         ));
         let maintenance = tokio::spawn(self.clone().maintain_command(
             execution.clone(),
+            control,
             cancel.clone(),
             completed.clone(),
         ));
@@ -435,6 +645,7 @@ impl FactoryBackend {
             dialog,
             call,
             key,
+            owner: _,
         } = execution;
         let outcome = match observed {
             Ok(Ok(outcome)) => outcome,
@@ -468,58 +679,69 @@ impl FactoryBackend {
     async fn maintain_command(
         self: Arc<Self>,
         execution: CommandExecution,
+        mut control: owner_control::OwnedControl,
         cancel: watch::Sender<bool>,
         mut done: watch::Receiver<bool>,
     ) {
-        let mut interval = tokio::time::interval(CONTROL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut lease = execution.claim.clone();
-        let mut renewed = tokio::time::Instant::now();
+        use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+        use owner_control::OwnerWake;
+        enum Work {
+            Recorded,
+            Expired,
+        }
+        let mut work = FuturesUnordered::new();
+        let mut guard: Option<BoxFuture<'static, Result<(), ServiceError>>> = None;
+        let mut dirty = true;
+        let mut stopping = false;
         loop {
-            tokio::select! {
-                changed = done.changed() => { let _ = changed; return; },
-                _ = interval.tick() => {},
+            if dirty && !stopping {
+                dirty = false;
+                // A real invalidation supersedes only its pure observation, never admitted work.
+                drop(guard.take());
+                let service = self.clone();
+                let execution = execution.clone();
+                guard =
+                    Some(async move { service.observe_command_control(&execution).await }.boxed());
             }
-            let check = async {
-                let mut batch = self.file_batch(&execution.run, &execution.call).await?;
-                self.command_authority(
-                    &mut batch,
-                    &execution.claim,
-                    &execution.run,
-                    &execution.dialog,
-                    &execution.call,
-                )
-                .await?;
-                drop(batch);
-                if renewed.elapsed() >= LEASE_INTERVAL {
-                    lease = self
-                        .store
-                        .renew_claim(&lease, COMMAND_LEASE)
-                        .await
-                        .map_err(database)?;
-                    renewed = tokio::time::Instant::now();
-                }
-                Ok::<(), ServiceError>(())
+            let stop = tokio::select! {
+                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}return;},
+                _=execution.owner.lost(), if !stopping=>true,
+                wake = control.next() => match wake {
+                    OwnerWake::Recheck => { dirty=true; false },
+                    OwnerWake::Stop => true,
+                    OwnerWake::Expired(original) => {
+                        let store=self.store.clone();
+                        work.push(async move { let _=store.expire_claim(&original).await; Work::Expired }.boxed());
+                        true
+                    },
+                },
+                result=async {match &mut guard {Some(guard)=>guard.await,None=>std::future::pending().await}}=>{guard=None;result.is_err()},
+                result = work.next(), if !work.is_empty() => match result {
+                    Some(Work::Recorded | Work::Expired) | None => false,
+                },
             };
-            let checked = tokio::select! {
-                changed = done.changed() => { let _ = changed; return; },
-                checked = check => checked,
-            };
-            if checked.is_err() {
+            if stop && !stopping {
+                stopping = true;
+                drop(guard.take());
                 cancel.send_replace(true);
-                let record = self.finish_command(
-                    &execution.claim,
-                    &execution.run,
-                    &execution.call,
-                    &execution.key,
-                    ProcessState::CancellationRequested,
-                    None,
+                let service = self.clone();
+                let execution = execution.clone();
+                work.push(
+                    async move {
+                        let _ = service
+                            .finish_command(
+                                &execution.claim,
+                                &execution.run,
+                                &execution.call,
+                                &execution.key,
+                                ProcessState::CancellationRequested,
+                                None,
+                            )
+                            .await;
+                        Work::Recorded
+                    }
+                    .boxed(),
                 );
-                tokio::select! {
-                    _ = done.changed() => {},
-                    _ = record => {},
-                }
-                return;
             }
         }
     }
@@ -604,6 +826,7 @@ impl FactoryBackend {
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {
+                dispatch: None,
                 command_id: command,
                 project_id: run.project_id.clone(),
                 human_interaction: false,

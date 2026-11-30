@@ -61,7 +61,6 @@ fn same_domain(original: &ProcessDomain) -> bool {
 #[cfg(target_os = "linux")]
 async fn disappeared(original: &HelperIdentity, domain: &ProcessDomain) -> bool {
     use ironloom_workers::process::{self, Identity};
-    const OBSERVATION_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1);
     if original.boot != domain.boot || !same_domain(domain) {
         return false;
     }
@@ -73,10 +72,7 @@ async fn disappeared(original: &HelperIdentity, domain: &ProcessDomain) -> bool 
         pid,
         start: original.start,
     };
-    process::wait_gone(&identity, OBSERVATION_DEADLINE)
-        .await
-        .is_ok()
-        && same_domain(domain)
+    process::verify_gone(&identity).is_ok() && same_domain(domain)
 }
 
 impl FactoryBackend {
