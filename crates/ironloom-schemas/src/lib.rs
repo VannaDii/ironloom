@@ -318,6 +318,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_models::factory::ModelSource>(
             "crates/ironloom-models/schemas/model-source.schema.json",
         )?,
+        schema::<ironloom_service::factory::DownloadProjection>(
+            "crates/ironloom-service/schemas/download-projection.schema.json",
+        )?,
+        schema::<ironloom_service::factory::InstructionCopiesProjection>(
+            "crates/ironloom-service/schemas/instruction-copies-projection.schema.json",
+        )?,
         schema::<ironloom_models::factory::DownloadProgress>(
             "crates/ironloom-models/schemas/download-progress.schema.json",
         )?,

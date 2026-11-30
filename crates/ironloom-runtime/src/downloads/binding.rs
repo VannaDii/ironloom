@@ -82,6 +82,18 @@ impl DownloadRuntime {
                 .await
                 .map_err(database)?;
             tx.notify(revision).await.map_err(database)?;
+            tx.append_changes(&[ironloom_storage::postgres::changes::ChangeInput {
+                scope: ironloom_storage::postgres::changes::ChangeScope::Download(
+                    self.attempt.download_id.clone(),
+                ),
+                change: ironloom_storage::postgres::changes::Change::StateChanged {},
+            }])
+            .await
+            .map_err(database)?;
+            self.backend
+                .validate_download(&mut tx, &self.session, &self.attempt)
+                .await
+                .map_err(service)?;
         }
         tx.commit().await.map_err(database)
     }

@@ -1988,3 +1988,45 @@ InstructionCommand, InstructionCommandData {
     Ok(())
 }
 }
+
+ironloom_core::contract! {
+/// Current authorized download state paired with its exact durable aggregate watermark.
+DownloadProjection, DownloadProjectionData {
+    /// Current progress; this is a coalesced snapshot, never an old event payload.
+    progress: ironloom_models::factory::DownloadProgress,
+    /// Exact download-scope sequence observed in the same database statement.
+    watermark: Counter,
+} |value| { let _ = value; Ok(()) }
+}
+ironloom_core::contract! {
+/// Current authorized copied instructions paired with their exact durable assignment watermark.
+InstructionCopiesProjection, InstructionCopiesProjectionData {
+    /// Exact route scope, including when the current copy list is empty.
+    assignment_id: AssignmentId,
+    /// Complete current copied instructions, ordered by stored identity.
+    copies: Vec<ironloom_process_graph::factory::InstructionCopy>,
+    /// Exact assignment-scope sequence observed with this current list.
+    watermark: Counter,
+} |value| {
+    if value.copies.iter().any(|copy| copy.assignment_id != value.assignment_id) {
+        return Err(ValidationErrors::field("copies", "assignment_mismatch"));
+    }
+    Ok(())
+}
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn instruction_projection_accepts_empty_zero_but_rejects_foreign_copies() {
+        let empty: InstructionCopiesProjection =
+            serde_json::from_value(json!({"assignment_id":"A","copies":[],"watermark":"0"}))
+                .unwrap();
+        assert!(empty.copies.is_empty());
+        assert_eq!(empty.watermark.get(), 0);
+        assert!(serde_json::from_value::<InstructionCopiesProjection>(json!({"assignment_id":"A","copies":[{"assignment_id":"B","instruction_id":"role","revision":"1","acknowledged_revision":"0","content":"foreign"}],"watermark":"1"})).is_err());
+    }
+}

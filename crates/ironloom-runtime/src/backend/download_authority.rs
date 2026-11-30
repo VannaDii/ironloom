@@ -219,6 +219,16 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         tx.notify(revision).await.map_err(database)?;
+        tx.append_changes(&[ironloom_storage::postgres::changes::ChangeInput {
+            scope: ironloom_storage::postgres::changes::ChangeScope::Download(
+                state.attempt.download_id.clone(),
+            ),
+            change: ironloom_storage::postgres::changes::Change::StateChanged {},
+        }])
+        .await
+        .map_err(database)?;
+        self.validate_download(&mut tx, session, &state.attempt)
+            .await?;
         tx.commit().await.map_err(database)?;
         Ok(state)
     }
