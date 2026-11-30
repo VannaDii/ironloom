@@ -4,7 +4,7 @@ use ironloom_models::{
     providers::AdapterError,
     sources::downloads::{
         DownloadExecutor, DownloadFile, DownloadFormat, DownloadLimits, DownloadObserver,
-        FileCatalog, FileDownloads, VerifiedFile,
+        DownloadWait, FileCatalog, FileDownloads, VerifiedFile,
     },
 };
 use serde_json::json;
@@ -33,6 +33,7 @@ impl FileCatalog for Catalog {
     }
 }
 struct Observer {
+    changes: tokio::sync::watch::Sender<u64>,
     progress: Mutex<DownloadProgress>,
     verified: Mutex<usize>,
     published: Mutex<Vec<VerifiedFile>>,
@@ -43,6 +44,25 @@ struct Observer {
     checkpoints: Mutex<std::collections::BTreeMap<std::path::PathBuf, VerifiedFile>>,
 }
 impl DownloadObserver for Observer {
+    fn wait(
+        &self,
+        id: ActorId,
+        until: DownloadWait,
+    ) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
+        Box::pin(async move {
+            let mut changes = self.changes.subscribe();
+            loop {
+                let current = self.load(id.clone()).await?;
+                if until.matches(&current) {
+                    return Ok(current);
+                }
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| AdapterError::Unavailable)?;
+            }
+        })
+    }
     fn load(&self, _: ActorId) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
         Box::pin(async {
             tokio::time::sleep(std::time::Duration::from_millis(
@@ -62,6 +82,7 @@ impl DownloadObserver for Observer {
                 data.received_bytes = current.received_bytes;
             }
             *current = DownloadProgress::new(data).unwrap();
+            self.changes.send_modify(|sequence| *sequence += 1);
             Ok(())
         })
     }
@@ -145,6 +166,7 @@ fn progress(id: &str) -> DownloadProgress {
 }
 fn observer() -> Arc<Observer> {
     Arc::new(Observer {
+        changes: tokio::sync::watch::channel(0).0,
         progress: Mutex::new(progress("job")),
         verified: Mutex::new(0),
         published: Mutex::new(Vec::new()),
@@ -616,6 +638,7 @@ async fn hot_chunks_do_not_restart_slow_durable_cancellation_reads() {
         let mut data = (**state).clone();
         data.cancel_requested = true;
         *state = DownloadProgress::new(data).unwrap();
+        observer.changes.send_modify(|sequence| *sequence += 1);
     }
     let stopped = tokio::time::timeout(std::time::Duration::from_millis(500), transfer)
         .await

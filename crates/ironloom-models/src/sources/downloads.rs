@@ -19,7 +19,6 @@ use tokio::{
 const PROGRESS_BYTES: u64 = 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 128 * 1024;
 const MAX_REDIRECTS: usize = 8;
-const CANCEL_POLL: Duration = Duration::from_millis(100);
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// Source-declared transfer representation; never guessed from a browser filename.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,10 +57,31 @@ pub trait FileCatalog: Send + Sync {
         request: reqwest::RequestBuilder,
     ) -> BoxFuture<'_, Result<reqwest::RequestBuilder, AdapterError>>;
 }
+/// Original writer state awaited through durable change delivery, never timed status reads.
+#[derive(Clone, Copy)]
+pub enum DownloadWait {
+    /// Cancellation or a terminal original writer observation.
+    Cancellation,
+    /// Actual terminal observation of the original writer, independent of lock availability.
+    Termination,
+}
+impl DownloadWait {
+    /// Whether this original state satisfies the requested observation.
+    pub fn matches(self, progress: &DownloadProgress) -> bool {
+        progress.terminated || matches!(self, Self::Cancellation) && progress.cancel_requested
+    }
+}
 /// Service-owned PostgreSQL progress/inventory persistence and live authorization.
 /// Each instance is bound to its attempt's immutable node/root/writer-generation fence; looking up
 /// a newer current writer must never authorize a stale callback. All mutations enforce that fence.
 pub trait DownloadObserver: Send + Sync {
+    /// Registers durable changes before reading current original state, then waits for the requested
+    /// fact or current-authority loss. Reconnect catches up; no periodic status query is permitted.
+    fn wait(
+        &self,
+        id: ActorId,
+        until: DownloadWait,
+    ) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>>;
     /// Loads an existing authorized transfer fenced to this configured writer node/model root.
     /// Other-root ownership must be routed to its owner or rejected, never interpreted as stopped.
     /// An unknown ID never creates a replacement.
@@ -657,6 +677,9 @@ impl FileDownloads {
             true,
             Some(manifest),
         )?;
+        // All physical writes, checkpointing and hashing are complete. The existing verified
+        // callback publishes terminal progress, so release the original lock before that fact.
+        drop(_lock);
         self.observer
             .verified(progress.source.clone(), installed)
             .await?;
@@ -710,13 +733,15 @@ impl FileDownloads {
         token: &mut watch::Receiver<bool>,
         id: &ActorId,
     ) -> Result<(), AdapterError> {
-        loop {
-            if *token.borrow() || self.observer.load(id.clone()).await?.cancel_requested {
-                return Ok(());
-            }
-            tokio::select! {_ = token.changed()=>return Ok(()),_ = tokio::time::sleep(CANCEL_POLL)=>{}}
+        if *token.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = token.changed() => Ok(()),
+            result = self.observer.wait(id.clone(), DownloadWait::Cancellation) => result.map(|_| ()),
         }
     }
+
     async fn cancelled(
         &self,
         progress: DownloadProgress,
@@ -814,22 +839,19 @@ impl DownloadExecutor for FileDownloads {
                 })
                 .await;
             }
-            let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
-            loop {
-                if let Ok(lock) = self.source_lock(&requested.source) {
-                    drop(lock);
-                    let value = self.observer.load(id.clone()).await?;
-                    return if value.terminated {
-                        Ok(value)
-                    } else {
-                        self.cancelled(value).await
-                    };
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return self.observer.load(id).await;
-                }
-                tokio::time::sleep(CANCEL_POLL).await;
-            }
+            // The terminal fact belongs to this original writer. An available lock or elapsed
+            // deadline alone cannot establish that the original HTTP/file work has stopped.
+            let terminal = match tokio::time::timeout(
+                CANCEL_WAIT,
+                self.observer.wait(id.clone(), DownloadWait::Termination),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => return self.observer.load(id).await,
+            };
+            let _lock = self.source_lock(&requested.source)?;
+            Ok(terminal)
         })
     }
 }
