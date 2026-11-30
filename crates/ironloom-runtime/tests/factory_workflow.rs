@@ -126,6 +126,8 @@ impl SchedulerGate {
         })
     }
 }
+const AUTHORITY_UNAVAILABLE: u8 = 2;
+
 struct FileGrantFixture {
     invalidations: tokio::sync::watch::Sender<u64>,
     scheduler_gate: Arc<SchedulerGate>,
@@ -220,6 +222,18 @@ impl Authority for FileGrantFixture {
             {
                 self.scheduler_gate.entered.notify_one();
                 self.scheduler_gate.release.notified().await;
+                if self
+                    .failure
+                    .compare_exchange(
+                        AUTHORITY_UNAVAILABLE,
+                        0,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return AuthorizationOutcome::Unavailable;
+                }
             }
             // Gate only the inline workflow-intent authority check: its completed
             // dialog is already committed and require_dispatch holds the actual row.
@@ -265,7 +279,9 @@ impl Authority for FileGrantFixture {
                 let source = request.resource.id.as_str().ends_with("/tool-one.txt");
                 match failure {
                     1 if destination => return AuthorizationOutcome::Denied,
-                    2 if destination => return AuthorizationOutcome::Unavailable,
+                    AUTHORITY_UNAVAILABLE if destination => {
+                        return AuthorizationOutcome::Unavailable;
+                    }
                     3 if destination => return AuthorizationOutcome::ApprovalRequired,
                     4 if source => return AuthorizationOutcome::Denied,
                     8 if request.resource.id.as_str().ends_with("/command-owned") => {

@@ -263,20 +263,46 @@ async fn case(
         id("fixture"),
         response.clone() as Arc<dyn ironloom_models::providers::Provider>,
     )]);
+    if mode == "repair-complete-obsolete" {
+        restart
+            .authority
+            .failure
+            .store(AUTHORITY_UNAVAILABLE, Ordering::SeqCst);
+    }
     let mut running =
         Arc::new(backend.clone()).start_assignment_finalization(claim.clone(), providers.clone());
     if mode == "repair-complete-obsolete" {
-        // Cancel only the waiting delivery future when the real original Complete reaches
-        // its authority barrier. The actual owned assignment remains alive; aborting that
-        // owner would correctly latch Lost and could not be resumed under the same claim.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::select! {
-                _ = restart.authority.scheduler_gate.entered.notified() => {},
-                _ = &mut running => panic!("owned completion returned before its barrier"),
-            }
-        })
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            restart.authority.scheduler_gate.entered.notified(),
+        )
         .await
         .unwrap();
+        // Fail only this pure read, then wait for normal owned cleanup and actual lock release.
+        // Never abort/revive the owner or hold its metadata locks across configuration writes.
+        restart.authority.scheduler_gate.release.notify_one();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), &mut running)
+            .await
+            .expect("failed pure read must drain the owned task")
+            .unwrap();
+        assert!(matches!(stopped, Err(ServiceError::Unavailable)));
+        let live = store
+            .observe_claim(&claim)
+            .await
+            .expect("normal return must not mark owner Lost/reconciliation");
+        assert_eq!(live.claim.instance, claim.instance);
+        assert_eq!(live.claim.fence, claim.fence);
+        let saved = store
+            .assignment_records("role_call", &claim.assignment_id, None, 100)
+            .await
+            .unwrap();
+        assert!(
+            saved
+                .iter()
+                .any(|(_, row)| row.body["invocation"]["tool_call_id"]
+                    == "finite-repair-root-complete"),
+            "the exact original Complete intent must survive result rollback"
+        );
         let initial = backend
             .configuration(session.clone(), Some(project.clone()))
             .await
@@ -301,11 +327,9 @@ async fn case(
             .unwrap();
             assert_ne!(changed.validation_revision, initial.validation_revision);
         }
-        assert!(
-            !running.is_finished(),
-            "the original owner survives delivery detachment"
-        );
-        restart.authority.scheduler_gate.release.notify_one();
+        let reconstructed = restart.backend(store, node).await;
+        running =
+            Arc::new(reconstructed).start_assignment_finalization(claim.clone(), providers.clone());
     }
     if mode == "repair-obsolete" {
         tokio::time::timeout(
