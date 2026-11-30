@@ -49,6 +49,7 @@ struct Grants(
     std::sync::Mutex<Option<Arc<PendingControlCheck>>>,
     std::sync::Mutex<Option<ActualAssignmentAuthority>>,
     std::sync::Mutex<Option<Arc<PendingCommandChunk>>>,
+    std::sync::Mutex<Option<Arc<PendingFileMutation>>>,
 );
 #[derive(Clone)]
 struct ActualAssignmentAuthority {
@@ -72,6 +73,12 @@ struct PendingCommandChunk {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
+struct PendingFileMutation {
+    store: Store,
+    key: ActorId,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 impl Default for Grants {
     fn default() -> Self {
         Self(
@@ -79,6 +86,7 @@ impl Default for Grants {
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             tokio::sync::watch::channel(0).0,
+            std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
@@ -123,6 +131,15 @@ impl Authority for Grants {
 
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
+            let file = self.7.lock().unwrap().clone();
+            if let Some(file) = file
+                && request.resource.kind == ironloom_policy::factory::ResourceKind::File
+                && file.store.mutation(&file.key).await.unwrap().is_some()
+                && self.7.lock().unwrap().take().is_some()
+            {
+                file.entered.notify_one();
+                file.release.notified().await;
+            }
             let chunk = self.6.lock().unwrap().clone();
             if let Some(chunk) = chunk
                 && request.resource.kind == ironloom_policy::factory::ResourceKind::File
@@ -2582,6 +2599,7 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; exact native observation after failed persistence"]
 async fn source_commit_recovery_observes_original_result_after_expiry_without_reexecution() {
+    use ironloom_storage::postgres::changes::{Change, ChangeDelivery, ChangeScope};
     let fixture = Fixture::open().await;
     let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "recovered-commit")).await;
     let root = case.source.parent().unwrap();
@@ -2675,6 +2693,17 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
             .await
             .is_err()
     );
+    let scope = ChangeScope::Assignment(case.claim.assignment_id.clone());
+    let mut completions = fixture
+        .store
+        .subscribe_current_changes(scope.clone())
+        .await
+        .unwrap();
+    let mut node_completions = fixture
+        .store
+        .subscribe_current_changes(ChangeScope::Node(case.claim.node_id.clone()))
+        .await
+        .unwrap();
     fixture
         .backend
         .reconcile_assignment_source_commit(
@@ -2686,6 +2715,11 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
         )
         .await
         .unwrap();
+    for subscription in [&mut completions, &mut node_completions] {
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(2), subscription.next()).await.unwrap().unwrap(), ChangeDelivery::Change(event) if matches!(event.change, Change::StateChanged {}))
+        );
+    }
     let recovered = fixture
         .store
         .get("assignment_source_commit", &key)
@@ -2706,6 +2740,11 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
             .is_err(),
         "physical recovery must not restore current delivery authority"
     );
+    let (_, before_replay) = fixture
+        .store
+        .get_with_change_cursor("assignment_source_commit", &key, &scope)
+        .await
+        .unwrap();
     fixture
         .backend
         .reconcile_assignment_source_commit(
@@ -2717,6 +2756,20 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
         )
         .await
         .unwrap();
+    let (replayed, after_replay) = fixture
+        .store
+        .get_with_change_cursor("assignment_source_commit", &key, &scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        before_replay, after_replay,
+        "identical original native observation emits no completion hint"
+    );
+    assert_eq!(
+        replayed.unwrap().revision,
+        recovered.revision,
+        "identical recovery must not manufacture another result revision"
+    );
     assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
     let deadline:String=sqlx::query_scalar("SELECT floor(extract(epoch from lease_expires_at)*1000)::text FROM ironloom.dispatch WHERE assignment_id=$1").bind(case.claim.assignment_id.as_str()).fetch_one(&pool).await.unwrap();
     assert_eq!(
@@ -2724,6 +2777,8 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
         expired.expires_at_ms.get().to_string(),
         "observation after expiry must not acquire or renew the old owner"
     );
+    drop(completions);
+    drop(node_completions);
     pool.close().await;
     fixture.close().await;
 }
@@ -2751,6 +2806,236 @@ async fn last_task_result(fixture: &Fixture, worker: &WorkerId) -> Value {
         .unwrap();
     dialog.body["messages"].as_array().unwrap().last().unwrap()["tool_result"].clone()
 }
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; real scoped file mutation and actual owner cutoff"]
+async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutoff() {
+    use ironloom_storage::postgres::changes::{
+        Change, ChangeDelivery, ChangeScope, LeaseTransition,
+    };
+    const WAIT: Duration = Duration::from_secs(5);
+    const CUTOFF_MARGIN_MS: u64 = 30_000;
+    const TIMER_BUDGET_MS: u64 = 50;
+    for lost in [false, true] {
+        let fixture = Box::pin(Fixture::open()).await;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                (*fixture.admin.connect_options())
+                    .clone()
+                    .database(&fixture.name),
+            )
+            .await
+            .unwrap();
+        let (case, worker, _) = Box::pin(prepared_commit_case(
+            &fixture,
+            if lost {
+                "file-cutoff"
+            } else {
+                "file-caller-loss"
+            },
+        ))
+        .await;
+        fixture
+            .backend
+            .resume_assignment_source(&case.claim, &case.worker, case.content.freeze_revision)
+            .await
+            .unwrap();
+        let before = std::fs::read(&case.source).unwrap();
+        let files = BTreeMap::from([(
+            id("fixture"),
+            Arc::new(WorkflowResponse {
+                name: "files",
+                arguments: json!({"action":"write","path":"inspected.txt","contents":"Only the original owned file task may write this"}),
+            }) as Arc<dyn ironloom_models::providers::Provider>,
+        )]);
+        assert!(matches!(
+            fixture
+                .backend
+                .clone()
+                .advance_role(case.claim.clone(), worker.clone(), files)
+                .await
+                .unwrap(),
+            ironloom_runtime::backend::RoleStep::Response(_)
+        ));
+        let dialog = fixture
+            .store
+            .get("role_dialog", &id(worker.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        let call = dialog.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+            .last()
+            .unwrap()["tool_call_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let key = id(&format!("file-{}-{call}", worker.as_str()));
+        let held = Arc::new(PendingFileMutation {
+            store: fixture.store.clone(),
+            key: key.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *fixture.grants.7.lock().unwrap() = Some(held.clone());
+        let run = fixture
+            .store
+            .get("assignment", &id(case.claim.assignment_id.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        let conversation =
+            ConversationId::new(run.body["conversation_id"].as_str().unwrap()).unwrap();
+        let mut completed = fixture
+            .store
+            .subscribe_conversation(&conversation)
+            .await
+            .unwrap();
+        let mut ownership = fixture
+            .store
+            .subscribe_current_changes(ChangeScope::Assignment(case.claim.assignment_id.clone()))
+            .await
+            .unwrap();
+        let backend = fixture.backend.clone();
+        let claim = case.claim.clone();
+        let actual_worker = worker.clone();
+        let delivery = tokio::spawn(async move {
+            backend
+                .advance_role(claim, actual_worker, BTreeMap::new())
+                .await
+        });
+        tokio::time::timeout(WAIT, held.entered.notified())
+            .await
+            .expect("actual prepared file mutation did not reach its held permission read");
+        let confirmed = tokio::time::timeout(WAIT, async {
+            loop {
+                if let ChangeDelivery::Change(event) = ownership.next().await.unwrap()
+                    && let Change::LeaseChanged {
+                        claim,
+                        transition: LeaseTransition::Renewed,
+                    } = event.change
+                {
+                    break claim;
+                }
+            }
+        })
+        .await
+        .expect("the standalone original file task did not acquire shared renewal participation");
+        assert_eq!(confirmed.instance, case.claim.instance);
+        assert_eq!(confirmed.fence, case.claim.fence);
+        if lost {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT ceil(extract(epoch from clock_timestamp())*1000)::bigint",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(
+                confirmed
+                    .expires_at_ms
+                    .get()
+                    .saturating_sub(now as u64)
+                    .saturating_sub(CUTOFF_MARGIN_MS)
+                    + TIMER_BUDGET_MS,
+            ))
+            .await;
+            assert!(
+                fixture.store.observe_claim(&case.claim).await.is_ok(),
+                "held original dispatch row is still DB-live; manager cutoff alone must deny opening"
+            );
+        } else {
+            // This is delivery loss, not aborting the detached actual file owner.
+            delivery.abort();
+        }
+        held.release.notify_one();
+        if lost {
+            assert!(matches!(
+                delivery.await.unwrap(),
+                Err(ServiceError::Conflict)
+            ));
+        } else {
+            assert!(matches!(delivery.await, Err(error) if error.is_cancelled()));
+        }
+        if !lost {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let dialog = fixture
+                        .store
+                        .get("role_dialog", &id(worker.as_str()))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if dialog.body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|message| message["tool_result"]["tool_call_id"] == call)
+                    {
+                        break;
+                    }
+                    completed.next().await.unwrap();
+                }
+            })
+            .await
+            .expect("the original detached file task did not persist its correlated result");
+        }
+        let observation = fixture
+            .store
+            .get("file_outcome", &key)
+            .await
+            .unwrap()
+            .unwrap();
+        let mutation = fixture.store.mutation(&key).await.unwrap().unwrap();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let ChangeDelivery::Change(event) = ownership.next().await.unwrap()
+                    && matches!(event.change, Change::StateChanged {})
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("actual file outcome/path release must publish its committed completion");
+        if lost {
+            assert_eq!(std::fs::read(&case.source).unwrap(), before);
+            assert_eq!(observation.body["status"], "failed");
+            assert_eq!(
+                mutation.state,
+                ironloom_storage::postgres::mutations::MutationState::NotApplied
+            );
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(&case.source).unwrap(),
+                "Only the original owned file task may write this"
+            );
+            assert_eq!(observation.body["status"], "succeeded");
+            assert_eq!(
+                mutation.state,
+                ironloom_storage::postgres::mutations::MutationState::Applied
+            );
+        }
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM ironloom.file_owners WHERE assignment_id=$1")
+                .bind(case.claim.assignment_id.as_str())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "known no-start and confirmed mutation must both release their exact paths"
+        );
+        drop(completed);
+        drop(ownership);
+        drop(held);
+        pool.close().await;
+        fixture.close().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; genuine scripted same-worker commit decision only"]
 async fn completed_task_round_uses_genuine_source_read_commit_and_preserves_original_history() {

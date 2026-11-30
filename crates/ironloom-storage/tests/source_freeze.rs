@@ -253,23 +253,69 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         .await
         .unwrap();
     reads.commit(&json!({})).await.unwrap();
+    let scope = ironloom_storage::postgres::changes::ChangeScope::Assignment(assignment.clone());
+    let mut completions = store.subscribe_current_changes(scope).await.unwrap();
+    let mut rolled_back = batch(&store, &operator, "rollback-original-observation").await;
+    assert!(
+        rolled_back
+            .observe_mutation(&claim, &mutation, MutationState::Uncertain)
+            .await
+            .unwrap()
+    );
+    let changes = rolled_back.dispatch_changes(&assignment).await.unwrap();
+    rolled_back.append_changes(&changes).await.unwrap();
+    drop(rolled_back);
+    assert_eq!(
+        store.mutation(&mutation).await.unwrap().unwrap().state,
+        MutationState::Pending
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), completions.next())
+            .await
+            .is_err(),
+        "rolled-back completion metadata cannot wake a subscriber"
+    );
     let mut observe = batch(&store, &operator, "observe-original").await;
-    observe
-        .observe_mutation(&claim, &mutation, MutationState::Uncertain)
-        .await
-        .unwrap();
+    assert!(
+        observe
+            .observe_mutation(&claim, &mutation, MutationState::Uncertain)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observe
+            .observe_mutation(&claim, &mutation, MutationState::Uncertain)
+            .await
+            .unwrap()
+    );
     assert!(matches!(
         observe.require_source_frozen(&claim, frozen.revision).await,
         Err(DatabaseError::Conflict)
     ));
-    observe
-        .observe_mutation(&claim, &mutation, MutationState::Applied)
-        .await
-        .unwrap();
-    observe
-        .release_paths(&claim, &PathOperation::Mutation(mutation.clone()))
-        .await
-        .unwrap();
+    assert!(
+        observe
+            .observe_mutation(&claim, &mutation, MutationState::Applied)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observe
+            .observe_mutation(&claim, &mutation, MutationState::Applied)
+            .await
+            .unwrap()
+    );
+    assert!(
+        observe
+            .release_paths(&claim, &PathOperation::Mutation(mutation.clone()))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observe
+            .release_paths(&claim, &PathOperation::Mutation(mutation.clone()))
+            .await
+            .unwrap()
+    );
     assert!(
         matches!(
             observe.require_source_frozen(&claim, frozen.revision).await,
@@ -278,10 +324,18 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         "the original process still owns source paths"
     );
     // Prepared with no PID has a genuine no-launch outcome; never fabricate a stopped process.
-    observe
-        .observe_process(&claim, &process, ProcessState::NotStarted)
-        .await
-        .unwrap();
+    assert!(
+        observe
+            .observe_process(&claim, &process, ProcessState::NotStarted)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observe
+            .observe_process(&claim, &process, ProcessState::NotStarted)
+            .await
+            .unwrap()
+    );
     observe
         .release_paths(&claim, &PathOperation::Process(process))
         .await
@@ -291,7 +345,13 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         .await
         .unwrap();
     assert!(drained.drained);
+    let changes = observe.dispatch_changes(&assignment).await.unwrap();
+    observe.append_changes(&changes).await.unwrap();
     observe.commit(&json!({})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), completions.next())
+        .await
+        .unwrap()
+        .unwrap();
     let commit_id = id("fixed-commit");
     let commit_inputs =
         json!({"paths":["source.rs"], "parent":"original-parent", "index":"original-tree"});
@@ -824,6 +884,8 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
             .state,
         ProcessState::Uncertain
     );
+    drop(completions);
+    store.close().await;
     drop(store);
     pool.close().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))

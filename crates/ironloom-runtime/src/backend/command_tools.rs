@@ -535,12 +535,12 @@ impl FactoryBackend {
         outcome: Option<&CommandOutcome>,
     ) -> Result<(), ServiceError> {
         let mut batch = self.file_batch(run, call).await?;
-        batch
+        let mut changed = batch
             .observe_process(claim, key, state)
             .await
             .map_err(database)?;
         if state.terminal() {
-            batch
+            changed |= batch
                 .release_paths(claim, &PathOperation::Process(key.clone()))
                 .await
                 .map_err(database)?;
@@ -557,6 +557,14 @@ impl FactoryBackend {
                 )
                 .await
                 .map_err(database)?;
+            changed = true;
+        }
+        if changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
         }
         (*batch)
             .commit(&serde_json::json!({"process":key,"state":state.name()}))

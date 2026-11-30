@@ -7,11 +7,9 @@ use ironloom_queue::factory::ExecutionState;
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use ironloom_workers::factory::{StreamKind, WorkerEvent, WorkerEventData};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
 
 const RESOURCE_WAIT: &str = "assignment_resource_wait";
 const WAKE_PAGE_SIZE: i64 = 100;
-const DRAIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Exact already-checked refusal context; wake checks never use it as allocation authority.
 #[derive(Clone, Serialize, Deserialize)]
@@ -78,8 +76,9 @@ pub struct ResourceWakeProgress {
 
 impl FactoryBackend {
     /// Publishes only an actual typed capacity refusal, then waits for original ledgers to drain.
-    /// The scheduler polls this future alongside the existing lease renewal. A timeout or caller
-    /// disconnect never supplies quiescence; suspended execution keeps all uncertain ownership.
+    /// Registers durable completion/control notifications before the first snapshot. The actual
+    /// owned task retains shared renewal until proven drain and its durable result; caller loss
+    /// or a deadline never supplies quiescence or releases uncertain ownership.
     pub(super) async fn wait_for_role_resources(
         &self,
         claim: &DispatchLease,
@@ -96,6 +95,40 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &claim.assignment_id,
         )?;
+        let owner = self.owner_leases.acquire(&self.store, claim).await?;
+        let result = self
+            .wait_for_role_resources_owned(
+                claim,
+                (worker, role, reason, capacity),
+                original,
+                &owner,
+            )
+            .await;
+        owner.finish().await;
+        result
+    }
+    async fn wait_for_role_resources_owned(
+        &self,
+        claim: &DispatchLease,
+        context: (
+            &WorkerId,
+            &ActorId,
+            ResourceWaitReason,
+            &ResourceWaitCapacity,
+        ),
+        original: AssignmentRun,
+        owner: &owner_lease::OwnerLease,
+    ) -> Result<(), ServiceError> {
+        let (worker, role, reason, capacity) = context;
+        let mut control = owner_control::OwnedControl::register(self, claim, &original).await?;
+        let mut completions = self
+            .store
+            .subscribe_current_changes(ironloom_storage::postgres::changes::ChangeScope::Node(
+                claim.node_id.clone(),
+            ))
+            .await
+            .map_err(database)?;
+        owner.require_active()?;
         self.authenticated(&original.origin_session).await?;
         self.role_authority(claim, &original).await?;
         let key = actor(claim.assignment_id.as_str())?;
@@ -268,102 +301,161 @@ impl FactoryBackend {
             )
             .await?;
         }
+        // A database observation/release remains owned once started. Strong controls and owner
+        // loss are still consumed while it waits; they never cancel a possible committed write.
         loop {
-            let drain_command = CommandId::new(format!(
-                "resource-drain-{}-{}",
-                claim.assignment_id.as_str(),
-                claim.fence.get()
-            ))
-            .map_err(|_| ServiceError::Unavailable)?;
-            let operation = self
-                .store
-                .begin(
-                    &original.operator_id,
-                    &drain_command,
-                    &value(&wait)?,
-                    &actor(&format!(
-                        "conversation:{}",
-                        original.conversation_id.as_str()
-                    ))?,
+            let drain = self.resource_drain_once(claim, &original, &wait, owner);
+            tokio::pin!(drain);
+            let mut stopped = false;
+            let mut dirty = false;
+            let mut failure = None;
+            let drained = loop {
+                tokio::select! {
+                    result = &mut drain => break result?,
+                    _ = owner.lost(), if !stopped => stopped = true,
+                    wake = control.next(), if !stopped => {
+                        if matches!(wake, owner_control::OwnerWake::Stop | owner_control::OwnerWake::Expired(_)) {
+                            stopped = true;
+                        } else {
+                            dirty = true;
+                        }
+                    },
+                    event = completions.next(), if !stopped => {
+                        match event {
+                            Ok(_) => dirty = true,
+                            Err(error) => {
+                                failure = Some(database(error));
+                                stopped = true;
+                            }
+                        }
+                    },
+                }
+            };
+            if drained {
+                return Ok(());
+            }
+            if stopped {
+                return Err(failure.unwrap_or(ServiceError::Conflict));
+            }
+            if dirty {
+                continue;
+            }
+            // Initial observation is unconditional. Every subsequent one requires an actual
+            // committed completion/control event or explicit durable-feed resynchronization.
+            tokio::select! {
+                _ = owner.lost() => return Err(ServiceError::Conflict),
+                wake = control.next() => match wake {
+                    owner_control::OwnerWake::Recheck => {},
+                    owner_control::OwnerWake::Stop | owner_control::OwnerWake::Expired(_) => return Err(ServiceError::Conflict),
+                },
+                event = completions.next() => { event.map_err(database)?; }
+            }
+        }
+    }
+    async fn resource_drain_once(
+        &self,
+        claim: &DispatchLease,
+        original: &AssignmentRun,
+        wait: &ResourceWait,
+        owner: &owner_lease::OwnerLease,
+    ) -> Result<bool, ServiceError> {
+        let key = actor(claim.assignment_id.as_str())?;
+        let drain_command = CommandId::new(format!(
+            "resource-drain-{}-{}",
+            claim.assignment_id.as_str(),
+            claim.fence.get()
+        ))
+        .map_err(|_| ServiceError::Unavailable)?;
+        let operation = self
+            .store
+            .begin(
+                &original.operator_id,
+                &drain_command,
+                &value(wait)?,
+                &actor(&format!(
+                    "conversation:{}",
+                    original.conversation_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?;
+        let mut batch = match operation {
+            Operation::Write(batch) => batch,
+            Operation::Replay(outcome) if outcome == serde_json::json!({"released":true}) => {
+                return Ok(true);
+            }
+            Operation::Replay(_) => return Err(ServiceError::Unavailable),
+        };
+        batch.require_claim(claim).await.map_err(database)?;
+        let run = stored_run(
+            batch
+                .get("assignment", &key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        if run.state != ExecutionState::WaitingForResources || run.pause_requested {
+            return Err(ServiceError::Conflict);
+        }
+        if batch.claim_quiescent(claim).await.map_err(database)? {
+            let released_lease = batch.yield_suspended_claim(claim).await.map_err(database)?;
+            let row = batch
+                .get(RESOURCE_WAIT, &key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?;
+            let mut released: ResourceWait = read(row.body)?;
+            if released.fence != claim.fence || released.assignment != claim.assignment_id {
+                return Err(ServiceError::Conflict);
+            }
+            released.released = true;
+            batch
+                .put(
+                    RESOURCE_WAIT,
+                    &key,
+                    Some(&run.project_id),
+                    Some(&key),
+                    Some(row.revision),
+                    &value(&released)?,
                 )
                 .await
                 .map_err(database)?;
-            let mut batch = match operation {
-                Operation::Write(batch) => batch,
-                Operation::Replay(outcome) if outcome == serde_json::json!({"released":true}) => {
-                    return Ok(());
-                }
-                Operation::Replay(_) => return Err(ServiceError::Unavailable),
-            };
-            batch.require_claim(claim).await.map_err(database)?;
-            let run = stored_run(
-                batch
-                    .get("assignment", &key)
-                    .await
-                    .map_err(database)?
-                    .ok_or(ServiceError::Unavailable)?,
-                &claim.assignment_id,
-            )?;
-            if run.state != ExecutionState::WaitingForResources || run.pause_requested {
-                return Err(ServiceError::Conflict);
+            let mut changes = batch
+                .dispatch_changes(&run.assignment_id)
+                .await
+                .map_err(database)?;
+            changes.push(
+                released_lease
+                    .change(ironloom_storage::postgres::changes::LeaseTransition::Released),
+            );
+            batch.append_changes(&changes).await.map_err(database)?;
+            owner.require_active()?;
+            if !batch
+                .session_active_for(
+                    &run.origin_session.session_id,
+                    &run.origin_session.operator_id,
+                )
+                .await
+                .map_err(database)?
+            {
+                return Err(ServiceError::Authentication(
+                    AuthenticationError::Unauthenticated,
+                ));
             }
-            if batch.claim_quiescent(claim).await.map_err(database)? {
-                let released_lease = batch.yield_suspended_claim(claim).await.map_err(database)?;
-                let row = batch
-                    .get(RESOURCE_WAIT, &key)
-                    .await
-                    .map_err(database)?
-                    .ok_or(ServiceError::Unavailable)?;
-                let mut released: ResourceWait = read(row.body)?;
-                if released.fence != claim.fence || released.assignment != claim.assignment_id {
-                    return Err(ServiceError::Conflict);
-                }
-                released.released = true;
-                batch
-                    .put(
-                        RESOURCE_WAIT,
-                        &key,
-                        Some(&run.project_id),
-                        Some(&key),
-                        Some(row.revision),
-                        &value(&released)?,
-                    )
-                    .await
-                    .map_err(database)?;
-                let mut changes = batch
-                    .dispatch_changes(&run.assignment_id)
-                    .await
-                    .map_err(database)?;
-                changes.push(
-                    released_lease
-                        .change(ironloom_storage::postgres::changes::LeaseTransition::Released),
-                );
-                batch.append_changes(&changes).await.map_err(database)?;
-                if !batch
-                    .session_active_for(
-                        &run.origin_session.session_id,
-                        &run.origin_session.operator_id,
-                    )
-                    .await
-                    .map_err(database)?
-                {
-                    return Err(ServiceError::Authentication(
-                        AuthenticationError::Unauthenticated,
-                    ));
-                }
-                batch
-                    .require_released_claim(&released_lease)
-                    .await
-                    .map_err(database)?;
-                batch
-                    .commit(&serde_json::json!({"released":true}))
-                    .await
-                    .map_err(database)?;
-                return Ok(());
-            }
-            drop(batch); // Roll back the read-only drain attempt; no pending receipt is retained.
-            tokio::time::sleep(DRAIN_INTERVAL).await;
+            batch
+                .require_released_claim(&released_lease)
+                .await
+                .map_err(database)?;
+            batch
+                .commit(&serde_json::json!({"released":true}))
+                .await
+                .map_err(database)?;
+            return Ok(true);
         }
+        // No command receipt or state change exists for an incomplete observation.
+        drop(batch);
+        Ok(false)
     }
 
     async fn require_wait_configuration(

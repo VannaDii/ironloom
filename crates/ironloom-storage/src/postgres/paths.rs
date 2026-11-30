@@ -164,11 +164,12 @@ impl Batch {
     }
     /// Releases only after a durable terminal observation for this exact assignment/fence.
     /// Works after lease expiry so catchable shutdown/restart can reconcile without inventing stop.
+    /// Returns whether any original path ownership was actually removed.
     pub async fn release_paths(
         &mut self,
         claim: &DispatchLease,
         operation: &PathOperation,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<bool, DatabaseError> {
         let owned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.dispatch WHERE assignment_id=$1 AND project_id=$2 AND owner_node_id=$3 AND claim_instance=$4 AND fence=$5 AND state='claimed' FOR UPDATE)")
             .bind(claim.assignment_id.as_str()).bind(claim.project_id.as_str()).bind(claim.node_id.as_str()).bind(claim.instance.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).fetch_one(&mut *self.tx).await?;
         if !owned {
@@ -176,9 +177,9 @@ impl Batch {
         }
         self.path_activity(claim, operation, true).await?;
         let (kind, id) = operation.parts();
-        sqlx::query("DELETE FROM ironloom.file_owners WHERE assignment_id=$1 AND operation_kind=$2 AND operation_id=$3 AND fence=$4")
-            .bind(claim.assignment_id.as_str()).bind(kind).bind(id).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).execute(&mut *self.tx).await?;
-        Ok(())
+        let changed = sqlx::query("DELETE FROM ironloom.file_owners WHERE assignment_id=$1 AND operation_kind=$2 AND operation_id=$3 AND fence=$4")
+            .bind(claim.assignment_id.as_str()).bind(kind).bind(id).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).execute(&mut *self.tx).await?.rows_affected();
+        Ok(changed != 0)
     }
     async fn path_activity(
         &mut self,
