@@ -47,6 +47,18 @@ impl Restart {
     }
 }
 
+fn question_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "repair-root-question"
+            | "repair-task-question"
+            | "repair-two-questions"
+            | "repair-question-revoked"
+            | "repair-question-obsolete"
+            | "repair-question-uncertain"
+    )
+}
+
 struct RepairResponse {
     mode: &'static str,
     gate: Arc<SchedulerGate>,
@@ -91,11 +103,10 @@ impl ironloom_models::providers::Provider for RepairResponse {
                 })
             };
             let root = request.worker_id.as_str().ends_with("-root");
-            let question_mode =
-                matches!(self.mode, "repair-root-question" | "repair-task-question");
+            let question_mode = question_mode(self.mode);
             let ask = repaired
                 && question_mode
-                && ((root && self.mode == "repair-root-question")
+                && ((root && self.mode != "repair-task-question")
                     || (!root && self.mode == "repair-task-question"));
             if ask && call_done("finite-repair-question") {
                 assert!(
@@ -108,7 +119,34 @@ impl ironloom_models::providers::Provider for RepairResponse {
                     "the same worker must receive the exact actual human answer"
                 );
             }
-            let call = if ask && !call_done("finite-repair-question") {
+            if ask
+                && self.mode == "repair-question-uncertain"
+                && !call_done("finite-repair-question")
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let call = if ask
+                && self.mode == "repair-two-questions"
+                && call_done("finite-repair-question")
+                && !call_done("finite-repair-current-question")
+            {
+                assert!(
+                    request.messages.iter().any(|message| message
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id.as_str()
+                            == "finite-repair-sibling-question"
+                            && result.status
+                                == ironloom_models::factory::ToolResultStatus::Failed)),
+                    "the unprepared old sibling must receive Denied before a fresh Question"
+                );
+                PolicyCall {
+                    call: "finite-repair-current-question",
+                    name: "workflow",
+                    arguments: json!({"action":"ask", "text":"Confirm the fresh scoped decision", "choices":[], "allow_multiple":false, "allow_text":true}),
+                }
+            } else if ask && !call_done("finite-repair-question") {
                 PolicyCall {
                     call: "finite-repair-question",
                     name: "workflow",
@@ -155,7 +193,7 @@ impl ironloom_models::providers::Provider for RepairResponse {
                     PolicyCall {
                         call: written,
                         name: "files",
-                        arguments: json!({"action":"write","path":"finalized.txt","contents":if repaired && matches!(self.mode, "repair-success" | "repair-review" | "repair-root-question" | "repair-task-question") {"repaired"} else {"broken"}}),
+                        arguments: json!({"action":"write","path":"finalized.txt","contents":if repaired && (question_mode || matches!(self.mode, "repair-success" | "repair-review")) {"repaired"} else {"broken"}}),
                     }
                 } else {
                     PolicyCall {
@@ -178,6 +216,15 @@ impl ironloom_models::providers::Provider for RepairResponse {
                     request.worker_id.clone(),
                     ToolCallId::new(call.call).unwrap(),
                 ));
+            }
+            if self.mode == "repair-question-uncertain" && call.call == "finite-repair-question" {
+                *self.gate.plan.lock().unwrap() = Some((
+                    request.worker_id.clone(),
+                    ToolCallId::new(call.call).unwrap(),
+                ));
+            }
+            if self.mode == "repair-two-questions" && call.call == "finite-repair-question" {
+                return policy_calls(request, &[call, PolicyCall { call: "finite-repair-sibling-question", name: "workflow", arguments: json!({"action":"ask", "text":"Old sibling must not be rebound", "choices":[], "allow_multiple":false, "allow_text":true}) }]).await;
             }
             policy_calls(request, &[call]).await
         })
@@ -390,9 +437,116 @@ async fn case(
         }
         response.release.notify_one();
     }
+    if mode == "repair-question-uncertain" {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            response.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let mutation = id("finite-question-original-mutation");
+        let Operation::Write(mut batch) = store
+            .begin(
+                &session.operator_id,
+                &CommandId::new("finite-question-admit-original").unwrap(),
+                &json!({"fixture":"original uncertain blocker"}),
+                &id("finite-question-original"),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh mutation");
+        };
+        assert!(
+            batch
+                .prepare_mutation(
+                    &claim,
+                    &mutation,
+                    &id("fixture-native"),
+                    &json!({"source":"held original"})
+                )
+                .await
+                .unwrap()
+        );
+        batch
+            .observe_mutation(
+                &claim,
+                &mutation,
+                ironloom_storage::postgres::mutations::MutationState::Uncertain,
+            )
+            .await
+            .unwrap();
+        (*batch).commit(&json!({})).await.unwrap();
+        response.release.notify_one();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            restart.authority.scheduler_gate.entered.notified(),
+        )
+        .await
+        .unwrap();
+        restart.authority.scheduler_gate.release.notify_one();
+        let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), &mut running)
+            .await
+            .expect("the original unknown journal must deny the quiescent yield")
+            .unwrap();
+        assert!(matches!(blocked, Err(ServiceError::Conflict)));
+        assert!(store.observe_claim(&claim).await.is_ok());
+        assert!(
+            store
+                .claim_next(
+                    node,
+                    &id("must-not-adopt-uncertain"),
+                    std::time::Duration::from_secs(90)
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .snapshot(
+                    session.clone(),
+                    conversation.session.conversation_id.clone()
+                )
+                .await
+                .unwrap()
+                .pending_questions
+                .is_empty(),
+            "failed yield rolls back its Question"
+        );
+        // This fixture admitted a journal but never dispatched native I/O. Its original owner
+        // can truthfully record NotApplied; expiry or a new claimant cannot do so.
+        let Operation::Write(mut batch) = store
+            .begin(
+                &session.operator_id,
+                &CommandId::new("finite-question-observe-original").unwrap(),
+                &json!({"fixture":"never dispatched"}),
+                &id("finite-question-original"),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh observation");
+        };
+        batch
+            .observe_mutation(
+                &claim,
+                &mutation,
+                ironloom_storage::postgres::mutations::MutationState::NotApplied,
+            )
+            .await
+            .unwrap();
+        let changes = batch.dispatch_changes(&claim.assignment_id).await.unwrap();
+        batch.append_changes(&changes).await.unwrap();
+        batch.require_dispatch(&claim).await.unwrap();
+        (*batch).commit(&json!({})).await.unwrap();
+        running = Arc::new(backend.clone())
+            .start_assignment_finalization(claim.clone(), providers.clone());
+    }
     let mut progress = running.await.unwrap().unwrap();
-    let question_mode = matches!(mode, "repair-root-question" | "repair-task-question");
-    if question_mode {
+    let question_mode = question_mode(mode);
+    let mut answered_questions = 0;
+    while question_mode && matches!(progress, AssignmentProgress::WaitingForHuman) {
         assert!(matches!(progress, AssignmentProgress::WaitingForHuman));
         assert!(
             store.observe_claim(&claim).await.is_err(),
@@ -424,7 +578,7 @@ async fn case(
             before.body["human_waits"][question.question_id.as_str()]["released"]["fence"],
             serde_json::to_value(claim.fence).unwrap()
         );
-        let answer: Command = serde_json::from_value(json!({"command_id":format!("finite-{mode}-answer"),"project_id":project,"expected_revision":snapshot.revision,
+        let answer: Command = serde_json::from_value(json!({"command_id":format!("finite-{mode}-answer-{answered_questions}"),"project_id":project,"expected_revision":snapshot.revision,
             "action":{"type":"answer","data":{"question_id":question.question_id,"turn_id":question.turn_id,"item_id":question.item_id,"expected_revision":question.revision,"choices":[],"text":"Keep the approved scope"}}})).unwrap();
         backend
             .command(session.clone(), answer.clone())
@@ -449,6 +603,165 @@ async fn case(
                 .is_err(),
             "old owner cannot renew the fresh fence"
         );
+        if mode == "repair-question-obsolete" {
+            let key = id(&format!("repair:{}", claim.assignment_id.as_str()));
+            let saved = store
+                .get("assignment_finalization", &key)
+                .await
+                .unwrap()
+                .unwrap();
+            let source = store
+                .get("source_freeze", &id(claim.assignment_id.as_str()))
+                .await
+                .unwrap()
+                .unwrap();
+            let attempts = response.attempts.load(Ordering::SeqCst);
+            for (label, limit) in [("B", "2"), ("A", "1")] {
+                let current = backend
+                    .configuration(session.clone(), Some(project.clone()))
+                    .await
+                    .unwrap();
+                let mut policy =
+                    serde_json::to_value(current.validation.as_ref().unwrap()).unwrap();
+                policy["max_repair_rounds"] = json!(limit);
+                backend
+                    .configure(
+                        session.clone(),
+                        policy_command(
+                            &format!("finite-{mode}-{label}"),
+                            project,
+                            current.revision,
+                            policy,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                let denied = Arc::new(restart.backend(store, node).await)
+                    .start_assignment_finalization(fresh.clone(), providers.clone())
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(denied, Err(ServiceError::ApprovalRequired)),
+                    "restored values cannot revive the original policy epoch"
+                );
+            }
+            assert_eq!(response.attempts.load(Ordering::SeqCst), attempts);
+            assert_eq!(
+                store
+                    .get("assignment_finalization", &key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .revision,
+                saved.revision
+            );
+            assert_eq!(
+                store
+                    .get("source_freeze", &id(claim.assignment_id.as_str()))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .revision,
+                source.revision
+            );
+            assert_eq!(
+                store
+                    .assignment_records("file_outcome", &claim.assignment_id, None, 100)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let snapshot = backend
+                .snapshot(
+                    session.clone(),
+                    conversation.session.conversation_id.clone(),
+                )
+                .await
+                .unwrap();
+            backend
+                .command(
+                    session.clone(),
+                    control(
+                        &format!("finite-{mode}-cancel"),
+                        project,
+                        &fresh.assignment_id,
+                        snapshot.revision.get(),
+                        "cancel",
+                    ),
+                )
+                .await
+                .unwrap();
+            backend
+                .reconcile_control_boundary(&fresh)
+                .await
+                .unwrap()
+                .unwrap();
+            let current = backend.configuration(session.clone(), None).await.unwrap();
+            backend.configure(session.clone(), serde_json::from_value(json!({"command_id":format!("finite-{mode}-restore-duration"),"project_id":null,"expected_revision":current.revision,"changes":{"models":installation.models}})).unwrap()).await.unwrap();
+            return;
+        }
+        if mode == "repair-question-revoked" {
+            let delegation = Relationship::new(
+                format!(
+                    "worker:{}",
+                    before.body["cycle"]["owner"]["root"].as_str().unwrap()
+                ),
+                "delegated",
+                format!("assignment:{}", claim.assignment_id.as_str()),
+            )
+            .unwrap();
+            let before_attempts = response.attempts.load(Ordering::SeqCst);
+            let saved = store
+                .get(
+                    "assignment_finalization",
+                    &id(&format!("repair:{}", claim.assignment_id.as_str())),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            restart
+                .authority
+                .write(vec![], vec![delegation.clone()])
+                .await
+                .unwrap();
+            let denied = Arc::new(restart.backend(store, node).await)
+                .start_assignment_finalization(fresh.clone(), providers.clone())
+                .await
+                .unwrap();
+            assert!(matches!(
+                denied,
+                Err(ServiceError::Authentication(AuthenticationError::Forbidden))
+            ));
+            let unchanged = store
+                .get(
+                    "assignment_finalization",
+                    &id(&format!("repair:{}", claim.assignment_id.as_str())),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                unchanged.revision, saved.revision,
+                "denied continuation must not change its binding or ordinal"
+            );
+            assert_eq!(
+                response.attempts.load(Ordering::SeqCst),
+                before_attempts,
+                "denied worker cannot start a provider request"
+            );
+            assert!(
+                store.observe_claim(&fresh).await.is_ok(),
+                "normal denied preparation is not owner-loss recovery"
+            );
+            restart
+                .authority
+                .write(vec![delegation], vec![])
+                .await
+                .unwrap();
+        }
         let reconstructed = restart.backend(store, node).await;
         progress = Arc::new(reconstructed)
             .start_assignment_finalization(fresh.clone(), providers.clone())
@@ -472,11 +785,15 @@ async fn case(
             serde_json::to_value(fresh.fence).unwrap()
         );
         claim = fresh;
+        answered_questions += 1;
     }
-    let success = matches!(
-        mode,
-        "repair-success" | "repair-review" | "repair-root-question" | "repair-task-question"
-    );
+    if question_mode {
+        assert_eq!(
+            answered_questions,
+            if mode == "repair-two-questions" { 2 } else { 1 }
+        );
+    }
+    let success = matches!(mode, "repair-success" | "repair-review") || question_mode;
     if success {
         assert!(
             matches!(progress,AssignmentProgress::Finalization(result) if matches!(*result,AssignmentFinalization::ReadyForIntegration(_)))
@@ -577,7 +894,9 @@ async fn case(
         }
         assert_eq!(
             response.attempts.load(Ordering::SeqCst),
-            if mode == "repair-review" || question_mode {
+            if mode == "repair-two-questions" {
+                11
+            } else if mode == "repair-review" || question_mode {
                 10
             } else if success {
                 9
@@ -673,7 +992,14 @@ pub(super) async fn run_questions(
     let backend = backend.clone().with_command_runner(Arc::new(
         ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
     ));
-    for mode in ["repair-root-question", "repair-task-question"] {
+    for mode in [
+        "repair-root-question",
+        "repair-task-question",
+        "repair-two-questions",
+        "repair-question-revoked",
+        "repair-question-obsolete",
+        "repair-question-uncertain",
+    ] {
         Box::pin(case(
             &backend, store, session, project, node, &restart, mode,
         ))

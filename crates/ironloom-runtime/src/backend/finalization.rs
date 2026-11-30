@@ -750,10 +750,10 @@ impl FactoryBackend {
         question: &ironloom_workers::factory::PendingQuestion,
         origin: Option<&PlanRoleOrigin>,
         released: &DispatchLease,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Option<Box<RepairContext>>, ServiceError> {
         let key = repair_key(&claim.assignment_id)?;
         let Some(row) = batch.get(FINALIZATION_KIND, &key).await.map_err(database)? else {
-            return Ok(());
+            return Ok(None);
         };
         let mut state: RepairState =
             serde_json::from_value(row.body).map_err(|_| ServiceError::Unavailable)?;
@@ -769,7 +769,7 @@ impl FactoryBackend {
             }
         }
         if !active {
-            return Ok(());
+            return Ok(None);
         }
         let origin = origin.ok_or(ServiceError::Conflict)?;
         let context = self
@@ -807,7 +807,7 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
-        Ok(())
+        Ok(Some(Box::new(context)))
     }
     async fn require_repair_context_after_yield(
         &self,
@@ -832,6 +832,29 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         Ok(())
+    }
+    /// Rechecks the original repair's current authority after the yield event-head wait.
+    pub(super) async fn require_repair_yield_authority(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        context: &RepairContext,
+    ) -> Result<(), ServiceError> {
+        let state: RepairState = serde_json::from_value(
+            batch
+                .get(FINALIZATION_KIND, &repair_key(&claim.assignment_id)?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?
+                .body,
+        )
+        .map_err(|_| ServiceError::Unavailable)?;
+        self.require_repair_context_after_yield(batch, claim, context, &state)
+            .await?;
+        self.require_finalization_plan(batch, run, &state.cycle.plan, &state.cycle.approval)
+            .await?;
+        self.workspace_authority(claim, &context.worker, run).await
     }
     /// Links an actual public answer to its exact yielded repair Question in the same transaction.
     pub(super) async fn record_repair_answer(
@@ -988,14 +1011,20 @@ impl FactoryBackend {
         if !answered || !batch.claim_quiescent(claim).await.map_err(database)? {
             return Err(ServiceError::Conflict);
         }
-        for participant in state.participants.keys() {
+        for (participant, revision) in &state.participants {
             let allowed = state
                 .human_waits
                 .values()
                 .filter(|wait| &wait.worker == participant && wait.answer.is_some())
                 .map(|wait| wait.call.clone())
                 .collect();
-            self.require_repair_resume_dialog(&mut batch, &run, participant, &allowed)
+            let expected = RepairContext {
+                cycle: Box::new(state.cycle.clone()),
+                worker: participant.clone(),
+                prior_outcome_revision: *revision,
+                continuation: state.continuation.clone(),
+            };
+            self.require_repair_resume_dialog(&mut batch, &run, participant, &allowed, &expected)
                 .await?;
             if participant != &state.cycle.owner.root {
                 let task = self
@@ -1093,7 +1122,17 @@ impl FactoryBackend {
             &claim.assignment_id,
         )?;
         self.require_finalization_plan(batch, &run, &state.cycle.plan, &state.cycle.approval)
+            .await?;
+        self.workspace_authority(claim, worker, &run).await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        if !batch
+            .session_active_for(&run.origin_session.session_id, &run.operator_id)
             .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        Ok(())
     }
     /// Whether an exact saved outcome is historical during a selected finite repair.
     pub(super) async fn finite_repair_active(

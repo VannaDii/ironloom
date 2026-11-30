@@ -303,7 +303,7 @@ impl FactoryBackend {
             .map_err(database)?;
         let released = batch.yield_suspended_claim(claim).await.map_err(database)?;
         #[cfg(target_os = "linux")]
-        if let Some(question) = &repair_question {
+        let repair_yield = if let Some(question) = &repair_question {
             self.record_repair_question_yield(
                 &mut batch,
                 claim,
@@ -312,8 +312,10 @@ impl FactoryBackend {
                 origin.as_ref(),
                 &released,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
         let previous = run.revision;
         run.revision = Counter::new(
             previous
@@ -341,6 +343,13 @@ impl FactoryBackend {
             .map_err(database)?;
         changes
             .push(released.change(ironloom_storage::postgres::changes::LeaseTransition::Released));
+        #[cfg(target_os = "linux")]
+        if let Some(context) = repair_yield {
+            batch.append_changes(&changes).await.map_err(database)?;
+            changes.clear();
+            self.require_repair_yield_authority(&mut batch, claim, &original, &context)
+                .await?;
+        }
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {

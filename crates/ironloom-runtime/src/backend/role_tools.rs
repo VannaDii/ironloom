@@ -255,6 +255,7 @@ impl FactoryBackend {
         run: &AssignmentRun,
         worker: &WorkerId,
         questions: &BTreeSet<ToolCallId>,
+        expected: &finalization::RepairContext,
     ) -> Result<(), ServiceError> {
         let dialog: RoleDialog = read(
             batch
@@ -271,21 +272,37 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         for call in roles::pending_role_calls(&dialog) {
-            let intent: CallIntent = read(
-                batch
-                    .get(
-                        ROLE_CALL,
-                        &actor(&format!(
-                            "{}:{}",
-                            worker.as_str(),
-                            call.tool_call_id.as_str()
-                        ))?,
-                    )
-                    .await
-                    .map_err(database)?
-                    .ok_or(ServiceError::Conflict)?
-                    .body,
-            )?;
+            if dialog
+                .call_contexts
+                .get(&call.tool_call_id)
+                .and_then(|context| context.repair.as_deref())
+                != Some(expected)
+            {
+                return Err(ServiceError::Conflict);
+            }
+            let saved = batch
+                .get(
+                    ROLE_CALL,
+                    &actor(&format!(
+                        "{}:{}",
+                        worker.as_str(),
+                        call.tool_call_id.as_str()
+                    ))?,
+                )
+                .await
+                .map_err(database)?;
+            let Some(saved) = saved else {
+                // A second Ask in the same OLD response was never admitted before the first
+                // Question yielded. Its immutable old context must resolve Denied, not publish
+                // a new Question. role_call_intent performs that exact binding check.
+                if ironloom_supervisor::tools::action(&call)
+                    .is_ok_and(|action| matches!(&*action, WorkflowAction::Ask { .. }))
+                {
+                    continue;
+                }
+                return Err(ServiceError::Conflict);
+            };
+            let intent: CallIntent = read(saved.body)?;
             if intent.worker != *worker
                 || intent.assignment != run.assignment_id
                 || intent.invocation != call
@@ -1956,6 +1973,10 @@ impl FactoryBackend {
             .call_contexts
             .get(&call.tool_call_id)
             .is_some_and(|context| context.repair.is_some())
+            && message
+                .tool_result
+                .as_ref()
+                .is_some_and(|result| result.status == ToolResultStatus::Succeeded)
             && ironloom_supervisor::tools::action(call)
                 .is_ok_and(|action| matches!(&*action, WorkflowAction::Ask { .. }))
         {
