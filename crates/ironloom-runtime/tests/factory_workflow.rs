@@ -4305,7 +4305,12 @@ async fn approved_task_fixture(
     .await;
 }
 
-struct InstructionResponse(String);
+struct InstructionResponse {
+    content: String,
+    store: Store,
+    before: ironloom_storage::postgres::changes::ChangeCursor,
+    expected_ack_changes: usize,
+}
 impl ironloom_models::providers::Provider for InstructionResponse {
     fn stream(
         &self,
@@ -4323,8 +4328,27 @@ impl ironloom_models::providers::Provider for InstructionResponse {
             .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
             .collect::<Vec<_>>();
         assert_eq!(developer.len(), 1);
-        assert_eq!(developer[0].text.as_deref(), Some(self.0.as_str()));
+        assert_eq!(developer[0].text.as_deref(), Some(self.content.as_str()));
         Box::pin(async move {
+            let changes = self
+                .store
+                .changes(
+                    &self.before,
+                    ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                changes
+                    .iter()
+                    .filter(|change| matches!(
+                        change.change,
+                        ironloom_storage::postgres::changes::Change::StateChanged {}
+                    ))
+                    .count(),
+                self.expected_ack_changes,
+                "only a changed genuine ACK emits state before provider observations"
+            );
             let (sender, receiver) = tokio::sync::mpsc::channel(2);
             for (kind, text) in [
                 ("text_delta", "Shared instructions inspected."),
@@ -4478,8 +4502,12 @@ async fn shared_instruction_fixture(
                 "Inspect using the configured shared template".into(),
                 BTreeMap::from([(
                     id("fixture"),
-                    Arc::new(InstructionResponse(expected.clone()))
-                        as Arc<dyn ironloom_models::providers::Provider>,
+                    Arc::new(InstructionResponse {
+                        content: expected.clone(),
+                        store: store.clone(),
+                        before: before.clone(),
+                        expected_ack_changes: usize::from(index == 1),
+                    }) as Arc<dyn ironloom_models::providers::Provider>,
                 )]),
             )
             .await
@@ -4492,19 +4520,6 @@ async fn shared_instruction_fixture(
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].content, expected);
         assert_eq!(applied[0].acknowledged_revision, applied[0].revision);
-        let (_, after) = store
-            .get_with_change_cursor(
-                "instruction_copy",
-                &id(&format!("{}:product-manager", claim.assignment_id.as_str())),
-                &scope,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            after.sequence - before.sequence,
-            u64::from(index == 1),
-            "only a changed genuine ACK emits its assignment change"
-        );
     }
     let snapshot = backend
         .snapshot(
