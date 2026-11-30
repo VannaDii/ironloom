@@ -220,6 +220,15 @@ impl ResourceTransaction {
             .claim
             .validate()
             .map_err(|_| DatabaseError::Corrupt)?;
+        if record.publication.as_ref().is_some_and(|publication| {
+            publication.fence.get() == 0
+                || publication.catalog_revision.get() == 0
+                || publication.fence > record.claim.fence
+                || (publication.fence == record.claim.fence
+                    && publication.configuration != record.claim.binding.configuration)
+        }) {
+            return Err(DatabaseError::Corrupt);
+        }
         if record.claim.host_id != *host
             || record.claim.installation_id.as_str() != self.installation().as_str()
         {
@@ -309,6 +318,19 @@ impl ResourceTransaction {
             None if self.observer_record(host).await?.is_none() => Ok(()),
             None => Err(DatabaseError::Conflict),
         }
+    }
+    /// Invalidates only pressure provenance when its canonical mapping or policy changes.
+    /// The owning catalog transaction already appends the affected pool scopes; allocations remain intact.
+    pub async fn invalidate_resource_observer(
+        &mut self,
+        host: &HostId,
+    ) -> Result<(), DatabaseError> {
+        if let Some(mut record) = self.observer_record(host).await?
+            && record.publication.take().is_some()
+        {
+            self.save_observer(&record).await?;
+        }
+        Ok(())
     }
     /// Binds pressure publication to the live original owner and exact already-saved catalog revision.
     /// Call again after all scoped appends and immediately before commit; no physical work is done here.

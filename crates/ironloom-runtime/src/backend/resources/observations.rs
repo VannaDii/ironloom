@@ -66,7 +66,7 @@ impl FactoryBackend {
         devices: &NativeDevices,
     ) -> Result<(), ServiceError> {
         owner.lease.require_active()?;
-        self.refresh_resource_capture(None, devices, Some(&owner.claim))
+        self.refresh_resource_capture(None, devices, Some(owner))
             .await
     }
     fn resource_observer_binding(
@@ -93,10 +93,31 @@ impl FactoryBackend {
                 .find(|mapping| {
                     mapping.evidence.host_id == *host
                         && mapping.evidence.view_id == view.placement.device.device_id
+                        && mapping.evidence.hardware_key == view.placement.device.hardware_key
+                        && mapping.evidence.parent_id == view.placement.device.parent_id
+                        && mapping.evidence.scope == view.scope
                 })
                 .ok_or(ServiceError::Conflict)?;
             pools.insert(mapping.pool_id.clone());
             views.push(mapping);
+        }
+        for policy in &local.policies {
+            let mapping = views
+                .iter()
+                .find(|mapping| mapping.evidence.view_id == policy.device_id)
+                .ok_or(ServiceError::Conflict)?;
+            let pool = catalog
+                .ledger
+                .pools
+                .iter()
+                .find(|pool| pool.device_id == mapping.pool_id)
+                .ok_or(ServiceError::Conflict)?;
+            if pool.headroom_bytes != policy.headroom_bytes
+                || pool.concurrency != policy.concurrency
+                || pool.max_age_ms != policy.observation_max_age_ms
+            {
+                return Err(ServiceError::Conflict);
+            }
         }
         let policies = local
             .policies
@@ -149,8 +170,12 @@ impl FactoryBackend {
         &self,
         session: Option<&AuthenticatedSession>,
         devices: &NativeDevices,
-        owner: Option<&ObserverDeadline>,
+        owner: Option<&ResourceObserverOwner>,
     ) -> Result<(), ServiceError> {
+        if let Some(owner) = owner {
+            owner.lease.require_active()?;
+        }
+        let claim = owner.map(|owner| &owner.claim);
         let local = self
             .local_resources
             .as_ref()
@@ -172,10 +197,10 @@ impl FactoryBackend {
         let mut transaction = self.refresh_transaction(session).await?;
         let (captured, captured_catalog) = resource_state(&mut transaction).await?;
         transaction
-            .require_resource_capture(&enrollment.host_id, owner)
+            .require_resource_capture(&enrollment.host_id, claim)
             .await
             .map_err(database)?;
-        if let Some(owner) = owner
+        if let Some(owner) = claim
             && self.resource_observer_binding(
                 devices,
                 &owner.binding.instance,
@@ -194,6 +219,9 @@ impl FactoryBackend {
             .observe()
             .await
             .map_err(|_| ServiceError::Unavailable)?;
+        if let Some(owner) = owner {
+            owner.lease.require_active()?;
+        }
         if observed.len() != local.devices.len() || observed.is_empty() {
             return Err(ServiceError::Conflict);
         }
@@ -282,10 +310,10 @@ impl FactoryBackend {
             self.require_resource_management(session).await?;
         }
         transaction
-            .require_resource_capture(&enrollment.host_id, owner)
+            .require_resource_capture(&enrollment.host_id, claim)
             .await
             .map_err(database)?;
-        if let Some(owner) = owner {
+        if let Some(owner) = claim {
             if self.resource_observer_binding(devices, &owner.binding.instance, &next)?
                 != owner.binding
             {
@@ -301,6 +329,9 @@ impl FactoryBackend {
                 )
                 .await
                 .map_err(database)?;
+        }
+        if let Some(owner) = owner {
+            owner.lease.require_active()?;
         }
         transaction.commit().await.map_err(database)
     }

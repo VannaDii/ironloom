@@ -29,6 +29,21 @@ impl FactoryBackend {
         if actual != previous {
             return Err(ServiceError::Conflict);
         }
+        let hosts = before
+            .ledger
+            .devices
+            .iter()
+            .chain(&next.ledger.devices)
+            .map(|mapping| mapping.evidence.host_id.clone())
+            .collect::<BTreeSet<_>>();
+        for host in hosts {
+            if observer_binding_changed(&before, next, &host) {
+                transaction
+                    .invalidate_resource_observer(&host)
+                    .await
+                    .map_err(database)?;
+            }
+        }
         let mut scopes = catalog_scopes(&before, next);
         if !scopes.is_empty() {
             scopes.insert(ChangeScope::Node(self.infrastructure.node_id.clone()));
@@ -49,6 +64,42 @@ impl FactoryBackend {
             .collect::<Vec<_>>();
         transaction.append_changes(&changes).await.map_err(database)
     }
+}
+
+fn observer_binding_changed(
+    before: &ResourceCatalogData,
+    next: &ResourceCatalogData,
+    host: &ironloom_core::HostId,
+) -> bool {
+    let binding = |catalog: &ResourceCatalogData| {
+        let mappings = catalog
+            .ledger
+            .devices
+            .iter()
+            .filter(|mapping| mapping.evidence.host_id == *host)
+            .cloned()
+            .collect::<Vec<_>>();
+        let pools = mappings
+            .iter()
+            .map(|mapping| &mapping.pool_id)
+            .collect::<BTreeSet<_>>();
+        let policies = catalog
+            .ledger
+            .pools
+            .iter()
+            .filter(|pool| pools.contains(&pool.device_id))
+            .map(|pool| {
+                (
+                    pool.device_id.clone(),
+                    pool.max_age_ms,
+                    pool.headroom_bytes,
+                    pool.concurrency,
+                )
+            })
+            .collect::<Vec<_>>();
+        (mappings, policies)
+    };
+    binding(before) != binding(next)
 }
 
 fn catalog_scopes(
@@ -220,6 +271,46 @@ mod tests {
             BTreeSet::from([ChangeScope::ResourcePool(affected)])
         );
     }
+    #[test]
+    fn only_real_placement_or_policy_changes_invalidate_observer_pressure() {
+        let original = catalog();
+        let host = HostId::new("host").unwrap();
+        assert!(!observer_binding_changed(&original, &original, &host));
+        let mut pressure = (*original).clone();
+        let mut ledger = (*pressure.ledger).clone();
+        ledger.pools[0].used_bytes = Some(Counter::new(12));
+        ledger.pools[0].observed_at_ms = Counter::new(2);
+        pressure.ledger = ResourceLedger::new(ledger).unwrap();
+        assert!(
+            !observer_binding_changed(&original, &pressure, &host),
+            "actual pressure refresh is not an observer configuration change"
+        );
+        for field in ["age", "headroom", "concurrency", "mapping"] {
+            let mut changed = (*original).clone();
+            let mut ledger = (*changed.ledger).clone();
+            match field {
+                "age" => ledger.pools[0].max_age_ms = Counter::new(900),
+                "headroom" => ledger.pools[0].headroom_bytes = Counter::new(1),
+                "concurrency" => ledger.pools[0].concurrency = Counter::new(2),
+                "mapping" => {
+                    ledger.devices[0].evidence.hardware_key =
+                        ActorId::new("nvidia:replacement").unwrap()
+                }
+                _ => unreachable!(),
+            }
+            changed.ledger = ResourceLedger::new(ledger).unwrap();
+            assert!(
+                observer_binding_changed(&original, &changed, &host),
+                "{field}"
+            );
+            assert!(!observer_binding_changed(
+                &original,
+                &changed,
+                &HostId::new("unrelated").unwrap()
+            ));
+        }
+    }
+
     #[test]
     fn removed_pool_and_mapping_still_notify_the_original_canonical_scope() {
         let original = catalog();
