@@ -2,6 +2,7 @@
 use super::*;
 mod authority;
 mod callbacks;
+mod changes;
 mod eviction;
 #[cfg(target_os = "linux")]
 mod helpers;
@@ -260,10 +261,9 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&next)?)
-            .await
-            .map_err(database)?;
+        self.append_resource_catalog(&mut transaction, previous, &next)
+            .await?;
+        self.require_resource_management(session).await?;
         transaction.commit().await.map_err(database)
     }
     async fn resource_management(
@@ -271,14 +271,7 @@ impl FactoryBackend {
         session: &AuthenticatedSession,
     ) -> Result<ResourceTransaction, ServiceError> {
         self.authenticated(session).await?;
-        let management = Resource::new(ResourceData {
-            kind: ResourceKind::Installation,
-            id: self.installation.clone(),
-            project_id: None,
-        })
-        .map_err(ServiceError::Validation)?;
-        self.require(&session.operator_id, management.clone(), Permission::Manage)
-            .await?;
+        self.require_resource_management(session).await?;
         let mut transaction = self
             .store
             .resource_configuration()
@@ -291,9 +284,21 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
-        self.require(&session.operator_id, management, Permission::Manage)
-            .await?;
+        self.require_resource_management(session).await?;
         Ok(transaction)
+    }
+    async fn require_resource_management(
+        &self,
+        session: &AuthenticatedSession,
+    ) -> Result<(), ServiceError> {
+        let management = Resource::new(ResourceData {
+            kind: ResourceKind::Installation,
+            id: self.installation.clone(),
+            project_id: None,
+        })
+        .map_err(ServiceError::Validation)?;
+        self.require(&session.operator_id, management, Permission::Manage)
+            .await
     }
 }
 async fn resource_state(

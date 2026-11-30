@@ -194,12 +194,20 @@ impl ResourceTransaction {
     pub async fn commit(self) -> Result<(), DatabaseError> {
         self.commit_with_changes(&[]).await
     }
+    /// Appends the complete scope set before the caller's final current-authority checks.
+    /// The owning transaction retains catalog/session/claim locks until its original commit.
+    pub async fn append_changes(
+        &mut self,
+        changes: &[changes::ChangeInput],
+    ) -> Result<(), DatabaseError> {
+        changes::append(&mut self.tx, changes).await
+    }
     /// Appends all scoped changes, then rechecks the retained live session/claim before commit.
     pub async fn commit_with_changes(
         mut self,
         changes: &[changes::ChangeInput],
     ) -> Result<(), DatabaseError> {
-        changes::append(&mut self.tx, changes).await?;
+        self.append_changes(changes).await?;
         if self.claim.is_some() && self.session.is_none() {
             return Err(DatabaseError::Conflict);
         }
