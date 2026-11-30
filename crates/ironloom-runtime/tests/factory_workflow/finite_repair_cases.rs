@@ -272,9 +272,11 @@ async fn case(
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::select! {
                 _ = restart.authority.scheduler_gate.entered.notified() => {},
-                result = &mut running => panic!("owned completion returned before its barrier: {result:?}"),
+                _ = &mut running => panic!("owned completion returned before its barrier"),
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let initial = backend
             .configuration(session.clone(), Some(project.clone()))
             .await
