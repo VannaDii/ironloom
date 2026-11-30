@@ -8,7 +8,14 @@ use ironloom_supervisor::response::{CompletedResponse, ResponseAccumulator};
 use ironloom_workers::factory::{StreamKind, WorkerEvent};
 use std::time::Duration;
 
-const RESPONSE_CONTROL_INTERVAL: Duration = Duration::from_secs(10);
+#[derive(Clone)]
+struct ResponseExecution {
+    claim: DispatchLease,
+    run: AssignmentRun,
+    role: ActorId,
+    request: InferenceRequest,
+    owner: owner_lease::LeaseWatch,
+}
 
 struct ResponseObservation {
     index: u64,
@@ -37,20 +44,36 @@ impl FactoryBackend {
                     .ok_or(ServiceError::Unavailable)?;
                 // Only the task that newly prepared this request owns its cleanup. A duplicate
                 // admission failure must never cancel or fence the original active response.
+                let original = stored_run(
+                    self.store
+                        .get("assignment", &actor(claim.assignment_id.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .ok_or(ServiceError::Unavailable)?,
+                    &claim.assignment_id,
+                )?;
+                let control =
+                    owner_control::OwnedControl::register(&self, &claim, &original).await?;
                 self.authorize_response_worker(&claim, &role, &request)
                     .await?;
                 let run = self.prepare_response(&claim, &role, &request).await?;
                 let (finished, completion) = tokio::sync::oneshot::channel::<()>();
-                let cutoff = self.response_owner_stop(
-                    &claim,
-                    &run,
-                    &request,
-                    provider,
-                    owner.watch(),
+                let (stop, stopped) = tokio::sync::watch::channel(false);
+                let cutoff = self.clone().maintain_response(
+                    ResponseExecution {
+                        claim: claim.clone(),
+                        run: run.clone(),
+                        role: role.clone(),
+                        request: request.clone(),
+                        owner: owner.watch(),
+                    },
+                    provider.clone(),
+                    control,
+                    stop,
                     completion,
                 );
                 let result = self
-                    .drive_response(&claim, &run, &request, provider, &owner.watch())
+                    .drive_response(&claim, &run, &request, provider, stopped)
                     .await;
                 if result.is_err() {
                     // An admission rejection before preparation creates no uncertain external work.
@@ -90,37 +113,24 @@ impl FactoryBackend {
         run: &AssignmentRun,
         request: &InferenceRequest,
         provider: &Arc<dyn Provider>,
-        owner: &owner_lease::LeaseWatch,
+        mut stopped: tokio::sync::watch::Receiver<bool>,
     ) -> Result<CompletedResponse, ServiceError> {
         let mut stop = None;
         let result=async {
-        owner.require_active()?;
         let mut response = ResponseAccumulator::new(request);
-        let mut heartbeat = tokio::time::interval(RESPONSE_CONTROL_INTERVAL);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat.tick().await;
         let deadline = tokio::time::sleep(Duration::from_millis(
             request.controls.max_duration_ms.get(),
         ));
         tokio::pin!(deadline);
-        // Poll opening and maintenance concurrently, including while renewal waits for an
-        // opening credential guard. Drop both scoped futures before recording cancellation:
-        // that releases the opening guard's conversation/dispatch locks first.
+        // The independent registered monitor can stop opening even while its credential guard
+        // or an older pure permission observation waits. Dropping opening releases that guard.
         let opened = {
             let opening = provider.stream(request.clone());
-            let maintenance = async {
-                loop {
-                    heartbeat.tick().await;
-                    if self.response_cancel_requested(run).await? {
-                        return Ok::<(), ServiceError>(());
-                    }
-                }
-            };
-            tokio::pin!(opening, maintenance);
+            tokio::pin!(opening);
             tokio::select! {
-                _=owner.lost()=>Ok(None),
+                biased;
+                _=async {if !*stopped.borrow() {let _=stopped.changed().await;}}=>Ok(None),
                 result = &mut opening => result.map(Some).map_err(|_|ServiceError::Unavailable),
-                result = &mut maintenance => result.map(|()|None),
                 _ = &mut deadline => Ok(None),
             }
         };
@@ -164,14 +174,8 @@ impl FactoryBackend {
         loop {
             let event = tokio::select! {
                 event = stream.recv() => event,
-                _=owner.lost(), if stop.is_none()=>{
+                _=stopped.changed(), if stop.is_none()=>{
                     stop=Some(self.begin_response_cancel(claim,run,request,provider));
-                    continue;
-                },
-                _ = heartbeat.tick(), if stop.is_none() => {
-                    if self.response_cancel_requested(run).await? {
-                        stop=Some(self.begin_response_cancel(claim,run,request,provider));
-                    }
                     continue;
                 },
                 _ = &mut deadline => {
@@ -246,33 +250,223 @@ impl FactoryBackend {
         }
         result
     }
-    fn response_owner_stop(
-        &self,
-        claim: &DispatchLease,
-        run: &AssignmentRun,
-        request: &InferenceRequest,
-        provider: &Arc<dyn Provider>,
-        owner: owner_lease::LeaseWatch,
-        completion: tokio::sync::oneshot::Receiver<()>,
+    fn maintain_response(
+        self: Arc<Self>,
+        execution: ResponseExecution,
+        provider: Arc<dyn Provider>,
+        mut control: owner_control::OwnedControl,
+        stop: tokio::sync::watch::Sender<bool>,
+        mut completion: tokio::sync::oneshot::Receiver<()>,
     ) -> tokio::task::JoinHandle<()> {
-        let service = self.clone();
-        let claim = claim.clone();
-        let run = run.clone();
-        let request = request.clone();
-        let provider = provider.clone();
+        use futures_util::FutureExt;
         tokio::spawn(async move {
-            // Remains runnable while stream-result persistence or its authority guard waits.
-            // Only explicit completion suppresses stop; a lost task is not caller-handle loss.
-            tokio::select! {
-                biased;
-                _=owner.lost()=>{},
-                result=completion=>if result.is_ok() {return;},
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(execution.request.controls.max_duration_ms.get());
+            let mut guard: Option<BoxFuture<'static, Result<(), ServiceError>>> = None;
+            let mut dirty = true;
+            let mut cancellation = None;
+            let mut task_lost = false;
+            loop {
+                if dirty && cancellation.is_none() {
+                    dirty = false;
+                    drop(guard.take());
+                    let service = self.clone();
+                    let current = execution.clone();
+                    guard = Some(
+                        async move { service.observe_response_control(&current).await }.boxed(),
+                    );
+                }
+                let stopping = tokio::select! {
+                    result=&mut completion=>{
+                        if result.is_ok() {break;}
+                        task_lost=true;
+                        true
+                    },
+                    _=execution.owner.lost(), if cancellation.is_none()=>true,
+                    _=tokio::time::sleep_until(deadline), if cancellation.is_none()=>true,
+                    wake=control.next(), if cancellation.is_none()=>match wake {
+                        owner_control::OwnerWake::Recheck=>{dirty=true;false},
+                        owner_control::OwnerWake::Stop=>true,
+                        owner_control::OwnerWake::Expired(_)=>true,
+                    },
+                    result=async {match &mut guard {Some(guard)=>guard.await,None=>std::future::pending().await}}=>{guard=None;result.is_err()},
+                };
+                if stopping && cancellation.is_none() {
+                    drop(guard.take());
+                    stop.send_replace(true);
+                    cancellation = Some(self.begin_response_cancel(
+                        &execution.claim,
+                        &execution.run,
+                        &execution.request,
+                        &provider,
+                    ));
+                }
+                if task_lost {
+                    break;
+                }
             }
-            let _ = tokio::join!(
-                service.record_response_cancel(&claim, &run, &request),
-                provider.cancel(request.inference_id.clone())
-            );
+            drop(guard);
+            if let Some(cancellation) = cancellation {
+                let _ = cancellation.await;
+            }
         })
+    }
+    // These are one-shot observations after an actual invalidation, never admission. Read current
+    // session/control metadata before external authority, without retaining admission locks.
+    async fn observe_response_control(
+        &self,
+        execution: &ResponseExecution,
+    ) -> Result<(), ServiceError> {
+        let ResponseExecution {
+            claim,
+            run: original,
+            role,
+            request,
+            ..
+        } = execution;
+        if self
+            .store
+            .session_valid_for(&original.origin_session.session_id, &original.operator_id)
+            .await
+            .map_err(database)?
+            .is_none()
+        {
+            return Err(forbidden());
+        }
+        let run = stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        if run.project_id != original.project_id
+            || run.owner_node != claim.node_id
+            || run.origin_session != original.origin_session
+            || run.conversation_id != original.conversation_id
+            || run.turn_id != request.turn_id
+            || run.pause_requested
+            || run.state != ExecutionState::Running
+            || !run.next_roles.contains(role)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let snapshot = conversations::stored_snapshot(
+            self.store
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        if snapshot.active_assignment_id.as_ref() != Some(&run.assignment_id)
+            || snapshot.session.active_turn_id.as_ref() != Some(&run.turn_id)
+            || !snapshot.pending_questions.is_empty()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(saved) = self
+            .store
+            .get("role_dialog", &actor(request.worker_id.as_str())?)
+            .await
+            .map_err(database)?
+        {
+            let dialog: roles::RoleDialog = read(saved.body)?;
+            if let Some(context) = dialog
+                .request_context
+                .as_ref()
+                .filter(|context| context.inference == request.inference_id)
+                && (context.plan != snapshot.plan || context.approval != snapshot.approval)
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
+        let (global, local) = self.configuration_records(Some(&run.project_id)).await?;
+        let worker = self
+            .store
+            .get("role_worker", &actor(request.worker_id.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        if worker.project.as_ref() != Some(&run.project_id)
+            || worker.assignment.as_ref() != Some(&run.assignment_id)
+            || worker.body
+                != serde_json::json!({"worker_id":request.worker_id,"assignment_id":run.assignment_id,"role_id":role,"profile_id":request.selection.profile_id})
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let (configured, profile) =
+            ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, role)
+                .map_err(ServiceError::Validation)?;
+        let copy = self
+            .store
+            .get(
+                "instruction_copy",
+                &actor(&format!(
+                    "{}:{}",
+                    run.assignment_id.as_str(),
+                    configured.instructions_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let copy: ironloom_process_graph::factory::InstructionCopy = read(copy.body)?;
+        let developer = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
+            .collect::<Vec<_>>();
+        if copy.assignment_id != run.assignment_id
+            || copy.instruction_id != configured.instructions_id
+            || developer.len() != 1
+            || developer[0].text.as_ref() != Some(&copy.content)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.role_authority(claim, &run).await?;
+        self.require_worker(
+            &run.operator_id,
+            &request.worker_id,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        let current = self
+            .effective_configuration(
+                &run.operator_id,
+                Some(&run.project_id),
+                global.as_ref(),
+                local.as_ref(),
+                None,
+            )
+            .await?;
+        let (live_role, live_profile) =
+            ironloom_supervisor::workflow::configured_role(&current.roles, &current.models, role)
+                .map_err(ServiceError::Validation)?;
+        if profile != live_profile
+            || configured.reasoning_effort != live_role.reasoning_effort
+            || request.selection.profile_id != profile.profile_id
+            || request.controls != profile.generation_controls
+        {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(credential) = &request.selection.credential_id {
+            self.require(
+                &run.operator_id,
+                Resource::new(ResourceData {
+                    kind: ResourceKind::Credential,
+                    id: actor(credential.as_str())?,
+                    project_id: None,
+                })
+                .map_err(ServiceError::Validation)?,
+                Permission::UseCredential,
+            )
+            .await?;
+        }
+        self.store.observe_claim(claim).await.map_err(database)?;
+        Ok(())
     }
     fn begin_response_cancel(
         &self,
@@ -331,20 +525,6 @@ impl FactoryBackend {
             .map_err(database)?;
         (*batch).commit(&outcome).await.map_err(database)?;
         Ok(())
-    }
-    async fn response_cancel_requested(
-        &self,
-        original: &AssignmentRun,
-    ) -> Result<bool, ServiceError> {
-        let current = stored_run(
-            self.store
-                .get("assignment", &actor(original.assignment_id.as_str())?)
-                .await
-                .map_err(database)?
-                .ok_or(ServiceError::Unavailable)?,
-            &original.assignment_id,
-        )?;
-        Ok(current.state == ExecutionState::CancellationRequested)
     }
     async fn prepare_response(
         &self,

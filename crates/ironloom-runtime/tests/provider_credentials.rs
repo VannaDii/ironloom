@@ -8,7 +8,7 @@ use ironloom_models::{
 use ironloom_observability::factory::BillingMode;
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome, Permission, ResourceKind},
-    live::{Authority, AuthorizationError, Relationship},
+    live::{Authority, AuthorityInvalidation, AuthorizationError, Relationship},
 };
 use ironloom_runtime::{
     authentication::AuthenticationBackend,
@@ -54,15 +54,47 @@ struct OpeningContext {
     gate: Arc<OpeningGate>,
     before_resolve: bool,
 }
-#[derive(Default)]
 struct Grants {
     control_gate: Mutex<Option<Arc<ControlGate>>>,
     opening_gate: Mutex<Option<Arc<OpeningGate>>>,
     deny_use: AtomicBool,
     deny_human: AtomicBool,
     deny_worker: AtomicBool,
+    invalidations: tokio::sync::watch::Sender<u64>,
+}
+impl Default for Grants {
+    fn default() -> Self {
+        Self {
+            control_gate: Mutex::new(None),
+            opening_gate: Mutex::new(None),
+            deny_use: AtomicBool::new(false),
+            deny_human: AtomicBool::new(false),
+            deny_worker: AtomicBool::new(false),
+            invalidations: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+struct GrantChange(tokio::sync::watch::Receiver<u64>);
+impl AuthorityInvalidation for GrantChange {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async move {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)
+        })
+    }
 }
 impl Authority for Grants {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn AuthorityInvalidation>, AuthorizationError>> {
+        Box::pin(async move {
+            Ok(Box::new(GrantChange(self.invalidations.subscribe()))
+                as Box<dyn AuthorityInvalidation>)
+        })
+    }
+
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         let gate = self.control_gate.lock().unwrap().clone();
         let opening = self.opening_gate.lock().unwrap().clone();
@@ -111,9 +143,16 @@ impl Authority for Grants {
         Box::pin(async { Ok(()) })
     }
 }
+struct HeldStream {
+    request: InferenceRequest,
+    sender: mpsc::Sender<WorkerEvent>,
+}
 struct HeldProvider {
     requests: mpsc::Sender<InferenceRequest>,
-    streams: Mutex<BTreeMap<InferenceId, mpsc::Sender<WorkerEvent>>>,
+    streams: Mutex<BTreeMap<InferenceId, HeldStream>>,
+    terminal_on_cancel: AtomicBool,
+    cancelled: Notify,
+    terminal_sent: Notify,
     opening: Mutex<Option<OpeningContext>>,
 }
 impl Provider for HeldProvider {
@@ -148,16 +187,32 @@ impl Provider for HeldProvider {
             self.streams
                 .lock()
                 .unwrap()
-                .insert(request.inference_id.clone(), sender);
+                .insert(request.inference_id.clone(), HeldStream { request, sender });
             Ok(receiver)
         })
     }
     fn cancel(&self, id: InferenceId) -> BoxFuture<'_, Result<(), AdapterError>> {
         Box::pin(async move {
-            self.streams.lock().unwrap().remove(&id);
+            let stream = self.streams.lock().unwrap().remove(&id);
+            self.cancelled.notify_one();
+            if let Some(stream) = stream
+                && self.terminal_on_cancel.load(Ordering::SeqCst)
+            {
+                stream
+                    .sender
+                    .send(response_event(&stream.request, "termination_confirmed", ""))
+                    .await
+                    .map_err(|_| AdapterError::Interrupted)?;
+                self.terminal_sent.notify_one();
+            }
             Ok(())
         })
     }
+}
+fn response_event(request: &InferenceRequest, kind: &str, text: &str) -> WorkerEvent {
+    serde_json::from_value(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,
+        "item_id":request.item_id,"usage":null,"assignment_id":request.assignment_id,
+        "inference_id":request.inference_id,"tool_call_id":null,"kind":kind,"text":text,"state":if kind=="termination_confirmed" {json!("terminated")} else {json!(null)}})).unwrap()
 }
 fn id(value: &str) -> ActorId {
     ActorId::new(value).unwrap()
@@ -217,6 +272,104 @@ struct Fixture {
     requests: mpsc::Receiver<InferenceRequest>,
 }
 impl Fixture {
+    async fn open(store: Store) -> Self {
+        let installation = id("provider-credentials-fixture");
+        store
+            .initialize(&installation, b"fixture-token")
+            .await
+            .unwrap();
+        let grants = Arc::new(Grants::default());
+        let auth = Arc::new(
+            AuthenticationBackend::new(
+                store.clone(),
+                grants.clone(),
+                SecretCipher::new(&[7; 32]),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let login = auth
+            .register(
+                serde_json::from_value(
+                    json!({"username":"provider-owner","password":"fixture-password-only"}),
+                )
+                .unwrap(),
+                None,
+                Some("fixture-token"),
+            )
+            .await
+            .unwrap();
+        auth.bootstrap(
+            login.session.clone(),
+            serde_json::from_value(json!({"token":"fixture-token"})).unwrap(),
+        )
+        .await
+        .unwrap();
+        let session = login.session;
+        let node = NodeId::new("provider-node").unwrap();
+        store
+            .enroll_node(
+                NodeEnrollment::new(NodeEnrollmentData {
+                    installation_id: InstallationId::new(installation.as_str()).unwrap(),
+                    node_id: node.clone(),
+                    host_id: HostId::new("fixture-host").unwrap(),
+                    approved_by: session.operator_id.clone(),
+                    public_key: id("fixture-public-key"),
+                    key_access_ref: CredentialId::new("fixture-key-reference").unwrap(),
+                    protocol_revision: Counter::new(1),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            FactoryBackend::new(
+                store.clone(),
+                auth.clone(),
+                grants.clone(),
+                BackendInfrastructure {
+                    node_id: node.clone(),
+                    providers: BTreeSet::new(),
+                    engines: vec![],
+                    devices: vec![],
+                    sandbox_available: true,
+                    projects_root: root.path().into(),
+                },
+            )
+            .await
+            .unwrap()
+            .with_remote_http(),
+        );
+        let credential=backend.credential(session.clone(),serde_json::from_value(json!({"command_id":"create-provider-credential","credential_id":null,"expected_revision":"0","operation":"create",
+        "label":"fixture-provider","secret":{"type":"token","value":"inert fixture secret; never sent to a provider"},"grantee":null,"permissions":[],"revoke":false})).unwrap()).await.unwrap().unwrap().credential_id.clone();
+        backend.configure(session.clone(),serde_json::from_value(json!({"command_id":"global-fixture-setup","project_id":null,"expected_revision":"1","changes":{
+        "setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}
+    }})).unwrap()).await.unwrap();
+        let (sender, requests) = mpsc::channel(4);
+        let provider = Arc::new(HeldProvider {
+            requests: sender,
+            streams: Mutex::new(BTreeMap::new()),
+            terminal_on_cancel: AtomicBool::new(false),
+            cancelled: Notify::new(),
+            terminal_sent: Notify::new(),
+            opening: Mutex::new(None),
+        });
+        Self {
+            store: store.clone(),
+            auth,
+            backend: backend.clone(),
+            session: session.clone(),
+            grants: grants.clone(),
+            node,
+            root,
+            credential,
+            provider,
+            requests,
+        }
+    }
+
     async fn case(&mut self, name: &str) -> Case {
         self.case_with(name, self.credential.clone(), BillingMode::ApiKey)
             .await
@@ -750,98 +903,10 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
         Store::connect(&std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap())
             .await
             .unwrap();
-    let installation = id("provider-credentials-fixture");
-    store
-        .initialize(&installation, b"fixture-token")
-        .await
-        .unwrap();
-    let grants = Arc::new(Grants::default());
-    let auth = Arc::new(
-        AuthenticationBackend::new(
-            store.clone(),
-            grants.clone(),
-            SecretCipher::new(&[7; 32]),
-            BTreeMap::new(),
-        )
-        .await
-        .unwrap(),
-    );
-    let login = auth
-        .register(
-            serde_json::from_value(
-                json!({"username":"provider-owner","password":"fixture-password-only"}),
-            )
-            .unwrap(),
-            None,
-            Some("fixture-token"),
-        )
-        .await
-        .unwrap();
-    auth.bootstrap(
-        login.session.clone(),
-        serde_json::from_value(json!({"token":"fixture-token"})).unwrap(),
-    )
-    .await
-    .unwrap();
-    let session = login.session;
-    let node = NodeId::new("provider-node").unwrap();
-    store
-        .enroll_node(
-            NodeEnrollment::new(NodeEnrollmentData {
-                installation_id: InstallationId::new(installation.as_str()).unwrap(),
-                node_id: node.clone(),
-                host_id: HostId::new("fixture-host").unwrap(),
-                approved_by: session.operator_id.clone(),
-                public_key: id("fixture-public-key"),
-                key_access_ref: CredentialId::new("fixture-key-reference").unwrap(),
-                protocol_revision: Counter::new(1),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let backend = Arc::new(
-        FactoryBackend::new(
-            store.clone(),
-            auth.clone(),
-            grants.clone(),
-            BackendInfrastructure {
-                node_id: node.clone(),
-                providers: BTreeSet::new(),
-                engines: vec![],
-                devices: vec![],
-                sandbox_available: true,
-                projects_root: root.path().into(),
-            },
-        )
-        .await
-        .unwrap()
-        .with_remote_http(),
-    );
-    let credential=backend.credential(session.clone(),serde_json::from_value(json!({"command_id":"create-provider-credential","credential_id":null,"expected_revision":"0","operation":"create",
-        "label":"fixture-provider","secret":{"type":"token","value":"inert fixture secret; never sent to a provider"},"grantee":null,"permissions":[],"revoke":false})).unwrap()).await.unwrap().unwrap().credential_id.clone();
-    backend.configure(session.clone(),serde_json::from_value(json!({"command_id":"global-fixture-setup","project_id":null,"expected_revision":"1","changes":{
-        "setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}
-    }})).unwrap()).await.unwrap();
-    let (sender, requests) = mpsc::channel(4);
-    let provider = Arc::new(HeldProvider {
-        requests: sender,
-        streams: Mutex::new(BTreeMap::new()),
-        opening: Mutex::new(None),
-    });
-    let mut fixture = Fixture {
-        store: store.clone(),
-        auth,
-        backend: backend.clone(),
-        session: session.clone(),
-        grants: grants.clone(),
-        node,
-        root,
-        credential,
-        provider,
-        requests,
-    };
+    let mut fixture = Fixture::open(store.clone()).await;
+    let backend = fixture.backend.clone();
+    let session = fixture.session.clone();
+    let grants = fixture.grants.clone();
     configured_scheduler_case(&mut fixture).await;
     remote_composition_cases(&mut fixture).await;
     let timeout = fixture.case("opening-timeout").await;
@@ -1165,4 +1230,292 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; deterministic quiet provider only, no model I/O"]
+async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
+    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!(
+        "ironloom_response_control_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut uri = url::Url::parse(&base).unwrap();
+    uri.set_path(&name);
+    let store = Store::connect(uri.as_str()).await.unwrap();
+    let mut fixture = Box::pin(Fixture::open(store.clone())).await;
+    let mut checks = vec![];
+    for action in ["grant", "pause", "cancel", "configuration", "logout"] {
+        let mut case = Box::pin(fixture.case(&format!("pushed-{action}"))).await;
+        let mut updates = store
+            .subscribe_conversation(&case.conversation)
+            .await
+            .unwrap();
+        let stream = fixture
+            .provider
+            .streams
+            .lock()
+            .unwrap()
+            .get(&case.request.inference_id)
+            .map(|stream| stream.sender.clone());
+        assert!(
+            stream.is_some(),
+            "{action}: provider must still be open before the control action"
+        );
+        stream
+            .unwrap()
+            .send(response_event(&case.request, "started", ""))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let events = store.events(&case.conversation, 0, 1000).await.unwrap();
+                if events.iter().any(|row| {
+                    row["event"]["inference_id"] == json!(case.request.inference_id)
+                        && row["event"]["kind"] == "started"
+                }) {
+                    break;
+                }
+                updates.next().await.unwrap();
+            }
+        })
+        .await
+        .expect("genuine started observation must be durable before control");
+        assert!(
+            !case.task.is_finished(),
+            "quiet response must still be active before control"
+        );
+        match action {
+            "grant" => {
+                fixture.grants.deny_human.store(true, Ordering::SeqCst);
+                fixture
+                    .grants
+                    .invalidations
+                    .send_modify(|revision| *revision += 1);
+            }
+            "pause" | "cancel" => {
+                let snapshot = fixture
+                    .backend
+                    .snapshot(fixture.session.clone(), case.conversation.clone())
+                    .await
+                    .unwrap();
+                fixture.backend.command(fixture.session.clone(),serde_json::from_value(json!({
+                    "command_id":format!("pushed-{action}-control"),"project_id":case.project,
+                    "expected_revision":snapshot.revision,"action":{"type":"control","data":{"assignment_id":case.claim.assignment_id,"action":action}}
+                })).unwrap()).await.unwrap();
+            }
+            "configuration" => {
+                let mut models = case.models.clone();
+                models[0]["model_id"] = json!("different-fixture-model");
+                fixture
+                    .backend
+                    .configure(
+                        fixture.session.clone(),
+                        serde_json::from_value(json!({
+                            "command_id":"pushed-configuration-change","project_id":case.project,
+                            "expected_revision":case.revision,"changes":{"models":models}
+                        }))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            "logout" => {
+                store
+                    .revoke_session(&fixture.session.session_id, &fixture.session.operator_id)
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let stopped = tokio::time::timeout(Duration::from_secs(5), &mut case.task).await;
+        let prompt = stopped.is_ok();
+        // The same old-production control can finish cleanup without weakening the prompt assertion.
+        fixture
+            .provider
+            .streams
+            .lock()
+            .unwrap()
+            .remove(&case.request.inference_id);
+        let result = match stopped {
+            Ok(result) => result.unwrap(),
+            Err(_) => tokio::time::timeout(Duration::from_secs(5), case.task)
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        let original = store
+            .inference_record(&case.request.inference_id)
+            .await
+            .unwrap()
+            .unwrap();
+        checks.push((
+            action,
+            prompt
+                && result.is_err()
+                && original.state
+                    == ironloom_storage::postgres::requests::InferenceState::Uncertain
+                && original.fence == case.claim.fence
+                && original.instance == case.claim.instance,
+        ));
+        fixture.grants.deny_human.store(false, Ordering::SeqCst);
+        fixture
+            .grants
+            .invalidations
+            .send_modify(|revision| *revision += 1);
+    }
+    store.close().await;
+    drop(fixture);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    for (action, valid) in checks {
+        assert!(
+            valid,
+            "{action}: actual pushed control must stop the quiet original response promptly; EOF stays uncertain"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual receipt barrier and bounded deterministic stream"]
+async fn response_terminal_drains_while_its_original_receipt_is_held() {
+    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    // Identifier contains only a fixed prefix and a locally generated hexadecimal UUID.
+    let name = format!("ironloom_response_drain_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut uri = url::Url::parse(&base).unwrap();
+    uri.set_path(&name);
+    let store = Store::connect(uri.as_str()).await.unwrap();
+    let mut fixture = Box::pin(Fixture::open(store.clone())).await;
+    let case = Box::pin(fixture.case("held-response-receipt")).await;
+    fixture
+        .provider
+        .terminal_on_cancel
+        .store(true, Ordering::SeqCst);
+    let pool = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
+    sqlx::raw_sql("CREATE FUNCTION ironloom.hold_response_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.command_id LIKE 'inference-%-0' THEN PERFORM pg_advisory_xact_lock(77124); END IF; RETURN NEW; END $$; CREATE TRIGGER hold_response_receipt BEFORE UPDATE OF receipt ON ironloom.commands FOR EACH ROW EXECUTE FUNCTION ironloom.hold_response_receipt()")
+        .execute(&pool).await.unwrap();
+    let short = store
+        .renew_claim(&case.claim, Duration::from_secs(3))
+        .await
+        .unwrap();
+    store
+        .renew_claim(&case.claim, Duration::from_secs(90))
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(77124)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let sender = fixture
+        .provider
+        .streams
+        .lock()
+        .unwrap()
+        .get(&case.request.inference_id)
+        .unwrap()
+        .sender
+        .clone();
+    sender
+        .send(response_event(&case.request, "started", ""))
+        .await
+        .unwrap();
+    // One known deadline followed by one actual barrier observation, without status-query loops.
+    sqlx::query("SELECT pg_sleep(GREATEST(($1::numeric/1000)-EXTRACT(EPOCH FROM clock_timestamp()),0)::double precision)")
+        .bind(short.expires_at_ms.get().to_string()).execute(&mut *blocker).await.unwrap();
+    let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND query LIKE 'UPDATE ironloom.commands SET receipt%')").fetch_one(&pool).await.unwrap();
+    assert!(
+        blocked,
+        "the original response receipt must genuinely be held"
+    );
+    let (send_started, at_send) = tokio::sync::oneshot::channel();
+    let pending_sender = sender.clone();
+    let pending_request = case.request.clone();
+    let queued = tokio::spawn(async move {
+        let _ = send_started.send(());
+        pending_sender
+            .send(response_event(
+                &pending_request,
+                "text_delta",
+                "held-output",
+            ))
+            .await
+    });
+    at_send.await.unwrap();
+    fixture.grants.deny_human.store(true, Ordering::SeqCst);
+    fixture
+        .grants
+        .invalidations
+        .send_modify(|revision| *revision += 1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.provider.cancelled.notified(),
+    )
+    .await
+    .expect("actual cancellation must remain independent from the receipt");
+    let drained = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.provider.terminal_sent.notified(),
+    )
+    .await
+    .is_ok();
+    blocker.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(sender);
+    let result = tokio::time::timeout(Duration::from_secs(10), case.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "a confirmed cancellation is not successful model completion"
+    );
+    let original = store
+        .inference_record(&case.request.inference_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = store.events(&case.conversation, 0, 1000).await.unwrap();
+    let kinds = events
+        .iter()
+        .filter_map(|row| {
+            let event = &row["event"];
+            (event["inference_id"] == json!(case.request.inference_id))
+                .then(|| event["kind"].as_str().unwrap().to_owned())
+        })
+        .collect::<Vec<_>>();
+    pool.close().await;
+    store.close().await;
+    drop(fixture);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    assert_eq!(
+        original.state,
+        ironloom_storage::postgres::requests::InferenceState::TerminationConfirmed
+    );
+    assert_eq!(kinds, ["started", "text_delta", "termination_confirmed"]);
+    assert!(
+        drained,
+        "the actual bounded stream terminal must drain before releasing original receipt persistence"
+    );
 }
