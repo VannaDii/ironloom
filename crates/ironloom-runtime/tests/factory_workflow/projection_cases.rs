@@ -85,9 +85,31 @@ pub(super) async fn held_ack_revocation(
         after.body, before.body,
         "denial never acknowledges unseen instructions"
     );
+    let changes = store
+        .changes(
+            &cursor,
+            ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT,
+        )
+        .await
+        .unwrap();
+    assert!(
+        changes.iter().all(|change| matches!(
+            &change.change,
+            ironloom_storage::postgres::changes::Change::LeaseChanged {
+                claim: renewed,
+                transition: ironloom_storage::postgres::changes::LeaseTransition::Renewed,
+            } if renewed.assignment_id == claim.assignment_id
+                && renewed.project_id == claim.project_id
+                && renewed.node_id == claim.node_id
+                && renewed.instance == claim.instance
+                && renewed.fence == claim.fence
+        )),
+        "denial rolls back every state event; only independent same-owner renewals may commit"
+    );
     assert_eq!(
-        after_cursor.sequence, cursor.sequence,
-        "denial rolls back the scoped event"
+        after_cursor.sequence - cursor.sequence,
+        u64::try_from(changes.len()).unwrap(),
+        "the bounded replay covers every committed event during the denial"
     );
     let dialog = store
         .get("role_dialog", &id(child.as_str()))
