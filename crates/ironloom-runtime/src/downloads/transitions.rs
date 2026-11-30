@@ -3,8 +3,9 @@ use super::*;
 use ironloom_models::{
     factory::{DownloadProgressData, ModelSourceData},
     providers::AdapterError,
-    sources::downloads::{ARCHIVE_FILE, VerifiedFile},
+    sources::downloads::{VerifiedFile, is_reserved_archive_path},
 };
+use std::path::Path;
 
 fn invalid() -> AdapterError {
     AdapterError::Interrupted
@@ -138,7 +139,10 @@ pub(super) fn verify(
     for value in files {
         let value = file(&state.attempt, value)?;
         let value = merge_checkpoint(state.checkpoints.get(&value.path), value)?;
-        if value.path.strip_prefix(&prefix) == Some(ARCHIVE_FILE)
+        if value
+            .path
+            .strip_prefix(&prefix)
+            .is_some_and(|path| is_reserved_archive_path(Path::new(path)))
             || checkpoints.insert(value.path.clone(), value).is_some()
         {
             return Err(invalid());

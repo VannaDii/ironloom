@@ -30,6 +30,13 @@ pub enum DownloadFormat {
 }
 /// Reserved compressed transfer cache for a single current bundle; it is not runnable inventory.
 pub const ARCHIVE_FILE: &str = ".source-bundle.tar.gz";
+const ARCHIVE_PART_FILE: &str = ".source-bundle.tar.gz.part";
+
+/// Whether an archive entry aliases this installation's reserved archive cache or transfer scratch.
+/// Only these root-relative paths are reserved; neighboring and nested names remain ordinary files.
+pub fn is_reserved_archive_path(path: &Path) -> bool {
+    path == Path::new(ARCHIVE_FILE) || path == Path::new(ARCHIVE_PART_FILE)
+}
 /// One source-declared file at an immutable repository revision.
 #[derive(Clone, Debug)]
 pub struct DownloadFile {
@@ -618,7 +625,7 @@ impl FileDownloads {
                 {
                     return self.stopped(progress).await;
                 }
-                if file.path == Path::new(ARCHIVE_FILE) {
+                if is_reserved_archive_path(&file.path) {
                     return Err(AdapterError::Unsupported);
                 }
                 let target = self

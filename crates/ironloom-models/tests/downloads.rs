@@ -32,9 +32,12 @@ impl FileCatalog for Catalog {
         Box::pin(async { Ok(request) })
     }
 }
+type VerificationPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 struct Observer {
     changes: tokio::sync::watch::Sender<u64>,
     waiting: Notify,
+    progressed: Notify,
+    before_verified: Mutex<Option<VerificationPause>>,
     loads: std::sync::atomic::AtomicUsize,
     verify_lock: Mutex<Option<std::path::PathBuf>>,
     cancel_writes: std::sync::atomic::AtomicUsize,
@@ -103,6 +106,9 @@ impl DownloadObserver for Observer {
             }
             *current = DownloadProgress::new(data).unwrap();
             self.changes.send_modify(|sequence| *sequence += 1);
+            if current.received_bytes.get() > 0 {
+                self.progressed.notify_one();
+            }
             Ok(())
         })
     }
@@ -173,6 +179,11 @@ impl DownloadObserver for Observer {
             {
                 return Err(AdapterError::Unavailable);
             }
+            let paused = self.before_verified.lock().unwrap().take();
+            if let Some((entered, release)) = paused {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
             if let Some(path) = self.verify_lock.lock().unwrap().as_ref() {
                 let lock = std::fs::OpenOptions::new()
                     .read(true)
@@ -197,6 +208,8 @@ fn observer() -> Arc<Observer> {
     Arc::new(Observer {
         changes: tokio::sync::watch::channel(0).0,
         waiting: Notify::new(),
+        progressed: Notify::new(),
+        before_verified: Mutex::new(None),
         loads: std::sync::atomic::AtomicUsize::new(0),
         verify_lock: Mutex::new(None),
         cancel_writes: std::sync::atomic::AtomicUsize::new(0),
@@ -1135,4 +1148,159 @@ async fn terminal_original_fact_does_not_bypass_a_currently_held_source_lock() {
     );
     assert!(other.cancel(ActorId::new("job").unwrap()).await.is_err());
     assert!(observer.progress.lock().unwrap().terminated);
+}
+
+#[tokio::test]
+async fn distinct_archive_retries_cannot_reuse_an_installed_transfer_sidecar_as_scratch() {
+    const SIDECAR: &str = ".source-bundle.tar.gz.part";
+    const CHUNK: usize = 1024 * 1024;
+    const CEILING: u64 = 16 * 1024 * 1024;
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+    let root = tempfile::tempdir().unwrap();
+    // Inert incompressible bytes make the next writer's first real progress checkpoint land
+    // while the original installed entry is still being used as transfer scratch.
+    let mut installed = Vec::with_capacity(CHUNK * 2);
+    for index in 0..(CHUNK * 2 / 32) {
+        installed.extend_from_slice(&Sha256::digest(index.to_le_bytes()));
+    }
+    let archive = Arc::new(bundle(&[(SIDECAR, b'0', &installed)]));
+    assert!(archive.len() > CHUNK);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (resume_last, last) = oneshot::channel();
+    let last = Arc::new(tokio::sync::Mutex::new(Some(last)));
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let archive = archive.clone();
+            let last = last.clone();
+            tokio::spawn(async move {
+                let mut input = [0; 8192];
+                let count = socket.read(&mut input).await.unwrap();
+                let request = std::str::from_utf8(&input[..count]).unwrap();
+                let final_attempt = request.starts_with("GET /c ");
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            archive.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if final_attempt {
+                    socket.write_all(&archive[..CHUNK]).await.unwrap();
+                    let resume = last.lock().await.take().unwrap();
+                    resume.await.unwrap();
+                    socket.write_all(&archive[CHUNK..]).await.unwrap();
+                } else {
+                    socket.write_all(&archive).await.unwrap();
+                }
+            });
+        }
+    });
+    let make = |name: &str, sink: Arc<Observer>| {
+        *sink.progress.lock().unwrap() = progress(name);
+        FileDownloads::new(
+            root.path().into(),
+            Arc::new(Catalog(DownloadFile {
+                format: DownloadFormat::TarGzip,
+                path: ironloom_models::sources::downloads::ARCHIVE_FILE.into(),
+                url: format!("{base}/{name}").parse().unwrap(),
+                bytes: None,
+                sha256: None,
+            })),
+            sink,
+            DownloadLimits {
+                per_file_bytes: CEILING,
+                transfer_bytes: CEILING,
+            },
+        )
+        .unwrap()
+    };
+    let first = observer();
+    let (entered, mut paused) = oneshot::channel();
+    let (resume_first, resume) = oneshot::channel();
+    *first.before_verified.lock().unwrap() = Some((entered, resume));
+    let first_download = make("a", first.clone());
+    let mut original = tokio::spawn(async move { first_download.transfer(progress("a")).await });
+    // Correct code rejects the reserved archive entry before publication. Old code reaches
+    // the real post-lock/pre-verified cutoff; drive the same distinct-attempt retry sequence.
+    let rejected = tokio::select! {
+        result = &mut original => { assert_eq!(result.unwrap(), Err(AdapterError::Unsupported)); true },
+        result = &mut paused => { result.unwrap(); false },
+        _ = tokio::time::sleep(BOUND) => panic!("original extraction reached neither rejection nor verification"),
+    };
+    let second = observer();
+    let result = tokio::time::timeout(BOUND, make("b", second.clone()).transfer(progress("b")))
+        .await
+        .unwrap();
+    assert_eq!(result, Err(AdapterError::Unsupported));
+    let third = observer();
+    let third_download = make("c", third.clone());
+    let next = tokio::spawn(async move { third_download.transfer(progress("c")).await });
+    tokio::time::timeout(BOUND, third.progressed.notified())
+        .await
+        .unwrap();
+    if !rejected {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(format!(
+                ".{}.lock",
+                ironloom_models::sources::downloads::installation_key(&progress("a").source)
+            )))
+            .unwrap();
+        assert!(
+            lock.try_lock().is_err(),
+            "distinct original writer really owns the installation lock"
+        );
+        let aliased = root
+            .path()
+            .join(ironloom_models::sources::downloads::installation_key(
+                &progress("a").source,
+            ))
+            .join(SIDECAR);
+        assert_ne!(
+            tokio::fs::read(aliased).await.unwrap(),
+            installed,
+            "installed original bytes have become new transfer scratch"
+        );
+        resume_first.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(BOUND, original)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .terminated
+        );
+        assert_eq!(
+            *first.verified.lock().unwrap(),
+            1,
+            "old callback published captured inventory over changed bytes"
+        );
+    }
+    resume_last.send(()).unwrap();
+    let next_result = tokio::time::timeout(BOUND, next).await.unwrap().unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        rejected,
+        "reserved sidecar must be rejected before an old callback can publish over a distinct attempt's scratch"
+    );
+    assert_eq!(next_result, Err(AdapterError::Unsupported));
+    assert_eq!(*first.verified.lock().unwrap(), 0);
+    assert_eq!(*second.verified.lock().unwrap(), 0);
+    assert_eq!(*third.verified.lock().unwrap(), 0);
+    assert!(
+        !root
+            .path()
+            .join(ironloom_models::sources::downloads::installation_key(
+                &progress("a").source
+            ))
+            .join(SIDECAR)
+            .exists()
+    );
 }

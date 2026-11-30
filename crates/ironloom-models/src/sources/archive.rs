@@ -1,5 +1,5 @@
 //! Bounded current tar/gzip installation. Archives never run code or load a model.
-use super::downloads::DownloadLimits;
+use super::downloads::{DownloadLimits, is_reserved_archive_path};
 use crate::providers::AdapterError;
 use sha2::{Digest, Sha256};
 use std::{
@@ -72,6 +72,9 @@ fn normalized(path: &Path) -> Result<PathBuf, AdapterError> {
             Component::Normal(name) if name != ".git" && name != ".ironloom" => result.push(name),
             _ => return Err(AdapterError::Unsupported),
         }
+    }
+    if is_reserved_archive_path(&result) {
+        return Err(AdapterError::Unsupported);
     }
     Ok(result)
 }
@@ -286,6 +289,33 @@ pub(super) async fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_entries_cannot_alias_own_cache_or_transfer_sidecar() {
+        for path in [
+            ".source-bundle.tar.gz",
+            ".source-bundle.tar.gz.part",
+            "./.source-bundle.tar.gz.part",
+        ] {
+            assert_eq!(
+                normalized(Path::new(path)),
+                Err(AdapterError::Unsupported),
+                "{path}"
+            );
+        }
+        for path in [
+            ".source-bundle.tar.gz.parts",
+            ".source-bundle.tar.gz.part.more",
+            "directory/.source-bundle.tar.gz",
+            "directory/.source-bundle.tar.gz.part",
+            "weights.part",
+        ] {
+            assert_eq!(
+                normalized(Path::new(path)).unwrap(),
+                PathBuf::from(path),
+                "{path}"
+            );
+        }
+    }
     use std::io::Write;
     fn compressed(root: &Path, tar: &[u8]) -> PathBuf {
         let path = root.join("bundle.gz");
