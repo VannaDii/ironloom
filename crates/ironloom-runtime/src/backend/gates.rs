@@ -878,32 +878,26 @@ impl FactoryBackend {
             owner,
         } = execution;
         enum Work {
-            Guard(Result<(), ServiceError>),
             Recorded,
             Expired,
             Invalidated,
         }
         let mut work = FuturesUnordered::new();
-        let mut checking = false;
+        let mut guard: Option<BoxFuture<'static, Result<(), ServiceError>>> = None;
         let mut dirty = true;
         let mut stopping = false;
         let mut source_changed = false;
         loop {
-            if dirty && !checking && !stopping {
+            if dirty && !stopping {
                 dirty = false;
-                checking = true;
+                // Only a superseded read-only observation is cancelled. Admitted cancellation,
+                // content invalidation and other durable effects remain in their owned work set.
+                drop(guard.take());
                 let service = self.clone();
                 let original = claim.clone();
                 let binding = binding.clone();
-                work.push(
-                    async move {
-                        Work::Guard(
-                            service
-                                .observe_gate_control(&original, &binding)
-                                .await,
-                        )
-                    }
-                    .boxed(),
+                guard = Some(
+                    async move { service.observe_gate_control(&original, &binding).await }.boxed(),
                 );
             }
             let stop = tokio::select! {
@@ -920,13 +914,14 @@ impl FactoryBackend {
                     OwnerWake::Stop=>true,
                     OwnerWake::Expired(original)=>{ let store=self.store.clone(); work.push(async move {let _=store.expire_claim(&original).await;Work::Expired}.boxed());true },
                 },
+                result=async {match &mut guard {Some(guard)=>guard.await,None=>std::future::pending().await}}=>{guard=None;result.is_err()},
                 result=work.next(), if !work.is_empty()=>match result {
-                    Some(Work::Guard(result))=>{checking=false;result.is_err()},
                     Some(Work::Recorded|Work::Expired|Work::Invalidated)|None=>false,
                 },
             };
             if stop && !stopping {
                 stopping = true;
+                drop(guard.take());
                 cancel.send_replace(true);
                 let service = self.clone();
                 let original = claim.clone();
@@ -950,6 +945,7 @@ impl FactoryBackend {
             }
         }
         // Drop pending database guards before terminal observation; close the original native wait.
+        drop(guard);
         drop(work);
         let close_failed = source.close().await.is_err();
         source_changed || close_failed
