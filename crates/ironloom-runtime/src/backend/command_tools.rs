@@ -121,7 +121,7 @@ impl FactoryBackend {
             .iter()
             .chain(paths.write_files.iter())
         {
-            let resource = self.workspace_file_resource(&run, path).await?;
+            let resource = self.workspace_file_resource(run, path).await?;
             match self
                 .authority
                 .check(
@@ -160,6 +160,46 @@ impl FactoryBackend {
             call,
             ..
         } = execution;
+        // A committed stop/session change must not queue behind an output receipt or another
+        // admitted guard holding the conversation scope. These are pure, one-shot observations.
+        if self
+            .store
+            .session_valid_for(&original.origin_session.session_id, &original.operator_id)
+            .await
+            .map_err(database)?
+            .is_none()
+        {
+            return Err(forbidden());
+        }
+        let current = assignments::stored_run(
+            self.store
+                .get("assignment", &actor(original.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &original.assignment_id,
+        )?;
+        if current.origin_session != original.origin_session
+            || current.project_id != original.project_id
+            || current.conversation_id != original.conversation_id
+            || current.turn_id != original.turn_id
+            || current.pause_requested
+            || !matches!(
+                current.state,
+                ironloom_queue::factory::ExecutionState::Queued
+                    | ironloom_queue::factory::ExecutionState::Running
+            )
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.role_authority(claim, &current).await?;
+        self.require_worker(
+            &current.operator_id,
+            &dialog.worker_id,
+            &current.assignment_id,
+            &current.project_id,
+        )
+        .await?;
         let mut batch = self.file_batch(original, call).await?;
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
