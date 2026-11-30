@@ -4,7 +4,7 @@ use ironloom_models::{
     providers::AdapterError,
     sources::downloads::{
         DownloadExecutor, DownloadFile, DownloadFormat, DownloadLimits, DownloadObserver,
-        FileCatalog, FileDownloads, VerifiedFile,
+        DownloadWait, FileCatalog, FileDownloads, VerifiedFile,
     },
 };
 use serde_json::json;
@@ -32,7 +32,16 @@ impl FileCatalog for Catalog {
         Box::pin(async { Ok(request) })
     }
 }
+type VerificationPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 struct Observer {
+    changes: tokio::sync::watch::Sender<u64>,
+    waiting: Notify,
+    progressed: Notify,
+    before_verified: Mutex<Option<VerificationPause>>,
+    loads: std::sync::atomic::AtomicUsize,
+    verify_lock: Mutex<Option<std::path::PathBuf>>,
+    cancel_writes: std::sync::atomic::AtomicUsize,
+    fail_cancel_write: std::sync::atomic::AtomicUsize,
     progress: Mutex<DownloadProgress>,
     verified: Mutex<usize>,
     published: Mutex<Vec<VerifiedFile>>,
@@ -43,8 +52,29 @@ struct Observer {
     checkpoints: Mutex<std::collections::BTreeMap<std::path::PathBuf, VerifiedFile>>,
 }
 impl DownloadObserver for Observer {
+    fn wait(
+        &self,
+        id: ActorId,
+        until: DownloadWait,
+    ) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
+        Box::pin(async move {
+            let mut changes = self.changes.subscribe();
+            self.waiting.notify_one();
+            loop {
+                let current = self.load(id.clone()).await?;
+                if until.matches(&current) {
+                    return Ok(current);
+                }
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| AdapterError::Unavailable)?;
+            }
+        })
+    }
     fn load(&self, _: ActorId) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
         Box::pin(async {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(
                 self.load_delay_ms
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -55,6 +85,19 @@ impl DownloadObserver for Observer {
     }
     fn progress(&self, value: DownloadProgress) -> BoxFuture<'_, Result<(), AdapterError>> {
         Box::pin(async move {
+            if value.cancel_requested {
+                let ordinal = self
+                    .cancel_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if ordinal
+                    == self
+                        .fail_cancel_write
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(AdapterError::Unavailable);
+                }
+            }
             let mut current = self.progress.lock().unwrap();
             let mut data = (*value).clone();
             data.cancel_requested |= current.cancel_requested;
@@ -62,6 +105,10 @@ impl DownloadObserver for Observer {
                 data.received_bytes = current.received_bytes;
             }
             *current = DownloadProgress::new(data).unwrap();
+            self.changes.send_modify(|sequence| *sequence += 1);
+            if current.received_bytes.get() > 0 {
+                self.progressed.notify_one();
+            }
             Ok(())
         })
     }
@@ -132,6 +179,20 @@ impl DownloadObserver for Observer {
             {
                 return Err(AdapterError::Unavailable);
             }
+            let paused = self.before_verified.lock().unwrap().take();
+            if let Some((entered, release)) = paused {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
+            if let Some(path) = self.verify_lock.lock().unwrap().as_ref() {
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap();
+                lock.try_lock()
+                    .expect("original physical writer released before terminal publication");
+            }
             assert!(!files.is_empty());
             *self.published.lock().unwrap() = files;
             *self.verified.lock().unwrap() += 1;
@@ -145,6 +206,14 @@ fn progress(id: &str) -> DownloadProgress {
 }
 fn observer() -> Arc<Observer> {
     Arc::new(Observer {
+        changes: tokio::sync::watch::channel(0).0,
+        waiting: Notify::new(),
+        progressed: Notify::new(),
+        before_verified: Mutex::new(None),
+        loads: std::sync::atomic::AtomicUsize::new(0),
+        verify_lock: Mutex::new(None),
+        cancel_writes: std::sync::atomic::AtomicUsize::new(0),
+        fail_cancel_write: std::sync::atomic::AtomicUsize::new(0),
         progress: Mutex::new(progress("job")),
         verified: Mutex::new(0),
         published: Mutex::new(Vec::new()),
@@ -616,6 +685,7 @@ async fn hot_chunks_do_not_restart_slow_durable_cancellation_reads() {
         let mut data = (**state).clone();
         data.cancel_requested = true;
         *state = DownloadProgress::new(data).unwrap();
+        observer.changes.send_modify(|sequence| *sequence += 1);
     }
     let stopped = tokio::time::timeout(std::time::Duration::from_millis(500), transfer)
         .await
@@ -907,5 +977,330 @@ async fn refused_archive_resets_only_after_fenced_persistence_and_recovers_under
     assert_eq!(
         std::fs::read(root.path().join(&checkpoint.path)).unwrap(),
         valid
+    );
+}
+
+#[tokio::test]
+async fn quiet_original_writer_waits_for_push_without_recurring_status_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let (started, ready) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = [0; 8192];
+        assert!(socket.read(&mut input).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+            .await
+            .unwrap();
+        started.send(()).unwrap();
+        assert_eq!(socket.read(&mut input).await.unwrap(), 0);
+    });
+    let owner = downloader(root.path(), &url, Some(8), None, 16, observer.clone());
+    let transfer = tokio::spawn(async move { owner.transfer(progress("job")).await });
+    ready.await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        observer.waiting.notified(),
+    )
+    .await
+    .expect("quiet writer registered its pushed control wait");
+    // Allow the one initial read to complete; subsequent silence must issue no status reads.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let loads = observer.loads.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(
+        observer.loads.load(std::sync::atomic::Ordering::SeqCst),
+        loads
+    );
+    let mut requested = (*observer.progress.lock().unwrap()).clone();
+    let mut data = (*requested).clone();
+    data.cancel_requested = true;
+    requested = DownloadProgress::new(data).unwrap();
+    observer.progress(requested).await.unwrap();
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), transfer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(stopped.cancel_requested && stopped.terminated);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_terminal_callback_runs_after_original_source_lock_release() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    *observer.verify_lock.lock().unwrap() = Some(root.path().join(format!(
+        ".{}.lock",
+        ironloom_models::sources::downloads::installation_key(&progress("job").source)
+    )));
+    let (url, server) = server(b"abcd", "200 OK", None).await;
+    let result = downloader(root.path(), &url, Some(4), None, 16, observer.clone())
+        .transfer(progress("job"))
+        .await
+        .unwrap();
+    assert!(result.terminated);
+    assert_eq!(*observer.verified.lock().unwrap(), 1);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn absent_original_completion_stays_uncertain_even_with_an_available_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    let other = downloader(
+        root.path(),
+        "http://127.0.0.1:1/file",
+        None,
+        None,
+        16,
+        observer.clone(),
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(7),
+        other.cancel(ActorId::new("job").unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.cancel_requested && !result.terminated);
+    assert_eq!(*observer.verified.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn genuine_local_finish_after_writer_error_can_confirm_pending_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    observer
+        .fail_cancel_write
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let (started, ready) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = [0; 8192];
+        assert!(socket.read(&mut input).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+            .await
+            .unwrap();
+        started.send(()).unwrap();
+        assert_eq!(socket.read(&mut input).await.unwrap(), 0);
+    });
+    let owner = downloader(root.path(), &url, Some(8), None, 16, observer.clone());
+    let writer_owner = owner.clone();
+    let transfer = tokio::spawn(async move { writer_owner.transfer(progress("job")).await });
+    ready.await.unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        owner.cancel(ActorId::new("job").unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.cancel_requested && result.terminated);
+    assert!(
+        transfer.await.unwrap().is_err(),
+        "real original writer failed its terminal precursor write"
+    );
+    assert_eq!(
+        observer
+            .cancel_writes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_original_fact_does_not_bypass_a_currently_held_source_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let observer = observer();
+    let mut data = (*progress("job")).clone();
+    data.terminated = true;
+    observer
+        .progress(DownloadProgress::new(data).unwrap())
+        .await
+        .unwrap();
+    let path = root.path().join(format!(
+        ".{}.lock",
+        ironloom_models::sources::downloads::installation_key(&progress("job").source)
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    lock.try_lock().unwrap();
+    let other = downloader(
+        root.path(),
+        "http://127.0.0.1:1/file",
+        None,
+        None,
+        16,
+        observer.clone(),
+    );
+    assert!(other.cancel(ActorId::new("job").unwrap()).await.is_err());
+    assert!(observer.progress.lock().unwrap().terminated);
+}
+
+#[tokio::test]
+async fn distinct_archive_retries_cannot_reuse_an_installed_transfer_sidecar_as_scratch() {
+    const SIDECAR: &str = ".source-bundle.tar.gz.part";
+    const CHUNK: usize = 1024 * 1024;
+    const CEILING: u64 = 16 * 1024 * 1024;
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+    let root = tempfile::tempdir().unwrap();
+    // Inert incompressible bytes make the next writer's first real progress checkpoint land
+    // while the original installed entry is still being used as transfer scratch.
+    let mut installed = Vec::with_capacity(CHUNK * 2);
+    for index in 0..(CHUNK * 2 / 32) {
+        installed.extend_from_slice(&Sha256::digest(index.to_le_bytes()));
+    }
+    let archive = Arc::new(bundle(&[(SIDECAR, b'0', &installed)]));
+    assert!(archive.len() > CHUNK);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (resume_last, last) = oneshot::channel();
+    let last = Arc::new(tokio::sync::Mutex::new(Some(last)));
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let archive = archive.clone();
+            let last = last.clone();
+            tokio::spawn(async move {
+                let mut input = [0; 8192];
+                let count = socket.read(&mut input).await.unwrap();
+                let request = std::str::from_utf8(&input[..count]).unwrap();
+                let final_attempt = request.starts_with("GET /c ");
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            archive.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if final_attempt {
+                    socket.write_all(&archive[..CHUNK]).await.unwrap();
+                    let resume = last.lock().await.take().unwrap();
+                    resume.await.unwrap();
+                    socket.write_all(&archive[CHUNK..]).await.unwrap();
+                } else {
+                    socket.write_all(&archive).await.unwrap();
+                }
+            });
+        }
+    });
+    let make = |name: &str, sink: Arc<Observer>| {
+        *sink.progress.lock().unwrap() = progress(name);
+        FileDownloads::new(
+            root.path().into(),
+            Arc::new(Catalog(DownloadFile {
+                format: DownloadFormat::TarGzip,
+                path: ironloom_models::sources::downloads::ARCHIVE_FILE.into(),
+                url: format!("{base}/{name}").parse().unwrap(),
+                bytes: None,
+                sha256: None,
+            })),
+            sink,
+            DownloadLimits {
+                per_file_bytes: CEILING,
+                transfer_bytes: CEILING,
+            },
+        )
+        .unwrap()
+    };
+    let first = observer();
+    let (entered, mut paused) = oneshot::channel();
+    let (resume_first, resume) = oneshot::channel();
+    *first.before_verified.lock().unwrap() = Some((entered, resume));
+    let first_download = make("a", first.clone());
+    let mut original = tokio::spawn(async move { first_download.transfer(progress("a")).await });
+    // Correct code rejects the reserved archive entry before publication. Old code reaches
+    // the real post-lock/pre-verified cutoff; drive the same distinct-attempt retry sequence.
+    let rejected = tokio::select! {
+        result = &mut original => { assert_eq!(result.unwrap(), Err(AdapterError::Unsupported)); true },
+        result = &mut paused => { result.unwrap(); false },
+        _ = tokio::time::sleep(BOUND) => panic!("original extraction reached neither rejection nor verification"),
+    };
+    let second = observer();
+    let result = tokio::time::timeout(BOUND, make("b", second.clone()).transfer(progress("b")))
+        .await
+        .unwrap();
+    assert_eq!(result, Err(AdapterError::Unsupported));
+    let third = observer();
+    let third_download = make("c", third.clone());
+    let next = tokio::spawn(async move { third_download.transfer(progress("c")).await });
+    tokio::time::timeout(BOUND, third.progressed.notified())
+        .await
+        .unwrap();
+    if !rejected {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(format!(
+                ".{}.lock",
+                ironloom_models::sources::downloads::installation_key(&progress("a").source)
+            )))
+            .unwrap();
+        assert!(
+            lock.try_lock().is_err(),
+            "distinct original writer really owns the installation lock"
+        );
+        let aliased = root
+            .path()
+            .join(ironloom_models::sources::downloads::installation_key(
+                &progress("a").source,
+            ))
+            .join(SIDECAR);
+        assert_ne!(
+            tokio::fs::read(aliased).await.unwrap(),
+            installed,
+            "installed original bytes have become new transfer scratch"
+        );
+        resume_first.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(BOUND, original)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .terminated
+        );
+        assert_eq!(
+            *first.verified.lock().unwrap(),
+            1,
+            "old callback published captured inventory over changed bytes"
+        );
+    }
+    resume_last.send(()).unwrap();
+    let next_result = tokio::time::timeout(BOUND, next).await.unwrap().unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        rejected,
+        "reserved sidecar must be rejected before an old callback can publish over a distinct attempt's scratch"
+    );
+    assert_eq!(next_result, Err(AdapterError::Unsupported));
+    assert_eq!(*first.verified.lock().unwrap(), 0);
+    assert_eq!(*second.verified.lock().unwrap(), 0);
+    assert_eq!(*third.verified.lock().unwrap(), 0);
+    assert!(
+        !root
+            .path()
+            .join(ironloom_models::sources::downloads::installation_key(
+                &progress("a").source
+            ))
+            .join(SIDECAR)
+            .exists()
     );
 }

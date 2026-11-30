@@ -41,6 +41,7 @@ pub use state_projections::{StateProjection, StateProjectionSubscription};
 mod credential_material;
 mod credentials;
 mod download_authority;
+mod download_control;
 mod lessons;
 mod maintenance;
 mod native_commands;
