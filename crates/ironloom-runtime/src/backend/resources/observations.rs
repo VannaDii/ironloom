@@ -143,8 +143,12 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        self.commit_resource_catalog(transaction, revision, &next)
-            .await
+        self.append_resource_catalog(&mut transaction, revision, &next)
+            .await?;
+        if let Some(session) = session {
+            self.require_resource_management(session).await?;
+        }
+        transaction.commit().await.map_err(database)
     }
 
     async fn refresh_transaction(

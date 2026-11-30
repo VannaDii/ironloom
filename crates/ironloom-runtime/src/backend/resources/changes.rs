@@ -11,9 +11,21 @@ impl FactoryBackend {
         previous: Option<u64>,
         next: &ResourceCatalog,
     ) -> Result<(), ServiceError> {
+        self.append_resource_catalog(&mut transaction, previous, next)
+            .await?;
+        transaction.commit().await.map_err(database)
+    }
+
+    /// Saves/appends before the caller rechecks fresh consuming or management authority.
+    pub(super) async fn append_resource_catalog(
+        &self,
+        transaction: &mut ResourceTransaction,
+        previous: Option<u64>,
+        next: &ResourceCatalog,
+    ) -> Result<(), ServiceError> {
         // The existing catalog lock is retained; rereading also covers callers that mutate their
         // captured value in place. Derive scopes from the real old row, never a fabricated hint.
-        let (actual, before) = resource_state(&mut transaction).await?;
+        let (actual, before) = resource_state(transaction).await?;
         if actual != previous {
             return Err(ServiceError::Conflict);
         }
@@ -35,12 +47,7 @@ impl FactoryBackend {
                 change: Change::StateChanged {},
             })
             .collect::<Vec<_>>();
-        // This original port appends before its retained session/claim/deadline checks. Original
-        // physical observations have no live-use guard added and retain their existing authority.
-        transaction
-            .commit_with_changes(&changes)
-            .await
-            .map_err(database)
+        transaction.append_changes(&changes).await.map_err(database)
     }
 }
 

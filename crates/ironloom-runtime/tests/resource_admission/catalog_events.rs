@@ -238,7 +238,7 @@ async fn catalog_head_wait_then_original_claim_expiry_rolls_back_state_and_every
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted metadata reads only, no hardware discovery"]
 async fn identical_pressure_gets_fresh_ordered_pool_events_only_after_actual_commit() {
-    let (fixture, database) = fresh_fixture(60_000).await;
+    let (fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
     let reader = Arc::new(ScriptedRefreshRead::default());
     let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
         HostId::new("host").unwrap(),
@@ -331,5 +331,250 @@ async fn identical_pressure_gets_fresh_ordered_pool_events_only_after_actual_com
         last.1["ledger"]["pools"][0]["used_bytes"],
         first.1["ledger"]["pools"][0]["used_bytes"]
     );
+    // One available slot makes a successful NEW allocation also catch accidental counting of
+    // its own staged reservation during the final capacity check.
+    let binding = fixture.case("fresh-identical-pressure", "4096").await;
+    fixture
+        .backend
+        .reserve_engine(&binding, &requirements())
+        .await
+        .unwrap();
+    let allocated_cursor = assert_next(&fixture.store, &third_cursor).await;
+    assert_eq!(allocated_cursor.sequence, first_cursor.sequence + 3);
+    database.cleanup(fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual held append with deterministic current grants"]
+async fn catalog_head_wait_rechecks_operator_worker_and_manage_before_state_and_event_commit() {
+    for target in ["operator", "worker", "manage"] {
+        let (fixture, database) = fresh_fixture(60_000).await;
+        let binding = fixture.case("catalog-current-authority", "4096").await;
+        let scope = ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap());
+        let cursors = [
+            cursor(&fixture.store, scope.clone()).await,
+            cursor(&fixture.store, ChangeScope::Node(fixture.node.clone())).await,
+            cursor(
+                &fixture.store,
+                ChangeScope::Assignment(binding.claim.assignment_id.clone()),
+            )
+            .await,
+        ];
+        let before = fixture.state().await;
+        let mut held = database.pool.begin().await.unwrap();
+        sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+            .bind(serde_json::to_string(&scope).unwrap())
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        let backend = fixture.backend.clone();
+        let session = fixture.session.clone();
+        let mut changing = if target == "manage" {
+            let reader = Arc::new(ScriptedRefreshRead::default());
+            reader.release.add_permits(1);
+            let observer = ironloom_models::devices::native::NativeDevices::new(
+                HostId::new("host").unwrap(),
+                ironloom_models::devices::native::Probe::Nvidia,
+                reader,
+            );
+            tokio::spawn(async move { backend.refresh_resource_catalog(&session, &observer).await })
+        } else {
+            tokio::spawn(async move {
+                backend
+                    .reserve_engine(&binding, &requirements())
+                    .await
+                    .map(|_| ())
+            })
+        };
+        assert!(
+            tokio::time::timeout(HEAD_WAIT, &mut changing)
+                .await
+                .is_err()
+        );
+        let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'")
+            .fetch_one(&database.pool).await.unwrap();
+        assert_eq!(blocked, 1, "actual scope-head wait must precede revocation");
+        match target {
+            "operator" => fixture.grants.deny_human.store(true, Ordering::SeqCst),
+            "worker" => fixture.grants.deny_worker.store(true, Ordering::SeqCst),
+            "manage" => fixture.grants.deny_manage.store(true, Ordering::SeqCst),
+            _ => unreachable!(),
+        }
+        held.commit().await.unwrap();
+        let result = tokio::time::timeout(PHASE_BOUND, changing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "revoked {target} cannot commit catalog or events; retained failed fixture {}",
+            database.database
+        );
+        assert_eq!(fixture.state().await, before);
+        for cursor in cursors {
+            assert!(
+                fixture
+                    .store
+                    .changes(&cursor, CHANGE_PAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        database.cleanup(fixture).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; exact original capacity expires while append is held"]
+async fn catalog_head_wait_rechecks_original_capacity_freshness_without_counting_candidate_twice() {
+    const OBSERVATION_AGE_MS: u64 = 2_000;
+    let (fixture, database) = fresh_fixture_with_policy(60_000, 1, OBSERVATION_AGE_MS).await;
+    let binding = fixture.case("catalog-final-freshness", "4096").await;
+    let scope = ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap());
+    let cursors = [
+        cursor(&fixture.store, scope.clone()).await,
+        cursor(&fixture.store, ChangeScope::Node(fixture.node.clone())).await,
+        cursor(
+            &fixture.store,
+            ChangeScope::Assignment(binding.claim.assignment_id.clone()),
+        )
+        .await,
+    ];
+    let before = fixture.state().await;
+    let observed = before.1["ledger"]["pools"][0]["observed_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let mut held = database.pool.begin().await.unwrap();
+    sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+        .bind(serde_json::to_string(&scope).unwrap())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let backend = fixture.backend.clone();
+    let original = binding.clone();
+    let mut reserve =
+        tokio::spawn(async move { backend.reserve_engine(&original, &requirements()).await });
+    assert!(tokio::time::timeout(HEAD_WAIT, &mut reserve).await.is_err());
+    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'")
+        .fetch_one(&database.pool).await.unwrap();
+    assert_eq!(blocked, 1);
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    let expires = observed + OBSERVATION_AGE_MS;
+    tokio::time::sleep(Duration::from_millis(
+        expires.saturating_sub(u64::try_from(now).unwrap()) + EXPIRY_MARGIN_MS,
+    ))
+    .await;
+    assert!(
+        binding.claim.expires_at_ms.get() > expires + EXPIRY_MARGIN_MS,
+        "dispatch remains live throughout the distinct pressure expiry"
+    );
+    held.commit().await.unwrap();
+    let result = tokio::time::timeout(PHASE_BOUND, reserve)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "new allocation must reject expired original pressure, retained failed fixture {}",
+        database.database
+    );
+    assert_eq!(fixture.state().await, before);
+    for cursor in cursors {
+        assert!(
+            fixture
+                .store
+                .changes(&cursor, CHANGE_PAGE_LIMIT)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    database.cleanup(fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; original residency expires while its unload append waits"]
+async fn catalog_head_wait_rechecks_original_residency_deadline_without_renewal() {
+    const RESIDENCY_MS: u64 = 2_000;
+    let (fixture, database) = fresh_fixture(RESIDENCY_MS).await;
+    let binding = fixture.case("catalog-final-owner", "4096").await;
+    let admission = fixture
+        .backend
+        .reserve_engine(&binding, &requirements())
+        .await
+        .unwrap();
+    let observed: Residency = decode(json!({
+        "resident_id":admission.resident_id,"selection":binding.load.selection,
+        "draft":binding.load.options.draft,"observed_cache_bytes":null,"active_requests":"0",
+        "last_used_at_ms":"1","reserved_bytes":"60"
+    }));
+    fixture
+        .backend
+        .engine_loaded(&admission, &observed)
+        .await
+        .unwrap();
+    let scope = ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap());
+    let cursors = [
+        cursor(&fixture.store, scope.clone()).await,
+        cursor(&fixture.store, ChangeScope::Node(fixture.node.clone())).await,
+        cursor(
+            &fixture.store,
+            ChangeScope::Assignment(binding.claim.assignment_id.clone()),
+        )
+        .await,
+    ];
+    let before = fixture.state().await;
+    let mut held = database.pool.begin().await.unwrap();
+    sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+        .bind(serde_json::to_string(&scope).unwrap())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let backend = fixture.backend.clone();
+    let original = binding.clone();
+    let mut unload = tokio::spawn(async move { backend.engine_unload(&original, &observed).await });
+    assert!(tokio::time::timeout(HEAD_WAIT, &mut unload).await.is_err());
+    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'")
+        .fetch_one(&database.pool).await.unwrap();
+    assert_eq!(blocked, 1);
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    let expires = admission.owner.expires_at_ms.get();
+    tokio::time::sleep(Duration::from_millis(
+        expires.saturating_sub(u64::try_from(now).unwrap()) + EXPIRY_MARGIN_MS,
+    ))
+    .await;
+    assert!(binding.claim.expires_at_ms.get() > expires + EXPIRY_MARGIN_MS);
+    held.commit().await.unwrap();
+    let result = tokio::time::timeout(PHASE_BOUND, unload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "expired original resident cannot authorize a fresh unload, retained failed fixture {}",
+        database.database
+    );
+    assert_eq!(fixture.state().await, before);
+    for cursor in cursors {
+        assert!(
+            fixture
+                .store
+                .changes(&cursor, CHANGE_PAGE_LIMIT)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     database.cleanup(fixture).await;
 }
