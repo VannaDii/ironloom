@@ -2,7 +2,7 @@
 use ironloom_core::{ActorId, Counter, NodeId, ProjectId, validation::ValidationErrors};
 use ironloom_models::{
     factory::{DownloadProgress, ModelSource, validate_model_file_path},
-    sources::downloads::installation_key,
+    sources::downloads::{installation_key, is_reserved_archive_path},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -104,6 +104,8 @@ DownloadState, DownloadStateData {
             return Err(ValidationErrors::field("progress.source.checksum","unverified_checksum_change"));
         }
         Some(manifest) if value.checkpoints.is_empty()
+            || value.checkpoints.values().any(|file| file.path.strip_prefix(&prefix)
+                .is_some_and(|path| is_reserved_archive_path(std::path::Path::new(path))))
             || value.progress.source.checksum.as_ref()!=Some(manifest)
             || !value.progress.terminated || value.progress.cancel_requested
             || value.progress.total_bytes!=Some(value.progress.received_bytes)

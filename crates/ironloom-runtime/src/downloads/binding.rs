@@ -5,7 +5,7 @@ use ironloom_core::BoxFuture;
 use ironloom_models::{
     factory::{FileChecksumProvenance, ModelFileMetadata, ModelFileMetadataData},
     providers::AdapterError,
-    sources::downloads::{DownloadObserver, VerifiedFile},
+    sources::downloads::{DownloadObserver, DownloadWait, VerifiedFile},
 };
 use ironloom_service::factory::{AuthenticatedSession, ServiceError};
 use ironloom_storage::postgres::{DatabaseError, Store, downloads::DownloadTransaction};
@@ -111,6 +111,34 @@ impl DownloadRuntime {
     }
 }
 impl DownloadObserver for DownloadRuntime {
+    fn wait(
+        &self,
+        id: ActorId,
+        until: DownloadWait,
+    ) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
+        Box::pin(async move {
+            self.id(&id)?;
+            let mut control = self
+                .backend
+                .download_control(&self.session, &self.attempt)
+                .await
+                .map_err(service)?;
+            loop {
+                // A new actual invalidation supersedes an older read-only authority snapshot.
+                // Keep the known session deadline and invalidations polled even while that read
+                // is blocked on a remote authority or owning database lock.
+                let progress = tokio::select! {
+                    biased;
+                    result = control.next() => { result.map_err(service)?; continue; },
+                    result = self.load(id.clone()) => result?,
+                };
+                if until.matches(&progress) {
+                    return Ok(progress);
+                }
+                control.next().await.map_err(service)?;
+            }
+        })
+    }
     fn load(&self, id: ActorId) -> BoxFuture<'_, Result<DownloadProgress, AdapterError>> {
         Box::pin(async move {
             self.id(&id)?;
