@@ -646,27 +646,22 @@ impl FactoryBackend {
         use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
         use owner_control::OwnerWake;
         enum Work {
-            Guard(Result<(), ServiceError>),
             Recorded,
             Expired,
         }
         let mut work = FuturesUnordered::new();
-        let mut checking = false;
+        let mut guard: Option<BoxFuture<'static, Result<(), ServiceError>>> = None;
         let mut dirty = true;
         let mut stopping = false;
         loop {
-            if dirty && !checking && !stopping {
+            if dirty && !stopping {
                 dirty = false;
-                checking = true;
+                // A real invalidation supersedes only its pure observation, never admitted work.
+                drop(guard.take());
                 let service = self.clone();
                 let execution = execution.clone();
-                work.push(
-                    async move {
-                        let checked = service.observe_command_control(&execution).await;
-                        Work::Guard(checked)
-                    }
-                    .boxed(),
-                );
+                guard =
+                    Some(async move { service.observe_command_control(&execution).await }.boxed());
             }
             let stop = tokio::select! {
                 changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}return;},
@@ -680,13 +675,14 @@ impl FactoryBackend {
                         true
                     },
                 },
+                result=async {match &mut guard {Some(guard)=>guard.await,None=>std::future::pending().await}}=>{guard=None;result.is_err()},
                 result = work.next(), if !work.is_empty() => match result {
-                    Some(Work::Guard(result)) => { checking=false; result.is_err() },
                     Some(Work::Recorded | Work::Expired) | None => false,
                 },
             };
             if stop && !stopping {
                 stopping = true;
+                drop(guard.take());
                 cancel.send_replace(true);
                 let service = self.clone();
                 let execution = execution.clone();
