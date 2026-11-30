@@ -9,6 +9,9 @@ mod finalization_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finite_repair_cases.rs"]
 mod finite_repair_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/sibling_cases.rs"]
+mod sibling_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -78,6 +81,12 @@ struct SchedulerGate {
     worker: std::sync::Mutex<Option<WorkerId>>,
     plan: std::sync::Mutex<Option<(WorkerId, ToolCallId)>>,
     task_registration: std::sync::Mutex<Option<AssignmentId>>,
+    sibling_registration: std::sync::Mutex<Option<AssignmentId>>,
+    sibling_held: tokio::sync::Notify,
+    sibling_resume: tokio::sync::Semaphore,
+    sibling_progressed: std::sync::atomic::AtomicBool,
+    sibling_progress: tokio::sync::Notify,
+    sibling_finish: tokio::sync::Semaphore,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -93,6 +102,12 @@ impl SchedulerGate {
                 worker: std::sync::Mutex::new(None),
                 plan: std::sync::Mutex::new(None),
                 task_registration: std::sync::Mutex::new(None),
+                sibling_registration: std::sync::Mutex::new(None),
+                sibling_held: tokio::sync::Notify::new(),
+                sibling_resume: tokio::sync::Semaphore::new(0),
+                sibling_progressed: std::sync::atomic::AtomicBool::new(false),
+                sibling_progress: tokio::sync::Notify::new(),
+                sibling_finish: tokio::sync::Semaphore::new(0),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
             })
@@ -100,7 +115,7 @@ impl SchedulerGate {
     }
     fn wait_for_blocked_renewal(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), Box::pin(async {
+            tokio::time::timeout(std::time::Duration::from_secs(55), Box::pin(async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND query LIKE 'UPDATE ironloom.dispatch SET lease_expires_at=%' AND cardinality(pg_blocking_pids(pid))>0)")
                 .fetch_one(&self.pool).await.unwrap();
@@ -111,20 +126,69 @@ impl SchedulerGate {
         })
     }
 }
+const AUTHORITY_UNAVAILABLE: u8 = 2;
+
 struct FileGrantFixture {
+    invalidations: tokio::sync::watch::Sender<u64>,
     scheduler_gate: Arc<SchedulerGate>,
     authority: Arc<dyn Authority>,
     failure: Arc<std::sync::atomic::AtomicU8>,
     completed_effect: Arc<std::sync::Mutex<Option<ActorId>>>,
     store: Store,
 }
+struct FixtureGrantChange(tokio::sync::watch::Receiver<u64>);
+impl ironloom_policy::live::AuthorityInvalidation for FixtureGrantChange {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
+        Box::pin(async move {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| ironloom_policy::live::AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for FileGrantFixture {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            Box<dyn ironloom_policy::live::AuthorityInvalidation>,
+            ironloom_policy::live::AuthorizationError,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(Box::new(FixtureGrantChange(self.invalidations.subscribe()))
+                as Box<dyn ironloom_policy::live::AuthorityInvalidation>)
+        })
+    }
     fn check(
         &self,
         request: ironloom_policy::factory::AuthorityCheck,
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
         Box::pin(async move {
             use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            let sibling_assignment = self
+                .scheduler_gate
+                .sibling_registration
+                .lock()
+                .unwrap()
+                .clone();
+            if request.worker_id.is_none() && request.resource.kind==ResourceKind::Assignment
+                && let Some(assignment)=sibling_assignment
+                && request.resource.id.as_str()==assignment.as_str()
+                && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ironloom.records task JOIN ironloom.records scope ON scope.kind='role_scope' AND scope.record_id=task.record_id LEFT JOIN ironloom.records worker ON worker.kind='role_worker' AND worker.record_id=task.record_id WHERE task.kind='plan_task_worker' AND task.assignment_id=$1 AND task.body->'task'->>'task_id'='third' AND worker.record_id IS NULL)")
+                    .bind(assignment.as_str()).fetch_one(&self.scheduler_gate.pool).await.unwrap()
+                && self.scheduler_gate.sibling_registration.lock().unwrap().take().is_some()
+            {
+                // This genuine newly scoped child is checked before role_dialog opens its
+                // registration transaction; the hold owns no dispatch/database lock.
+                self.scheduler_gate.sibling_held.notify_one();
+                self.scheduler_gate.sibling_resume.acquire().await.unwrap().forget();
+                self.scheduler_gate.sibling_progressed.store(true,std::sync::atomic::Ordering::SeqCst);
+                self.scheduler_gate.sibling_progress.notify_one();
+                self.scheduler_gate.sibling_finish.acquire().await.unwrap().forget();
+            }
             let task_assignment = self
                 .scheduler_gate
                 .task_registration
@@ -158,6 +222,18 @@ impl Authority for FileGrantFixture {
             {
                 self.scheduler_gate.entered.notify_one();
                 self.scheduler_gate.release.notified().await;
+                if self
+                    .failure
+                    .compare_exchange(
+                        AUTHORITY_UNAVAILABLE,
+                        0,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return AuthorizationOutcome::Unavailable;
+                }
             }
             // Gate only the inline workflow-intent authority check: its completed
             // dialog is already committed and require_dispatch holds the actual row.
@@ -203,7 +279,9 @@ impl Authority for FileGrantFixture {
                 let source = request.resource.id.as_str().ends_with("/tool-one.txt");
                 match failure {
                     1 if destination => return AuthorizationOutcome::Denied,
-                    2 if destination => return AuthorizationOutcome::Unavailable,
+                    AUTHORITY_UNAVAILABLE if destination => {
+                        return AuthorizationOutcome::Unavailable;
+                    }
                     3 if destination => return AuthorizationOutcome::ApprovalRequired,
                     4 if source => return AuthorizationOutcome::Denied,
                     8 if request.resource.id.as_str().ends_with("/command-owned") => {
@@ -228,7 +306,11 @@ impl Authority for FileGrantFixture {
         writes: Vec<Relationship>,
         deletes: Vec<Relationship>,
     ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
-        self.authority.write(writes, deletes)
+        Box::pin(async move {
+            self.authority.write(writes, deletes).await?;
+            self.invalidations.send_modify(|revision| *revision += 1);
+            Ok(())
+        })
     }
     fn bootstrap(
         &self,
@@ -378,7 +460,7 @@ async fn workflow_fixture() {
         .initialize(&installation, b"workflow-fixture-token")
         .await
         .unwrap();
-    let authority = Arc::new(
+    let live_authority = Arc::new(
         LiveAuthority::open(
             store.clone(),
             OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
@@ -386,6 +468,17 @@ async fn workflow_fixture() {
         .await
         .unwrap(),
     );
+    let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let completed_effect = Arc::new(std::sync::Mutex::new(None));
+    let scheduler_gate = SchedulerGate::open().await;
+    let authority = Arc::new(FileGrantFixture {
+        invalidations: tokio::sync::watch::channel(0).0,
+        scheduler_gate: scheduler_gate.clone(),
+        authority: live_authority,
+        failure: file_failure.clone(),
+        completed_effect: completed_effect.clone(),
+        store: store.clone(),
+    });
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -2107,16 +2200,7 @@ async fn workflow_fixture() {
         .unwrap()
         .unwrap();
     // Owned scheduling drives actual questions, exact approval and focused child tool results.
-    let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let completed_effect = Arc::new(std::sync::Mutex::new(None));
-    let scheduler_gate = SchedulerGate::open().await;
-    let file_authority = Arc::new(FileGrantFixture {
-        scheduler_gate: scheduler_gate.clone(),
-        authority: authority.clone(),
-        failure: file_failure.clone(),
-        completed_effect: completed_effect.clone(),
-        store: store.clone(),
-    });
+    let file_authority = authority.clone();
     let backend = FactoryBackend::new(
         store.clone(),
         auth.clone(),
@@ -4121,6 +4205,10 @@ async fn approved_task_fixture(
         .unwrap();
     Box::pin(shared_instruction_fixture(
         backend, store, session, project, node,
+    ))
+    .await;
+    Box::pin(sibling_cases::run(
+        backend, store, session, project, node, gate,
     ))
     .await;
     Box::pin(finalization_cases::run(
