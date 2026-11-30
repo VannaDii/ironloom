@@ -1,7 +1,7 @@
 //! Fixed creator-owned repository initialization under an existing configured project root.
 use crate::lifecycle::{WorkspaceError, output};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ironloom_core::{ActorId, BranchName, ProjectId, RepositorySlug};
+use ironloom_core::{ActorId, BranchName, ProjectId, RepositorySlug, git::GitIdentity};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -10,6 +10,7 @@ const INITIAL_BRANCH: &str = "main";
 const PROJECT_KEY: &str = "ironloom.project";
 const OPERATION_KEY: &str = "ironloom.creation";
 const IMPORT_KEY: &str = "ironloom.import";
+const INITIAL_MESSAGE: &str = "Initialize project";
 
 /// Fixed official repository source captured before native admission.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -52,6 +53,8 @@ pub struct ProjectRepository {
     project: ProjectId,
     operation: ActorId,
     source: Option<ProjectSource>,
+    identity: GitIdentity,
+    date: String,
 }
 impl ProjectRepository {
     /// Captures an existing configured root and service-assigned identities without creating it.
@@ -60,6 +63,7 @@ impl ProjectRepository {
         root: &Path,
         project: ProjectId,
         operation: ActorId,
+        identity: GitIdentity,
     ) -> Result<Self, WorkspaceError> {
         if !root.is_absolute()
             || !crate::files::ordinary_path(project.as_str())
@@ -79,6 +83,14 @@ impl ProjectRepository {
             project,
             operation,
             source: None,
+            identity,
+            date: format!(
+                "{} +0000",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| WorkspaceError)?
+                    .as_secs()
+            ),
         })
     }
     /// Captures one fixed source for the same original project operation without fetching bytes.
@@ -87,6 +99,7 @@ impl ProjectRepository {
         project: ProjectId,
         operation: ActorId,
         source: ProjectSource,
+        identity: GitIdentity,
     ) -> Result<Self, WorkspaceError> {
         if source.commit.as_ref().is_some_and(|commit| {
             !matches!(commit.as_str().len(), 40 | 64)
@@ -94,9 +107,14 @@ impl ProjectRepository {
         }) {
             return Err(WorkspaceError);
         }
-        let mut original = Self::prepare(root, project, operation).await?;
+        let mut original = Self::prepare(root, project, operation, identity).await?;
         original.source = Some(source);
         Ok(original)
+    }
+    /// Returns the operator identity captured in the original native inputs.
+    #[must_use]
+    pub fn identity(&self) -> &GitIdentity {
+        &self.identity
     }
     /// Returns the immutable service-owned native creation identity.
     #[must_use]
@@ -110,7 +128,7 @@ impl ProjectRepository {
     }
     /// Initializes one new empty repository after its original operation is durable.
     /// Existing/partial directories are never replaced or retried; observe the original instead.
-    /// No author identity or source commit is invented for an empty repository.
+    /// The initial empty commit uses only the captured operator identity and original date.
     pub async fn initialize(&self) -> Result<(), WorkspaceError> {
         if self.source.is_some() {
             return Err(WorkspaceError);
@@ -142,7 +160,60 @@ impl ProjectRepository {
                 self.materialize_source(source).await?;
             }
         }
+        if self
+            .source
+            .as_ref()
+            .is_none_or(|source| source.commit.is_none())
+        {
+            self.initialize_baseline().await?;
+        }
         self.observe().await
+    }
+    async fn initialize_baseline(&self) -> Result<(), WorkspaceError> {
+        let tree = self.git(&["mktree"]).await?;
+        let tree = std::str::from_utf8(&tree)
+            .map_err(|_| WorkspaceError)?
+            .trim();
+        let commit = self
+            .git(&["commit-tree", tree, "-m", INITIAL_MESSAGE])
+            .await?;
+        let commit = std::str::from_utf8(&commit)
+            .map_err(|_| WorkspaceError)?
+            .trim();
+        let reference = format!("refs/heads/{INITIAL_BRANCH}");
+        let unborn = "0".repeat(commit.len());
+        self.git(&["update-ref", &reference, commit, &unborn])
+            .await?;
+        Ok(())
+    }
+    async fn observe_baseline(&self) -> Result<(), WorkspaceError> {
+        let tree = self.git(&["hash-object", "-t", "tree", "--stdin"]).await?;
+        let tree = std::str::from_utf8(&tree)
+            .map_err(|_| WorkspaceError)?
+            .trim();
+        let reference = format!("refs/heads/{INITIAL_BRANCH}");
+        let root = self
+            .git(&["rev-list", "--max-parents=0", &reference])
+            .await?;
+        let root = std::str::from_utf8(&root)
+            .map_err(|_| WorkspaceError)?
+            .trim();
+        if !matches!(root.len(), 40 | 64) || !root.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(WorkspaceError);
+        }
+        let expected = format!(
+            "tree {tree}\nauthor {} <{}> {}\ncommitter {} <{}> {}\n\n{INITIAL_MESSAGE}\n",
+            self.identity.name,
+            self.identity.email,
+            self.date,
+            self.identity.name,
+            self.identity.email,
+            self.date
+        );
+        if self.git(&["cat-file", "commit", root]).await? != expected.as_bytes() {
+            return Err(WorkspaceError);
+        }
+        Ok(())
     }
     async fn initialize_structure(&self) -> Result<(), WorkspaceError> {
         self.validate()?;
@@ -210,7 +281,7 @@ impl ProjectRepository {
         Ok(())
     }
     /// Observes only the exact original initialized repository; absence/partial state is unknown.
-    /// This never recreates a missing root, resets content, or claims an initial commit exists.
+    /// This never recreates a missing root or resets content; empty origins require the exact original baseline.
     pub async fn observe(&self) -> Result<(), WorkspaceError> {
         self.validate()?;
         for path in [
@@ -255,6 +326,13 @@ impl ProjectRepository {
                 self.git(&["cat-file", "-e", &format!("{}^{{commit}}", commit.as_str())])
                     .await?;
             }
+        }
+        if self
+            .source
+            .as_ref()
+            .is_none_or(|source| source.commit.is_none())
+        {
+            self.observe_baseline().await?;
         }
         Ok(())
     }
@@ -308,7 +386,11 @@ impl ProjectRepository {
         Ok(command)
     }
     fn validate(&self) -> Result<(), WorkspaceError> {
-        if !self.root.is_absolute()
+        if self
+            .date
+            .strip_suffix(" +0000")
+            .is_none_or(|seconds| seconds.parse::<u64>().is_err())
+            || !self.root.is_absolute()
             || !crate::files::ordinary_path(self.project.as_str())
             || self.project.as_str().contains('/')
         {
@@ -323,11 +405,19 @@ impl ProjectRepository {
             .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", &self.identity.name)
+            .env("GIT_AUTHOR_EMAIL", &self.identity.email)
+            .env("GIT_AUTHOR_DATE", &self.date)
+            .env("GIT_COMMITTER_NAME", &self.identity.name)
+            .env("GIT_COMMITTER_EMAIL", &self.identity.email)
+            .env("GIT_COMMITTER_DATE", &self.date)
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "commit.gpgSign=false",
                 "-C",
             ])
             .arg(self.path())
@@ -362,6 +452,13 @@ async fn directory(path: &Path) -> Result<(), WorkspaceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture_identity() -> GitIdentity {
+        GitIdentity::new(ironloom_core::git::GitIdentityData {
+            name: "Project Operator".into(),
+            email: "operator@example.invalid".into(),
+        })
+        .unwrap()
+    }
     #[test]
     fn fixed_remote_auth_is_ephemeral_scoped_and_never_an_argument() {
         let source = ProjectSource {
@@ -374,6 +471,8 @@ mod tests {
             project: ProjectId::new("project").unwrap(),
             operation: ActorId::new("operation").unwrap(),
             source: Some(source.clone()),
+            identity: fixture_identity(),
+            date: "1700000000 +0000".into(),
         };
         let token = ProjectToken::new(b"fixture-secret".to_vec()).unwrap();
         assert_eq!(format!("{token:?}"), "ProjectToken([redacted])");
@@ -440,6 +539,7 @@ mod tests {
             root.path(),
             ProjectId::new("fixture-source").unwrap(),
             ActorId::new("fixture-origin").unwrap(),
+            fixture_identity(),
         )
         .await
         .unwrap();
@@ -475,6 +575,7 @@ mod tests {
             ProjectId::new("imported").unwrap(),
             ActorId::new("original-import").unwrap(),
             source.clone(),
+            fixture_identity(),
         )
         .await
         .unwrap();
@@ -537,10 +638,11 @@ mod tests {
             root.path(),
             ProjectId::new("fixture-empty").unwrap(),
             ActorId::new("empty-origin").unwrap(),
+            fixture_identity(),
         )
         .await
         .unwrap();
-        empty.initialize().await.unwrap();
+        empty.initialize_structure().await.unwrap();
         let refs = original
             .git(&[
                 "ls-remote",
@@ -570,6 +672,7 @@ mod tests {
             ProjectId::new("imported-empty").unwrap(),
             ActorId::new("empty-import").unwrap(),
             empty_source,
+            fixture_identity(),
         )
         .await
         .unwrap();
@@ -598,13 +701,14 @@ mod tests {
             .record_empty_source(true, &empty_refs)
             .await
             .unwrap();
+        empty_import.initialize_baseline().await.unwrap();
         empty_import.observe().await.unwrap();
         assert!(
             empty_import
                 .git(&["rev-parse", "--verify", "HEAD"])
                 .await
-                .is_err(),
-            "positive empty source remains available with no invented baseline"
+                .is_ok(),
+            "positive empty source receives the configured baseline only after zero-ref proof"
         );
     }
     #[tokio::test]
@@ -614,6 +718,7 @@ mod tests {
             root.path(),
             ProjectId::new("assigned").unwrap(),
             ActorId::new("creation").unwrap(),
+            fixture_identity(),
         )
         .await
         .unwrap();
@@ -633,7 +738,7 @@ mod tests {
             original
                 .git(&["rev-parse", "--verify", "HEAD"])
                 .await
-                .is_err()
+                .is_ok()
         );
         let mut foreign = original.clone();
         foreign.operation = ActorId::new("different-operation").unwrap();
@@ -642,11 +747,67 @@ mod tests {
             ProjectRepository::prepare(
                 root.path(),
                 original.project.clone(),
-                ActorId::new("other").unwrap()
+                ActorId::new("other").unwrap(),
+                fixture_identity()
             )
             .await
             .is_err()
         );
+    }
+    #[tokio::test]
+    async fn baseline_uses_exact_original_attribution_date_and_unborn_ref_without_repo_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let original = ProjectRepository::prepare(
+            root.path(),
+            ProjectId::new("baseline").unwrap(),
+            ActorId::new("baseline-operation").unwrap(),
+            fixture_identity(),
+        )
+        .await
+        .unwrap();
+        original.initialize_structure().await.unwrap();
+        original
+            .git(&["config", "--local", "user.name", "Wrong Repository Author"])
+            .await
+            .unwrap();
+        original
+            .git(&["config", "--local", "user.email", "wrong@example.invalid"])
+            .await
+            .unwrap();
+        original.initialize_baseline().await.unwrap();
+        original.observe().await.unwrap();
+        let head = original.git(&["rev-parse", "HEAD"]).await.unwrap();
+        assert_eq!(
+            original
+                .git(&["rev-list", "--count", "HEAD"])
+                .await
+                .unwrap(),
+            b"1\n"
+        );
+        assert!(
+            original
+                .git(&["ls-tree", "-r", "HEAD"])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(original.git(&["show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%at%n%ct", "HEAD"]).await.unwrap(), format!("Project Operator <operator@example.invalid>\nProject Operator <operator@example.invalid>\n{}\n{}\n", original.date.split_once(' ').unwrap().0, original.date.split_once(' ').unwrap().0).as_bytes());
+        assert!(
+            original.initialize_baseline().await.is_err(),
+            "unborn-ref CAS never replaces the baseline"
+        );
+        assert_eq!(original.git(&["rev-parse", "HEAD"]).await.unwrap(), head);
+        let mut changed = original.clone();
+        changed.date = "1 +0000".into();
+        assert!(changed.observe().await.is_err());
+        changed = original.clone();
+        changed.identity = GitIdentity::new(ironloom_core::git::GitIdentityData {
+            name: "Later Operator".into(),
+            email: "later@example.invalid".into(),
+        })
+        .unwrap();
+        assert!(changed.observe().await.is_err());
+        original.observe().await.unwrap();
     }
     #[tokio::test]
     async fn missing_configured_root_and_partial_or_escaping_paths_are_not_replaced() {
@@ -655,7 +816,8 @@ mod tests {
             ProjectRepository::prepare(
                 &root.path().join("missing"),
                 ProjectId::new("p").unwrap(),
-                ActorId::new("op").unwrap()
+                ActorId::new("op").unwrap(),
+                fixture_identity()
             )
             .await
             .is_err()
@@ -664,7 +826,8 @@ mod tests {
             ProjectRepository::prepare(
                 root.path(),
                 ProjectId::new("../escape").unwrap(),
-                ActorId::new("op").unwrap()
+                ActorId::new("op").unwrap(),
+                fixture_identity()
             )
             .await
             .is_err()
@@ -673,6 +836,7 @@ mod tests {
             root.path(),
             ProjectId::new("partial").unwrap(),
             ActorId::new("op").unwrap(),
+            fixture_identity(),
         )
         .await
         .unwrap();
@@ -692,6 +856,7 @@ mod tests {
             root.path(),
             ProjectId::new("p").unwrap(),
             ActorId::new("op").unwrap(),
+            fixture_identity(),
         )
         .await
         .unwrap();

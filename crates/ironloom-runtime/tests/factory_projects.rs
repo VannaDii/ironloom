@@ -170,6 +170,9 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
     .await
     .unwrap()
     .with_project_github(source.clone());
+    assert!(matches!(Arc::new(backend.clone()).create_project(alice.session.clone(), serde_json::from_value(json!({"command_id":"missing-git-identity","name":"Must not create without attribution","repository":null,"source_credential_id":null})).unwrap()).await, Err(ServiceError::Unavailable)));
+    assert!(store.project_page(None, 101).await.unwrap().is_empty());
+    backend.configure(alice.session.clone(), serde_json::from_value(json!({"command_id":"project-git-setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Project Operator","email":"operator@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}})).unwrap()).await.unwrap();
     let visible = ProjectId::new("visible").unwrap();
     let other = ProjectId::new("other-visible").unwrap();
     // Over one storage page of newer private projects must not exhaust the authorized page early.
@@ -461,16 +464,34 @@ fn local_creation_http_cases<'a>(
         );
         let repository = root.join(created.project_id.as_str()).join("repository");
         assert!(repository.join(".git").is_dir());
-        assert!(
-            !std::process::Command::new("/usr/bin/git")
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("/usr/bin/git")
                 .arg("-C")
                 .arg(&repository)
-                .args(["rev-parse", "--verify", "HEAD"])
+                .args(args)
                 .output()
+                .unwrap();
+            assert!(result.status.success());
+            result.stdout
+        };
+        let baseline = git(&["rev-parse", "HEAD"]);
+        assert_eq!(git(&["show", "-s", "--format=%an <%ae>%n%cn <%ce>", "HEAD"]), b"Project Operator <operator@example.invalid>\nProject Operator <operator@example.invalid>\n");
+        assert_eq!(git(&["rev-list", "--count", "HEAD"]), b"1\n");
+        assert!(git(&["ls-tree", "-r", "HEAD"]).is_empty());
+        let original_creation = store
+            .get("project_creation", &id(created.project_id.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            original_creation.body["native"]["identity"]["name"],
+            "Project Operator"
+        );
+        assert!(
+            !original_creation.body["native"]["date"]
+                .as_str()
                 .unwrap()
-                .status
-                .success(),
-            "empty creation must not invent a baseline commit or author"
+                .is_empty()
         );
         std::fs::write(
             repository.join("kept-dirty.txt"),
@@ -486,6 +507,16 @@ fn local_creation_http_cases<'a>(
             .await
             .unwrap();
         assert_eq!(replay.project_id, created.project_id);
+        assert_eq!(git(&["rev-parse", "HEAD"]), baseline);
+        assert_eq!(
+            store
+                .get("project_creation", &id(created.project_id.as_str()))
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            original_creation.body
+        );
         assert_eq!(
             std::fs::read(repository.join("kept-dirty.txt")).unwrap(),
             b"creator work survives replay"
@@ -620,6 +651,18 @@ fn local_creation_http_cases<'a>(
             .unwrap();
         assert_eq!(native_before.body["phase"], "never_started");
         assert!(native_before.body["claim"].is_null());
+        let before_unrelated = backend
+            .configuration(admin.session.clone(), None)
+            .await
+            .unwrap();
+        let mut unrelated_setup =
+            serde_json::to_value(before_unrelated.setup.as_ref().unwrap()).unwrap();
+        unrelated_setup["publish_branch"] = json!(true);
+        let after_unrelated = backend.configure(admin.session.clone(), serde_json::from_value(json!({"command_id":"project-before-native-unrelated","project_id":null,"expected_revision":before_unrelated.revision,"changes":{"setup":unrelated_setup}})).unwrap()).await.unwrap();
+        assert_eq!(
+            after_unrelated.git_identity_revision,
+            before_unrelated.git_identity_revision
+        );
         assert_eq!(backend.recover_grants().await.unwrap(), 1);
         let recovered = post(endpoint, creator)
             .json(&interrupted)
@@ -671,6 +714,108 @@ fn local_creation_http_cases<'a>(
                 .filter(|row| row.name == "Original grant failure project")
                 .count(),
             1
+        );
+        // A positively never-started operation cannot adopt an identity changed A→B→A.
+        let turnover = json!({"command_id":"create-identity-turnover","name":"Identity-bound pending project","repository":null,"source_credential_id":null});
+        authority
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&turnover)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        let pending_identity = store
+            .project_page(None, 101)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "Identity-bound pending project")
+            .unwrap();
+        let pending_original = store
+            .get("project_creation", &id(pending_identity.project.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        let initial = backend
+            .configuration(admin.session.clone(), None)
+            .await
+            .unwrap();
+        let mut setup = serde_json::to_value(initial.setup.as_ref().unwrap()).unwrap();
+        setup["publish_branch"] = json!(true);
+        let unchanged = backend.configure(admin.session.clone(), serde_json::from_value(json!({"command_id":"project-unrelated-setup","project_id":null,"expected_revision":initial.revision,"changes":{"setup":setup}})).unwrap()).await.unwrap();
+        assert_eq!(
+            unchanged.git_identity_revision,
+            initial.git_identity_revision
+        );
+        let mut revision = unchanged.revision;
+        for (command, identity) in [
+            (
+                "project-identity-change",
+                json!({"name":"Later Operator","email":"later@example.invalid"}),
+            ),
+            (
+                "project-identity-restore",
+                json!({"name":"Project Operator","email":"operator@example.invalid"}),
+            ),
+        ] {
+            setup["git_identity"] = identity;
+            let current = backend.configure(admin.session.clone(), serde_json::from_value(json!({"command_id":command,"project_id":null,"expected_revision":revision,"changes":{"setup":setup}})).unwrap()).await.unwrap();
+            revision = current.revision;
+            assert_ne!(current.git_identity_revision, initial.git_identity_revision);
+            // Already-observed operations retain their original attribution/date and dirty bytes.
+            assert_eq!(
+                post(endpoint, creator)
+                    .json(&request)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(git(&["rev-parse", "HEAD"]), baseline);
+        }
+        backend.recover_grants().await.unwrap();
+        assert_eq!(
+            post(endpoint, creator)
+                .json(&turnover)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        assert!(!root.join(pending_identity.project.as_str()).exists());
+        assert_eq!(
+            store
+                .get("project_creation", &id(pending_identity.project.as_str()))
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            pending_original.body
+        );
+        assert_eq!(
+            store
+                .get("project_native", &id(pending_identity.project.as_str()))
+                .await
+                .unwrap()
+                .unwrap()
+                .body["phase"],
+            "never_started"
+        );
+        assert_eq!(
+            store
+                .get("project_creation", &id(created.project_id.as_str()))
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            original_creation.body
         );
         // A later admitted attempt encountering retained partial state must never recreate it.
         let partial_request = json!({"command_id":"create-partial-admission","name":"Retained admitted partial project","repository":null,"source_credential_id":null});
