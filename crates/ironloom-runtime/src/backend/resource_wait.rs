@@ -639,12 +639,13 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Unavailable);
         }
+        let registered = wait.reason == ResourceWaitReason::Observation
+            || self
+                .local_engines
+                .upgrade()
+                .is_some_and(|owners| owners.uses_registered_observer());
         let (mut revision, mut capacity, expired) = self
-            .resource_wait_capacity(
-                &wait.capacity.load,
-                &wait.capacity.requirements,
-                wait.reason == ResourceWaitReason::Observation,
-            )
+            .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements, registered)
             .await?;
         if wait.checked_revision == Some(revision) && !expired {
             return Ok(false);
@@ -681,7 +682,7 @@ impl FactoryBackend {
                 .resource_wait_capacity(
                     &wait.capacity.load,
                     &wait.capacity.requirements,
-                    wait.reason == ResourceWaitReason::Observation,
+                    registered,
                 )
                 .await?;
         }

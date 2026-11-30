@@ -7,20 +7,25 @@ use ironloom_storage::postgres::{
 };
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
-/// Service-owned selected host observer. Dropping its viewer signals stop, never aborts a read.
+/// Service-owned selected host observer. Dropping this owner handle signals stop, never aborts a read.
 pub struct SharedResourceObserver {
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<Result<(), ServiceError>>>,
 }
 impl SharedResourceObserver {
-    /// Ends future probes and joins the original bounded read and exact-owner cleanup.
-    pub async fn shutdown(mut self) -> Result<(), ServiceError> {
-        self.stop.send_replace(true);
+    /// Joins natural completion/error of this exact task without requesting shutdown.
+    /// Cancellation retains the original task; Drop signals stop and never aborts a read.
+    pub async fn wait(mut self) -> Result<(), ServiceError> {
         self.task
             .take()
             .ok_or(ServiceError::Unavailable)?
             .await
             .map_err(|_| ServiceError::Unavailable)?
+    }
+    /// Ends future probes and joins the original bounded read and exact-owner cleanup.
+    pub async fn shutdown(self) -> Result<(), ServiceError> {
+        self.stop.send_replace(true);
+        self.wait().await
     }
 }
 impl Drop for SharedResourceObserver {
@@ -44,8 +49,37 @@ impl FactoryBackend {
             ))
             .await
             .map_err(database)?;
-        self.resource_observer_schedule(&devices, &instance, false)
+        let (binding, _) = self
+            .resource_observer_schedule(&devices, &instance, false)
             .await?;
+        let mut configuration = Vec::new();
+        let mut scopes = binding
+            .pools
+            .iter()
+            .cloned()
+            .map(ChangeScope::ResourcePool)
+            .collect::<BTreeSet<_>>();
+        scopes.insert(ChangeScope::Node(binding.node_id.clone()));
+        scopes.insert(ChangeScope::Installation(
+            InstallationId::new(self.installation.as_str())
+                .map_err(|_| ServiceError::Unavailable)?,
+        ));
+        for scope in scopes {
+            configuration.push(
+                self.store
+                    .subscribe_current_changes(scope)
+                    .await
+                    .map_err(database)?,
+            );
+        }
+        // Pool discovery above selects interests only. All actual binding/owner snapshots
+        // happen after every relevant source is registered, without retargeting selection.
+        let (current, _) = self
+            .resource_observer_schedule(&devices, &instance, false)
+            .await?;
+        if current != binding {
+            return Err(ServiceError::Conflict);
+        }
         let started = Instant::now();
         let snapshot = self
             .store
@@ -56,7 +90,13 @@ impl FactoryBackend {
         let service = self.clone();
         let task = tokio::spawn(async move {
             run(
-                service, devices, instance, changes, snapshot, started, receiver,
+                service,
+                devices,
+                instance,
+                (changes, configuration),
+                snapshot,
+                started,
+                receiver,
             )
             .await
         });
@@ -70,11 +110,12 @@ async fn run(
     service: Arc<FactoryBackend>,
     devices: Arc<NativeDevices>,
     instance: ActorId,
-    mut changes: ChangeSubscription,
+    subscriptions: (ChangeSubscription, Vec<ChangeSubscription>),
     mut snapshot: ObserverSnapshot,
     mut anchor: Instant,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
+    let (mut changes, mut configuration) = subscriptions;
     let mut acquire = true;
     loop {
         if *stop.borrow() {
@@ -86,15 +127,31 @@ async fn run(
         if acquire && expired {
             match service.start_resource_observer(&devices, &instance).await {
                 Ok(owner) => {
-                    let outcome = drive(&service, &owner, &devices, &instance, &mut stop).await;
+                    let outcome = drive(
+                        &service,
+                        &owner,
+                        &devices,
+                        &instance,
+                        &mut configuration,
+                        &mut stop,
+                    )
+                    .await;
                     let finish = owner.finish(&service).await;
                     // This original owner is finished or lost. Its task never starts another
                     // probe/owner after loss; an independent registered contender may recover.
                     return outcome.and(finish);
                 }
                 Err(ServiceError::Conflict) => {
-                    // A competing live/renewed owner has an already-registered durable fact.
-                    // Recheck only the original selection, not another owner's current status.
+                    // Conflict is not proof that a competitor committed: this original claim
+                    // may have expired/rolled back while appending its fact. Reconcile once at
+                    // this failed-action boundary; never silently await a nonexistent fact.
+                    anchor = Instant::now();
+                    snapshot = service
+                        .store
+                        .resource_observer_snapshot(&devices.descriptor().host)
+                        .await
+                        .map_err(database)?;
+                    require_live_competitor(&snapshot, anchor, &instance)?;
                     service
                         .resource_observer_schedule(&devices, &instance, false)
                         .await?;
@@ -187,6 +244,7 @@ async fn drive(
     owner: &ResourceObserverOwner,
     devices: &NativeDevices,
     instance: &ActorId,
+    configuration: &mut [ChangeSubscription],
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
     loop {
@@ -226,11 +284,100 @@ async fn drive(
         if binding != owner.claim().binding {
             return Err(ServiceError::Conflict);
         }
-        tokio::select! {
-            biased;
-            _=stop.changed()=>return Ok(()),
-            _=owner.lost()=>return Ok(()),
-            _=tokio::time::sleep(delay)=>{},
+        let due = Instant::now()
+            .checked_add(delay)
+            .ok_or(ServiceError::Unavailable)?;
+        loop {
+            let events = configuration
+                .iter_mut()
+                .map(|stream| Box::pin(stream.next()))
+                .collect::<Vec<_>>();
+            tokio::select! {
+                biased;
+                _=stop.changed()=>return Ok(()),
+                _=owner.lost()=>return Ok(()),
+                event=futures_util::future::select_all(events)=>{
+                    event.0.map_err(database)?;
+                    // A real catalog/configuration event supersedes the old policy wait. It
+                    // neither starts a probe nor rebases the existing external deadline.
+                    let (current,_)=service.resource_observer_schedule(devices,instance,false).await?;
+                    if current!=owner.claim().binding {return Err(ServiceError::Conflict);}
+                },
+                _=tokio::time::sleep_until(due)=>break,
+            }
         }
+    }
+}
+
+fn require_live_competitor(
+    snapshot: &ObserverSnapshot,
+    anchor: Instant,
+    instance: &ActorId,
+) -> Result<(), ServiceError> {
+    match &snapshot.owner {
+        Some((claim, false))
+            if claim.binding.instance != *instance
+                && deadline(snapshot, anchor, claim.expires_at_ms) > Instant::now() =>
+        {
+            Ok(())
+        }
+        _ => Err(ServiceError::Conflict),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    #[tokio::test]
+    async fn natural_join_preserves_stop_sender_and_exact_original_error() {
+        let (stop, receiver) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            assert!(
+                !*receiver.borrow(),
+                "a natural join must not request shutdown"
+            );
+            Err(ServiceError::Conflict)
+        });
+        let observer = SharedResourceObserver {
+            stop,
+            task: Some(task),
+        };
+        assert!(matches!(observer.wait().await, Err(ServiceError::Conflict)));
+    }
+    #[tokio::test]
+    async fn canceled_join_signals_stop_and_retains_original_drain() {
+        let (stop, mut receiver) = watch::channel(false);
+        let (stopping, stopped) = tokio::sync::oneshot::channel();
+        let (release, drain) = tokio::sync::oneshot::channel();
+        let (completed, mut completion) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            receiver.changed().await.unwrap();
+            assert!(*receiver.borrow());
+            stopping.send(()).unwrap();
+            drain.await.unwrap();
+            completed.send(()).unwrap();
+            Ok(())
+        });
+        let observer = SharedResourceObserver {
+            stop,
+            task: Some(task),
+        };
+        let viewer = tokio::spawn(observer.wait());
+        tokio::task::yield_now().await;
+        viewer.abort();
+        tokio::time::timeout(WAIT, stopped).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                completion.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "caller loss is not completion proof"
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(WAIT, completion)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

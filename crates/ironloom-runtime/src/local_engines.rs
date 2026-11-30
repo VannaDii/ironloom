@@ -159,6 +159,11 @@ impl LocalEngineOwners {
         self.observer = PressureSource::Registered;
         self
     }
+    /// Current explicit service composition; record absence never selects this mode.
+    pub(crate) fn uses_registered_observer(&self) -> bool {
+        matches!(self.observer, PressureSource::Registered)
+    }
+
     async fn reserve_capacity(
         &self,
         backend: &FactoryBackend,
