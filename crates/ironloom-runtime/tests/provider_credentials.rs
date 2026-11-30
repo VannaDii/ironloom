@@ -1543,3 +1543,95 @@ async fn response_terminal_drains_while_its_original_receipt_is_held() {
         "the actual bounded stream terminal must drain before releasing original receipt persistence"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual preparation lock and original owner cutoff"]
+async fn lost_owner_after_preparation_never_opens_provider() {
+    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("ironloom_response_cutoff_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut uri = url::Url::parse(&base).unwrap();
+    uri.set_path(&name);
+    let store = Store::connect(uri.as_str()).await.unwrap();
+    let mut fixture = Box::pin(Fixture::open(store.clone())).await;
+    let prepared = fixture
+        .prepare_case(
+            "held-prepare-cutoff",
+            fixture.credential.clone(),
+            BillingMode::ApiKey,
+            None,
+        )
+        .await;
+    let pool = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
+    sqlx::raw_sql("CREATE FUNCTION ironloom.hold_response_prepare() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(77125); RETURN NEW; END $$; CREATE TRIGGER hold_response_prepare BEFORE INSERT ON ironloom.inference_requests FOR EACH ROW EXECUTE FUNCTION ironloom.hold_response_prepare()")
+        .execute(&pool).await.unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(77125)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let task = fixture.backend.clone().start_role_response(
+        prepared.claim.clone(),
+        WorkerId::new("worker-held-prepare-cutoff").unwrap(),
+        id("product-manager"),
+        "Only this inert fixture brief".into(),
+        BTreeMap::from([(id("fixture"), fixture.provider.clone() as Arc<dyn Provider>)]),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let held:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND query LIKE 'INSERT INTO ironloom.inference_requests%')")
+                .fetch_one(&pool).await.unwrap();
+            if held { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("actual request preparation must hold the original dispatch lock");
+    assert!(fixture.requests.try_recv().is_err());
+    let owner = store.observe_claim(&prepared.claim).await.unwrap();
+    let remaining = owner.claim.expires_at_ms.get() - owner.database_now_ms.get();
+    assert!(
+        remaining > 60_000,
+        "initial owner must confirm the genuine90s lease"
+    );
+    // Exactly one deadline-derived wait crosses this owner's cutoff, without shortening or
+    // reviving its claim. The blocked preparation prevents its renewal write from completing.
+    tokio::time::sleep(Duration::from_millis(remaining - 30_000 + 1_000)).await;
+    let still_live = store.observe_claim(&prepared.claim).await.unwrap();
+    assert_eq!(still_live.claim.fence, owner.claim.fence);
+    assert_eq!(still_live.claim.expires_at_ms, owner.claim.expires_at_ms);
+    assert!(!task.is_finished());
+    blocker.rollback().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await;
+    assert!(result.is_ok(), "prepared owner cleanup must finish");
+    assert!(result.unwrap().unwrap().is_err());
+    let admitted = fixture.requests.try_recv().ok();
+    let records: Vec<(String, String)> =
+        sqlx::query_as("SELECT inference_id,state FROM ironloom.inference_requests")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        records.len(),
+        1,
+        "the original prepared request is retained"
+    );
+    assert_eq!(
+        records[0].1, "uncertain",
+        "no provider proof may be fabricated"
+    );
+    assert!(
+        admitted.is_none(),
+        "a Lost owner must never poll provider admission after preparation"
+    );
+    pool.close().await;
+    drop(fixture);
+    store.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}

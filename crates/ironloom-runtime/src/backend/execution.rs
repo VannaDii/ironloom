@@ -75,7 +75,7 @@ impl FactoryBackend {
                     completion,
                 );
                 let result = self
-                    .drive_response(&claim, &run, &request, provider, stopped)
+                    .drive_response(&claim, &run, &request, provider, &owner, stopped)
                     .await;
                 if result.is_err() {
                     // An admission rejection before preparation creates no uncertain external work.
@@ -115,6 +115,7 @@ impl FactoryBackend {
         run: &AssignmentRun,
         request: &InferenceRequest,
         provider: &Arc<dyn Provider>,
+        owner: &owner_lease::OwnerLease,
         mut stopped: tokio::sync::watch::Receiver<bool>,
     ) -> Result<CompletedResponse, ServiceError> {
         let mut stop = None;
@@ -143,7 +144,12 @@ impl FactoryBackend {
         tokio::pin!(deadline);
         // The independent registered monitor can stop opening even while its credential guard
         // or an older pure permission observation waits. Dropping opening releases that guard.
-        let opened = {
+        // Preparation may outlive the shared owner while retaining its dispatch lock.
+        // A newly spawned monitor is not an admission guard; use the existing no-opening
+        // cancellation/uncertainty path if the original owner has already latched loss.
+        let opened = if owner.require_active().is_err() {
+            Ok(None)
+        } else {
             let opening = provider.stream(request.clone());
             tokio::pin!(opening);
             tokio::select! {
