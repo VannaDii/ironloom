@@ -177,10 +177,15 @@ impl FactoryBackend {
         };
         let base = effective_snapshot(
             None,
-            global
-                .as_ref()
-                .map(|state| state.revision)
-                .unwrap_or(Counter::new(1)),
+            ironloom_service::configuration::ConfigurationRevision {
+                current: global
+                    .as_ref()
+                    .map(|state| state.revision)
+                    .unwrap_or(Counter::new(1)),
+                git_identity: global
+                    .as_ref()
+                    .and_then(|state| state.git_identity_revision),
+            },
             global.as_ref().and_then(|state| state.validation_revision),
             None,
             global.as_ref().map(|state| &state.changes),
@@ -190,10 +195,13 @@ impl FactoryBackend {
         .map_err(ServiceError::Validation)?;
         let current = effective_snapshot(
             Some(run.project_id.clone()),
-            local
-                .as_ref()
-                .map(|state| state.revision)
-                .unwrap_or(Counter::new(1)),
+            ironloom_service::configuration::ConfigurationRevision {
+                current: local
+                    .as_ref()
+                    .map(|state| state.revision)
+                    .unwrap_or(Counter::new(1)),
+                git_identity: None,
+            },
             local.as_ref().and_then(|state| state.validation_revision),
             Some(&base),
             local.as_ref().map(|state| &state.changes),

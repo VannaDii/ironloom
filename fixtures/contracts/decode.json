@@ -9,9 +9,30 @@
         "delivery_confirmed": true,
         "publish_branch": true,
         "merge": false,
-        "deploy": false
+        "deploy": false,
+        "git_identity": {
+          "name": "Fixture Author",
+          "email": "fixture@example.invalid"
+        }
       },
       "expected_errors": []
+    },
+    {
+      "contract": "factory_setup",
+      "name": "setup-requires-operator-git-identity",
+      "input": {
+        "lesson_handling": "project_only",
+        "delivery_confirmed": true,
+        "publish_branch": true,
+        "merge": false,
+        "deploy": false
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
     },
     {
       "contract": "factory_setup",
@@ -20,7 +41,11 @@
         "delivery_confirmed": true,
         "publish_branch": true,
         "merge": false,
-        "deploy": false
+        "deploy": false,
+        "git_identity": {
+          "name": "Fixture Author",
+          "email": "fixture@example.invalid"
+        }
       },
       "expected_errors": [
         {
@@ -37,7 +62,11 @@
         "delivery_confirmed": false,
         "publish_branch": true,
         "merge": false,
-        "deploy": false
+        "deploy": false,
+        "git_identity": {
+          "name": "Fixture Author",
+          "email": "fixture@example.invalid"
+        }
       },
       "expected_errors": [
         {
@@ -2858,7 +2887,11 @@
             "delivery_confirmed": true,
             "publish_branch": true,
             "merge": false,
-            "deploy": false
+            "deploy": false,
+            "git_identity": {
+              "name": "Fixture Author",
+              "email": "fixture@example.invalid"
+            }
           },
           "roles": null,
           "models": null,

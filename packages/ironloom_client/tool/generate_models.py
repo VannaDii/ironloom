@@ -15,6 +15,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--source-root", type=pathlib.Path, default=PACKAGE.parents[1], help="One complete current contract source tree, including its schemas.")
 ROOT = parser.parse_args().source_root.resolve()
 SOURCES = sorted((ROOT / 'crates').glob('*/src/factory.rs'))
+SOURCES.append(ROOT / 'crates/ironloom-core/src/git.rs')
 records = {}
 enums = {}
 for path in SOURCES:

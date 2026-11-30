@@ -249,6 +249,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
             "crates/ironloom-core/schemas/validation-errors.schema.json",
         )?,
         schema::<ironloom_core::Counter>("crates/ironloom-core/schemas/counter.schema.json")?,
+        schema::<ironloom_core::git::GitIdentity>(
+            "crates/ironloom-core/schemas/git-identity.schema.json",
+        )?,
         schema::<ironloom_process_graph::factory::PlanTask>(
             "crates/ironloom-process-graph/schemas/plan-task.schema.json",
         )?,

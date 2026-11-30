@@ -29,8 +29,22 @@ void main() {
         'reviewer_role_id': 'custom-review',
         'max_repair_rounds': '2',
       };
+      final identity = {
+        'name': 'Selected Author',
+        'email': 'selected@example.invalid',
+      };
+      final setup = {
+        'git_identity': identity,
+        'lesson_handling': 'project_only',
+        'delivery_confirmed': true,
+        'publish_branch': false,
+        'merge': false,
+        'deploy': false,
+      };
       Map<String, Object?> current = {
         ...settings('p'),
+        'setup': setup,
+        'git_identity_revision': '2',
         'validation': policy,
         'validation_revision': '3',
       };
@@ -57,6 +71,8 @@ void main() {
                 'pause_requested': false,
                 'pending_questions': [],
                 'plan': {
+                  'git_identity': identity,
+                  'git_identity_revision': '2',
                   'plan_id': 'plan',
                   'revision': '1',
                   'project_id': 'p',
@@ -202,6 +218,34 @@ void main() {
         findsOneWidget,
         reason: 'unrelated revision does not invalidate policy',
       );
+      expect(
+        find.text(
+          'Git author and committer: Selected Author <selected@example.invalid>',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Git identity revision: 2'), findsOneWidget);
+      for (final value in [
+        {
+          ...setup,
+          'git_identity': {
+            'name': 'Other Author',
+            'email': 'other@example.invalid',
+          },
+        },
+        setup,
+      ]) {
+        current = {...current, 'setup': value, 'git_identity_revision': '6'};
+        await tester.tap(find.byTooltip('Refresh state'));
+        await settleHttp(tester);
+        expect(
+          find.text(historical),
+          findsOneWidget,
+          reason: 'identity restoration cannot revive the historical revision',
+        );
+        expect(find.text(matches), findsNothing);
+      }
+      current = {...current, 'git_identity_revision': '2'};
       current = {
         ...current,
         'revision': '6',

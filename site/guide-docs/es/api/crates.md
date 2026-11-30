@@ -14,7 +14,7 @@ Ironloom mantiene estrictas las responsabilidades de cada crate para que la orqu
 | `ironloom-queue` | Contratos duraderos del ciclo de vida de work items. |
 | `ironloom-observability` | Registros de auditoría y telemetría. |
 | `ironloom-worktrees` | Seguridad de worktrees locales de git. |
-| `ironloom-gates` | Contratos de controles y ejecución de comandos permitidos con timeouts, directorios de trabajo, control de entorno y streams capturados. |
+| `ironloom-gates` | Política de validación y contratos de resultados de los controles. El runtime gestiona la ejecución física mediante el límite de procesos de los trabajadores. |
 | `ironloom-workers` | Envoltorios de solicitud/respuesta y registro de workers en proceso. |
 | `ironloom-supervisor` | Reglas puras de roles configurados y despacho de workers. |
 | `ironloom-github` | Solicitudes API de GitHub como fuente de verdad, transporte HTTP y proyecciones de repositorio, pull request y check-runs. |

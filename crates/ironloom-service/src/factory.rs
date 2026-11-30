@@ -963,6 +963,8 @@ ConfigurationCommand, ConfigurationCommandData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationSnapshot, ConfigurationSnapshotData {
+    /// Installation CAS revision at the last actual Git attribution change; absent is unknown.
+    git_identity_revision: Option<Counter>,
     /// Existing project configuration CAS revision at the last material validation change.
     validation_revision: Option<Counter>,
     /// Explicit project-only validation requirements. None keeps finalization unconfigured.
