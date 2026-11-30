@@ -208,7 +208,7 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         .unwrap(),
     );
     let credential=backend.credential(session.clone(),decode(json!({"command_id":"credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture","secret":{"type":"token","value":"inert fixture material"},"grantee":null,"permissions":[],"revoke":false}))).await.unwrap().unwrap().credential_id.clone();
-    backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
+    backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
     let project = ProjectId::new("project").unwrap();
     let repository = root.path().join(project.as_str()).join("repository");
     std::fs::create_dir_all(&repository).unwrap();

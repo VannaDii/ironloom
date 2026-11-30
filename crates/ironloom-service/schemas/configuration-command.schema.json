@@ -49,7 +49,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/Validated13"
+            "$ref": "#/$defs/Validated14"
           }
         },
         "endpoints": {
@@ -59,7 +59,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/Validated14"
+            "$ref": "#/$defs/Validated15"
           }
         },
         "models": {
@@ -69,7 +69,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/Validated6"
+            "$ref": "#/$defs/Validated7"
           }
         },
         "roles": {
@@ -79,7 +79,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/Validated5"
+            "$ref": "#/$defs/Validated6"
           }
         },
         "setup": {
@@ -100,7 +100,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/Validated15"
+            "$ref": "#/$defs/Validated16"
           }
         },
         "validation": {
@@ -324,7 +324,7 @@
           "description": "Optional isolated context cache; absence does not imply cross-session reuse.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated12"
+              "$ref": "#/$defs/Validated13"
             },
             {
               "type": "null"
@@ -343,7 +343,7 @@
           "description": "Explicit optional draft model.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated11"
+              "$ref": "#/$defs/Validated12"
             },
             {
               "type": "null"
@@ -370,6 +370,10 @@
           "description": "Explicit deployment authority.",
           "type": "boolean"
         },
+        "git_identity": {
+          "description": "Required operator-provided attribution for every original product Git operation.",
+          "$ref": "#/$defs/Validated5"
+        },
         "lesson_handling": {
           "description": "Explicitly saved lesson handling choice.",
           "$ref": "#/$defs/LessonHandling"
@@ -385,6 +389,7 @@
       },
       "additionalProperties": false,
       "required": [
+        "git_identity",
         "lesson_handling",
         "delivery_confirmed",
         "publish_branch",
@@ -443,6 +448,25 @@
         "repetition_window"
       ]
     },
+    "GitIdentityData": {
+      "description": "Unchecked construction draft for `GitIdentity`; validate before use.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "description": "Explicit attribution email; this does not establish account ownership.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Explicit attribution name; never inferred from the service or host account.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "email"
+      ]
+    },
     "InstructionId": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "string",
@@ -480,7 +504,7 @@
         },
         "options": {
           "description": "Explicit context/concurrency/draft/cache/accelerator settings; unsupported remains visible.",
-          "$ref": "#/$defs/Validated10"
+          "$ref": "#/$defs/Validated11"
         },
         "template": {
           "description": "Explicit template, or None when embedded/not applicable.",
@@ -541,7 +565,7 @@
           "description": "Explicit local engine/version/backend; no default engine fallback.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated8"
+              "$ref": "#/$defs/Validated9"
             },
             {
               "type": "null"
@@ -550,13 +574,13 @@
         },
         "generation_controls": {
           "description": "Explicit generation bounds, independent of optional monetary budgets.",
-          "$ref": "#/$defs/Validated7"
+          "$ref": "#/$defs/Validated8"
         },
         "local_binding": {
           "description": "Explicit verified installation/file/options selection for local execution. None retains\nincomplete configuration and blocks local readiness; no first-file selection is inferred.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Validated9"
+              "$ref": "#/$defs/Validated10"
             },
             {
               "type": "null"
@@ -833,25 +857,29 @@
     },
     "Validated10": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/EngineLoadOptionsData"
+      "$ref": "#/$defs/LocalModelBindingData"
     },
     "Validated11": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/DraftModelData"
+      "$ref": "#/$defs/EngineLoadOptionsData"
     },
     "Validated12": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/ContextCacheData"
+      "$ref": "#/$defs/DraftModelData"
     },
     "Validated13": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/DevicePreferenceData"
+      "$ref": "#/$defs/ContextCacheData"
     },
     "Validated14": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/ProviderEndpointData"
+      "$ref": "#/$defs/DevicePreferenceData"
     },
     "Validated15": {
+      "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+      "$ref": "#/$defs/ProviderEndpointData"
+    },
+    "Validated16": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
       "$ref": "#/$defs/SourceAccountBindingData"
     },
@@ -869,23 +897,23 @@
     },
     "Validated5": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/RoleConfigurationData"
+      "$ref": "#/$defs/GitIdentityData"
     },
     "Validated6": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/ModelProfileConfigurationData"
+      "$ref": "#/$defs/RoleConfigurationData"
     },
     "Validated7": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/GenerationControlsData"
+      "$ref": "#/$defs/ModelProfileConfigurationData"
     },
     "Validated8": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/EngineIdentityData"
+      "$ref": "#/$defs/GenerationControlsData"
     },
     "Validated9": {
       "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
-      "$ref": "#/$defs/LocalModelBindingData"
+      "$ref": "#/$defs/EngineIdentityData"
     }
   }
 }
