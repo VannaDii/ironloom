@@ -743,7 +743,7 @@ impl FactoryBackend {
         outcome: Option<GateObservation>,
     ) -> Result<(), ServiceError> {
         let mut batch = self.gate_observation_batch(run).await?;
-        batch
+        let mut changed = batch
             .observe_process(claim, key, state)
             .await
             .map_err(database)?;
@@ -762,22 +762,32 @@ impl FactoryBackend {
             {
                 return Err(ServiceError::Conflict);
             }
-            record.outcome = outcome;
-            batch
-                .put(
-                    GATE_KIND,
-                    key,
-                    Some(&claim.project_id),
-                    Some(&actor(claim.assignment_id.as_str())?),
-                    Some(saved.revision),
-                    &value(&record)?,
-                )
-                .await
-                .map_err(database)?;
-            batch
+            if outcome.is_some() {
+                record.outcome = outcome;
+                batch
+                    .put(
+                        GATE_KIND,
+                        key,
+                        Some(&claim.project_id),
+                        Some(&actor(claim.assignment_id.as_str())?),
+                        Some(saved.revision),
+                        &value(&record)?,
+                    )
+                    .await
+                    .map_err(database)?;
+                changed = true;
+            }
+            changed |= batch
                 .release_paths(claim, &PathOperation::Process(key.clone()))
                 .await
                 .map_err(database)?;
+        }
+        if changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
         }
         (*batch)
             .commit(&serde_json::json!({"process":key,"state":state.name()}))
