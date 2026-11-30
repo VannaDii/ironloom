@@ -108,6 +108,10 @@ pub use resources::ResourceObserverOwner;
 pub use resources::{
     EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy,
 };
+#[cfg(target_os = "linux")]
+mod node_dispatch;
+#[cfg(target_os = "linux")]
+pub use node_dispatch::NodeDispatch;
 mod plan_sources;
 mod role_frontier;
 mod role_tools;

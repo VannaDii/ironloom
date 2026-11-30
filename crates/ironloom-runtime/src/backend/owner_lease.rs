@@ -20,7 +20,8 @@ use tokio::{
     time::Instant,
 };
 
-const OWNER_TTL: Duration = Duration::from_secs(90);
+/// Canonical assignment claim duration, shared by admission and owner renewal writes.
+pub(super) const OWNER_TTL: Duration = Duration::from_secs(90);
 const RENEW_BEFORE: Duration = Duration::from_secs(45);
 /// The common owner duration; observer acquisition uses this same policy without another timer.
 pub(super) fn observer_ttl() -> Duration {
