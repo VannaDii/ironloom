@@ -1,16 +1,21 @@
 //! Real catalog transactions and durable scoped notifications; no device or model executes.
 use super::*;
-use ironloom_storage::postgres::changes::{ChangeCursor, ChangeScope};
+use ironloom_storage::postgres::changes::{CHANGE_PAGE_LIMIT, ChangeCursor, ChangeScope};
 
-async fn cursor(store: &Store, scope: ChangeScope) -> ChangeCursor {
+const PHASE_BOUND: Duration = Duration::from_secs(2);
+const HEAD_WAIT: Duration = Duration::from_millis(100);
+const LEASE: Duration = Duration::from_secs(3);
+const EXPIRY_MARGIN_MS: u64 = 25;
+
+pub(super) async fn cursor(store: &Store, scope: ChangeScope) -> ChangeCursor {
     store
         .get_with_change_cursor("resource_authority", &id("installation"), &scope)
         .await
         .unwrap()
         .1
 }
-async fn assert_next(store: &Store, previous: &ChangeCursor) -> ChangeCursor {
-    let events = store.changes(previous, 100).await.unwrap();
+pub(super) async fn assert_next(store: &Store, previous: &ChangeCursor) -> ChangeCursor {
+    let events = store.changes(previous, CHANGE_PAGE_LIMIT).await.unwrap();
     assert_eq!(
         events.len(),
         1,
@@ -47,7 +52,7 @@ async fn catalog_events_commit_with_reservation_physical_result_release_and_exac
     assert!(
         fixture
             .store
-            .changes(&pool_cursor, 100)
+            .changes(&pool_cursor, CHANGE_PAGE_LIMIT)
             .await
             .unwrap()
             .is_empty()
@@ -55,7 +60,7 @@ async fn catalog_events_commit_with_reservation_physical_result_release_and_exac
     assert!(
         fixture
             .store
-            .changes(&assignment_cursor, 100)
+            .changes(&assignment_cursor, CHANGE_PAGE_LIMIT)
             .await
             .unwrap()
             .is_empty()
@@ -91,7 +96,7 @@ async fn catalog_events_commit_with_reservation_physical_result_release_and_exac
     assert!(
         fixture
             .store
-            .changes(&pool_cursor, 100)
+            .changes(&pool_cursor, CHANGE_PAGE_LIMIT)
             .await
             .unwrap()
             .is_empty()
@@ -104,7 +109,7 @@ async fn catalog_events_commit_with_reservation_physical_result_release_and_exac
     assert!(
         fixture
             .store
-            .changes(&pool_cursor, 100)
+            .changes(&pool_cursor, CHANGE_PAGE_LIMIT)
             .await
             .unwrap()
             .is_empty()
@@ -129,10 +134,202 @@ async fn catalog_events_commit_with_reservation_physical_result_release_and_exac
     assert!(
         fixture
             .store
-            .changes(&pool_cursor, 100)
+            .changes(&pool_cursor, CHANGE_PAGE_LIMIT)
             .await
             .unwrap()
             .is_empty()
+    );
+    database.cleanup(fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; exact dispatch deadline, no engine starts"]
+async fn catalog_head_wait_then_original_claim_expiry_rolls_back_state_and_every_event() {
+    let (fixture, database) = fresh_fixture(60_000).await;
+    let binding = fixture
+        .case_with_lease("catalog-expiry", "4096", LEASE)
+        .await;
+    let pool_scope = ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap());
+    let pool_cursor = cursor(&fixture.store, pool_scope.clone()).await;
+    let node_cursor = cursor(&fixture.store, ChangeScope::Node(fixture.node.clone())).await;
+    let assignment_cursor = cursor(
+        &fixture.store,
+        ChangeScope::Assignment(binding.claim.assignment_id.clone()),
+    )
+    .await;
+    let before = fixture.state().await;
+    let mut held = database.pool.begin().await.unwrap();
+    sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+        .bind(serde_json::to_string(&pool_scope).unwrap())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let backend = fixture.backend.clone();
+    let original = binding.clone();
+    let mut pending =
+        tokio::spawn(async move { backend.reserve_engine(&original, &requirements()).await });
+    assert!(tokio::time::timeout(HEAD_WAIT, &mut pending).await.is_err());
+    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'").fetch_one(&database.pool).await.unwrap();
+    assert_eq!(
+        blocked, 1,
+        "the actual catalog writer must reach the held scoped append before expiry"
+    );
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        binding
+            .claim
+            .expires_at_ms
+            .get()
+            .saturating_sub(u64::try_from(now).unwrap())
+            + EXPIRY_MARGIN_MS,
+    ))
+    .await;
+    // Neither the updated catalog nor any already allocated earlier scope becomes visible.
+    assert!(
+        fixture
+            .store
+            .changes(&pool_cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .store
+            .changes(&node_cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .store
+            .changes(&assignment_cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    held.commit().await.unwrap();
+    assert!(
+        tokio::time::timeout(PHASE_BOUND, pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(fixture.state().await, before);
+    for previous in [pool_cursor, node_cursor, assignment_cursor] {
+        assert!(
+            fixture
+                .store
+                .changes(&previous, CHANGE_PAGE_LIMIT)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    database.cleanup(fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted metadata reads only, no hardware discovery"]
+async fn identical_pressure_gets_fresh_ordered_pool_events_only_after_actual_commit() {
+    let (fixture, database) = fresh_fixture(60_000).await;
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        HostId::new("host").unwrap(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader.clone(),
+    ));
+    reader.release.add_permits(1);
+    fixture
+        .backend
+        .refresh_resource_catalog(&fixture.session, &observer)
+        .await
+        .unwrap();
+    reader.entered.acquire().await.unwrap().forget();
+    let scope = ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap());
+    let first_cursor = cursor(&fixture.store, scope.clone()).await;
+    let first = fixture.state().await;
+    let mut held = database.pool.begin().await.unwrap();
+    sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+        .bind(serde_json::to_string(&scope).unwrap())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let backend = fixture.backend.clone();
+    let session = fixture.session.clone();
+    let devices = observer.clone();
+    let mut second =
+        tokio::spawn(async move { backend.refresh_resource_catalog(&session, &devices).await });
+    tokio::time::timeout(PHASE_BOUND, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    reader.release.add_permits(1);
+    assert!(tokio::time::timeout(HEAD_WAIT, &mut second).await.is_err());
+    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'").fetch_one(&database.pool).await.unwrap();
+    assert_eq!(blocked, 1);
+    let (visible, watermark) = fixture
+        .store
+        .get_with_change_cursor("resource_authority", &id("installation"), &scope)
+        .await
+        .unwrap();
+    assert_eq!(visible.unwrap().body, first.1);
+    assert_eq!(watermark, first_cursor);
+    assert!(
+        fixture
+            .store
+            .changes(&first_cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let backend = fixture.backend.clone();
+    let session = fixture.session.clone();
+    let devices = observer.clone();
+    let third =
+        tokio::spawn(async move { backend.refresh_resource_catalog(&session, &devices).await });
+    held.commit().await.unwrap();
+    tokio::time::timeout(PHASE_BOUND, second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second_cursor = assert_next(&fixture.store, &first_cursor).await;
+    tokio::time::timeout(PHASE_BOUND, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let second_state = fixture.state().await;
+    // Waiting for the scripted external read is not a probe loop or an observation itself.
+    assert_eq!(
+        second_state.1["ledger"]["pools"][0]["used_bytes"],
+        first.1["ledger"]["pools"][0]["used_bytes"]
+    );
+    assert_ne!(
+        second_state.1["ledger"]["pools"][0]["observed_at_ms"],
+        first.1["ledger"]["pools"][0]["observed_at_ms"]
+    );
+    reader.release.add_permits(1);
+    tokio::time::timeout(PHASE_BOUND, third)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let third_cursor = assert_next(&fixture.store, &second_cursor).await;
+    assert_eq!(third_cursor.sequence, first_cursor.sequence + 2);
+    let last = fixture.state().await;
+    assert_eq!(
+        last.1["ledger"]["pools"][0]["used_bytes"],
+        first.1["ledger"]["pools"][0]["used_bytes"]
     );
     database.cleanup(fixture).await;
 }

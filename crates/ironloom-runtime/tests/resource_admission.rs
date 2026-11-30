@@ -147,11 +147,23 @@ impl ironloom_models::providers::Provider for LocalRequest {
         >,
     > {
         Box::pin(async move {
+            use ironloom_storage::postgres::changes::{CHANGE_PAGE_LIMIT, ChangeScope};
+            let mut cursors = Vec::new();
+            for scope in [
+                ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap()),
+                ChangeScope::Node(self.binding.claim.node_id.clone()),
+                ChangeScope::Assignment(self.binding.claim.assignment_id.clone()),
+            ] {
+                cursors.push(catalog_events::cursor(&self.store, scope).await);
+            }
             let admission = self
                 .backend
                 .engine_inference(&self.binding, &request, &self.resident)
                 .await
                 .map_err(|_| ironloom_models::providers::AdapterError::Unavailable)?;
+            for cursor in &mut cursors {
+                *cursor = catalog_events::assert_next(&self.store, cursor).await;
+            }
             assert!(
                 self.backend
                     .engine_inference(&self.binding, &request, &self.resident)
@@ -167,6 +179,22 @@ impl ironloom_models::providers::Provider for LocalRequest {
                 .engine_inference_completed(&admission, &request.inference_id)
                 .await
                 .unwrap();
+            for cursor in &mut cursors {
+                *cursor = catalog_events::assert_next(&self.store, cursor).await;
+            }
+            self.backend
+                .engine_inference_completed(&admission, &request.inference_id)
+                .await
+                .unwrap();
+            for cursor in &cursors {
+                assert!(
+                    self.store
+                        .changes(cursor, CHANGE_PAGE_LIMIT)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
             // No completion response event has reached the durable role runner yet.
             // Its inference row is still Running, but this exact kernel request is finished.
             let completed = catalog_state(&self.store).await;
