@@ -1,7 +1,7 @@
 //! Durable bounded bootstrap observations under the existing private managed owner.
 use super::*;
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -56,7 +56,7 @@ pub struct ManagedProbe {
     root: PathBuf,
     service: ManagedService,
     _owner: File,
-    active: Arc<Mutex<BTreeSet<ManagedService>>>,
+    active: Arc<Mutex<BTreeMap<ManagedService, u64>>>,
     record: Record,
     updates: watch::Sender<ManagedProbeSnapshot>,
     failed: bool,
@@ -82,6 +82,10 @@ impl ManagedState {
             .try_clone()
             .map_err(|_| ManagedError)?;
         let material = self.material()?.ok_or(ManagedError)?;
+        let mut active = self.probes.lock().map_err(|_| ManagedError)?;
+        if active.contains_key(&service) {
+            return Err(ManagedError);
+        }
         let previous = read_record(&self.root, service)?;
         if previous
             .as_ref()
@@ -108,31 +112,25 @@ impl ManagedState {
             valid_until_ms: now,
             status: ManagedProbeStatus::Checking,
         };
-        let mut active = self.probes.lock().map_err(|_| ManagedError)?;
-        if !active.insert(service) {
-            return Err(ManagedError);
-        }
-        let (updates, _) = watch::channel(snapshot.clone());
-        let result = ManagedProbe {
+        let record = Record {
+            binding: binding.into(),
+            snapshot: snapshot.clone(),
+        };
+        // Publish under the same critical section as cursor derivation. No handle
+        // exists on failure, so its Drop cannot remove a later attempt's owner.
+        write_record(&self.root, service, &record)?;
+        active.insert(service, fence);
+        let (updates, _) = watch::channel(snapshot);
+        drop(active);
+        Ok(ManagedProbe {
             root: self.root.clone(),
             service,
             _owner: owner,
             active: self.probes.clone(),
-            record: Record {
-                binding: binding.into(),
-                snapshot,
-            },
+            record,
             updates,
             failed: false,
-        };
-        if result.write().is_err() {
-            active.remove(&service);
-            // Release the local registry before Drop reclaims this handle.
-            drop(active);
-            return Err(ManagedError);
-        }
-        drop(active);
-        Ok(result)
+        })
     }
     /// Reads durable historical state without granting freshness or monitor ownership.
     pub fn probe_observation(
@@ -168,6 +166,10 @@ impl ManagedProbe {
         if self.failed {
             return Err(ManagedError);
         }
+        let active = self.active.lock().map_err(|_| ManagedError)?;
+        if active.get(&self.service) != Some(&self.record.snapshot.fence) {
+            return Err(ManagedError);
+        }
         let stored = read_record(&self.root, self.service)?.ok_or(ManagedError)?;
         if stored.binding != self.record.binding || stored.snapshot != self.record.snapshot {
             return Err(ManagedError);
@@ -192,26 +194,29 @@ impl ManagedProbe {
         Ok(())
     }
     fn write(&self) -> Result<(), ManagedError> {
-        let temporary = self
-            .root
-            .join(format!("probe-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut file = new_private_file(&temporary)?;
-            serde_json::to_writer(&mut file, &self.record).map_err(|_| ManagedError)?;
-            file.sync_all().map_err(|_| ManagedError)?;
-            fs::rename(&temporary, self.root.join(filename(self.service)))
-                .map_err(|_| ManagedError)?;
-            File::open(&self.root)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| ManagedError)
-        })();
-        let _ = fs::remove_file(temporary);
-        result
+        write_record(&self.root, self.service, &self.record)
     }
 }
+fn write_record(root: &Path, service: ManagedService, record: &Record) -> Result<(), ManagedError> {
+    let temporary = root.join(format!("probe-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = new_private_file(&temporary)?;
+        serde_json::to_writer(&mut file, record).map_err(|_| ManagedError)?;
+        file.sync_all().map_err(|_| ManagedError)?;
+        fs::rename(&temporary, root.join(filename(service))).map_err(|_| ManagedError)?;
+        File::open(root)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| ManagedError)
+    })();
+    let _ = fs::remove_file(temporary);
+    result
+}
+
 impl Drop for ManagedProbe {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
+        if let Ok(mut active) = self.active.lock()
+            && active.get(&self.service) == Some(&self.record.snapshot.fence)
+        {
             active.remove(&self.service);
         }
     }
@@ -297,6 +302,43 @@ mod tests {
             .observe(ManagedProbeStatus::Unavailable, Duration::ZERO)
             .unwrap();
         assert!(!probe.current().within_freshness_window());
+    }
+    #[test]
+    fn concurrent_attempts_never_reuse_or_regress_committed_fences() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicU64, Ordering},
+        };
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 64;
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(owner(root.path()));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let admitted = Arc::new(AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                let admitted = admitted.clone();
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        barrier.wait();
+                        if let Ok(probe) = state.begin_probe(ManagedService::Postgres, FIRST) {
+                            admitted.fetch_add(1, Ordering::SeqCst);
+                            drop(probe);
+                        }
+                        barrier.wait();
+                    }
+                });
+            }
+        });
+        let saved = state
+            .probe_observation(ManagedService::Postgres, FIRST)
+            .unwrap()
+            .unwrap();
+        assert!(admitted.load(Ordering::SeqCst) >= ROUNDS as u64);
+        assert_eq!(saved.fence, admitted.load(Ordering::SeqCst));
+        assert_eq!(saved.sequence, saved.fence);
     }
     #[test]
     fn crash_recovery_fences_old_ready_and_retains_the_monotonic_cursor() {

@@ -58,7 +58,7 @@ pub struct ManagedState {
     control: Option<File>,
     owner: Option<File>,
     consumer: Option<File>,
-    probes: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<ManagedService>>>,
+    probes: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<ManagedService, u64>>>,
 }
 impl ManagedState {
     /// Opens existing private state; only explicit initialization may create its directory/locks.

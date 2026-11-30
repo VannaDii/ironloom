@@ -31,13 +31,17 @@ async fn require_original(expected: &ManagedProcess) -> Result<(), DependencyErr
     }
     Ok(())
 }
+enum ProbeFailure {
+    External,
+    OriginalLost,
+}
 async fn observe<T, F, Fut>(
     mut probe: ManagedProbe,
     mut action: F,
 ) -> Result<(T, ManagedProbe), DependencyError>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, DependencyError>>,
+    Fut: Future<Output = Result<T, ProbeFailure>>,
 {
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     loop {
@@ -46,7 +50,11 @@ where
                 probe.observe(ManagedProbeStatus::Ready, START_TIMEOUT)?;
                 return Ok((value, probe));
             }
-            Ok(Err(_)) => {
+            Ok(Err(ProbeFailure::OriginalLost)) => {
+                probe.observe(ManagedProbeStatus::Unavailable, Duration::ZERO)?;
+                return Err(DependencyError);
+            }
+            Ok(Err(ProbeFailure::External)) => {
                 probe.observe(ManagedProbeStatus::Unavailable, POLL_INTERVAL)?;
                 if tokio::time::Instant::now() + POLL_INTERVAL >= deadline {
                     return Err(DependencyError);
@@ -67,15 +75,21 @@ pub(super) async fn database(
 ) -> Result<(ManagedDatabase, Option<ManagedProbe>), DependencyError> {
     let expected = original(state, ManagedService::Postgres, material).await?;
     if !state.is_owner() {
-        let database = ManagedDatabase::connect_primary(url).await?;
+        let database = connect_database(url).await?;
         require_original(&expected).await?;
         return Ok((database, None));
     }
     let probe = state.begin_probe(ManagedService::Postgres, &binding(url, None, &expected)?)?;
     let (database, probe) = observe(probe, || async {
-        require_original(&expected).await?;
-        let database = ManagedDatabase::connect_primary(url).await?;
-        require_original(&expected).await?;
+        require_original(&expected)
+            .await
+            .map_err(|_| ProbeFailure::OriginalLost)?;
+        let database = ManagedDatabase::connect_primary(url)
+            .await
+            .map_err(|_| ProbeFailure::External)?;
+        require_original(&expected)
+            .await
+            .map_err(|_| ProbeFailure::OriginalLost)?;
         Ok(database)
     })
     .await?;
@@ -101,11 +115,15 @@ pub(super) async fn openfga(
         &binding(url, Some(&material.openfga_token), &expected)?,
     )?;
     let (_, probe) = observe(probe, || async {
-        require_original(&expected).await?;
+        require_original(&expected)
+            .await
+            .map_err(|_| ProbeFailure::OriginalLost)?;
         if !fga_ready(url, Some(&material.openfga_token)).await {
-            return Err(DependencyError);
+            return Err(ProbeFailure::External);
         }
-        require_original(&expected).await
+        require_original(&expected)
+            .await
+            .map_err(|_| ProbeFailure::OriginalLost)
     })
     .await?;
     Ok(Some(probe))
@@ -155,7 +173,7 @@ mod tests {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
             async move {
                 if attempt == 0 {
-                    Err(DependencyError)
+                    Err(ProbeFailure::External)
                 } else {
                     Ok("ready")
                 }
@@ -220,6 +238,27 @@ mod tests {
             .unwrap();
         drop(child.stdin.take());
         child.wait().await.unwrap();
+        let key = binding("http://127.0.0.1:18080", Some("fixture-token"), &saved).unwrap();
+        let probe = state.begin_probe(ManagedService::OpenFga, &key).unwrap();
+        let mut viewer = probe.subscribe();
+        let calls = AtomicUsize::new(0);
+        let result = observe(probe, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            require_original(&saved)
+                .await
+                .map_err(|_| ProbeFailure::OriginalLost)
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "proven child loss cannot recover through another probe"
+        );
+        viewer.changed().await.unwrap();
+        let outcome = viewer.borrow_and_update();
+        assert_eq!(outcome.status, ManagedProbeStatus::Unavailable);
+        assert!(!outcome.within_freshness_window());
         assert!(require_original(&saved).await.is_err());
         assert!(
             original(&state, ManagedService::OpenFga, &material)
@@ -258,7 +297,9 @@ mod cancellation_tests {
         let key = binding("http://127.0.0.1:18080", Some("fixture-api"), &process).unwrap();
         let probe = state.begin_probe(ManagedService::OpenFga, &key).unwrap();
         let mut reader = probe.subscribe();
-        let task = tokio::spawn(observe(probe, || async { Err::<(), _>(DependencyError) }));
+        let task = tokio::spawn(observe(probe, || async {
+            Err::<(), _>(ProbeFailure::External)
+        }));
         reader.changed().await.unwrap();
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));

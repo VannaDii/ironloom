@@ -586,7 +586,11 @@ async fn version(binary: &Path, expected: &str, postgres: bool) -> Result<(), De
     if valid { Ok(()) } else { Err(DependencyError) }
 }
 async fn connect_database(url: &str) -> Result<ManagedDatabase, DependencyError> {
-    Ok(ManagedDatabase::connect_primary(url).await?)
+    Ok(
+        tokio::time::timeout(START_TIMEOUT, ManagedDatabase::connect_primary(url))
+            .await
+            .map_err(|_| DependencyError)??,
+    )
 }
 async fn fga_ready(endpoint: &str, token: Option<&str>) -> bool {
     let Ok(mut url) = url::Url::parse(endpoint) else {
