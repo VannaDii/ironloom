@@ -100,7 +100,8 @@ pub trait EngineAuthority: Send + Sync {
         launch: HelperLaunch,
     ) -> BoxFuture<'a, Result<OwnedHelper, AdapterError>>;
     /// Verifies that this exact connected TCP peer belongs to the original persisted child.
-    /// The caller retains the same connection and sends no HTTP or credential bytes beforehand.
+    /// The caller retains the same connection. Only the one fixed public HEAD /health handshake
+    /// may precede this proof; credentials, project/model facts and other requests wait for success.
     /// Missing observations fail closed; this never adopts another listener or process generation.
     fn helper_connection<'a>(
         &'a self,
