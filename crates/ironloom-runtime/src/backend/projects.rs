@@ -37,6 +37,7 @@ struct ProjectCreation {
     request: CreateProject,
     native: ironloom_worktrees::projects::ProjectRepository,
     source_credential_revision: Option<Counter>,
+    git_identity_revision: Counter,
 }
 
 impl ProjectCreation {
@@ -249,7 +250,7 @@ impl FactoryBackend {
     /// Creates one creator-owned local repository through the existing durable command identity.
     /// Caller loss does not abandon the original native operation. Positively NeverStarted replay
     /// may initialize; Started/Observed replay only observes and never replaces missing or partial
-    /// state. Local creation invents no initial commit or author.
+    /// state. Empty origins receive one baseline attributed to the captured configured operator.
     pub async fn create_project(
         self: Arc<Self>,
         session: AuthenticatedSession,
@@ -325,6 +326,8 @@ impl FactoryBackend {
                 {
                     return Err(ServiceError::Unavailable);
                 }
+                let (git_identity, git_identity_revision) =
+                    self.project_git_identity(&mut batch).await?;
                 let operation =
                     actor(&format!("project-create-{}", uuid::Uuid::new_v4().simple()))?;
                 let (native, source_credential_revision) = if let Some(repository) =
@@ -367,6 +370,7 @@ impl FactoryBackend {
                             branch: source.branch,
                             commit: source.commit,
                         },
+                        git_identity,
                     )
                     .await
                     .map_err(|_| ServiceError::Unavailable)?;
@@ -377,6 +381,7 @@ impl FactoryBackend {
                             &self.infrastructure.projects_root,
                             project.clone(),
                             operation,
+                            git_identity,
                         )
                         .await
                         .map_err(|_| ServiceError::Unavailable)?,
@@ -403,6 +408,7 @@ impl FactoryBackend {
                     request: request.clone(),
                     native,
                     source_credential_revision,
+                    git_identity_revision,
                 };
                 batch
                     .create_project(
@@ -474,6 +480,41 @@ impl FactoryBackend {
         self.project_summary(&session, &original.project).await
     }
 
+    async fn project_git_identity(
+        &self,
+        batch: &mut Batch,
+    ) -> Result<(ironloom_core::git::GitIdentity, Counter), ServiceError> {
+        batch.lock_configuration().await.map_err(database)?;
+        let state = batch
+            .get(CONFIGURATION_KIND, &configuration_key(None)?)
+            .await
+            .map_err(database)?
+            .map(|record| configuration_record(record, None))
+            .transpose()?
+            .ok_or(ServiceError::Unavailable)?;
+        let revision = state
+            .git_identity_revision
+            .ok_or(ServiceError::Unavailable)?;
+        let identity = state
+            .changes
+            .setup
+            .as_ref()
+            .ok_or(ServiceError::Unavailable)?
+            .git_identity
+            .clone();
+        Ok((identity, revision))
+    }
+    async fn require_project_git_identity(
+        &self,
+        batch: &mut Batch,
+        original: &ProjectCreation,
+    ) -> Result<(), ServiceError> {
+        let (identity, revision) = self.project_git_identity(batch).await?;
+        if &identity != original.native.identity() || revision != original.git_identity_revision {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
     async fn initialize_original_project(
         &self,
         session: &AuthenticatedSession,
@@ -505,6 +546,8 @@ impl FactoryBackend {
         {
             Operation::Replay(_) => false,
             Operation::Write(mut batch) => {
+                self.require_project_git_identity(&mut batch, original)
+                    .await?;
                 let attempt = actor(&format!(
                     "project-attempt-{}",
                     uuid::Uuid::new_v4().simple()
@@ -571,6 +614,8 @@ impl FactoryBackend {
             Operation::Write(mut batch) => {
                 let mut renewal_error = None;
                 if initialize {
+                    self.require_project_git_identity(&mut batch, original)
+                        .await?;
                     if !batch
                         .session_active(&session.session_id)
                         .await
