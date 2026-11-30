@@ -14,8 +14,6 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 const COMMAND_OUTCOME: &str = "command_outcome";
-const LEASE_INTERVAL: Duration = Duration::from_secs(10);
-const COMMAND_LEASE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +31,7 @@ struct CommandExecution {
     dialog: RoleDialog,
     call: ToolInvocation,
     key: ActorId,
+    owner: owner_lease::LeaseWatch,
 }
 impl FactoryBackend {
     pub(super) fn start_role_command(
@@ -43,37 +42,46 @@ impl FactoryBackend {
         call: ToolInvocation,
     ) -> tokio::task::JoinHandle<Result<(), ServiceError>> {
         tokio::spawn(async move {
-            let mut result = self
-                .clone()
-                .role_command(&claim, &run, &dialog, &call)
-                .await?;
-            // Saved output is an observation, never a permanent permission to deliver it.
-            let mut batch = self.file_batch(&run, &call).await?;
-            if let Err(error) = self
-                .command_authority(&mut batch, &claim, &run, &dialog, &call)
-                .await
-            {
-                if matches!(error, ServiceError::Conflict) {
-                    return Err(error);
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let lease = owner.watch();
+            let result = async {
+                lease.require_active()?;
+                let mut result = self
+                    .clone()
+                    .role_command(&claim, &run, &dialog, &call, &lease)
+                    .await?;
+                // Saved output is an observation, never a permanent permission to deliver it.
+                let mut batch = self.file_batch(&run, &call).await?;
+                if let Err(error) = self
+                    .command_authority(&mut batch, &claim, &run, &dialog, &call)
+                    .await
+                {
+                    if matches!(error, ServiceError::Conflict) {
+                        return Err(error);
+                    }
+                    result =
+                        command_failure(&run, &dialog, &call, file_tools::failure_kind(&error));
                 }
-                result = command_failure(&run, &dialog, &call, file_tools::failure_kind(&error));
+                drop(batch);
+                self.require_worker(
+                    &run.operator_id,
+                    &dialog.worker_id,
+                    &run.assignment_id,
+                    &run.project_id,
+                )
+                .await?;
+                let result = ToolResult::new(ToolResultData {
+                    tool_call_id: call.tool_call_id.clone(),
+                    status: result.status,
+                    content: result.content,
+                })
+                .map_err(ServiceError::Validation)?;
+                self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
+                    .await
             }
-            drop(batch);
-            self.require_worker(
-                &run.operator_id,
-                &dialog.worker_id,
-                &run.assignment_id,
-                &run.project_id,
-            )
-            .await?;
-            let result = ToolResult::new(ToolResultData {
-                tool_call_id: call.tool_call_id.clone(),
-                status: result.status,
-                content: result.content,
-            })
-            .map_err(ServiceError::Validation)?;
-            self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
-                .await
+            .await;
+            owner.finish().await;
+            result
         })
     }
     async fn command_authority(
@@ -129,6 +137,7 @@ impl FactoryBackend {
         run: &AssignmentRun,
         dialog: &RoleDialog,
         call: &ToolInvocation,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<CommandOutcome, ServiceError> {
         let key = actor(&format!(
             "command-{}-{}",
@@ -217,6 +226,11 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
+        if let Err(error) = owner.require_active() {
+            self.finish_command(claim, run, call, &key, ProcessState::NotStarted, None)
+                .await?;
+            return Err(error);
+        }
         let mut pending = match runner.prepare(launch).await {
             Ok(pending) => pending,
             Err(_) => {
@@ -268,9 +282,11 @@ impl FactoryBackend {
         (*batch).commit(&body).await.map_err(database)?;
         let released = {
             let mut batch = self.file_batch(run, call).await?;
-            let authority = self
-                .command_authority(&mut batch, claim, run, dialog, call)
-                .await;
+            let authority = tokio::select! {
+                biased;
+                _=owner.lost()=>Err(ServiceError::Conflict),
+                result=self.command_authority(&mut batch,claim,run,dialog,call)=>result.and_then(|paths| {owner.require_active()?;Ok(paths)}),
+            };
             let released = match authority {
                 Ok(_) => owned_process::release_payload(&mut pending).await,
                 Err(error) => Err(error),
@@ -312,6 +328,7 @@ impl FactoryBackend {
                 dialog: dialog.clone(),
                 call: call.clone(),
                 key,
+                owner: owner.clone(),
             },
             pending.into_child(),
             identity,
@@ -441,6 +458,7 @@ impl FactoryBackend {
             dialog,
             call,
             key,
+            owner: _,
         } = execution;
         let outcome = match observed {
             Ok(Ok(outcome)) => outcome,
@@ -482,7 +500,6 @@ impl FactoryBackend {
         use owner_control::OwnerWake;
         enum Work {
             Guard(Result<(), ServiceError>),
-            Renew(Result<DispatchLease, ServiceError>),
             Recorded,
             Expired,
         }
@@ -490,9 +507,6 @@ impl FactoryBackend {
         let mut checking = false;
         let mut dirty = true;
         let mut stopping = false;
-        let mut renewal_pending = false;
-        let mut renew_at = tokio::time::Instant::now() + LEASE_INTERVAL;
-        let mut lease = execution.claim.clone();
         loop {
             if dirty && !checking && !stopping {
                 dirty = false;
@@ -522,7 +536,8 @@ impl FactoryBackend {
                 );
             }
             let stop = tokio::select! {
-                _ = done.changed() => return,
+                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}return;},
+                _=execution.owner.lost(), if !stopping=>true,
                 wake = control.next() => match wake {
                     OwnerWake::Recheck => { dirty=true; false },
                     OwnerWake::Stop => true,
@@ -532,17 +547,8 @@ impl FactoryBackend {
                         true
                     },
                 },
-                _ = tokio::time::sleep_until(renew_at), if !renewal_pending => {
-                    renewal_pending=true;
-                    let store=self.store.clone();
-                    let original=lease.clone();
-                    work.push(async move { Work::Renew(store.renew_claim(&original,COMMAND_LEASE).await.map_err(database)) }.boxed());
-                    false
-                },
                 result = work.next(), if !work.is_empty() => match result {
                     Some(Work::Guard(result)) => { checking=false; result.is_err() },
-                    Some(Work::Renew(Ok(current))) => { lease=current; renewal_pending=false; renew_at=tokio::time::Instant::now()+LEASE_INTERVAL; false },
-                    Some(Work::Renew(Err(_))) => { /* No more writes under a lost or uncertain owner. */ true },
                     Some(Work::Recorded | Work::Expired) | None => false,
                 },
             };

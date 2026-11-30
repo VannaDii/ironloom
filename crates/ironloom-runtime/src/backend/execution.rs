@@ -8,8 +8,7 @@ use ironloom_supervisor::response::{CompletedResponse, ResponseAccumulator};
 use ironloom_workers::factory::{StreamKind, WorkerEvent};
 use std::time::Duration;
 
-const RESPONSE_LEASE: Duration = Duration::from_secs(30);
-const RESPONSE_HEARTBEAT: Duration = Duration::from_secs(10);
+const RESPONSE_CONTROL_INTERVAL: Duration = Duration::from_secs(10);
 
 struct ResponseObservation {
     index: u64,
@@ -30,36 +29,58 @@ impl FactoryBackend {
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
     ) -> tokio::task::JoinHandle<Result<CompletedResponse, ServiceError>> {
         tokio::spawn(async move {
-            let provider = providers
-                .get(&request.selection.provider)
-                .ok_or(ServiceError::Unavailable)?;
-            // Only the task that newly prepared this request owns its cleanup. A duplicate
-            // admission failure must never cancel or fence the original active response.
-            self.authorize_response_worker(&claim, &role, &request)
-                .await?;
-            let run = self.prepare_response(&claim, &role, &request).await?;
-            let result = self.drive_response(&claim, &run, &request, provider).await;
-            if result.is_err() {
-                // An admission rejection before preparation creates no uncertain external work.
-                // Once prepared, failure/EOF never supplies stop proof or permission to retry.
-                let uncertain = self
-                    .store
-                    .inference_record(&request.inference_id)
-                    .await
-                    .map(|record| {
-                        record.is_some_and(|record| {
-                            !record.state.terminal()
-                                && record.instance == claim.instance
-                                && record.fence == claim.fence
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let result = async {
+                owner.require_active()?;
+                let provider = providers
+                    .get(&request.selection.provider)
+                    .ok_or(ServiceError::Unavailable)?;
+                // Only the task that newly prepared this request owns its cleanup. A duplicate
+                // admission failure must never cancel or fence the original active response.
+                self.authorize_response_worker(&claim, &role, &request)
+                    .await?;
+                let run = self.prepare_response(&claim, &role, &request).await?;
+                let (finished, completion) = tokio::sync::oneshot::channel::<()>();
+                let cutoff = self.response_owner_stop(
+                    &claim,
+                    &run,
+                    &request,
+                    provider,
+                    owner.watch(),
+                    completion,
+                );
+                let result = self
+                    .drive_response(&claim, &run, &request, provider, &owner.watch())
+                    .await;
+                if result.is_err() {
+                    // An admission rejection before preparation creates no uncertain external work.
+                    // Once prepared, failure/EOF never supplies stop proof or permission to retry.
+                    let uncertain = self
+                        .store
+                        .inference_record(&request.inference_id)
+                        .await
+                        .map(|record| {
+                            record.is_some_and(|record| {
+                                !record.state.terminal()
+                                    && record.instance == claim.instance
+                                    && record.fence == claim.fence
+                            })
                         })
-                    })
-                    .unwrap_or(true);
-                if uncertain {
-                    let _ = self.record_response_cancel(&claim, &run, &request).await;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                    let _ = self.store.uncertain_claim(&claim).await;
+                        .unwrap_or(true);
+                    if uncertain {
+                        let _ = tokio::join!(
+                            self.record_response_cancel(&claim, &run, &request),
+                            provider.cancel(request.inference_id.clone())
+                        );
+                        let _ = self.store.uncertain_claim(&claim).await;
+                    }
                 }
+                let _ = finished.send(());
+                let _ = cutoff.await;
+                result
             }
+            .await;
+            owner.finish().await;
             result
         })
     }
@@ -69,10 +90,13 @@ impl FactoryBackend {
         run: &AssignmentRun,
         request: &InferenceRequest,
         provider: &Arc<dyn Provider>,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<CompletedResponse, ServiceError> {
+        let mut stop = None;
+        let result=async {
+        owner.require_active()?;
         let mut response = ResponseAccumulator::new(request);
-        let mut lease = claim.clone();
-        let mut heartbeat = tokio::time::interval(RESPONSE_HEARTBEAT);
+        let mut heartbeat = tokio::time::interval(RESPONSE_CONTROL_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
         let deadline = tokio::time::sleep(Duration::from_millis(
@@ -87,11 +111,6 @@ impl FactoryBackend {
             let maintenance = async {
                 loop {
                     heartbeat.tick().await;
-                    lease = self
-                        .store
-                        .renew_claim(&lease, RESPONSE_LEASE)
-                        .await
-                        .map_err(database)?;
                     if self.response_cancel_requested(run).await? {
                         return Ok::<(), ServiceError>(());
                     }
@@ -99,6 +118,7 @@ impl FactoryBackend {
             };
             tokio::pin!(opening, maintenance);
             tokio::select! {
+                _=owner.lost()=>Ok(None),
                 result = &mut opening => result.map(Some).map_err(|_|ServiceError::Unavailable),
                 result = &mut maintenance => result.map(|()|None),
                 _ = &mut deadline => Ok(None),
@@ -107,8 +127,7 @@ impl FactoryBackend {
         let mut stream = match opened {
             Ok(Some(stream)) => stream,
             Ok(None) => {
-                self.record_response_cancel(claim, run, request).await?;
-                let _ = provider.cancel(request.inference_id.clone()).await;
+                stop=Some(self.begin_response_cancel(claim,run,request,provider));
                 self.response_observation(
                     claim,
                     run,
@@ -145,24 +164,18 @@ impl FactoryBackend {
         loop {
             let event = tokio::select! {
                 event = stream.recv() => event,
-                _ = heartbeat.tick() => {
-                    match self.store.renew_claim(&lease, RESPONSE_LEASE).await {
-                        Ok(renewed) => lease = renewed,
-                        Err(error) => {
-                            self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
-                            return Err(database(error));
-                        }
-                    }
+                _=owner.lost(), if stop.is_none()=>{
+                    stop=Some(self.begin_response_cancel(claim,run,request,provider));
+                    continue;
+                },
+                _ = heartbeat.tick(), if stop.is_none() => {
                     if self.response_cancel_requested(run).await? {
-                        self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
+                        stop=Some(self.begin_response_cancel(claim,run,request,provider));
                     }
                     continue;
                 },
                 _ = &mut deadline => {
-                    self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
+                    if stop.is_none() {stop=Some(self.begin_response_cancel(claim,run,request,provider));}
                     self.response_observation(claim, run, request, ResponseObservation { index, state:InferenceState::Uncertain, event:None, message:response.message().map_err(ServiceError::Validation)?, usage:response.usage().cloned() }).await?;
                     return Err(ServiceError::Unavailable);
                 }
@@ -186,8 +199,7 @@ impl FactoryBackend {
             let terminal = match response.observe(&event) {
                 Ok(terminal) => terminal,
                 Err(error) => {
-                    self.record_response_cancel(claim, run, request).await?;
-                    let _ = provider.cancel(request.inference_id.clone()).await;
+                    if stop.is_none() {stop=Some(self.begin_response_cancel(claim,run,request,provider));}
                     self.response_observation(
                         claim,
                         run,
@@ -228,6 +240,60 @@ impl FactoryBackend {
                 return response.finish().map_err(ServiceError::Validation);
             }
         }
+        }.await;
+        if let Some(stop) = stop {
+            let _ = stop.await;
+        }
+        result
+    }
+    fn response_owner_stop(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        request: &InferenceRequest,
+        provider: &Arc<dyn Provider>,
+        owner: owner_lease::LeaseWatch,
+        completion: tokio::sync::oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let service = self.clone();
+        let claim = claim.clone();
+        let run = run.clone();
+        let request = request.clone();
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            // Remains runnable while stream-result persistence or its authority guard waits.
+            // Only explicit completion suppresses stop; a lost task is not caller-handle loss.
+            tokio::select! {
+                biased;
+                _=owner.lost()=>{},
+                result=completion=>if result.is_ok() {return;},
+            }
+            let _ = tokio::join!(
+                service.record_response_cancel(&claim, &run, &request),
+                provider.cancel(request.inference_id.clone())
+            );
+        })
+    }
+    fn begin_response_cancel(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        request: &InferenceRequest,
+        provider: &Arc<dyn Provider>,
+    ) -> tokio::task::JoinHandle<()> {
+        let service = self.clone();
+        let claim = claim.clone();
+        let run = run.clone();
+        let request = request.clone();
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            // Database persistence cannot delay the real provider stop request. Neither result
+            // alone proves termination; original stream terminal/uncertainty rules still apply.
+            let _ = tokio::join!(
+                service.record_response_cancel(&claim, &run, &request),
+                provider.cancel(request.inference_id.clone())
+            );
+        })
     }
     async fn record_response_cancel(
         &self,
