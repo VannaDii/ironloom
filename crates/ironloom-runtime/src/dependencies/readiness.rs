@@ -228,3 +228,48 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    #[tokio::test]
+    async fn caller_loss_leaves_the_original_observation_and_next_owner_fences_it() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ManagedState::open(root.path(), &[29; 32], true).unwrap();
+        state
+            .initialize_material(&ManagedMaterial {
+                generation: "canceled-original".into(),
+                database_root: None,
+                external_database_url: None,
+                external_fga_datastore: None,
+                postgres_port: Some(15432),
+                openfga_port: Some(18080),
+                postgres_password: "fixture-admin".into(),
+                application_password: "fixture-app".into(),
+                openfga_password: "fixture-store".into(),
+                openfga_token: "fixture-api".into(),
+            })
+            .unwrap();
+        let process = ManagedProcess {
+            generation: "canceled-original".into(),
+            pid: 1,
+            identity: "scripted-original".into(),
+        };
+        let key = binding("http://127.0.0.1:18080", Some("fixture-api"), &process).unwrap();
+        let probe = state.begin_probe(ManagedService::OpenFga, &key).unwrap();
+        let mut reader = probe.subscribe();
+        let task = tokio::spawn(observe(probe, || async { Err::<(), _>(DependencyError) }));
+        reader.changed().await.unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        let saved = state
+            .probe_observation(ManagedService::OpenFga, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, ManagedProbeStatus::Unavailable);
+        let replacement = state.begin_probe(ManagedService::OpenFga, &key).unwrap();
+        assert_eq!(replacement.current().fence, saved.fence + 1);
+        assert_eq!(replacement.current().sequence, saved.sequence + 1);
+        assert_eq!(replacement.current().status, ManagedProbeStatus::Checking);
+    }
+}
