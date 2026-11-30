@@ -199,6 +199,127 @@ impl FactoryBackend {
         Ok(call.tool_call_id.clone())
     }
 
+    /// Validates the saved repair Question and its immutable focused decision before yield.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn repair_question_context(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        origin: &PlanRoleOrigin,
+        question: &PendingQuestion,
+    ) -> Result<finalization::RepairContext, ServiceError> {
+        let dialog: RoleDialog = read(
+            batch
+                .get("role_dialog", &actor(origin.worker.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?
+                .body,
+        )?;
+        let intent: CallIntent = read(
+            batch
+                .get(
+                    ROLE_CALL,
+                    &actor(&format!(
+                        "{}:{}",
+                        origin.worker.as_str(),
+                        origin.tool_call.as_str()
+                    ))?,
+                )
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?
+                .body,
+        )?;
+        if dialog.assignment_id != run.assignment_id
+            || intent.worker != origin.worker
+            || intent.assignment != run.assignment_id
+            || intent.invocation.tool_call_id != origin.tool_call
+            || !roles::pending_role_calls(&dialog).contains(&intent.invocation)
+            || !matches!(&intent.effect, Effect::Question(original) if original == question)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        dialog
+            .call_contexts
+            .get(&origin.tool_call)
+            .and_then(|context| context.repair.as_deref())
+            .cloned()
+            .ok_or(ServiceError::Conflict)
+    }
+    /// A yielded repair may deliver its saved Questions/delegations, never reopen old native calls.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn require_repair_resume_dialog(
+        &self,
+        batch: &mut Batch,
+        run: &AssignmentRun,
+        worker: &WorkerId,
+        questions: &BTreeSet<ToolCallId>,
+        expected: &finalization::RepairContext,
+    ) -> Result<(), ServiceError> {
+        let dialog: RoleDialog = read(
+            batch
+                .get("role_dialog", &actor(worker.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?
+                .body,
+        )?;
+        if dialog.worker_id != *worker
+            || dialog.assignment_id != run.assignment_id
+            || dialog.request.is_some()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        for call in roles::pending_role_calls(&dialog) {
+            if dialog
+                .call_contexts
+                .get(&call.tool_call_id)
+                .and_then(|context| context.repair.as_deref())
+                != Some(expected)
+            {
+                return Err(ServiceError::Conflict);
+            }
+            let saved = batch
+                .get(
+                    ROLE_CALL,
+                    &actor(&format!(
+                        "{}:{}",
+                        worker.as_str(),
+                        call.tool_call_id.as_str()
+                    ))?,
+                )
+                .await
+                .map_err(database)?;
+            let Some(saved) = saved else {
+                // A second Ask in the same OLD response was never admitted before the first
+                // Question yielded. Its immutable old context must resolve Denied, not publish
+                // a new Question. role_call_intent performs that exact binding check.
+                if ironloom_supervisor::tools::action(&call)
+                    .is_ok_and(|action| matches!(&*action, WorkflowAction::Ask { .. }))
+                {
+                    continue;
+                }
+                return Err(ServiceError::Conflict);
+            };
+            let intent: CallIntent = read(saved.body)?;
+            if intent.worker != *worker
+                || intent.assignment != run.assignment_id
+                || intent.invocation != call
+                || !match intent.effect {
+                    Effect::Question(_) => questions.contains(&call.tool_call_id),
+                    Effect::Task {
+                        context: Some(task),
+                        ..
+                    } => task.delegator == *worker && task.plan.project_id == run.project_id,
+                    _ => false,
+                }
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
+        Ok(())
+    }
     /// Checks publication against the immutable service-bound intent and its actual producer.
     pub(super) async fn require_original_plan_intent(
         &self,
@@ -552,7 +673,13 @@ impl FactoryBackend {
                         .await
                         .map_err(database)?;
                     let Some(record) = record else {
-                        self.publish_question(&claim, question.clone()).await?;
+                        self.publish_role_question(
+                            &claim,
+                            question.clone(),
+                            &dialog.worker_id,
+                            &call.tool_call_id,
+                        )
+                        .await?;
                         return Ok(RoleStep::Waiting);
                     };
                     let resolved: PendingQuestion = read(record.body)?;
@@ -1841,6 +1968,53 @@ impl FactoryBackend {
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, run).await?;
+        #[cfg(target_os = "linux")]
+        if dialog
+            .call_contexts
+            .get(&call.tool_call_id)
+            .is_some_and(|context| context.repair.is_some())
+            && message
+                .tool_result
+                .as_ref()
+                .is_some_and(|result| result.status == ToolResultStatus::Succeeded)
+            && ironloom_supervisor::tools::action(call)
+                .is_ok_and(|action| matches!(&*action, WorkflowAction::Ask { .. }))
+        {
+            let intent: CallIntent = read(
+                batch
+                    .get(
+                        ROLE_CALL,
+                        &actor(&format!(
+                            "{}:{}",
+                            dialog.worker_id.as_str(),
+                            call.tool_call_id.as_str()
+                        ))?,
+                    )
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Conflict)?
+                    .body,
+            )?;
+            let Effect::Question(question) = intent.effect else {
+                return Err(ServiceError::Conflict);
+            };
+            let resolved: PendingQuestion = read(
+                batch
+                    .get("question", &actor(question.question_id.as_str())?)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Conflict)?
+                    .body,
+            )?;
+            self.require_repair_question_answer(
+                &mut batch,
+                claim,
+                &dialog.worker_id,
+                &call.tool_call_id,
+                &resolved,
+            )
+            .await?;
+        }
         #[cfg(target_os = "linux")]
         if let Some(explanation) = summary
             && let Some(repair) = dialog
