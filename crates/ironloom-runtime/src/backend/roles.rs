@@ -369,6 +369,8 @@ impl FactoryBackend {
             &claim.assignment_id,
         )?;
         self.role_authority(claim, &run).await?;
+        #[cfg(target_os = "linux")]
+        self.prepare_repair_continuation(claim, worker).await?;
         if !run.next_roles.contains(role) {
             return Err(ServiceError::Conflict);
         }

@@ -456,10 +456,32 @@ fn control(
 #[tokio::test]
 #[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
 async fn human_input_atomically_creates_owned_queue_history_and_instruction_copies() {
-    Box::pin(workflow_fixture()).await;
+    Box::pin(workflow_fixture(WorkflowCases::All)).await;
 }
 
-async fn workflow_fixture() {
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+async fn answered_repair_question_continues_same_worker_under_fresh_claim() {
+    Box::pin(workflow_fixture(WorkflowCases::AnsweredRepairs)).await;
+}
+
+enum WorkflowCases {
+    All,
+    #[cfg(target_os = "linux")]
+    FiniteRepairs,
+    #[cfg(target_os = "linux")]
+    AnsweredRepairs,
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+async fn finite_repair_preserves_budget_and_original_obsolete_intents() {
+    Box::pin(workflow_fixture(WorkflowCases::FiniteRepairs)).await;
+}
+
+async fn workflow_fixture(cases: WorkflowCases) {
     let store = Store::connect(&std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -636,6 +658,41 @@ async fn workflow_fixture() {
         .await
         .unwrap();
     assert!(config.execution_ready, "{:?}", config.unmet_prerequisites);
+    #[cfg(target_os = "linux")]
+    if !matches!(cases, WorkflowCases::All) {
+        let restart =
+            finite_repair_cases::Restart::new(auth.clone(), authority.clone(), root.path().into());
+        match cases {
+            WorkflowCases::AnsweredRepairs => {
+                Box::pin(finite_repair_cases::run_questions(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                    &node,
+                    restart,
+                ))
+                .await
+            }
+            WorkflowCases::FiniteRepairs => {
+                Box::pin(finite_repair_cases::run(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                    &node,
+                    restart,
+                ))
+                .await
+            }
+            WorkflowCases::All => unreachable!(),
+        }
+        store.close().await;
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cases;
+
     assert!(
         !config.endpoints[0].streaming,
         "registered API-key endpoints support bounded nonstreaming normalization"
