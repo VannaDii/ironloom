@@ -934,7 +934,7 @@ impl FactoryBackend {
             state
         };
         outcome["state"] = Value::String(state.name().into());
-        batch
+        let changed = batch
             .observe_inference(claim, &request.inference_id, state, Some(&outcome))
             .await
             .map_err(database)?;
@@ -957,6 +957,13 @@ impl FactoryBackend {
             })
             .transpose()
             .map_err(ServiceError::Validation)?;
+        if changed && (state.terminal() || state == InferenceState::Uncertain) {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         self.commit_conversation_change(
             batch,
             commands::ConversationChange {

@@ -1658,6 +1658,430 @@ async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_b
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual capacity refusal and original ledgers"]
+async fn resource_drain_waits_for_committed_terminal_events_after_wait_publication() {
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    use ironloom_storage::postgres::{
+        Batch,
+        changes::ChangeScope,
+        mutations::MutationState,
+        paths::{PathAccess, PathArea, PathOperation},
+        processes::ProcessState,
+    };
+    const WAIT: Duration = Duration::from_secs(5);
+    const BLOCKED: Duration = Duration::from_millis(30);
+    async fn original_batch(fixture: &Fixture, name: &str) -> Box<Batch> {
+        let Operation::Write(batch) = fixture
+            .store
+            .begin(
+                &fixture.session.operator_id,
+                &CommandId::new(name).unwrap(),
+                &json!({}),
+                &id(name),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh observation");
+        };
+        batch
+    }
+    for disconnected in [false, true] {
+        let (mut fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
+        let first = fixture.case("drain-idle-original", "4096").await;
+        let driver = scripted_driver(&first);
+        let reader = Arc::new(ScriptedRefreshRead::default());
+        reader.release.add_permits(4);
+        let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+            first.load.selection.devices[0].host_id.clone(),
+            ironloom_models::devices::native::Probe::Nvidia,
+            reader,
+        ));
+        let owners = Arc::new(
+            LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+                driver: driver.clone(),
+                complete: true,
+            })])
+            .unwrap()
+            .with_observer(observer),
+        );
+        fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+        driver.release.add_permits(2);
+        let original = owners
+            .prepare_role(
+                fixture.backend.clone(),
+                first.claim.clone(),
+                first.worker_id.clone(),
+                first.role_id.clone(),
+                "Synthetic local role preparation",
+            )
+            .await
+            .unwrap();
+        let next = fixture.case("drain-waiting", "2048").await;
+        let process = id("drain-original-process");
+        let mutation = id("drain-original-mutation");
+        let workspace_mutation = id(&format!("workspace-{}", next.claim.assignment_id.as_str()));
+        let projects_root = fixture.root.path().join("projects");
+        let base = ironloom_worktrees::lifecycle::Workspace::repository_revision(
+            &projects_root,
+            &next.claim.project_id,
+        )
+        .await
+        .unwrap();
+        let binding = ironloom_worktrees::factory::AssignmentWorkspace::new(
+            ironloom_worktrees::factory::AssignmentWorkspaceData {
+                project_id: next.claim.project_id.clone(),
+                assignment_id: next.claim.assignment_id.clone(),
+                owner_node: fixture.node.clone(),
+                branch: BranchName::new(format!(
+                    "assignment/{}",
+                    next.claim.assignment_id.as_str()
+                ))
+                .unwrap(),
+                base_revision: base.clone(),
+                mutation_fence: next.claim.fence,
+            },
+        )
+        .unwrap();
+        let mut admitted = original_batch(&fixture, "drain-admit-original-ledgers").await;
+        admitted
+            .prepare_process(
+                &next.claim,
+                &process,
+                &next.worker_id,
+                &id("fixture-boot"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        admitted
+            .prepare_mutation(
+                &next.claim,
+                &mutation,
+                &id("fixture-file-write"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        admitted
+            .acquire_paths(
+                &next.claim,
+                &next.worker_id,
+                &PathOperation::Mutation(mutation.clone()),
+                &[PathAccess::new(PathArea::Workspace, "pending.rs".into(), false).unwrap()],
+            )
+            .await
+            .unwrap();
+        admitted
+            .prepare_mutation(
+                &next.claim,
+                &workspace_mutation,
+                &id("workspace.create"),
+                &json!(binding),
+            )
+            .await
+            .unwrap();
+        admitted
+            .put(
+                "assignment_workspace",
+                &id(next.claim.assignment_id.as_str()),
+                Some(&next.claim.project_id),
+                Some(&id(next.claim.assignment_id.as_str())),
+                None,
+                &json!(binding),
+            )
+            .await
+            .unwrap();
+        admitted.commit(&json!({})).await.unwrap();
+        // Actual Git work applied, but its original outcome transaction was lost.
+        let workspace = ironloom_worktrees::lifecycle::Workspace::open(
+            &projects_root,
+            &next.claim.project_id,
+            &next.claim.assignment_id,
+            &base,
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            workspace.root().join("retained-original.txt"),
+            "retain original workspace bytes",
+        )
+        .unwrap();
+        let mut changes = fixture
+            .store
+            .subscribe_current_changes(ChangeScope::Assignment(next.claim.assignment_id.clone()))
+            .await
+            .unwrap();
+        let mut task = fixture
+            .backend
+            .clone()
+            .start_configured_assignment(next.claim.clone());
+        tokio::time::timeout(WAIT, async {
+            loop {
+                changes.next().await.unwrap();
+                if fixture
+                    .store
+                    .get(
+                        "assignment_resource_wait",
+                        &id(next.claim.assignment_id.as_str()),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("real capacity refusal did not publish its waiting state");
+        assert!(
+            tokio::time::timeout(BLOCKED, &mut task).await.is_err(),
+            "own Waiting/suspension event must not terminate drain"
+        );
+        if disconnected {
+            let deadline: String = sqlx::query_scalar("SELECT floor(extract(epoch from lease_expires_at)*1000)::text FROM ironloom.dispatch WHERE assignment_id=$1").bind(next.claim.assignment_id.as_str()).fetch_one(&database.pool).await.unwrap();
+            let terminated: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'").fetch_all(&database.pool).await.unwrap();
+            assert_eq!(
+                terminated,
+                vec![true],
+                "disconnect only this fixture's shared listener"
+            );
+            assert!(matches!(
+                tokio::time::timeout(WAIT, task).await.unwrap().unwrap(),
+                Err(ServiceError::Conflict)
+            ));
+            let wait = fixture
+                .store
+                .get(
+                    "assignment_resource_wait",
+                    &id(next.claim.assignment_id.as_str()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                wait.body["released"], false,
+                "lost feed cannot fabricate a drained release"
+            );
+            let retained: bool = sqlx::query_scalar("SELECT state='claimed' AND requires_reconciliation FROM ironloom.dispatch WHERE assignment_id=$1").bind(next.claim.assignment_id.as_str()).fetch_one(&database.pool).await.unwrap();
+            assert!(retained);
+            fixture
+                .backend
+                .reconcile_assignment_workspace(&next.claim, &next.worker_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .store
+                    .mutation(&workspace_mutation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                MutationState::Applied
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .mutation(&mutation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                MutationState::Pending
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .process(&process)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ProcessState::Prepared
+            );
+            assert!(
+                matches!(
+                    fixture
+                        .backend
+                        .clone()
+                        .start_configured_assignment(next.claim.clone())
+                        .await
+                        .unwrap(),
+                    Err(ServiceError::Conflict)
+                ),
+                "the original Lost owner cannot revive after reconnect"
+            );
+            let after: String = sqlx::query_scalar("SELECT floor(extract(epoch from lease_expires_at)*1000)::text FROM ironloom.dispatch WHERE assignment_id=$1").bind(next.claim.assignment_id.as_str()).fetch_one(&database.pool).await.unwrap();
+            assert_eq!(
+                deadline, after,
+                "readonly original reconciliation cannot renew ownership"
+            );
+            assert!(
+                driver.kernel.alive.load(Ordering::SeqCst),
+                "the other actual physical owner is retained through failed drain"
+            );
+            drop(original);
+            assert!(
+                owners
+                    .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !driver.kernel.alive.load(Ordering::SeqCst),
+                "cleanup still needs actual original stop proof"
+            );
+            drop(owners);
+            drop(driver);
+            drop(changes);
+            database.cleanup(fixture).await;
+            continue;
+        }
+        let mut rollback = original_batch(&fixture, "drain-rollback-terminal").await;
+        assert!(
+            rollback
+                .observe_mutation(&next.claim, &workspace_mutation, MutationState::Applied)
+                .await
+                .unwrap()
+        );
+        let hints = rollback
+            .dispatch_changes(&next.claim.assignment_id)
+            .await
+            .unwrap();
+        rollback.append_changes(&hints).await.unwrap();
+        drop(rollback);
+        assert_eq!(
+            fixture
+                .store
+                .mutation(&workspace_mutation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            MutationState::Pending
+        );
+        assert!(tokio::time::timeout(BLOCKED, &mut task).await.is_err());
+        let mut first_done = original_batch(&fixture, "drain-mutation-not-started").await;
+        assert!(
+            first_done
+                .observe_mutation(&next.claim, &mutation, MutationState::NotApplied)
+                .await
+                .unwrap()
+        );
+        assert!(
+            first_done
+                .release_paths(&next.claim, &PathOperation::Mutation(mutation.clone()))
+                .await
+                .unwrap()
+        );
+        let hints = first_done
+            .dispatch_changes(&next.claim.assignment_id)
+            .await
+            .unwrap();
+        first_done.append_changes(&hints).await.unwrap();
+        first_done.commit(&json!({})).await.unwrap();
+        assert!(
+            tokio::time::timeout(BLOCKED, &mut task).await.is_err(),
+            "one original process still prevents release"
+        );
+        let mut last_done = original_batch(&fixture, "drain-final-not-started").await;
+        assert!(
+            last_done
+                .observe_process(&next.claim, &process, ProcessState::NotStarted)
+                .await
+                .unwrap()
+        );
+        let hints = last_done
+            .dispatch_changes(&next.claim.assignment_id)
+            .await
+            .unwrap();
+        last_done.append_changes(&hints).await.unwrap();
+        last_done.commit(&json!({})).await.unwrap();
+        assert!(
+            tokio::time::timeout(BLOCKED, &mut task).await.is_err(),
+            "the original pending workspace is now the last blocker"
+        );
+        fixture
+            .backend
+            .reconcile_assignment_workspace(&next.claim, &next.worker_id)
+            .await
+            .unwrap();
+        let progress = tokio::time::timeout(WAIT, task)
+            .await
+            .expect("final committed completion must wake actual drain without another event")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(progress, AssignmentProgress::WaitingForResources));
+        let wait = fixture
+            .store
+            .get(
+                "assignment_resource_wait",
+                &id(next.claim.assignment_id.as_str()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait.body["released"], true);
+        assert!(fixture.store.observe_claim(&next.claim).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(workspace.root().join("retained-original.txt")).unwrap(),
+            "retain original workspace bytes"
+        );
+        let before_replay: String =
+            sqlx::query_scalar("SELECT sequence::text FROM ironloom.change_heads WHERE scope=$1")
+                .bind(
+                    serde_json::to_string(&ChangeScope::Assignment(
+                        next.claim.assignment_id.clone(),
+                    ))
+                    .unwrap(),
+                )
+                .fetch_one(&database.pool)
+                .await
+                .unwrap();
+        // Historical physical reconciliation does not adopt/revive the now-released claim.
+        assert!(matches!(
+            fixture
+                .backend
+                .reconcile_assignment_workspace(&next.claim, &next.worker_id)
+                .await,
+            Err(ServiceError::Conflict)
+        ));
+        let after_replay: String =
+            sqlx::query_scalar("SELECT sequence::text FROM ironloom.change_heads WHERE scope=$1")
+                .bind(
+                    serde_json::to_string(&ChangeScope::Assignment(
+                        next.claim.assignment_id.clone(),
+                    ))
+                    .unwrap(),
+                )
+                .fetch_one(&database.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            before_replay, after_replay,
+            "identical historical observation must remain silent"
+        );
+        assert!(driver.kernel.requests.lock().unwrap().is_empty());
+        assert!(
+            driver.kernel.alive.load(Ordering::SeqCst),
+            "refusal must preserve the unrelated physical owner"
+        );
+        drop(original);
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap();
+        drop(owners);
+        drop(driver);
+        drop(changes);
+        database.cleanup(fixture).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "requires disposable PostgreSQL; resource waiting and resume use actual public commands"]
 async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadmitted_assignment() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};

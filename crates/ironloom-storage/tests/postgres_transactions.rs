@@ -957,15 +957,28 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     else {
         panic!("new observation")
     };
-    observation
-        .observe_inference(
-            &claim,
-            &inference,
-            InferenceState::Uncertain,
-            Some(&json!({"transport":"lost"})),
-        )
-        .await
-        .unwrap();
+    assert!(
+        observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::Uncertain,
+                Some(&json!({"transport":"lost"})),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::Uncertain,
+                Some(&json!({"transport":"lost"}))
+            )
+            .await
+            .unwrap()
+    );
     (*observation)
         .commit(&json!({"uncertain":true}))
         .await
@@ -1013,15 +1026,28 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
             .await,
         Err(DatabaseError::Conflict)
     ));
-    observation
-        .observe_inference(
-            &claim,
-            &inference,
-            InferenceState::TerminationConfirmed,
-            Some(&json!({"owned_execution":"ended"})),
-        )
-        .await
-        .unwrap();
+    assert!(
+        observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::TerminationConfirmed,
+                Some(&json!({"owned_execution":"ended"})),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::TerminationConfirmed,
+                Some(&json!({"owned_execution":"ended"}))
+            )
+            .await
+            .unwrap()
+    );
     (*observation)
         .commit(&json!({"confirmed":true}))
         .await

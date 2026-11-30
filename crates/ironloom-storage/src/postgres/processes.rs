@@ -272,12 +272,13 @@ impl Batch {
     }
     /// Records only original-owner facts, including after expiry; never authorizes another process.
     /// Stopped requires owning runtime confirmation for the entire contained process tree.
+    /// Returns whether the locked original observation actually changed.
     pub async fn observe_process(
         &mut self,
         claim: &DispatchLease,
         id: &ActorId,
         next: ProcessState,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<bool, DatabaseError> {
         let previous = self.process_owned(claim, id).await?;
         let allowed = if previous.state.terminal() {
             previous.state == next
@@ -294,11 +295,14 @@ impl Batch {
         if !allowed {
             return Err(DatabaseError::Conflict);
         }
+        if previous.state == next {
+            return Ok(false);
+        }
         sqlx::query("UPDATE ironloom.processes SET state=$2 WHERE process_id=$1")
             .bind(id.as_str())
             .bind(next.name())
             .execute(&mut *self.tx)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }

@@ -95,11 +95,11 @@ impl FactoryBackend {
             let owner = self.owner_leases.acquire(&self.store, &claim).await?;
             let result = async {
                 owner.require_active()?;
-                let (providers, root) = {
+                let (providers, run, root) = {
                     let opening = Box::pin(async {
                         let providers = providers.await?;
-                        let (_, root) = self.assignment_root(&claim).await?;
-                        Ok::<_, ServiceError>((providers, root))
+                        let (run, root) = self.assignment_root(&claim).await?;
+                        Ok::<_, ServiceError>((providers, run, root))
                     });
                     let maintenance = async {
                         owner.lost().await;
@@ -112,94 +112,31 @@ impl FactoryBackend {
                         result = &mut maintenance => result.and(Err(ServiceError::Unavailable)),
                     }
                 }?;
-                let mut stack = vec![root.worker];
-                loop {
-                    if self.reconcile_control_boundary(&claim).await?.is_some() {
-                        return Ok(AssignmentProgress::Controlled);
-                    }
-                    let worker = stack.last().cloned().ok_or(ServiceError::Unavailable)?;
-                    let decision = self.clone().advance_role_with(
-                        claim.clone(),
-                        worker,
-                        roles::RoleProviders {
-                            adapters: providers.clone(),
-                            configured,
-                        },
-                    );
-                    // Renewal can wait for a dispatch row held by this inline decision.
-                    // Keep both futures polled, and drop the pending renewal before handling
-                    // a decision that may have released its claim for a human wait.
-                    let step = {
-                        let maintenance = async {
-                            owner.lost().await;
-                            Err::<(), ServiceError>(ServiceError::Conflict)
-                        };
-                        tokio::pin!(decision, maintenance);
-                        tokio::select! {
-                            biased;
-                            result = &mut decision => result,
-                            result = &mut maintenance => {
-                                result.and(Err(ServiceError::Unavailable))
-                            }
-                        }
-                    };
-                    let step = match step {
-                        Ok(step) => step,
-                        Err(error) => {
+                let dispatch = roles::RoleProviders {
+                    adapters: providers,
+                    configured,
+                };
+                match self
+                    .run_role_frontier(&claim, &root.worker, &dispatch, &owner, &run)
+                    .await?
+                {
+                    role_frontier::FrontierResult::Boundary(progress) => Ok(progress),
+                    role_frontier::FrontierResult::Completed(summary) => {
+                        if finalize {
                             #[cfg(target_os = "linux")]
-                            if self.assignment_waited_for_resources(&claim).await? {
-                                return Ok(AssignmentProgress::WaitingForResources);
-                            }
-                            // An owned tool may confirm stop but withhold its result after
-                            // pause/cancel. Reconcile only actual quiescence, never an error as stop proof.
-                            if self.reconcile_control_boundary(&claim).await?.is_some() {
-                                return Ok(AssignmentProgress::Controlled);
-                            }
-                            return Err(error);
+                            return self
+                                .finalize_assignment_handoff(
+                                    &claim,
+                                    &root.worker,
+                                    &summary,
+                                    dispatch,
+                                    &owner,
+                                )
+                                .await;
+                            #[cfg(not(target_os = "linux"))]
+                            return Err(ServiceError::Unavailable);
                         }
-                    };
-                    match step {
-                        RoleStep::Response(response) => {
-                            if response.calls.is_empty() {
-                                return Err(ServiceError::Validation(
-                                    validation::ValidationErrors::field(
-                                        "workflow",
-                                        "explicit_workflow_action_required",
-                                    ),
-                                ));
-                            }
-                        }
-                        RoleStep::Progress => {}
-                        RoleStep::Waiting => return Ok(AssignmentProgress::WaitingForHuman),
-                        RoleStep::Delegated(worker) => {
-                            if stack.contains(&worker) {
-                                return Err(ServiceError::Conflict);
-                            }
-                            stack.push(worker);
-                        }
-                        RoleStep::Completed(summary) => {
-                            let finished = stack.pop().ok_or(ServiceError::Unavailable)?;
-                            if stack.is_empty() {
-                                if finalize {
-                                    #[cfg(target_os = "linux")]
-                                    return self
-                                        .finalize_assignment_handoff(
-                                            &claim,
-                                            &finished,
-                                            &summary,
-                                            roles::RoleProviders {
-                                                adapters: providers.clone(),
-                                                configured,
-                                            },
-                                            &owner,
-                                        )
-                                        .await;
-                                    #[cfg(not(target_os = "linux"))]
-                                    return Err(ServiceError::Unavailable);
-                                }
-                                return Ok(AssignmentProgress::RoleWorkFinished(summary));
-                            }
-                        }
+                        Ok(AssignmentProgress::RoleWorkFinished(summary))
                     }
                 }
             }

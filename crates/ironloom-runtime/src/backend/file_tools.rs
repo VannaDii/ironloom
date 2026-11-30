@@ -34,41 +34,67 @@ impl FactoryBackend {
         call: ToolInvocation,
     ) -> tokio::task::JoinHandle<Result<(), ServiceError>> {
         tokio::spawn(async move {
-            let mut outcome = self.role_file(&claim, &run, &dialog, &call).await?;
-            // A read observation is durable, but its content still requires current delivery authority.
-            // Recheck without reopening the file or repeating any original filesystem operation.
-            if outcome.status == ToolResultStatus::Succeeded
-                && let Ok(proposal) = ironloom_supervisor::workspace_tools::action(&call)
-                && !proposal.writes()
+            let key = file_key(&dialog, &call)?;
+            // Saved outcomes are delivery/reconciliation facts, not fresh native work.
+            let owner = if self
+                .store
+                .get(FILE_OUTCOME, &key)
+                .await
+                .map_err(database)?
+                .is_none()
             {
-                let mut batch = self.file_batch(&run, &call).await?;
-                if let Err(error) = self
-                    .file_authority(&mut batch, &claim, &run, &dialog, &call, &proposal)
-                    .await
+                Some(self.owner_leases.acquire(&self.store, &claim).await?)
+            } else {
+                None
+            };
+            let watch = owner.as_ref().map(owner_lease::OwnerLease::watch);
+            let result = async {
+                if let Some(owner) = &owner {
+                    owner.require_active()?;
+                }
+                let mut outcome = self
+                    .role_file(&claim, &run, &dialog, &call, watch.as_ref())
+                    .await?;
+                // A read observation is durable, but its content still requires current delivery authority.
+                // Recheck without reopening the file or repeating any original filesystem operation.
+                if outcome.status == ToolResultStatus::Succeeded
+                    && let Ok(proposal) = ironloom_supervisor::workspace_tools::action(&call)
+                    && !proposal.writes()
                 {
-                    match error {
-                        ServiceError::Conflict => return Err(error),
-                        _ => outcome = file_failure(&run, &dialog, &call, failure_kind(&error)),
+                    let mut batch = self.file_batch(&run, &call).await?;
+                    if let Err(error) = self
+                        .file_authority(&mut batch, &claim, &run, &dialog, &call, &proposal)
+                        .await
+                    {
+                        match error {
+                            ServiceError::Conflict => return Err(error),
+                            _ => outcome = file_failure(&run, &dialog, &call, failure_kind(&error)),
+                        }
                     }
                 }
+                self.require_worker(
+                    &run.operator_id,
+                    &dialog.worker_id,
+                    &run.assignment_id,
+                    &run.project_id,
+                )
+                .await?;
+                let result = ironloom_models::factory::ToolResult::new(
+                    ironloom_models::factory::ToolResultData {
+                        tool_call_id: call.tool_call_id.clone(),
+                        status: outcome.status,
+                        content: outcome.content,
+                    },
+                )
+                .map_err(ServiceError::Validation)?;
+                self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
+                    .await
             }
-            self.require_worker(
-                &run.operator_id,
-                &dialog.worker_id,
-                &run.assignment_id,
-                &run.project_id,
-            )
-            .await?;
-            let result = ironloom_models::factory::ToolResult::new(
-                ironloom_models::factory::ToolResultData {
-                    tool_call_id: call.tool_call_id.clone(),
-                    status: outcome.status,
-                    content: outcome.content,
-                },
-            )
-            .map_err(ServiceError::Validation)?;
-            self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
-                .await
+            .await;
+            if let Some(owner) = owner {
+                owner.finish().await;
+            }
+            result
         })
     }
     async fn role_file(
@@ -77,12 +103,9 @@ impl FactoryBackend {
         original: &AssignmentRun,
         dialog: &RoleDialog,
         call: &ToolInvocation,
+        owner: Option<&owner_lease::LeaseWatch>,
     ) -> Result<FileOutcome, ServiceError> {
-        let key = actor(&format!(
-            "file-{}-{}",
-            dialog.worker_id.as_str(),
-            call.tool_call_id.as_str()
-        ))?;
+        let key = file_key(dialog, call)?;
         // A saved observation is a fact, never permission to execute a previous mutation again.
         if let Some(record) = self.store.get(FILE_OUTCOME, &key).await.map_err(database)? {
             let result: FileOutcome =
@@ -197,26 +220,32 @@ impl FactoryBackend {
                         MutationState::NotApplied,
                         file_failure(&run, dialog, call, "unavailable"),
                     ),
-                    Ok(()) => match native_file(workspace.root(), &proposal, scoped).await {
-                        Ok(content) => (
-                            MutationState::Applied,
-                            FileOutcome {
-                                assignment: run.assignment_id.clone(),
-                                worker: dialog.worker_id.clone(),
-                                invocation: call.clone(),
-                                status: ToolResultStatus::Succeeded,
-                                content,
-                            },
-                        ),
-                        Err(_) => (
-                            if proposal.writes() {
-                                MutationState::Uncertain
-                            } else {
-                                MutationState::NotApplied
-                            },
-                            file_failure(&run, dialog, call, "unavailable"),
-                        ),
-                    },
+                    Ok(()) if owner.is_some_and(|owner| owner.require_active().is_ok()) => {
+                        match native_file(workspace.root(), &proposal, scoped).await {
+                            Ok(content) => (
+                                MutationState::Applied,
+                                FileOutcome {
+                                    assignment: run.assignment_id.clone(),
+                                    worker: dialog.worker_id.clone(),
+                                    invocation: call.clone(),
+                                    status: ToolResultStatus::Succeeded,
+                                    content,
+                                },
+                            ),
+                            Err(_) => (
+                                if proposal.writes() {
+                                    MutationState::Uncertain
+                                } else {
+                                    MutationState::NotApplied
+                                },
+                                file_failure(&run, dialog, call, "unavailable"),
+                            ),
+                        }
+                    }
+                    Ok(()) => (
+                        MutationState::NotApplied,
+                        file_failure(&run, dialog, call, "unavailable"),
+                    ),
                 }
             }
         };
@@ -246,6 +275,13 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
+        if proposal.writes() {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         (*batch).commit(&value(&outcome)?).await.map_err(database)?;
         Ok(outcome)
     }
@@ -583,6 +619,13 @@ fn file_failure(
         status: ToolResultStatus::Failed,
         content: serde_json::json!({"outcome":reason}).to_string(),
     }
+}
+fn file_key(dialog: &RoleDialog, call: &ToolInvocation) -> Result<ActorId, ServiceError> {
+    actor(&format!(
+        "file-{}-{}",
+        dialog.worker_id.as_str(),
+        call.tool_call_id.as_str()
+    ))
 }
 async fn native_file(
     root: &std::path::Path,

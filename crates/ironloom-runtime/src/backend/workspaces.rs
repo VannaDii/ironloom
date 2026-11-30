@@ -155,10 +155,17 @@ impl FactoryBackend {
                         if pending.fence != claim.fence {
                             return Err(ServiceError::Conflict);
                         }
-                        batch
+                        let changed = batch
                             .observe_mutation(claim, &mutation, MutationState::Applied)
                             .await
                             .map_err(database)?;
+                        if changed {
+                            let changes = batch
+                                .dispatch_changes(&claim.assignment_id)
+                                .await
+                                .map_err(database)?;
+                            batch.append_changes(&changes).await.map_err(database)?;
+                        }
                     }
                     (*batch).commit(&value(&binding)?).await.map_err(database)?;
                     Ok(workspace)
@@ -169,10 +176,17 @@ impl FactoryBackend {
                         MutationState::Pending | MutationState::Uncertain
                     ) && pending.fence == claim.fence
                     {
-                        batch
+                        let changed = batch
                             .observe_mutation(claim, &mutation, MutationState::Uncertain)
                             .await
                             .map_err(database)?;
+                        if changed {
+                            let changes = batch
+                                .dispatch_changes(&claim.assignment_id)
+                                .await
+                                .map_err(database)?;
+                            batch.append_changes(&changes).await.map_err(database)?;
+                        }
                         (*batch).commit(&value(&binding)?).await.map_err(database)?;
                     }
                     Err(ServiceError::Unavailable)
@@ -315,10 +329,17 @@ impl FactoryBackend {
             )
             .await
             .map_err(|_| ServiceError::Unavailable)?;
-            batch
+            let changed = batch
                 .observe_mutation(claim, &mutation, MutationState::Applied)
                 .await
                 .map_err(database)?;
+            if changed {
+                let changes = batch
+                    .dispatch_changes(&claim.assignment_id)
+                    .await
+                    .map_err(database)?;
+                batch.append_changes(&changes).await.map_err(database)?;
+            }
             (*batch).commit(&value(&binding)?).await.map_err(database)?;
             Ok(())
         })

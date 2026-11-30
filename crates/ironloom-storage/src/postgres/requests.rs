@@ -172,13 +172,14 @@ impl Batch {
     /// authorize another decision/tool call. Terminal outcomes cannot be overwritten or regressed.
     /// A late cancellation intent preserves an uncertain/terminal execution fact and its outcome;
     /// the owning command receipt independently records that cancellation was requested.
+    /// Returns whether the locked original state or outcome actually changed.
     pub async fn observe_inference(
         &mut self,
         claim: &DispatchLease,
         id: &InferenceId,
         state: InferenceState,
         outcome: Option<&Value>,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<bool, DatabaseError> {
         // Keep the same dispatcher->request lock order as preparation and control operations.
         let _: Option<String> = sqlx::query_scalar(
             "SELECT assignment_id FROM ironloom.dispatch WHERE assignment_id=$1 FOR UPDATE",
@@ -205,17 +206,20 @@ impl Batch {
         if state == InferenceState::CancellationRequested
             && (previous.state == InferenceState::Uncertain || previous.state.terminal())
         {
-            return Ok(());
+            return Ok(false);
         }
         if !previous.state.permits(state) {
             return Err(DatabaseError::Conflict);
         }
         if previous.state.terminal() {
             return if previous.outcome.as_ref() == outcome {
-                Ok(())
+                Ok(false)
             } else {
                 Err(DatabaseError::Conflict)
             };
+        }
+        if previous.state == state && previous.outcome.as_ref() == outcome {
+            return Ok(false);
         }
         sqlx::query(
             "UPDATE ironloom.inference_requests SET state=$2,outcome=$3 WHERE inference_id=$1",
@@ -225,7 +229,7 @@ impl Batch {
         .bind(outcome)
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        Ok(true)
     }
 }
 

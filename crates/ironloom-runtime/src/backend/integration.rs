@@ -496,6 +496,11 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
             put_commit(&mut batch, claim, id, Some(revision), &record).await?;
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
             (*batch)
                 .commit(&serde_json::json!({"source_commit":id,"applied":true}))
                 .await
@@ -636,10 +641,17 @@ impl FactoryBackend {
                 &serde_json::json!({"source_commit_observation":id}),
             )
             .await?;
-        batch
+        let changed = batch
             .observe_mutation(claim, id, MutationState::Uncertain)
             .await
             .map_err(database)?;
+        if changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         (*batch)
             .commit(&serde_json::json!({"source_commit":id,"uncertain":true}))
             .await
@@ -723,12 +735,22 @@ impl FactoryBackend {
         if record.result.as_ref().is_some_and(|saved| saved != &result) {
             return Err(ServiceError::Conflict);
         }
+        let record_changed = record.result.is_none();
         record.result = Some(result);
-        batch
+        let changed = batch
             .observe_mutation(claim, &id, MutationState::Applied)
             .await
             .map_err(database)?;
-        put_commit(&mut batch, claim, &id, Some(revision), &record).await?;
+        if record_changed {
+            put_commit(&mut batch, claim, &id, Some(revision), &record).await?;
+        }
+        if changed || record_changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         (*batch)
             .commit(&serde_json::json!({"source_commit":id,"observed":true}))
             .await
