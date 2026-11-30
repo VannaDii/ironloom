@@ -28,6 +28,7 @@ use ironloom_policy::resources::{
     ledger::{PoolRecord, ResourceLedger, ResourceLedgerData},
 };
 use ironloom_storage::postgres::{dispatch::DispatchLease, resources::ResourceTransaction};
+pub use observations::ResourceObserverOwner;
 use state::{ResourceCatalog, ResourceCatalogData};
 
 /// Explicit infrastructure policy for an enabled physical pool; device preferences are not capacity.

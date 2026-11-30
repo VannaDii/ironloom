@@ -103,14 +103,36 @@ fn inconsistent_metal_handles_cannot_select_a_different_registry_device() {
 #[test]
 fn selected_runner_descriptor_is_inert_and_does_not_bind_an_unselected_executable() {
     use ironloom_models::devices::native::ProcessRunner;
-    let original = ProcessRunner::new(Some("/selected/nvidia".into()), Some("/unused/metal".into())).unwrap();
-    let unrelated = ProcessRunner::new(Some("/selected/nvidia".into()), Some("/other/metal".into())).unwrap();
-    let changed = ProcessRunner::new(Some("/changed/nvidia".into()), Some("/unused/metal".into())).unwrap();
-    assert_eq!(original.configuration_binding(Probe::Nvidia), unrelated.configuration_binding(Probe::Nvidia));
-    assert_ne!(original.configuration_binding(Probe::Nvidia), changed.configuration_binding(Probe::Nvidia));
-    assert_ne!(original.configuration_binding(Probe::Nvidia), original.configuration_binding(Probe::Metal));
-    let selected = NativeDevices::new(HostId::new("original-host").unwrap(), Probe::Nvidia, Arc::new(original));
+    let original = ProcessRunner::new(
+        Some("/selected/nvidia".into()),
+        Some("/unused/metal".into()),
+    )
+    .unwrap();
+    let unrelated =
+        ProcessRunner::new(Some("/selected/nvidia".into()), Some("/other/metal".into())).unwrap();
+    let changed =
+        ProcessRunner::new(Some("/changed/nvidia".into()), Some("/unused/metal".into())).unwrap();
+    assert_eq!(
+        original.configuration_binding(Probe::Nvidia),
+        unrelated.configuration_binding(Probe::Nvidia)
+    );
+    assert_ne!(
+        original.configuration_binding(Probe::Nvidia),
+        changed.configuration_binding(Probe::Nvidia)
+    );
+    assert_ne!(
+        original.configuration_binding(Probe::Nvidia),
+        original.configuration_binding(Probe::Metal)
+    );
+    let selected = NativeDevices::new(
+        HostId::new("original-host").unwrap(),
+        Probe::Nvidia,
+        Arc::new(original),
+    );
     assert_eq!(selected.descriptor().host.as_str(), "original-host");
     assert_eq!(selected.descriptor().probe, Probe::Nvidia);
-    assert_eq!(selected.descriptor().runner_binding, unrelated.configuration_binding(Probe::Nvidia));
+    assert_eq!(
+        selected.descriptor().runner_binding,
+        unrelated.configuration_binding(Probe::Nvidia)
+    );
 }

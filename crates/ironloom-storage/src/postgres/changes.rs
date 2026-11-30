@@ -1,8 +1,8 @@
 //! Internal committed state changes. Notifications wake readers; durable scoped rows are authoritative.
 use super::{DatabaseError, Store, dispatch::DispatchLease};
 use ironloom_core::{
-    ActorId, AssignmentId, ConversationId, Counter, DeviceId, InstallationId, NodeId, OperatorId,
-    ProjectId,
+    ActorId, AssignmentId, ConversationId, Counter, DeviceId, HostId, InstallationId, NodeId,
+    OperatorId, ProjectId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,6 +50,8 @@ pub enum ChangeScope {
     Installation(InstallationId),
     /// One canonical physical resource pool, not a node or alias view.
     ResourcePool(DeviceId),
+    /// One installation-bound physical host observer, never a node alias.
+    ResourceObserver(HostId),
     /// One original download/inventory identity.
     Download(ActorId),
 }
@@ -106,6 +108,13 @@ pub enum LeaseTransition {
 pub enum Change {
     /// State in this exact aggregate changed; read it only at the actual event/action boundary.
     StateChanged {},
+    /// Exact readonly observer owner deadline; renewals do not invalidate configuration.
+    ResourceObserverLease {
+        /// Original nonsecret observer binding and current database deadline.
+        claim: super::resource_observers::ObserverDeadline,
+        /// Existing lease transition semantics.
+        transition: LeaseTransition,
+    },
     /// Deliver the exact deadline to expiry scheduling without a renewal-driven status query.
     LeaseChanged {
         /// Existing original dispatch identity and deadline.
@@ -130,6 +139,12 @@ impl ChangeInput {
                 || claim.expires_at_ms.get() == 0)
         {
             return Err(DatabaseError::Conflict);
+        }
+        if let Change::ResourceObserverLease { claim, .. } = &self.change {
+            claim.validate()?;
+            if self.scope != ChangeScope::ResourceObserver(claim.host_id.clone()) {
+                return Err(DatabaseError::Conflict);
+            }
         }
         Ok(())
     }

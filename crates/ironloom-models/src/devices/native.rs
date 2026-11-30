@@ -180,7 +180,12 @@ impl NativeDevices {
             probe,
             runner_binding: runner.configuration_binding(probe),
         };
-        Self { host, probe, runner, descriptor }
+        Self {
+            host,
+            probe,
+            runner,
+            descriptor,
+        }
     }
     /// Returns only the originally selected immutable adapter binding, without a device read.
     pub fn descriptor(&self) -> &NativeObserverDescriptor {
