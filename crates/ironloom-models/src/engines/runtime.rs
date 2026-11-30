@@ -59,6 +59,7 @@ pub struct HelperLaunch {
 /// Live child handle whose durable process identity has already been committed by the service.
 pub struct OwnedHelper {
     /// Exact child launched through the service's parent-death boundary, never an attached PID.
+    /// Original stdout/stderr must be piped and transferred intact to the helper output owner.
     pub child: tokio::process::Child,
     /// Service-owned process record including node, boot/start identity and residency fence.
     pub process_id: ActorId,
