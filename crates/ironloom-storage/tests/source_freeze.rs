@@ -884,6 +884,8 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
             .state,
         ProcessState::Uncertain
     );
+    drop(completions);
+    store.close().await;
     drop(store);
     pool.close().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
