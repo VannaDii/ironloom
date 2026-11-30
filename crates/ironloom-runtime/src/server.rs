@@ -14,6 +14,10 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
 
 const OIDC_ENV: &str = "IRONLOOM_OIDC_CONNECTIONS";
+// The runtime image installs Alpine's bubblewrap package at this absolute path.
+// Selecting the adapter does not establish namespace/seccomp availability.
+#[cfg(target_os = "linux")]
+const PACKAGED_BUBBLEWRAP: &str = "/usr/bin/bwrap";
 /// Redacted configuration/dependency failure. Never print connection strings, keys or issuer responses.
 #[derive(Debug, thiserror::Error)]
 #[error("factory service configuration or dependency unavailable")]
@@ -202,24 +206,31 @@ async fn serve_selected(
         .map_err(|_| StartupError)?,
     );
     let public_url = required(ironloom_config::IRONLOOM_PUBLIC_URL_ENV)?;
-    let backend = Arc::new(
-        FactoryBackend::new(
-            store.clone(),
-            auth.clone(),
-            authority.clone(),
-            BackendInfrastructure {
-                node_id: node.node_id,
-                projects_root: node.roots.projects.clone().into(),
-                providers: Default::default(),
-                engines: vec![],
-                devices: vec![],
-                sandbox_available: false,
-            },
+    let backend = FactoryBackend::new(
+        store.clone(),
+        auth.clone(),
+        authority.clone(),
+        BackendInfrastructure {
+            node_id: node.node_id,
+            projects_root: node.roots.projects.clone().into(),
+            providers: Default::default(),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: false,
+        },
+    )
+    .await
+    .map_err(|_| StartupError)?
+    .with_remote_http();
+    #[cfg(target_os = "linux")]
+    let backend = backend.with_command_runner(Arc::new(
+        ironloom_workers::sandbox::Runner::new(
+            std::env::current_exe().map_err(|_| StartupError)?,
+            PACKAGED_BUBBLEWRAP.into(),
         )
-        .await
-        .map_err(|_| StartupError)?
-        .with_remote_http(),
-    );
+        .map_err(|_| StartupError)?,
+    ));
+    let backend = Arc::new(backend);
     let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
     let limits = crate::configured_download_limits().map_err(|_| StartupError)?;
     let downloads = Arc::new(
