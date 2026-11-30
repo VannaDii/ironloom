@@ -260,6 +260,12 @@ void _validateModel(WireModel model) {
       if ((v.workerId != null) != (v.assignmentId != null)) {
         _fail('assignment_id', 'delegation_required');
       }
+    case InstructionCopiesProjection v:
+      if (v.copies.any(
+        (copy) => copy.assignmentId.value != v.assignmentId.value,
+      )) {
+        _fail('copies', 'assignment_mismatch');
+      }
     case InstructionCopy v:
       if (v.acknowledgedRevision > v.revision) {
         _fail('acknowledged_revision', 'future_revision');

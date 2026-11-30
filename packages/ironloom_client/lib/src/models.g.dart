@@ -7255,6 +7255,75 @@ final class InstructionCommand implements WireModel {
   };
 }
 
+final class DownloadProjection implements WireModel {
+  factory DownloadProjection({
+    required DownloadProgress progress,
+    required Counter watermark,
+  }) => DownloadProjection.fromJson({
+    'progress': _json(progress),
+    'watermark': _json(watermark),
+  });
+  DownloadProjection._(this.progress, this.watermark);
+  factory DownloadProjection.fromJson(Object? json) {
+    final r = _Reader(json, ["progress", "watermark"]);
+    final value = DownloadProjection._(
+      r.read('progress', DownloadProgress.fromJson),
+      r.read('watermark', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final DownloadProgress progress;
+  final Counter watermark;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'progress': _json(progress),
+    'watermark': _json(watermark),
+  };
+}
+
+final class InstructionCopiesProjection implements WireModel {
+  factory InstructionCopiesProjection({
+    required AssignmentId assignmentId,
+    required List<InstructionCopy> copies,
+    required Counter watermark,
+  }) => InstructionCopiesProjection.fromJson({
+    'assignment_id': _json(assignmentId),
+    'copies': _json(copies),
+    'watermark': _json(watermark),
+  });
+  InstructionCopiesProjection._(this.assignmentId, this.copies, this.watermark);
+  factory InstructionCopiesProjection.fromJson(Object? json) {
+    final r = _Reader(json, ["assignment_id", "copies", "watermark"]);
+    final value = InstructionCopiesProjection._(
+      r.read('assignment_id', AssignmentId.fromJson),
+      r.read('copies', (v) => _list(v, InstructionCopy.fromJson)),
+      r.read('watermark', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final AssignmentId assignmentId;
+  final List<InstructionCopy> copies;
+  final Counter watermark;
+  @override
+  void validate() {
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'assignment_id': _json(assignmentId),
+    'copies': _json(copies),
+    'watermark': _json(watermark),
+  };
+}
+
 final class Lesson implements WireModel {
   factory Lesson({
     required LessonId lessonId,

@@ -61,12 +61,17 @@ pub fn router(state: FactoryTransport) -> Router {
         .route("/api/v1/models/search", axum::routing::post(source_search))
         .route("/api/v1/models/downloads", axum::routing::post(download))
         .route("/api/v1/models/downloads/{id}", get(download_status))
+        .route("/api/v1/models/downloads/{id}/events", get(download_events))
         .route("/api/v1/credentials", get(credentials).post(credential))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
         .route(
             "/api/v1/assignments/{id}/instructions",
             get(instruction_copies),
+        )
+        .route(
+            "/api/v1/assignments/{id}/instructions/events",
+            get(instruction_copy_events),
         )
         .route("/api/v1/sessions", get(sessions).post(create_conversation))
         .route("/api/v1/sessions/{id}/snapshot", get(snapshot))
@@ -601,4 +606,94 @@ async fn model_files(
         .await
         .map(Json)
         .map_err(HttpError)
+}
+
+fn projection_after(headers: &HeaderMap) -> Result<Option<Counter>, HttpError> {
+    headers
+        .get("last-event-id")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(Counter::new)
+                .ok_or_else(|| {
+                    HttpError(ServiceError::Validation(
+                        ironloom_core::validation::ValidationErrors::field(
+                            "watermark",
+                            "invalid_counter",
+                        ),
+                    ))
+                })
+        })
+        .transpose()
+}
+fn projection_response(
+    subscription: crate::backend::StateProjectionSubscription,
+    name: &'static str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use futures_util::StreamExt;
+    let stream =
+        tokio_stream::wrappers::ReceiverStream::new(subscription.updates).map(move |result| {
+            let event = match result {
+                Ok(projection) => axum::response::sse::Event::default()
+                    .event(name)
+                    .id(projection.watermark().get().to_string())
+                    .json_data(projection)
+                    .expect("validated typed projection serializes"),
+                Err(error) => axum::response::sse::Event::default()
+                    .event("ironloom.error")
+                    .json_data(error)
+                    .expect("redacted service error serializes"),
+            };
+            Ok::<_, std::convert::Infallible>(event)
+        });
+    axum::response::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+async fn download_events(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<axum::response::Response, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let id = ActorId::new(raw).map_err(|_| {
+        HttpError(ServiceError::Validation(
+            ironloom_core::validation::ValidationErrors::field("download_id", "invalid_identity"),
+        ))
+    })?;
+    let subscription = state
+        .backend
+        .subscribe_download_progress(session, id, projection_after(&headers)?)
+        .await
+        .map_err(HttpError)?;
+    Ok(projection_response(subscription, "ironloom.download"))
+}
+async fn instruction_copy_events(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<axum::response::Response, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let id = AssignmentId::new(raw).map_err(|_| {
+        HttpError(ServiceError::Validation(
+            ironloom_core::validation::ValidationErrors::field("assignment_id", "invalid_identity"),
+        ))
+    })?;
+    let subscription = state
+        .backend
+        .subscribe_instruction_copies(session, id, projection_after(&headers)?)
+        .await
+        .map_err(HttpError)?;
+    Ok(projection_response(subscription, "ironloom.instructions"))
 }

@@ -328,6 +328,30 @@ impl Store {
             },
         ))
     }
+    /// Reads the complete assignment record list and scope head in one SQL snapshot.
+    /// The service bounds its transport and validates payload ownership/current access.
+    pub async fn assignment_records_with_change_cursor(
+        &self,
+        kind: &str,
+        assignment: &AssignmentId,
+    ) -> Result<(Vec<super::Record>, ChangeCursor), DatabaseError> {
+        let scope = ChangeScope::Assignment(assignment.clone());
+        let rows = sqlx::query("SELECT h.sequence::text AS head,r.revision::text,r.project_id,r.assignment_id,r.body FROM (SELECT COALESCE((SELECT sequence FROM ironloom.change_heads WHERE scope=$1),0) AS sequence) h LEFT JOIN LATERAL (SELECT revision,project_id,assignment_id,body FROM ironloom.records WHERE kind=$2 AND assignment_id=$3 ORDER BY record_id COLLATE \"C\") r ON TRUE")
+            .bind(scope.key()?).bind(kind).bind(assignment.as_str()).fetch_all(&self.pool).await?;
+        let sequence = rows
+            .first()
+            .ok_or(DatabaseError::Corrupt)?
+            .get::<String, _>("head")
+            .parse()
+            .map_err(|_| DatabaseError::Corrupt)?;
+        let mut records = Vec::new();
+        for row in rows {
+            if row.get::<Option<String>, _>("revision").is_some() {
+                records.push(super::record(row)?);
+            }
+        }
+        Ok((records, ChangeCursor { scope, sequence }))
+    }
     /// Registers local receipt after LISTEN is active and before the caller takes a snapshot/replays.
     /// All clones/subscribers share one dedicated listener derived from the existing database config.
     pub async fn subscribe_changes(
