@@ -12,6 +12,7 @@ use std::{
 };
 use tokio::process::{Child, Command};
 mod process;
+mod readiness;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POSTGRES_MAJOR: &str = "18";
@@ -56,8 +57,29 @@ pub struct DependencyServices {
     postgres_bin: PathBuf,
     cluster: Option<ManagedCluster>,
     fga_application: String,
+    probes: Vec<ironloom_storage::managed::ManagedProbe>,
 }
 impl DependencyServices {
+    /// Current local managed bootstrap observation; never service lifecycle authority.
+    pub fn managed_observation(
+        &self,
+        service: ManagedService,
+    ) -> Option<ironloom_storage::managed::ManagedProbeSnapshot> {
+        self.probes
+            .iter()
+            .find(|probe| probe.service() == service)
+            .map(|probe| probe.current())
+    }
+    /// Shares persisted current bootstrap state without starting another probe loop.
+    pub fn subscribe_managed(
+        &self,
+        service: ManagedService,
+    ) -> Option<tokio::sync::watch::Receiver<ironloom_storage::managed::ManagedProbeSnapshot>> {
+        self.probes
+            .iter()
+            .find(|probe| probe.service() == service)
+            .map(|probe| probe.subscribe())
+    }
     /// Resolves explicit external endpoints or starts/attaches the designated native services.
     /// No configured external failure falls back to managed storage; no mode initializes Ironloom.
     pub async fn open(
@@ -164,6 +186,7 @@ impl DependencyServices {
             postgres_bin: binary(config, "pg_ctl"),
             cluster: None,
             fga_application: String::new(),
+            probes: Vec::new(),
         };
         if manage_pg {
             let material = material.as_ref().ok_or(DependencyError)?;
@@ -237,7 +260,10 @@ impl DependencyServices {
                 record_child(state_ref, ManagedService::Postgres, material, &child).await?;
                 result.postgres = Some(child);
             }
-            let database = wait_database(&admin).await?;
+            let (database, probe) = readiness::database(state_ref, material, &admin).await?;
+            if let Some(probe) = probe {
+                result.probes.push(probe);
+            }
             if !initialized {
                 database.provision(material).await?;
             }
@@ -253,7 +279,7 @@ impl DependencyServices {
             result.cluster = Some(cluster);
         }
         // External and managed selected application connections authenticate before returning.
-        let database = wait_database(&result.database_url).await?;
+        let database = connect_database(&result.database_url).await?;
         database.close().await;
         if manage_fga {
             let state_ref = state.as_ref().ok_or(DependencyError)?;
@@ -286,7 +312,7 @@ impl DependencyServices {
             let endpoint = format!("http://{LOOPBACK}:{port}/");
             version(&config.openfga_bin, OPENFGA_VERSION, false).await?;
             if !fresh {
-                let database = wait_database(&datastore).await?;
+                let database = connect_database(&datastore).await?;
                 database.require_initialized().await?;
                 database.close().await;
                 ironloom_storage::grant_changes::require_grant_hook(&datastore)
@@ -299,14 +325,14 @@ impl DependencyServices {
             {
                 // A live recovered FGA may need to reconnect after PostgreSQL restarts.
                 // Wait for the same authenticated service; never launch a second process.
-                wait_fga(&endpoint, Some(&material.openfga_token)).await?;
+                // The single shared bounded probe below waits for this original process.
             } else if !already_ready {
                 if !state_ref.is_owner() {
                     return Err(DependencyError);
                 }
                 require_previous_stopped(state_ref, ManagedService::OpenFga, material).await?;
                 if mode != DependencyMode::Serve && fresh {
-                    let database = wait_database(&datastore).await?;
+                    let database = connect_database(&datastore).await?;
                     database.require_empty().await?;
                     database.close().await;
                     run(Command::new(&config.openfga_bin)
@@ -317,7 +343,7 @@ impl DependencyServices {
                 } else if fresh {
                     return Err(DependencyError);
                 }
-                let database = wait_database(&datastore).await?;
+                let database = connect_database(&datastore).await?;
                 database.require_initialized().await?;
                 database.close().await;
                 if fresh {
@@ -350,11 +376,16 @@ impl DependencyServices {
             ironloom_storage::grant_changes::require_grant_hook(&datastore)
                 .await
                 .map_err(|_| DependencyError)?;
-            wait_fga(&endpoint, Some(&material.openfga_token)).await?;
+            let probe = readiness::openfga(state_ref, material, &endpoint, already_ready).await?;
+            if let Some(probe) = probe {
+                result.probes.push(probe);
+            }
             result.openfga_url = Some(endpoint);
             result.openfga_token = Some(material.openfga_token.clone());
-        } else if let Some(endpoint) = &result.openfga_url {
-            wait_fga(endpoint, result.openfga_token.as_deref()).await?;
+        } else if let Some(endpoint) = &result.openfga_url
+            && !fga_ready(endpoint, result.openfga_token.as_deref()).await
+        {
+            return Err(DependencyError);
         }
         result.consumer = Some(ManagedConsumer::open(&result.database_url).await?);
         if let Some(state) = &mut state {
@@ -554,17 +585,12 @@ async fn version(binary: &Path, expected: &str, postgres: bool) -> Result<(), De
     let valid = version_matches(&version, expected, postgres);
     if valid { Ok(()) } else { Err(DependencyError) }
 }
-async fn wait_database(url: &str) -> Result<ManagedDatabase, DependencyError> {
-    tokio::time::timeout(START_TIMEOUT, async {
-        loop {
-            if let Ok(database) = ManagedDatabase::connect(url).await {
-                return database;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_| DependencyError)
+async fn connect_database(url: &str) -> Result<ManagedDatabase, DependencyError> {
+    Ok(
+        tokio::time::timeout(START_TIMEOUT, ManagedDatabase::connect_primary(url))
+            .await
+            .map_err(|_| DependencyError)??,
+    )
 }
 async fn fga_ready(endpoint: &str, token: Option<&str>) -> bool {
     let Ok(mut url) = url::Url::parse(endpoint) else {
@@ -593,18 +619,6 @@ async fn fga_ready(endpoint: &str, token: Option<&str>) -> bool {
         .send()
         .await
         .is_ok_and(|response| response.status().is_success())
-}
-async fn wait_fga(endpoint: &str, token: Option<&str>) -> Result<(), DependencyError> {
-    tokio::time::timeout(START_TIMEOUT, async {
-        loop {
-            if fga_ready(endpoint, token).await {
-                return;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_| DependencyError)
 }
 async fn previous_running(
     state: &ManagedState,
