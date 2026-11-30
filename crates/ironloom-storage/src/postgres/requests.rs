@@ -170,6 +170,8 @@ impl Batch {
     }
     /// Records only this request owner's observations, including after lease expiry. Facts do not
     /// authorize another decision/tool call. Terminal outcomes cannot be overwritten or regressed.
+    /// A late cancellation intent preserves an uncertain/terminal execution fact and its outcome;
+    /// the owning command receipt independently records that cancellation was requested.
     pub async fn observe_inference(
         &mut self,
         claim: &DispatchLease,
@@ -195,8 +197,17 @@ impl Batch {
             || previous.node != claim.node_id
             || previous.instance != claim.instance
             || previous.fence != claim.fence
-            || !previous.state.permits(state)
         {
+            return Err(DatabaseError::Conflict);
+        }
+        // A cancellation request says nothing new about physical execution. Keep the original
+        // owner validation above, but never downgrade an already recorded execution observation.
+        if state == InferenceState::CancellationRequested
+            && (previous.state == InferenceState::Uncertain || previous.state.terminal())
+        {
+            return Ok(());
+        }
+        if !previous.state.permits(state) {
             return Err(DatabaseError::Conflict);
         }
         if previous.state.terminal() {
