@@ -171,6 +171,11 @@ pub(super) async fn revoked_origin_control(
         .await
         .unwrap();
     let cursor = before.last().unwrap().cursor.clone();
+    // The shared owner confirms its canonical lease before every fresh participant admission.
+    // Release must retain the actual locked database deadline, not the earlier caller copy.
+    let live = store.observe_claim(&claim).await.unwrap().claim;
+    assert_eq!(live.instance, claim.instance);
+    assert_eq!(live.fence, claim.fence);
     let observed = backend.reconcile_control_boundary(&claim).await;
     assert!(
         observed.is_ok(),
@@ -195,7 +200,7 @@ pub(super) async fn revoked_origin_control(
     );
     assert_eq!(
         events.last().unwrap().change,
-        claim.change(LeaseTransition::Released).change
+        live.change(LeaseTransition::Released).change
     );
     assert_eq!(
         stopped.session.last_human_interaction_ms,
