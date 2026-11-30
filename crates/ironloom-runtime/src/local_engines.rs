@@ -24,11 +24,15 @@ use tokio::sync::Mutex;
 pub(crate) enum ResourceWaitReason {
     Memory,
     Concurrency,
+    Observation,
 }
 impl ResourceWaitReason {
     /// Safe durable explanation; it carries no inferred model or replacement placement.
     pub(crate) fn explanation(self) -> &'static str {
         match self {
+            Self::Observation => {
+                "The selected registered host needs a fresh current-owner pressure publication; no model demand or capacity is inferred."
+            }
             Self::Memory => {
                 "Selected pool memory remains unavailable; active, uncertain or unreachable original owners are protected."
             }
@@ -109,9 +113,15 @@ impl LocalEngineInstallation for PinnedLlamaInstallation {
 
 /// Service-owned physical handles, not an allocator or durable authority. A reconstructed service
 /// cannot adopt a Ready record whose original handle is missing. Keep one instance per service.
+enum PressureSource {
+    Unconfigured,
+    Unregistered(Arc<ironloom_models::devices::native::NativeDevices>),
+    Registered,
+}
+/// Service-owned original engine handles with an explicitly selected pressure source mode.
 pub struct LocalEngineOwners {
     installations: Vec<Arc<dyn LocalEngineInstallation>>,
-    observer: Option<Arc<ironloom_models::devices::native::NativeDevices>>,
+    observer: PressureSource,
     residents: Mutex<BTreeMap<ResidentModelId, Arc<OwnedEngine>>>,
 }
 impl LocalEngineOwners {
@@ -127,7 +137,7 @@ impl LocalEngineOwners {
         }
         Ok(Self {
             installations,
-            observer: None,
+            observer: PressureSource::Unconfigured,
             residents: Mutex::new(BTreeMap::new()),
         })
     }
@@ -139,8 +149,30 @@ impl LocalEngineOwners {
         mut self,
         observer: Arc<ironloom_models::devices::native::NativeDevices>,
     ) -> Self {
-        self.observer = Some(observer);
+        self.observer = PressureSource::Unregistered(observer);
         self
+    }
+
+    /// Selects shared registered-host pressure, never per-request probes or outage fallback.
+    /// Ownership is composed separately through the service's shared observer task.
+    pub fn with_registered_observer(mut self) -> Self {
+        self.observer = PressureSource::Registered;
+        self
+    }
+    async fn reserve_capacity(
+        &self,
+        backend: &FactoryBackend,
+        binding: &crate::backend::EngineRequestBinding,
+        requirements: &EngineRequirements,
+    ) -> Result<EngineReservation, ServiceError> {
+        match &self.observer {
+            PressureSource::Registered => {
+                backend
+                    .reserve_registered_engine_capacity(binding, requirements)
+                    .await
+            }
+            _ => backend.reserve_engine_capacity(binding, requirements).await,
+        }
     }
 
     /// Routes one centrally ordered idle victim to its retained original handle. No missing or
@@ -184,11 +216,13 @@ impl LocalEngineOwners {
         &self,
         backend: &FactoryBackend,
     ) -> Result<(), ServiceError> {
-        backend
-            .refresh_service_resource_catalog(
-                self.observer.as_deref().ok_or(ServiceError::Unavailable)?,
-            )
-            .await
+        match &self.observer {
+            PressureSource::Registered => Ok(()),
+            PressureSource::Unregistered(observer) => {
+                backend.refresh_service_resource_catalog(observer).await
+            }
+            PressureSource::Unconfigured => Err(ServiceError::Unavailable),
+        }
     }
 
     /// Reports only a retained original eligible handle; this is a scheduling hint, not admission.
@@ -255,10 +289,9 @@ impl LocalEngineOwners {
         let admission = match backend.reuse_ready_engine(&binding, &requirements).await? {
             Some(admission) => admission,
             None => {
-                let observer = self.observer.as_ref().ok_or(ServiceError::Unavailable)?;
-                backend.refresh_service_resource_catalog(observer).await?;
-                let mut attempt = backend
-                    .reserve_engine_capacity(&binding, &requirements)
+                self.refresh_wait_pressure(&backend).await?;
+                let mut attempt = self
+                    .reserve_capacity(&backend, &binding, &requirements)
                     .await?;
                 if matches!(
                     attempt,
@@ -292,9 +325,9 @@ impl LocalEngineOwners {
                             continue;
                         }
                         self.residents.lock().await.remove(&candidate.resident_id);
-                        backend.refresh_service_resource_catalog(observer).await?;
-                        attempt = backend
-                            .reserve_engine_capacity(&binding, &requirements)
+                        self.refresh_wait_pressure(&backend).await?;
+                        attempt = self
+                            .reserve_capacity(&backend, &binding, &requirements)
                             .await?;
                         if !matches!(
                             attempt,
@@ -315,6 +348,12 @@ impl LocalEngineOwners {
                     EngineReservation::Capacity(AdmissionFailure::Concurrency, revision) => {
                         return Ok(LocalPreparation::Waiting(
                             ResourceWaitReason::Concurrency,
+                            Box::new(ResourceWaitCapacity::new(&binding, requirements, revision)),
+                        ));
+                    }
+                    EngineReservation::Observation(revision) => {
+                        return Ok(LocalPreparation::Waiting(
+                            ResourceWaitReason::Observation,
                             Box::new(ResourceWaitCapacity::new(&binding, requirements, revision)),
                         ));
                     }

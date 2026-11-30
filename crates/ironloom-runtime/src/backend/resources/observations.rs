@@ -142,6 +142,45 @@ impl FactoryBackend {
             pools: pools.into_iter().collect(),
         })
     }
+    /// Reads only the immutable selected mapping/policy at an actual composition/capture boundary.
+    /// Successful publication schedules from its real receipt; failures never refresh old pressure.
+    pub(in crate::backend) async fn resource_observer_schedule(
+        &self,
+        devices: &NativeDevices,
+        instance: &ActorId,
+        received: bool,
+    ) -> Result<(ObserverBinding, std::time::Duration), ServiceError> {
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let (_, catalog) = resource_state(&mut tx).await?;
+        let binding = self.resource_observer_binding(devices, instance, &catalog)?;
+        let now = tx.database_time_ms().await.map_err(database)?;
+        let mut delay = None;
+        for id in &binding.pools {
+            let pool = catalog
+                .ledger
+                .pools
+                .iter()
+                .find(|pool| pool.device_id == *id)
+                .ok_or(ServiceError::Conflict)?;
+            let age = pool.max_age_ms.get();
+            if age == 0 {
+                return Err(ServiceError::Conflict);
+            }
+            let millis = if received {
+                pool.observed_at_ms
+                    .get()
+                    .checked_add(age)
+                    .ok_or(ServiceError::Conflict)?
+                    .saturating_sub(now)
+            } else {
+                age
+            };
+            delay = Some(delay.map_or(millis, |previous: u64| previous.min(millis)));
+        }
+        let delay = std::time::Duration::from_millis(delay.ok_or(ServiceError::Unavailable)?);
+        tx.commit().await.map_err(database)?;
+        Ok((binding, delay))
+    }
     /// Captures fresh pressure through the explicitly selected native metadata adapter outside
     /// database locks. Rechecks current management authority and the exact pre-capture catalog
     /// revision before publishing. Concurrent invalidation rejects the capture; node wall-clock

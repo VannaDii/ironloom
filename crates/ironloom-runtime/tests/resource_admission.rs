@@ -4476,3 +4476,256 @@ async fn registered_observer_fences_late_capture_and_requires_new_publication_wi
     );
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted CPU metadata only"]
+async fn shared_host_observer_contenders_retain_original_read_and_publish_only_current_pressure() {
+    use ironloom_models::devices::native::{NativeDevices, Probe};
+    const WAIT: Duration = Duration::from_secs(5);
+    const QUIET: Duration = Duration::from_millis(100);
+    let (fixture, database) = fresh_fixture(120_000).await;
+    let request = fixture.case("shared-observer", "4096").await;
+    let host = request.load.selection.devices[0].host_id.clone();
+    let first_read = Arc::new(ScriptedRefreshRead::default());
+    let second_read = Arc::new(ScriptedRefreshRead::default());
+    let first_devices = Arc::new(NativeDevices::new(
+        host.clone(),
+        Probe::Nvidia,
+        first_read.clone(),
+    ));
+    let second_devices = Arc::new(NativeDevices::new(
+        host.clone(),
+        Probe::Nvidia,
+        second_read.clone(),
+    ));
+    let first = fixture
+        .backend
+        .spawn_shared_resource_observer(first_devices, id("shared-first"))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, first_read.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let original = fixture
+        .store
+        .resource_observer_snapshot(&host)
+        .await
+        .unwrap()
+        .owner
+        .unwrap()
+        .0;
+    let second = fixture
+        .backend
+        .spawn_shared_resource_observer(second_devices, id("shared-second"))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(QUIET, second_read.entered.acquire())
+            .await
+            .is_err(),
+        "another viewer must not perform an unowned capture"
+    );
+    assert!(
+        fixture
+            .backend
+            .reserve_engine(&request, &requirements())
+            .await
+            .is_err(),
+        "registered pressure without a current publication is historical"
+    );
+    drop(first);
+    assert!(
+        tokio::time::timeout(QUIET, second_read.entered.acquire())
+            .await
+            .is_err(),
+        "caller loss cannot claim the original read stopped"
+    );
+    first_read.release.add_permits(1);
+    tokio::time::timeout(WAIT, second_read.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let replacement = fixture
+        .store
+        .resource_observer_snapshot(&host)
+        .await
+        .unwrap()
+        .owner
+        .unwrap()
+        .0;
+    assert!(replacement.fence > original.fence);
+    assert_eq!(replacement.binding.instance, id("shared-second"));
+    let mut published = fixture
+        .store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::ResourcePool(
+                request.load.selection.devices[0].device_id.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    second_read.release.add_permits(1);
+    tokio::time::timeout(WAIT, published.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let admitted = fixture
+        .backend
+        .reserve_engine(&request, &requirements())
+        .await
+        .unwrap();
+    assert_eq!(admitted.reservations.len(), 1);
+    assert!(
+        tokio::time::timeout(QUIET, second_read.entered.acquire())
+            .await
+            .is_err(),
+        "quiet consumers do not probe or reread on an internal timer"
+    );
+    assert_eq!(first_read.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second_read.calls.load(Ordering::SeqCst), 1);
+    let physical = fixture.state().await;
+    second.shutdown().await.unwrap();
+    assert_eq!(
+        fixture.state().await,
+        physical,
+        "releasing the observer preserves original reservations and resident facts"
+    );
+    drop(published);
+    database.cleanup(fixture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted CPU observations and engine fixtures only"]
+async fn registered_observation_wait_requeues_only_after_real_current_publication() {
+    use ironloom_models::devices::native::{NativeDevices, Probe};
+    use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
+    const WAIT: Duration = Duration::from_secs(5);
+    let (mut fixture, database) = fresh_fixture(120_000).await;
+    let request = fixture.case("registered-observation-wait", "4096").await;
+    let driver = scripted_driver(&request);
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+            driver: driver.clone(),
+            complete: true,
+        })])
+        .unwrap()
+        .with_registered_observer(),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    let result = tokio::time::timeout(
+        WAIT,
+        fixture
+            .backend
+            .clone()
+            .start_configured_assignment(request.claim.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(matches!(result, AssignmentProgress::WaitingForResources));
+    let wait = fixture
+        .store
+        .get(
+            "assignment_resource_wait",
+            &id(request.claim.assignment_id.as_str()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait.body["reason"], "observation");
+    assert_eq!(wait.body["released"], true);
+    assert!(driver.kernel.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        driver.entered.available_permits(),
+        0,
+        "missing observer record never selects an unowned probe or engine load"
+    );
+    let waker = fixture.backend.spawn_resource_wait_waker().await.unwrap();
+    assert!(
+        fixture
+            .backend
+            .wake_resource_waits(None)
+            .await
+            .unwrap()
+            .requeued
+            .is_empty()
+    );
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(NativeDevices::new(
+        request.load.selection.devices[0].host_id.clone(),
+        Probe::Nvidia,
+        reader.clone(),
+    ));
+    let observer = fixture
+        .backend
+        .spawn_shared_resource_observer(devices, id("observation-wait-owner"))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut node = fixture
+        .store
+        .subscribe_current_changes(ironloom_storage::postgres::changes::ChangeScope::Node(
+            fixture.node.clone(),
+        ))
+        .await
+        .unwrap();
+    reader.release.add_permits(1);
+    let claim = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(claim) = fixture
+                .store
+                .claim_next(
+                    &fixture.node,
+                    &id("shared-service-instance"),
+                    Duration::from_secs(120),
+                )
+                .await
+                .unwrap()
+            {
+                break claim;
+            }
+            node.next().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(claim.assignment_id, request.claim.assignment_id);
+    assert!(claim.fence > request.claim.fence);
+    assert!(
+        driver.kernel.requests.lock().unwrap().is_empty(),
+        "event wake uses Resume, never inference or allocation"
+    );
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+    driver.release.add_permits(1);
+    finish_configured_local(
+        fixture.backend.clone().start_configured_assignment(claim),
+        &driver,
+    )
+    .await;
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        1,
+        "registered consumers reuse current pressure without a waiter probe"
+    );
+    assert!(
+        owners
+            .evict_idle(&fixture.backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+            .unwrap()
+    );
+    waker.shutdown().await.unwrap();
+    observer.shutdown().await.unwrap();
+    drop(node);
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}

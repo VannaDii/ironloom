@@ -288,6 +288,19 @@ impl FactoryBackend {
         self.require_resource_management(session).await?;
         Ok(transaction)
     }
+    /// Reads current canonical pool interests; no observation or admission is performed.
+    pub(super) async fn resource_wait_pools(&self) -> Result<Vec<DeviceId>, ServiceError> {
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let (_, catalog) = resource_state(&mut tx).await?;
+        let pools = catalog
+            .ledger
+            .pools
+            .iter()
+            .map(|pool| pool.device_id.clone())
+            .collect();
+        tx.commit().await.map_err(database)?;
+        Ok(pools)
+    }
     async fn require_resource_management(
         &self,
         session: &AuthenticatedSession,

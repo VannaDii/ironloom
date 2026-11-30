@@ -63,7 +63,7 @@ impl Wire for ResourceWait {
         Ok((*decode::<validation::Validated<Self>>(bytes)?).clone())
     }
 }
-/// One bounded service poll; blocked waits retain their original ownership and explanation.
+/// One bounded event-triggered service page; blocked waits retain their original ownership and explanation.
 #[derive(Debug)]
 pub struct ResourceWakeProgress {
     /// Continue after this assignment when another bounded page may remain.
@@ -640,7 +640,11 @@ impl FactoryBackend {
             return Err(ServiceError::Unavailable);
         }
         let (mut revision, mut capacity, expired) = self
-            .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements)
+            .resource_wait_capacity(
+                &wait.capacity.load,
+                &wait.capacity.requirements,
+                wait.reason == ResourceWaitReason::Observation,
+            )
             .await?;
         if wait.checked_revision == Some(revision) && !expired {
             return Ok(false);
@@ -674,7 +678,11 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?;
             owners.refresh_wait_pressure(self).await?;
             (revision, capacity, _) = self
-                .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements)
+                .resource_wait_capacity(
+                    &wait.capacity.load,
+                    &wait.capacity.requirements,
+                    wait.reason == ResourceWaitReason::Observation,
+                )
                 .await?;
         }
         let reclaimable = if wait.reason == ResourceWaitReason::Memory
@@ -915,6 +923,174 @@ impl FactoryBackend {
         )))?;
         if binding != wait.capacity.configuration_binding {
             return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+/// Owned bounded resource-wake task. Dropping it stops future pages without aborting a Resume.
+pub struct ResourceWaitWaker {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<Result<(), ServiceError>>>,
+}
+impl ResourceWaitWaker {
+    /// Joins the current original page/Resume before ending this event consumer.
+    pub async fn shutdown(mut self) -> Result<(), ServiceError> {
+        self.stop.send_replace(true);
+        self.task
+            .take()
+            .ok_or(ServiceError::Unavailable)?
+            .await
+            .map_err(|_| ServiceError::Unavailable)?
+    }
+}
+impl Drop for ResourceWaitWaker {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+impl FactoryBackend {
+    /// Registers before the first bounded queue snapshot. Only committed capacity/control changes,
+    /// grant invalidations or explicit durable-feed resynchronization trigger subsequent pages.
+    /// This opens no engine, probes no device and preserves each original Resume guard.
+    pub async fn spawn_resource_wait_waker(
+        self: &Arc<Self>,
+    ) -> Result<ResourceWaitWaker, ServiceError> {
+        use ironloom_storage::postgres::changes::ChangeScope;
+        let mut subscriptions = BTreeMap::new();
+        for scope in [
+            ChangeScope::Node(self.infrastructure.node_id.clone()),
+            ChangeScope::Installation(
+                InstallationId::new(self.installation.as_str())
+                    .map_err(|_| ServiceError::Unavailable)?,
+            ),
+        ] {
+            let stream = self
+                .store
+                .subscribe_current_changes(scope.clone())
+                .await
+                .map_err(database)?;
+            subscriptions.insert(scope, stream);
+        }
+        let mut grants = self
+            .authority
+            .subscribe_invalidation()
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let service = self.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let mut interests = BTreeSet::from([
+                    ironloom_storage::postgres::changes::ChangeScope::Node(
+                        service.infrastructure.node_id.clone(),
+                    ),
+                    ironloom_storage::postgres::changes::ChangeScope::Installation(
+                        InstallationId::new(service.installation.as_str())
+                            .map_err(|_| ServiceError::Unavailable)?,
+                    ),
+                ]);
+                let mut after = None;
+                loop {
+                    if *stopped.borrow() {
+                        return Ok(());
+                    }
+                    // Register every exact page interest before its eligibility snapshot. Node
+                    // registration already covers waits introduced while these rows are read.
+                    service
+                        .register_resource_wait_interests(
+                            &mut subscriptions,
+                            &mut interests,
+                            after.as_ref(),
+                        )
+                        .await?;
+                    let progress = service.wake_resource_waits(after.as_ref()).await?;
+                    after = progress.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                subscriptions.retain(|scope, _| interests.contains(scope));
+                loop {
+                    let events = subscriptions
+                        .values_mut()
+                        .map(|stream| Box::pin(stream.next()))
+                        .collect::<Vec<_>>();
+                    tokio::select! {
+                        biased;
+                        _=stopped.changed()=>return Ok(()),
+                        invalidated=grants.next()=>{ invalidated.map_err(|_|ServiceError::Unavailable)?; break; },
+                        event=futures_util::future::select_all(events)=>{
+                            use ironloom_storage::postgres::changes::{Change,ChangeDelivery,LeaseTransition};
+                            match event.0.map_err(database)? {
+                                ChangeDelivery::Change(change) if matches!(change.change,Change::LeaseChanged {transition:LeaseTransition::Renewed,..})=>{},
+                                _=>break,
+                            }
+                        },
+                    }
+                }
+            }
+        });
+        Ok(ResourceWaitWaker {
+            stop,
+            task: Some(task),
+        })
+    }
+    async fn register_resource_wait_interests(
+        &self,
+        subscriptions: &mut BTreeMap<
+            ironloom_storage::postgres::changes::ChangeScope,
+            ironloom_storage::postgres::changes::ChangeSubscription,
+        >,
+        interests: &mut BTreeSet<ironloom_storage::postgres::changes::ChangeScope>,
+        after: Option<&AssignmentId>,
+    ) -> Result<(), ServiceError> {
+        use ironloom_storage::postgres::changes::ChangeScope;
+        let mut scopes = BTreeSet::new();
+        scopes.extend(
+            self.resource_wait_pools()
+                .await?
+                .into_iter()
+                .map(ChangeScope::ResourcePool),
+        );
+        let after = after.map(|id| actor(id.as_str())).transpose()?;
+        for (key, record) in self
+            .store
+            .list(RESOURCE_WAIT, None, after.as_ref(), WAKE_PAGE_SIZE)
+            .await
+            .map_err(database)?
+        {
+            let wait: ResourceWait = read(record.body)?;
+            if !wait.released {
+                continue;
+            }
+            let run = stored_run(
+                self.store
+                    .get("assignment", &key)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Unavailable)?,
+                &wait.assignment,
+            )?;
+            if run.owner_node != self.infrastructure.node_id
+                || run.state != ExecutionState::WaitingForResources
+            {
+                continue;
+            }
+            scopes.insert(ChangeScope::Assignment(run.assignment_id));
+            scopes.insert(ChangeScope::Project(run.project_id));
+            scopes.insert(ChangeScope::Operator(run.operator_id));
+        }
+        interests.extend(scopes.iter().cloned());
+        for scope in scopes {
+            if let std::collections::btree_map::Entry::Vacant(entry) = subscriptions.entry(scope) {
+                let stream = self
+                    .store
+                    .subscribe_current_changes(entry.key().clone())
+                    .await
+                    .map_err(database)?;
+                entry.insert(stream);
+            }
         }
         Ok(())
     }
