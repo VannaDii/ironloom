@@ -5187,3 +5187,143 @@ async fn shared_observer_failed_admission_without_competitor_returns_conflict_no
     );
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; real failed acquisition and crashed readonly owner"]
+async fn failed_observer_acquisition_recovers_captured_competitor_expiry_without_another_fact() {
+    use ironloom_models::devices::native::{NativeDevices, Probe};
+    const WAIT: Duration = Duration::from_secs(5);
+    const QUIET: Duration = Duration::from_millis(60);
+    const COMPETITOR_TTL: Duration = Duration::from_millis(700);
+    let (fixture, database) = fresh_fixture(120_000).await;
+    let request = fixture.case("observer-competitor-expiry", "4096").await;
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(NativeDevices::new(
+        request.load.selection.devices[0].host_id.clone(),
+        Probe::Nvidia,
+        reader.clone(),
+    ));
+    let prior = fixture
+        .backend
+        .start_resource_observer(&devices, &id("prior-readonly-owner"))
+        .await
+        .unwrap();
+    let mut competitor_binding = prior.claim().binding.clone();
+    competitor_binding.instance = id("crashed-competing-process");
+    prior.finish(&fixture.backend).await.unwrap();
+    let options = sqlx::postgres::PgConnectOptions::from_str(
+        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
+    )
+    .unwrap()
+    .disable_statement_logging()
+    .database(&database.database);
+    let host = devices.descriptor().host.clone();
+    // The current-thread runtime cannot poll the spawned observer until this test yields.
+    // Commit the real competing claim on its own connection/runtime before that first poll,
+    // AFTER the observer captured the released snapshot. No hooks or fabricated facts.
+    let observer = fixture
+        .backend
+        .spawn_shared_resource_observer(devices.clone(), id("waiting-observer"))
+        .await
+        .unwrap();
+    let competitor = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(options)
+                    .await
+                    .unwrap();
+                let store = Store::from_pool(pool);
+                let claim = store
+                    .claim_resource_observer(&host, &competitor_binding, COMPETITOR_TTL)
+                    .await
+                    .unwrap();
+                // Simulate the original process ending: no renewal, release or later host fact.
+                store.close().await;
+                claim
+            })
+    })
+    .join()
+    .unwrap();
+    assert!(
+        tokio::time::timeout(QUIET, reader.entered.acquire())
+            .await
+            .is_err(),
+        "a proven live competitor authorizes no capture"
+    );
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let recovered = fixture
+        .store
+        .resource_observer_snapshot(&devices.descriptor().host)
+        .await
+        .unwrap();
+    let (claim, released) = recovered.owner.unwrap();
+    assert!(!released);
+    assert_eq!(claim.fence.get(), competitor.claim.fence.get() + 1);
+    assert_eq!(claim.binding.instance, id("waiting-observer"));
+    let facts = fixture
+        .store
+        .changes(
+            &competitor.cursor,
+            ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT,
+        )
+        .await
+        .unwrap();
+    let transitions = facts
+        .iter()
+        .map(|fact| {
+            let ironloom_storage::postgres::changes::Change::ResourceObserverLease {
+                claim: actual,
+                transition,
+            } = &fact.change
+            else {
+                panic!("unexpected host fact")
+            };
+            assert!(
+                actual.same_owner(&claim),
+                "no further competitor fact may wake recovery"
+            );
+            *transition
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        transitions,
+        vec![
+            ironloom_storage::postgres::changes::LeaseTransition::Claimed,
+            ironloom_storage::postgres::changes::LeaseTransition::Renewed
+        ],
+        "only recovered acquisition and the common runner's original initial renewal follow the captured competitor fact"
+    );
+    assert_eq!(facts[0].cursor.sequence, competitor.cursor.sequence + 1);
+    assert_eq!(facts.last().unwrap().cursor, recovered.cursor);
+    let mut publication = fixture
+        .store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::ResourcePool(
+                request.load.selection.devices[0].device_id.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    reader.release.add_permits(1);
+    tokio::time::timeout(WAIT, publication.next())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .backend
+        .reserve_engine(&request, &requirements())
+        .await
+        .unwrap();
+    observer.shutdown().await.unwrap();
+    drop(publication);
+    database.cleanup(fixture).await;
+}

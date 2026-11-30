@@ -116,7 +116,6 @@ async fn run(
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
     let (mut changes, mut configuration) = subscriptions;
-    let mut acquire = true;
     loop {
         if *stop.borrow() {
             return Ok(());
@@ -124,7 +123,7 @@ async fn run(
         let expired = snapshot.owner.as_ref().is_none_or(|(claim, released)| {
             *released || deadline(&snapshot, anchor, claim.expires_at_ms) <= Instant::now()
         });
-        if acquire && expired {
+        if expired {
             match service.start_resource_observer(&devices, &instance).await {
                 Ok(owner) => {
                     let outcome = drive(
@@ -155,7 +154,8 @@ async fn run(
                     service
                         .resource_observer_schedule(&devices, &instance, false)
                         .await?;
-                    acquire = false;
+                    // Recompute the proven competitor's deadline from this reconciled snapshot.
+                    continue;
                 }
                 Err(error) => return Err(error),
             }
@@ -173,11 +173,11 @@ async fn run(
             biased;
             _=stop.changed()=>Wake::Stop,
             fact=changes.next()=>Wake::Fact(Box::new(fact)),
-            _=async {if let Some(expiry)=expiry {tokio::time::sleep_until(expiry).await}else{std::future::pending().await}},if acquire && !expired=>Wake::Expiry,
+            _=async {if let Some(expiry)=expiry {tokio::time::sleep_until(expiry).await}else{std::future::pending().await}},if !expired=>Wake::Expiry,
         };
         match wake {
             Wake::Stop => return Ok(()),
-            Wake::Expiry => acquire = true,
+            Wake::Expiry => {}
             Wake::Fact(result) => match *result {
                 Ok(ChangeDelivery::ResyncRequired(_)) => {
                     anchor = Instant::now();
@@ -186,7 +186,6 @@ async fn run(
                         .resource_observer_snapshot(&devices.descriptor().host)
                         .await
                         .map_err(database)?;
-                    acquire = true;
                 }
                 Ok(ChangeDelivery::Change(event)) => {
                     if event.cursor.sequence <= snapshot.cursor.sequence {
@@ -197,24 +196,21 @@ async fn run(
                     }
                     snapshot.cursor = event.cursor;
                     match event.change {
-                        Change::ResourceObserverLease { claim, transition } => {
-                            match transition {
-                                LeaseTransition::Renewed => {
-                                    let Some((original, released)) = &mut snapshot.owner else {
-                                        return Err(ServiceError::Conflict);
-                                    };
-                                    if *released || !original.same_owner(&claim) {
-                                        return Err(ServiceError::Conflict);
-                                    }
-                                    original.expires_at_ms = claim.expires_at_ms;
+                        Change::ResourceObserverLease { claim, transition } => match transition {
+                            LeaseTransition::Renewed => {
+                                let Some((original, released)) = &mut snapshot.owner else {
+                                    return Err(ServiceError::Conflict);
+                                };
+                                if *released || !original.same_owner(&claim) {
+                                    return Err(ServiceError::Conflict);
                                 }
-                                LeaseTransition::Claimed => snapshot.owner = Some((claim, false)),
-                                LeaseTransition::Released | LeaseTransition::Expired => {
-                                    snapshot.owner = Some((claim, true))
-                                }
+                                original.expires_at_ms = claim.expires_at_ms;
                             }
-                            acquire = true;
-                        }
+                            LeaseTransition::Claimed => snapshot.owner = Some((claim, false)),
+                            LeaseTransition::Released | LeaseTransition::Expired => {
+                                snapshot.owner = Some((claim, true))
+                            }
+                        },
                         Change::StateChanged {} => {
                             anchor = Instant::now();
                             snapshot = service
@@ -222,7 +218,6 @@ async fn run(
                                 .resource_observer_snapshot(&devices.descriptor().host)
                                 .await
                                 .map_err(database)?;
-                            acquire = true;
                         }
                         _ => return Err(ServiceError::Conflict),
                     }
