@@ -125,7 +125,9 @@ class _ModelsPageState extends State<ModelsPage> {
   }
 
   Future<void> start(ModelCard model) async {
-    final value = await widget.client.download(
+    final client = widget.client;
+    final epoch = downloadEpoch;
+    final value = await client.download(
       DownloadCommand(
         commandId: CommandId(const Uuid().v4()),
         projectId: selectedProject,
@@ -135,7 +137,7 @@ class _ModelsPageState extends State<ModelsPage> {
         operation: DownloadOperation.start,
       ),
     );
-    if (mounted) {
+    if (mounted && identical(widget.client, client) && downloadEpoch == epoch) {
       setState(() => downloads[value.downloadId.value] = value);
       watchDownload(value.downloadId);
     }
@@ -195,9 +197,11 @@ class _ModelsPageState extends State<ModelsPage> {
     DownloadOperation operation,
   ) async {
     final id = value.downloadId.value;
+    final client = widget.client;
+    final epoch = downloadEpoch;
     if (!controlling.add(id)) throw StateError('A download action is pending.');
     try {
-      final updated = await widget.client.download(
+      final updated = await client.download(
         DownloadCommand(
           commandId: CommandId(const Uuid().v4()),
           projectId: selectedProject,
@@ -208,7 +212,11 @@ class _ModelsPageState extends State<ModelsPage> {
           operation: operation,
         ),
       );
-      if (mounted) watchDownload(updated.downloadId);
+      if (mounted &&
+          identical(widget.client, client) &&
+          downloadEpoch == epoch) {
+        watchDownload(updated.downloadId);
+      }
     } finally {
       controlling.remove(id);
     }

@@ -339,6 +339,48 @@ impl FactoryBackend {
         };
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
+        let (copied_role, _) =
+            ironloom_supervisor::workflow::configured_role(&original.roles, &original.models, role)
+                .map_err(ServiceError::Validation)?;
+        let copy_key = actor(&format!(
+            "{}:{}",
+            original.assignment_id.as_str(),
+            copied_role.instructions_id.as_str()
+        ))?;
+        let copy_record = batch
+            .get("instruction_copy", &copy_key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let copy: ironloom_process_graph::factory::InstructionCopy = read(copy_record.body)?;
+        let developer = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
+            .collect::<Vec<_>>();
+        if copy.assignment_id != original.assignment_id
+            || copy.instruction_id != copied_role.instructions_id
+            || copy_record.project.as_ref() != Some(&original.project_id)
+            || copy_record.assignment.as_ref() != Some(&original.assignment_id)
+            || developer.len() != 1
+            || developer[0].text.as_ref() != Some(&copy.content)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let acknowledged = copy.acknowledged_revision != copy.revision;
+        if acknowledged {
+            // Scope-head acquisition can wait. Append before all current grant/configuration
+            // checks and inference admission, retaining the original transaction and copy.
+            batch
+                .append_changes(&[ironloom_storage::postgres::changes::ChangeInput {
+                    scope: ironloom_storage::postgres::changes::ChangeScope::Assignment(
+                        original.assignment_id.clone(),
+                    ),
+                    change: ironloom_storage::postgres::changes::Change::StateChanged {},
+                }])
+                .await
+                .map_err(database)?;
+        }
         self.require(
             &original.operator_id,
             Resource::new(ResourceData {
@@ -493,32 +535,6 @@ impl FactoryBackend {
                 .await?;
             }
         }
-        let copy_key = actor(&format!(
-            "{}:{}",
-            run.assignment_id.as_str(),
-            configured.instructions_id.as_str()
-        ))?;
-        let copy_record = batch
-            .get("instruction_copy", &copy_key)
-            .await
-            .map_err(database)?
-            .ok_or(ServiceError::Unavailable)?;
-        let copy: ironloom_process_graph::factory::InstructionCopy = read(copy_record.body)?;
-        let developer = request
-            .messages
-            .iter()
-            .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
-            .collect::<Vec<_>>();
-        if copy.assignment_id != run.assignment_id
-            || copy.instruction_id != configured.instructions_id
-            || copy_record.project.as_ref() != Some(&run.project_id)
-            || copy_record.assignment.as_ref() != Some(&run.assignment_id)
-            || developer.len() != 1
-            || developer[0].text.as_ref() != Some(&copy.content)
-        {
-            return Err(ServiceError::Conflict);
-        }
-        let acknowledged = copy.acknowledged_revision != copy.revision;
         if acknowledged {
             let mut applied = (*copy).clone();
             applied.acknowledged_revision = applied.revision;
@@ -615,12 +631,7 @@ impl FactoryBackend {
             batch,
             commands::ConversationChange {
                 dispatch: acknowledged.then(|| commands::DispatchCommit {
-                    changes: vec![ironloom_storage::postgres::changes::ChangeInput {
-                        scope: ironloom_storage::postgres::changes::ChangeScope::Assignment(
-                            run.assignment_id.clone(),
-                        ),
-                        change: ironloom_storage::postgres::changes::Change::StateChanged {},
-                    }],
+                    changes: vec![],
                     session: Some(original.origin_session.clone()),
                     claim: Some(claim.clone()),
                     released: None,

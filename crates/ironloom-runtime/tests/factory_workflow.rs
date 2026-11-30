@@ -9,6 +9,8 @@ mod finalization_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finite_repair_cases.rs"]
 mod finite_repair_cases;
+#[path = "factory_workflow/projection_cases.rs"]
+mod projection_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -175,6 +177,12 @@ impl Authority for FileGrantFixture {
                 self.scheduler_gate.release.notified().await;
             }
             let failure = self.failure.load(std::sync::atomic::Ordering::SeqCst);
+            if failure == projection_cases::ACK_OPERATE_REVOKED
+                && request.resource.kind == ResourceKind::Assignment
+                && request.permission == ironloom_policy::factory::Permission::Operate
+            {
+                return AuthorizationOutcome::Denied;
+            }
             if matches!(failure, 5 | 7)
                 && request.worker_id.is_some()
                 && request.resource.kind == ResourceKind::Assignment
@@ -2810,9 +2818,10 @@ async fn workflow_fixture() {
         let project = project.clone();
         let node = node.clone();
         let gate = file_authority.scheduler_gate.clone();
+        let failure = file_failure.clone();
         async move {
             Box::pin(approved_task_fixture(
-                &backend, &store, &session, &project, &node, &gate,
+                &backend, &store, &session, &project, &node, &gate, &failure,
             ))
             .await;
         }
@@ -3778,6 +3787,7 @@ async fn approved_task_fixture(
     project: &ProjectId,
     node: &NodeId,
     gate: &Arc<SchedulerGate>,
+    failure: &Arc<std::sync::atomic::AtomicU8>,
 ) {
     use ironloom_runtime::backend::RoleStep;
     let conversation = backend
@@ -4120,7 +4130,7 @@ async fn approved_task_fixture(
         .unwrap()
         .unwrap();
     Box::pin(shared_instruction_fixture(
-        backend, store, session, project, node,
+        backend, store, session, project, node, gate, failure,
     ))
     .await;
     Box::pin(finalization_cases::run(
@@ -4175,6 +4185,8 @@ async fn shared_instruction_fixture(
     session: &AuthenticatedSession,
     project: &ProjectId,
     node: &NodeId,
+    gate: &Arc<SchedulerGate>,
+    failure: &Arc<std::sync::atomic::AtomicU8>,
 ) {
     use ironloom_runtime::backend::RoleStep;
     let configuration = backend
@@ -4275,6 +4287,23 @@ async fn shared_instruction_fixture(
                 .unwrap();
             assert!(pending[0].acknowledged_revision < pending[0].revision);
         }
+        let scope = ironloom_storage::postgres::changes::ChangeScope::Assignment(
+            claim.assignment_id.clone(),
+        );
+        let (_, before) = store
+            .get_with_change_cursor(
+                "instruction_copy",
+                &id(&format!("{}:product-manager", claim.assignment_id.as_str())),
+                &scope,
+            )
+            .await
+            .unwrap();
+        if index == 1 {
+            Box::pin(projection_cases::held_ack_revocation(
+                backend, store, &claim, &child, gate, failure,
+            ))
+            .await;
+        }
         Arc::new(backend.clone())
             .start_role_response(
                 claim.clone(),
@@ -4297,6 +4326,19 @@ async fn shared_instruction_fixture(
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].content, expected);
         assert_eq!(applied[0].acknowledged_revision, applied[0].revision);
+        let (_, after) = store
+            .get_with_change_cursor(
+                "instruction_copy",
+                &id(&format!("{}:product-manager", claim.assignment_id.as_str())),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after.sequence - before.sequence,
+            u64::from(index == 1),
+            "only a changed genuine ACK emits its assignment change"
+        );
     }
     let snapshot = backend
         .snapshot(

@@ -2014,3 +2014,19 @@ InstructionCopiesProjection, InstructionCopiesProjectionData {
     Ok(())
 }
 }
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn instruction_projection_accepts_empty_zero_but_rejects_foreign_copies() {
+        let empty: InstructionCopiesProjection =
+            serde_json::from_value(json!({"assignment_id":"A","copies":[],"watermark":"0"}))
+                .unwrap();
+        assert!(empty.copies.is_empty());
+        assert_eq!(empty.watermark.get(), 0);
+        assert!(serde_json::from_value::<InstructionCopiesProjection>(json!({"assignment_id":"A","copies":[{"assignment_id":"B","instruction_id":"role","revision":"1","acknowledged_revision":"0","content":"foreign"}],"watermark":"1"})).is_err());
+    }
+}
