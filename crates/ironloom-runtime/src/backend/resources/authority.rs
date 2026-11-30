@@ -51,6 +51,7 @@ pub struct EngineLoadAdmission {
 pub(crate) enum EngineReservation {
     Admitted(EngineLoadAdmission),
     Missing,
+    Observation(Counter),
     Capacity(AdmissionFailure, Counter),
 }
 impl FactoryBackend {
@@ -230,7 +231,9 @@ impl FactoryBackend {
         match self.reserve_engine_capacity(binding, requirements).await? {
             EngineReservation::Admitted(admission) => Ok(admission),
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
-            EngineReservation::Missing => Err(ServiceError::Unavailable),
+            EngineReservation::Missing | EngineReservation::Observation(_) => {
+                Err(ServiceError::Unavailable)
+            }
         }
     }
 
@@ -242,12 +245,13 @@ impl FactoryBackend {
         requirements: &EngineRequirements,
     ) -> Result<Option<EngineLoadAdmission>, ServiceError> {
         match self
-            .reserve_engine_with(binding, requirements, false)
+            .reserve_engine_with(binding, requirements, false, false)
             .await?
         {
             EngineReservation::Admitted(admission) => Ok(Some(admission)),
             EngineReservation::Missing => Ok(None),
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
+            EngineReservation::Observation(_) => Err(ServiceError::Unavailable),
         }
     }
 
@@ -258,14 +262,25 @@ impl FactoryBackend {
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
     ) -> Result<EngineReservation, ServiceError> {
-        self.reserve_engine_with(binding, requirements, true).await
+        self.reserve_engine_with(binding, requirements, true, false)
+            .await
     }
 
+    /// Registered composition cannot infer an unregistered mode from an absent owner record.
+    pub(crate) async fn reserve_registered_engine_capacity(
+        &self,
+        binding: &EngineRequestBinding,
+        requirements: &EngineRequirements,
+    ) -> Result<EngineReservation, ServiceError> {
+        self.reserve_engine_with(binding, requirements, true, true)
+            .await
+    }
     async fn reserve_engine_with(
         &self,
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
         create: bool,
+        registered: bool,
     ) -> Result<EngineReservation, ServiceError> {
         let mut context = self.checked_engine_context(binding).await?;
         if requirements.compatibility != Compatibility::Supported {
@@ -375,12 +390,19 @@ impl FactoryBackend {
         }];
         let demand: Vec<_> = requested.iter().map(|item| item.demand.clone()).collect();
         for request in &demand {
-            require_current_observer(
+            if observation_missing(
                 &mut context.transaction,
                 &context.catalog,
                 &request.device_id,
+                registered,
+                now,
             )
-            .await?;
+            .await?
+            {
+                let revision = Counter::new(context.previous.ok_or(ServiceError::Unavailable)?);
+                context.transaction.commit().await.map_err(database)?;
+                return Ok(EngineReservation::Observation(revision));
+            }
         }
         if let Err(reason) = context
             .catalog
@@ -1250,6 +1272,7 @@ impl FactoryBackend {
         &self,
         load: &EngineLoadRequest,
         requirements: &EngineRequirements,
+        registered: bool,
     ) -> Result<(Counter, Result<(), AdmissionFailure>, bool), ServiceError> {
         let demand = capacity_demand(load, requirements)?;
         let mut transaction = self.store.resource_observation().await.map_err(database)?;
@@ -1262,14 +1285,70 @@ impl FactoryBackend {
                     .checked_sub(pool.observed_at_ms.get())
                     .is_none_or(|age| age > pool.max_age_ms.get())
         });
-        let result = catalog.ledger.check_capacity(&[demand], now);
+        let missing = observation_missing(
+            &mut transaction,
+            &catalog,
+            &demand.device_id,
+            registered,
+            now.get(),
+        )
+        .await?;
+        let result = if missing {
+            Err(AdmissionFailure::Unknown)
+        } else {
+            catalog.ledger.check_capacity(&[demand], now)
+        };
         transaction.commit().await.map_err(database)?;
         Ok((
             Counter::new(revision.ok_or(ServiceError::Unavailable)?),
             result,
-            expired,
+            expired || missing,
         ))
     }
+}
+
+// Called only after the exact configured demand/authority has been established.
+async fn observation_missing(
+    transaction: &mut ResourceTransaction,
+    catalog: &ResourceCatalogData,
+    pool: &DeviceId,
+    registered: bool,
+    now: u64,
+) -> Result<bool, ServiceError> {
+    use ironloom_storage::postgres::resource_observers::ObserverPressure;
+    let hosts = catalog
+        .ledger
+        .devices
+        .iter()
+        .filter(|mapping| mapping.pool_id == *pool)
+        .map(|mapping| mapping.evidence.host_id.clone())
+        .collect::<BTreeSet<_>>();
+    if hosts.is_empty() {
+        return Err(ServiceError::Conflict);
+    }
+    let mut current = false;
+    for host in hosts {
+        match transaction
+            .resource_observer_pressure(&host, pool)
+            .await
+            .map_err(database)?
+        {
+            ObserverPressure::Absent if registered => return Ok(true),
+            ObserverPressure::Absent => {}
+            ObserverPressure::Missing => return Ok(true),
+            ObserverPressure::Current => current = true,
+        }
+    }
+    let pool = catalog
+        .ledger
+        .pools
+        .iter()
+        .find(|record| record.device_id == *pool)
+        .ok_or(ServiceError::Conflict)?;
+    Ok(current
+        && now
+            .checked_sub(pool.observed_at_ms.get())
+            .is_none_or(|age| age > pool.max_age_ms.get()))
 }
 
 // Registered hosts never substitute historical pressure or an unowned fallback for a NEW fit.

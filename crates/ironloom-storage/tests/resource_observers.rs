@@ -50,6 +50,13 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
         store.enroll_node(enrollment).await.unwrap();
     }
     let host = HostId::new("host").unwrap();
+    let mut registered = store
+        .subscribe_current_changes(ChangeScope::ResourceObserver(host.clone()))
+        .await
+        .unwrap();
+    let absent = store.resource_observer_snapshot(&host).await.unwrap();
+    assert!(absent.owner.is_none());
+    assert_eq!(absent.cursor.sequence, 0);
     let original = binding("node-a", "selected-a");
     let alias = binding("node-b", "selected-b");
     let (left, right) = tokio::join!(
@@ -62,6 +69,22 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
         "different nodes/configurations elect only one host publisher"
     );
     let first = left.or(right).unwrap().claim;
+    let snapshot = store.resource_observer_snapshot(&host).await.unwrap();
+    assert_eq!(
+        snapshot
+            .owner
+            .as_ref()
+            .map(|(claim, released)| (claim.fence, *released)),
+        Some((first.fence, false))
+    );
+    assert_eq!(snapshot.cursor.sequence, 1);
+    let event = tokio::time::timeout(Duration::from_secs(5), registered.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event,ironloom_storage::postgres::changes::ChangeDelivery::Change(event) if event.cursor==snapshot.cursor)
+    );
     let mut tx = store.resource_observation().await.unwrap();
     tx.save(
         None,
@@ -77,6 +100,15 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
     );
     tx.commit().await.unwrap();
     store.release_resource_observer(&first).await.unwrap();
+    let released = store.resource_observer_snapshot(&host).await.unwrap();
+    assert_eq!(
+        released
+            .owner
+            .as_ref()
+            .map(|(claim, released)| (claim.fence, *released)),
+        Some((first.fence, true))
+    );
+    assert_eq!(released.cursor.sequence, 2);
     store.release_resource_observer(&first).await.unwrap();
     assert!(matches!(
         store
@@ -149,6 +181,10 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
         .await
         .unwrap();
     assert_eq!(renewed.claim.fence, third.fence);
+    let snapshot = store.resource_observer_snapshot(&host).await.unwrap();
+    assert_eq!(snapshot.owner, Some((renewed.claim.clone(), false)));
+    assert_eq!(snapshot.cursor, renewed.cursor);
+    assert!(snapshot.database_now_ms >= renewed.database_now_ms);
     assert!(renewed.claim.expires_at_ms > third.expires_at_ms);
     let changes = store
         .changes(
@@ -170,6 +206,7 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
             .iter()
             .all(|event| matches!(event.change, Change::ResourceObserverLease { .. }))
     );
+    drop(registered);
     store.close().await;
     pool.close().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))

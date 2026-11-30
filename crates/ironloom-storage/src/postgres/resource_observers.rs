@@ -71,6 +71,26 @@ pub struct ObserverObservation {
     /// Exact host watermark at this observation.
     pub cursor: ChangeCursor,
 }
+/// Read-only pressure provenance, without selecting a native observation mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObserverPressure {
+    /// No record exists. This never authorizes unowned fallback in registered mode.
+    Absent,
+    /// A registered owner is released/expired or its current fence has not published.
+    Missing,
+    /// The exact live current fence has published; ordinary max-age checks remain required.
+    Current,
+}
+/// Ephemeral registered-host owner view; absence never selects an unregistered adapter mode.
+#[derive(Clone, Debug)]
+pub struct ObserverSnapshot {
+    /// Existing owner header and its retained released flag, if a record has been written.
+    pub owner: Option<(ObserverDeadline, bool)>,
+    /// Authoritative clock read last under the same resource lock as every owner writer.
+    pub database_now_ms: Counter,
+    /// Actual host head paired with that header; not an allocation or execution grant.
+    pub cursor: ChangeCursor,
+}
 /// Minimal provenance: a previous fence's pressure remains historical after owner turnover.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +169,27 @@ impl Store {
         let result = tx.observer_observation(&record.claim).await?;
         tx.commit().await?;
         Ok(result)
+    }
+    /// Reads the original host record, scoped head, then DB time under the existing resource lock.
+    /// Register the host listener before this call. Absent/released/expired state is not fallback
+    /// authority: registered composition may attempt only its original fenced acquisition write.
+    pub async fn resource_observer_snapshot(
+        &self,
+        host: &HostId,
+    ) -> Result<ObserverSnapshot, DatabaseError> {
+        let mut tx = self.resource_observation().await?;
+        let owner = tx
+            .observer_record(host)
+            .await?
+            .map(|record| (record.claim, record.released));
+        let cursor = tx.observer_cursor(host).await?;
+        let database_now_ms = Counter::new(tx.database_time_ms().await?);
+        tx.commit().await?;
+        Ok(ObserverSnapshot {
+            owner,
+            database_now_ms,
+            cursor,
+        })
     }
     /// Observes the current exact owner; historical/released records never become live by reading.
     pub async fn observe_resource_observer(
@@ -280,26 +321,30 @@ impl ResourceTransaction {
         }
         Ok(())
     }
-    async fn observer_observation(
-        &mut self,
-        claim: &ObserverDeadline,
-    ) -> Result<ObserverObservation, DatabaseError> {
-        let scope = ChangeScope::ResourceObserver(claim.host_id.clone());
+    async fn observer_cursor(&mut self, host: &HostId) -> Result<ChangeCursor, DatabaseError> {
+        let scope = ChangeScope::ResourceObserver(host.clone());
         let key = serde_json::to_string(&scope).map_err(|_| DatabaseError::Corrupt)?;
         let sequence: Option<String> =
             sqlx::query_scalar("SELECT sequence::text FROM ironloom.change_heads WHERE scope=$1")
                 .bind(key)
                 .fetch_optional(&mut *self.tx)
                 .await?;
+        Ok(ChangeCursor {
+            scope,
+            sequence: sequence
+                .map_or(Ok(0), |value| value.parse())
+                .map_err(|_| DatabaseError::Corrupt)?,
+        })
+    }
+    async fn observer_observation(
+        &mut self,
+        claim: &ObserverDeadline,
+    ) -> Result<ObserverObservation, DatabaseError> {
+        let cursor = self.observer_cursor(&claim.host_id).await?;
         Ok(ObserverObservation {
             claim: claim.clone(),
             database_now_ms: Counter::new(self.database_time_ms().await?),
-            cursor: ChangeCursor {
-                scope,
-                sequence: sequence
-                    .map_or(Ok(0), |value| value.parse())
-                    .map_err(|_| DatabaseError::Corrupt)?,
-            },
+            cursor,
         })
     }
     /// Checks the original capture owner, or permits only explicitly unregistered operation.
@@ -358,19 +403,37 @@ impl ResourceTransaction {
         host: &HostId,
         pool: &DeviceId,
     ) -> Result<bool, DatabaseError> {
+        match self.resource_observer_pressure(host, pool).await? {
+            ObserverPressure::Absent => Ok(false),
+            ObserverPressure::Missing => Err(DatabaseError::Conflict),
+            ObserverPressure::Current => Ok(true),
+        }
+    }
+    /// Reads exact pressure provenance; absence never selects an unregistered adapter mode.
+    /// Invalid mapping/enrollment is an error, not an observation shortage or fallback grant.
+    pub async fn resource_observer_pressure(
+        &mut self,
+        host: &HostId,
+        pool: &DeviceId,
+    ) -> Result<ObserverPressure, DatabaseError> {
         let Some(record) = self.observer_record(host).await? else {
-            return Ok(false);
+            return Ok(ObserverPressure::Absent);
         };
-        self.require_resource_observer(&record.claim).await?;
-        if !record.claim.binding.pools.contains(pool)
-            || !record.publication.is_some_and(|publication| {
-                publication.fence == record.claim.fence
-                    && publication.configuration == record.claim.binding.configuration
-            })
-        {
+        if !record.claim.binding.pools.contains(pool) {
             return Err(DatabaseError::Conflict);
         }
-        Ok(true)
+        self.observer_enrollment(host, &record.claim.binding)
+            .await?;
+        if record.released || record.claim.expires_at_ms.get() <= self.database_time_ms().await? {
+            return Ok(ObserverPressure::Missing);
+        }
+        if !record.publication.is_some_and(|publication| {
+            publication.fence == record.claim.fence
+                && publication.configuration == record.claim.binding.configuration
+        }) {
+            return Ok(ObserverPressure::Missing);
+        }
+        Ok(ObserverPressure::Current)
     }
 }
 fn deadline(now: u64, ttl: Duration) -> Result<Counter, DatabaseError> {
