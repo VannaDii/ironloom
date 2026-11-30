@@ -5,7 +5,6 @@ use ironloom_storage::postgres::{HistoryWindow, SessionWindow};
 const CONVERSATION_KIND: &str = "conversation";
 const MAX_REPLAY_ROWS: i64 = 1000;
 const SUBSCRIPTION_BUFFER: usize = 64;
-const EVENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
 impl FactoryBackend {
     /// Reads bounded persisted events after the cursor, rechecking current service/resource grants.
     /// This is a read operation: it never dispatches, resumes or cancels background work.
@@ -46,7 +45,7 @@ impl FactoryBackend {
         }
         Ok(events)
     }
-    /// Bridges replay into live delivery by following the same durable log continuously.
+    /// Bridges replay into live delivery through committed notifications of the same durable log.
     /// There is no volatile subscription boundary where a committed event can be lost.
     /// Slow readers receive resync-required before closure; dropping a reader never cancels work.
     pub async fn subscribe(
@@ -54,6 +53,39 @@ impl FactoryBackend {
         session: AuthenticatedSession,
         after: ReplayCursor,
     ) -> Result<EventSubscription, ServiceError> {
+        use ironloom_storage::postgres::changes::{
+            ChangeDelivery, ChangeScope, ConversationSignal,
+        };
+        // Register all wake sources before any authorization snapshot/replay. Committed changes
+        // racing setup remain queued; the durable conversation cursor stays the only payload log.
+        let mut conversation = self
+            .store
+            .subscribe_conversation(&after.conversation_id)
+            .await
+            .map_err(database)?;
+        let mut grants = self
+            .authority
+            .subscribe_invalidation()
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+        let mut sessions = self
+            .store
+            .subscribe_current_changes(ChangeScope::Operator(session.operator_id.clone()))
+            .await
+            .map_err(database)?;
+        let started = tokio::time::Instant::now();
+        let valid_for = self
+            .store
+            .session_valid_for(&session.session_id, &session.operator_id)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated,
+            ))?;
+        // Use DB remaining lifetime from BEFORE its round trip; host wall-clock skew cannot extend it.
+        let deadline = started
+            .checked_add(valid_for)
+            .ok_or(ServiceError::Unavailable)?;
         let snapshot = self
             .snapshot(session.clone(), after.conversation_id.clone())
             .await?;
@@ -64,34 +96,60 @@ impl FactoryBackend {
         let service = self.clone();
         let mut shutdown = self.reader_shutdown.subscribe();
         tokio::spawn(async move {
-            let mut cursor = after;
-            loop {
-                if *shutdown.borrow() {
-                    return;
-                }
-                let page = match service.replay(session.clone(), cursor.clone()).await {
-                    Ok(page) => page,
-                    Err(error) => {
-                        let _ = sender.try_send(Err(error));
-                        return;
+            let result: Result<(), ServiceError> = async {
+                let mut cursor = after;
+                loop {
+                    if *shutdown.borrow() || sender.is_closed() {
+                        return Ok(());
                     }
-                };
-                for event in page {
-                    // Reserve one slot for an explicit terminal transport error.
-                    if sender.capacity() < 2 {
-                        let _ = sender.try_send(Err(ServiceError::ResyncRequired));
-                        return;
+                    let page = tokio::select! {
+                        _ = sender.closed() => return Ok(()),
+                        _ = shutdown.changed() => return Ok(()),
+                        _ = tokio::time::sleep_until(deadline) => return Err(ServiceError::Authentication(AuthenticationError::Unauthenticated)),
+                        result = service.replay(session.clone(), cursor.clone()) => result?,
+                    };
+                    let full_page = page.len() == MAX_REPLAY_ROWS as usize;
+                    for event in page {
+                        // Authorize each exposed event at emission, including replayed queued rows.
+                        tokio::select! {
+                            _ = sender.closed() => return Ok(()),
+                            _ = shutdown.changed() => return Ok(()),
+                            _ = tokio::time::sleep_until(deadline) => return Err(ServiceError::Authentication(AuthenticationError::Unauthenticated)),
+                            result = service.snapshot(session.clone(), cursor.conversation_id.clone()) => { result?; },
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(ServiceError::Authentication(AuthenticationError::Unauthenticated));
+                        }
+                        // Reserve one slot for the explicit terminal transport error.
+                        if sender.capacity() < 2 {
+                            return Err(ServiceError::ResyncRequired);
+                        }
+                        cursor = event.cursor.clone();
+                        if sender.try_send(Ok(event)).is_err() {
+                            return Ok(());
+                        }
                     }
-                    cursor = event.cursor.clone();
-                    if sender.try_send(Ok(event)).is_err() {
-                        return;
+                    if full_page {
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = sender.closed() => return Ok(()),
+                        _ = shutdown.changed() => return Ok(()),
+                        _ = tokio::time::sleep_until(deadline) => return Err(ServiceError::Authentication(AuthenticationError::Unauthenticated)),
+                        signal = conversation.next() => match signal.map_err(database)? {
+                            ConversationSignal::Changed => {},
+                            ConversationSignal::ResyncRequired => return Err(ServiceError::ResyncRequired),
+                        },
+                        changed = grants.next() => { changed.map_err(|_| ServiceError::Unavailable)?; },
+                        changed = sessions.next() => match changed.map_err(database)? {
+                            ChangeDelivery::Change(_) => {},
+                            ChangeDelivery::ResyncRequired(_) => return Err(ServiceError::ResyncRequired),
+                        },
                     }
                 }
-                tokio::select! {
-                    _=sender.closed()=>return,
-                    _=shutdown.changed()=>return,
-                    _=tokio::time::sleep(EVENT_POLL_INTERVAL)=>{},
-                }
+            }.await;
+            if let Err(error) = result {
+                let _ = sender.try_send(Err(error));
             }
         });
         Ok(EventSubscription { events })
