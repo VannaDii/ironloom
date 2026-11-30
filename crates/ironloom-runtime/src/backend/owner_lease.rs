@@ -19,7 +19,8 @@ use tokio::{
     time::Instant,
 };
 
-const OWNER_TTL: Duration = Duration::from_secs(90);
+/// Canonical assignment claim duration, shared by admission and owner renewal writes.
+pub(super) const OWNER_TTL: Duration = Duration::from_secs(90);
 const RENEW_BEFORE: Duration = Duration::from_secs(45);
 const CONFIRM_BEFORE: Duration = Duration::from_secs(30);
 type OwnerKey = (AssignmentId, ProjectId, NodeId, ActorId, Counter);
