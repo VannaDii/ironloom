@@ -308,6 +308,7 @@ impl FactoryBackend {
             tokio::pin!(drain);
             let mut stopped = false;
             let mut dirty = false;
+            let mut failure = None;
             let drained = loop {
                 tokio::select! {
                     result = &mut drain => break result?,
@@ -320,8 +321,13 @@ impl FactoryBackend {
                         }
                     },
                     event = completions.next(), if !stopped => {
-                        event.map_err(database)?;
-                        dirty = true;
+                        match event {
+                            Ok(_) => dirty = true,
+                            Err(error) => {
+                                failure = Some(database(error));
+                                stopped = true;
+                            }
+                        }
                     },
                 }
             };
@@ -329,7 +335,7 @@ impl FactoryBackend {
                 return Ok(());
             }
             if stopped {
-                return Err(ServiceError::Conflict);
+                return Err(failure.unwrap_or(ServiceError::Conflict));
             }
             if dirty {
                 continue;
