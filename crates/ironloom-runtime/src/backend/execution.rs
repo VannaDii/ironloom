@@ -8,6 +8,8 @@ use ironloom_supervisor::response::{CompletedResponse, ResponseAccumulator};
 use ironloom_workers::factory::{StreamKind, WorkerEvent};
 use std::time::Duration;
 
+const RESPONSE_OBSERVATION_BUFFER: usize = 64;
+
 #[derive(Clone)]
 struct ResponseExecution {
     claim: DispatchLease,
@@ -116,6 +118,23 @@ impl FactoryBackend {
         mut stopped: tokio::sync::watch::Receiver<bool>,
     ) -> Result<CompletedResponse, ServiceError> {
         let mut stop = None;
+        // This is a bounded local I/O buffer, not a new durable work queue. Original observation
+        // indices and receipt ordering are unchanged; saturation retains backpressure.
+        let (observations, mut incoming) =
+            tokio::sync::mpsc::channel::<ResponseObservation>(RESPONSE_OBSERVATION_BUFFER);
+        let service = self.clone();
+        let original = claim.clone();
+        let assignment = run.clone();
+        let inference = request.clone();
+        let mut writer = tokio::spawn(async move {
+            while let Some(observation) = incoming.recv().await {
+                service
+                    .response_observation(&original, &assignment, &inference, observation)
+                    .await?;
+            }
+            Ok::<(), ServiceError>(())
+        });
+        let mut writer_result = None;
         let result=async {
         let mut response = ResponseAccumulator::new(request);
         let deadline = tokio::time::sleep(Duration::from_millis(
@@ -130,6 +149,7 @@ impl FactoryBackend {
             tokio::select! {
                 biased;
                 _=async {if !*stopped.borrow() {let _=stopped.changed().await;}}=>Ok(None),
+                result=&mut writer=>{writer_result=Some(result);Err(ServiceError::Unavailable)},
                 result = &mut opening => result.map(Some).map_err(|_|ServiceError::Unavailable),
                 _ = &mut deadline => Ok(None),
             }
@@ -138,35 +158,25 @@ impl FactoryBackend {
             Ok(Some(stream)) => stream,
             Ok(None) => {
                 stop=Some(self.begin_response_cancel(claim,run,request,provider));
-                self.response_observation(
-                    claim,
-                    run,
-                    request,
-                    ResponseObservation {
+                observations.send(ResponseObservation {
                         index: 0,
                         state: InferenceState::Uncertain,
                         event: None,
                         message: None,
                         usage: None,
                     },
-                )
-                .await?;
+                ).await.map_err(|_|ServiceError::Unavailable)?;
                 return Err(ServiceError::Unavailable);
             }
             Err(error) => {
-                self.response_observation(
-                    claim,
-                    run,
-                    request,
-                    ResponseObservation {
+                observations.send(ResponseObservation {
                         index: 0,
                         state: InferenceState::Uncertain,
                         event: None,
                         message: None,
                         usage: None,
                     },
-                )
-                .await?;
+                ).await.map_err(|_|ServiceError::Unavailable)?;
                 return Err(error);
             }
         };
@@ -174,49 +184,40 @@ impl FactoryBackend {
         loop {
             let event = tokio::select! {
                 event = stream.recv() => event,
+                result=&mut writer=>{writer_result=Some(result);return Err(ServiceError::Unavailable);},
                 _=stopped.changed(), if stop.is_none()=>{
                     stop=Some(self.begin_response_cancel(claim,run,request,provider));
                     continue;
                 },
                 _ = &mut deadline => {
                     if stop.is_none() {stop=Some(self.begin_response_cancel(claim,run,request,provider));}
-                    self.response_observation(claim, run, request, ResponseObservation { index, state:InferenceState::Uncertain, event:None, message:response.message().map_err(ServiceError::Validation)?, usage:response.usage().cloned() }).await?;
+                    observations.send(ResponseObservation { index, state:InferenceState::Uncertain, event:None, message:response.message().map_err(ServiceError::Validation)?, usage:response.usage().cloned() }).await.map_err(|_|ServiceError::Unavailable)?;
                     return Err(ServiceError::Unavailable);
                 }
             };
             let Some(event) = event else {
-                self.response_observation(
-                    claim,
-                    run,
-                    request,
-                    ResponseObservation {
+                observations.send(ResponseObservation {
                         index,
                         state: InferenceState::Uncertain,
                         event: None,
                         message: response.message().map_err(ServiceError::Validation)?,
                         usage: response.usage().cloned(),
                     },
-                )
-                .await?;
+                ).await.map_err(|_|ServiceError::Unavailable)?;
                 return Err(ServiceError::Unavailable);
             };
             let terminal = match response.observe(&event) {
                 Ok(terminal) => terminal,
                 Err(error) => {
                     if stop.is_none() {stop=Some(self.begin_response_cancel(claim,run,request,provider));}
-                    self.response_observation(
-                        claim,
-                        run,
-                        request,
-                        ResponseObservation {
+                    observations.send(ResponseObservation {
                             index,
                             state: InferenceState::Uncertain,
                             event: None,
                             message: None,
                             usage: response.usage().cloned(),
                         },
-                    )
-                    .await?;
+                    ).await.map_err(|_|ServiceError::Unavailable)?;
                     return Err(ServiceError::Validation(error));
                 }
             };
@@ -226,28 +227,36 @@ impl FactoryBackend {
                 StreamKind::Failed => InferenceState::Uncertain,
                 _ => InferenceState::Running,
             };
-            self.response_observation(
-                claim,
-                run,
-                request,
-                ResponseObservation {
+            observations.send(ResponseObservation {
                     index,
                     state,
                     event: Some(event),
                     message: response.message().map_err(ServiceError::Validation)?,
                     usage: response.usage().cloned(),
                 },
-            )
-            .await?;
+            ).await.map_err(|_|ServiceError::Unavailable)?;
             index = index.checked_add(1).ok_or(ServiceError::Conflict)?;
             if terminal {
                 return response.finish().map_err(ServiceError::Validation);
             }
         }
         }.await;
+        drop(observations);
+        // Actual terminal reception alone does not finish the owner: preserve ordered durable
+        // observations first, including while a receipt is held or the HTTP caller has gone.
+        let persisted = match writer_result {
+            Some(result) => result,
+            None => writer.await,
+        }
+        .map_err(|_| ServiceError::Unavailable)
+        .and_then(|result| result);
+        if persisted.is_err() && stop.is_none() {
+            stop = Some(self.begin_response_cancel(claim, run, request, provider));
+        }
         if let Some(stop) = stop {
             let _ = stop.await;
         }
+        persisted?;
         result
     }
     fn maintain_response(

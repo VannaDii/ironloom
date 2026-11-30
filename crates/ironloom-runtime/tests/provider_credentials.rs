@@ -1249,6 +1249,7 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
     uri.set_path(&name);
     let store = Store::connect(uri.as_str()).await.unwrap();
     let mut fixture = Box::pin(Fixture::open(store.clone())).await;
+    let observations = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
     let mut checks = vec![];
     for action in ["grant", "pause", "cancel", "configuration", "logout"] {
         let mut case = Box::pin(fixture.case(&format!("pushed-{action}"))).await;
@@ -1354,6 +1355,35 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
             .await
             .unwrap()
             .unwrap();
+        let unexpected = if original.state
+            != ironloom_storage::postgres::requests::InferenceState::Uncertain
+        {
+            let run = store
+                .get("assignment", &id(case.claim.assignment_id.as_str()))
+                .await
+                .unwrap()
+                .unwrap();
+            let claimed = store.observe_claim(&case.claim).await;
+            let receipts:Vec<(String,Option<serde_json::Value>)>=sqlx::query_as("SELECT command_id,receipt FROM ironloom.commands WHERE command_id LIKE $1 ORDER BY command_id")
+                .bind(format!("inference-{}-%",case.request.inference_id.as_str())).fetch_all(&observations).await.unwrap();
+            format!(
+                "request_outcome={:?}; run_state={:?}, pause={:?}; claim_live={}; writer_result={:?}; receipts={receipts:?}",
+                original.outcome,
+                run.body["state"],
+                run.body["pause_requested"],
+                claimed.is_ok(),
+                result.as_ref().err()
+            )
+        } else {
+            String::new()
+        };
+        let detail = format!(
+            "prompt={prompt}, error={}, state={:?}, fence={}, instance={}; {unexpected}",
+            result.is_err(),
+            original.state,
+            original.fence == case.claim.fence,
+            original.instance == case.claim.instance
+        );
         checks.push((
             action,
             prompt
@@ -1362,6 +1392,7 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
                     == ironloom_storage::postgres::requests::InferenceState::Uncertain
                 && original.fence == case.claim.fence
                 && original.instance == case.claim.instance,
+            detail,
         ));
         fixture.grants.deny_human.store(false, Ordering::SeqCst);
         fixture
@@ -1369,6 +1400,7 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
             .invalidations
             .send_modify(|revision| *revision += 1);
     }
+    observations.close().await;
     store.close().await;
     drop(fixture);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
@@ -1376,10 +1408,10 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
         .await
         .unwrap();
     admin.close().await;
-    for (action, valid) in checks {
+    for (action, valid, detail) in checks {
         assert!(
             valid,
-            "{action}: actual pushed control must stop the quiet original response promptly; EOF stays uncertain"
+            "{action}: actual pushed control must stop the quiet original response promptly; EOF stays uncertain ({detail})"
         );
     }
 }
@@ -1407,14 +1439,6 @@ async fn response_terminal_drains_while_its_original_receipt_is_held() {
     let pool = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
     sqlx::raw_sql("CREATE FUNCTION ironloom.hold_response_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.command_id LIKE 'inference-%-0' THEN PERFORM pg_advisory_xact_lock(77124); END IF; RETURN NEW; END $$; CREATE TRIGGER hold_response_receipt BEFORE UPDATE OF receipt ON ironloom.commands FOR EACH ROW EXECUTE FUNCTION ironloom.hold_response_receipt()")
         .execute(&pool).await.unwrap();
-    let short = store
-        .renew_claim(&case.claim, Duration::from_secs(3))
-        .await
-        .unwrap();
-    store
-        .renew_claim(&case.claim, Duration::from_secs(90))
-        .await
-        .unwrap();
     let mut blocker = pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(77124)")
         .execute(&mut *blocker)
@@ -1433,9 +1457,9 @@ async fn response_terminal_drains_while_its_original_receipt_is_held() {
         .send(response_event(&case.request, "started", ""))
         .await
         .unwrap();
-    // One known deadline followed by one actual barrier observation, without status-query loops.
-    sqlx::query("SELECT pg_sleep(GREATEST(($1::numeric/1000)-EXTRACT(EPOCH FROM clock_timestamp()),0)::double precision)")
-        .bind(short.expires_at_ms.get().to_string()).execute(&mut *blocker).await.unwrap();
+    // Existing owning-receipt fixture pattern: one bounded scheduling opportunity, then
+    // one actual lock assertion. Never shorten the live owner's approved lease for a test delay.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND query LIKE 'UPDATE ironloom.commands SET receipt%')").fetch_one(&pool).await.unwrap();
     assert!(
         blocked,
