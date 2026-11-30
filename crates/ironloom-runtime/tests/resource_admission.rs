@@ -3606,6 +3606,9 @@ impl Default for ScriptedRefreshRead {
     }
 }
 impl ironloom_models::devices::native::ProbeRunner for ScriptedRefreshRead {
+    fn configuration_binding(&self, _: ironloom_models::devices::native::Probe) -> ActorId {
+        id("scripted-resource-observer")
+    }
     fn read(
         &self,
         probe: ironloom_models::devices::native::Probe,
