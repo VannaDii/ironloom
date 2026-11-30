@@ -7,32 +7,57 @@ use ironloom_storage::postgres::{
 };
 use tokio::{sync::watch, task::JoinHandle};
 
+type ClaimKey = (AssignmentId, ProjectId, NodeId, ActorId, Counter);
+
+fn claim_key(claim: &DispatchLease) -> ClaimKey {
+    (
+        claim.assignment_id.clone(),
+        claim.project_id.clone(),
+        claim.node_id.clone(),
+        claim.instance.clone(),
+        claim.fence,
+    )
+}
+
 type AssignmentTask = JoinHandle<Result<AssignmentProgress, ServiceError>>;
 
-/// Runtime-owned admission and drain handle; dropping its stop sender signals shutdown only.
-pub(crate) struct NodeDispatch {
+/// Runtime-owned admission and drain handle. Drop signals stop; only `finish` awaits cleanup.
+pub struct NodeDispatch {
     stop: watch::Sender<bool>,
-    task: JoinHandle<Result<(), ServiceError>>,
+    task: Option<JoinHandle<Result<(), ServiceError>>>,
 }
 impl NodeDispatch {
+    /// Requests stop without detaching or claiming completion of owned cleanup.
+    pub fn request_stop(&self) {
+        self.stop.send_replace(true);
+    }
+
     /// Shares the existing service shutdown signal without transferring task ownership.
     pub(crate) fn stop_signal(&self) -> watch::Sender<bool> {
         self.stop.clone()
     }
 
     /// Stops admission and joins all original assignment and fencing work without a timeout proof.
-    pub(crate) async fn finish(self) -> Result<(), ServiceError> {
-        self.stop.send_replace(true);
-        self.task.await.map_err(|_| ServiceError::Unavailable)?
+    pub async fn finish(mut self) -> Result<(), ServiceError> {
+        self.request_stop();
+        self.task
+            .take()
+            .ok_or(ServiceError::Unavailable)?
+            .await
+            .map_err(|_| ServiceError::Unavailable)?
+    }
+}
+
+impl Drop for NodeDispatch {
+    fn drop(&mut self) {
+        self.request_stop();
     }
 }
 
 impl FactoryBackend {
     /// Registers this node before inspecting its queue, then owns Linux finalization tasks.
     /// Typed handoffs retain their existing durable state and never imply completion or delivery.
-    pub(crate) async fn start_node_dispatch(
-        self: &Arc<Self>,
-    ) -> Result<NodeDispatch, ServiceError> {
+    pub async fn start_node_dispatch(self: &Arc<Self>) -> Result<NodeDispatch, ServiceError> {
         let changes = self
             .store
             .subscribe_current_changes(ChangeScope::Node(self.infrastructure.node_id.clone()))
@@ -56,7 +81,10 @@ impl FactoryBackend {
             )
             .await
         });
-        Ok(NodeDispatch { stop, task })
+        Ok(NodeDispatch {
+            stop,
+            task: Some(task),
+        })
     }
 }
 
@@ -87,7 +115,7 @@ async fn run(
     launch: impl Fn(DispatchLease) -> AssignmentTask,
 ) -> Result<(), ServiceError> {
     let mut work = FuturesUnordered::new();
-    let mut active = BTreeMap::<AssignmentId, DispatchLease>::new();
+    let mut active = BTreeMap::<ClaimKey, DispatchLease>::new();
     let mut scanning = true;
     let mut claiming = false;
     let mut changed_while_claiming = false;
@@ -150,7 +178,7 @@ async fn run(
                     match result {
                         Ok(Some(claim)) if stopping => fence(&mut work, &store, claim),
                         Ok(Some(claim)) => {
-                            active.insert(claim.assignment_id.clone(), claim.clone());
+                            active.insert(claim_key(&claim), claim.clone());
                             let task = launch(claim.clone());
                             work.push(async move { Work::Finished(claim, task.await) }.boxed());
                         }
@@ -165,7 +193,7 @@ async fn run(
                     }
                 }
                 Work::Finished(claim, result) => {
-                    active.remove(&claim.assignment_id);
+                    active.remove(&claim_key(&claim));
                     let boundary = matches!(result, Ok(Ok(
                         AssignmentProgress::WaitingForHuman
                         | AssignmentProgress::WaitingForResources

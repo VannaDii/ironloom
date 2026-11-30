@@ -105,6 +105,8 @@ pub use resources::{
 };
 #[cfg(target_os = "linux")]
 mod node_dispatch;
+#[cfg(target_os = "linux")]
+pub use node_dispatch::NodeDispatch;
 mod plan_sources;
 mod role_frontier;
 mod role_tools;

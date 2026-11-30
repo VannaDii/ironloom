@@ -364,3 +364,221 @@ async fn stop_fences_original_and_joins_owned_cleanup_without_releasing_pending_
     );
     fixture.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual release/reclaim and held original task tails"]
+async fn prior_released_task_finish_cannot_remove_fresh_fence_from_shutdown() {
+    use ironloom_storage::postgres::changes::LeaseTransition;
+    let fixture = Fixture::open().await;
+    fixture.enqueue("overlapping").await;
+    let listener = fixture.listener().await;
+    let (stop, stopping) = watch::channel(false);
+    let (seen, mut events) = mpsc::unbounded_channel();
+    let (old_release, old_released) = oneshot::channel();
+    let old_released = Arc::new(std::sync::Mutex::new(Some(old_released)));
+    let (new_release, new_released) = oneshot::channel();
+    let new_released = Arc::new(std::sync::Mutex::new(Some(new_released)));
+    let store = fixture.store.clone();
+    let operator = fixture.operator.clone();
+    let task = tokio::spawn(run(
+        fixture.store.clone(),
+        fixture.node.clone(),
+        actor("instance").unwrap(),
+        listener,
+        stopping,
+        move |claim| {
+            let store = store.clone();
+            let operator = operator.clone();
+            let seen = seen.clone();
+            let old = if claim.assignment_id.as_str() == "overlapping" && claim.fence.get() == 1 {
+                old_released.lock().unwrap().take()
+            } else {
+                None
+            };
+            let new = if claim.assignment_id.as_str() == "overlapping" && claim.fence.get() == 2 {
+                new_released.lock().unwrap().take()
+            } else {
+                None
+            };
+            tokio::spawn(async move {
+                if let Some(old) = old {
+                    let mut batch = write(&store, &operator).await;
+                    batch
+                        .set_dispatch_control(&claim.assignment_id, &claim.project_id, true, false)
+                        .await
+                        .unwrap();
+                    let released = batch.yield_suspended_claim(&claim).await.unwrap();
+                    let mut changes = batch.dispatch_changes(&claim.assignment_id).await.unwrap();
+                    changes.push(released.change(LeaseTransition::Released));
+                    batch.append_changes(&changes).await.unwrap();
+                    batch.require_released_claim(&released).await.unwrap();
+                    batch.commit(&serde_json::json!({})).await.unwrap();
+                    seen.send(("released", claim)).unwrap();
+                    old.await.unwrap();
+                    Ok(AssignmentProgress::Controlled)
+                } else if let Some(new) = new {
+                    let mut changes = store
+                        .subscribe_current_changes(ChangeScope::Assignment(
+                            claim.assignment_id.clone(),
+                        ))
+                        .await
+                        .unwrap();
+                    seen.send(("fresh", claim.clone())).unwrap();
+                    loop {
+                        changes.next().await.unwrap();
+                        if store.observe_claim(&claim).await.is_err() {
+                            break;
+                        }
+                    }
+                    seen.send(("fenced", claim)).unwrap();
+                    new.await.unwrap();
+                    Err(ServiceError::Conflict)
+                } else {
+                    seen.send(("marker", claim)).unwrap();
+                    Ok(boundary())
+                }
+            })
+        },
+    ));
+    let (phase, original) = tokio::time::timeout(TEST_BOUND, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(phase, "released");
+    let mut batch = write(&fixture.store, &fixture.operator).await;
+    batch
+        .set_dispatch_control(&original.assignment_id, &original.project_id, false, false)
+        .await
+        .unwrap();
+    let changes = batch
+        .dispatch_changes(&original.assignment_id)
+        .await
+        .unwrap();
+    batch.append_changes(&changes).await.unwrap();
+    batch.commit(&serde_json::json!({})).await.unwrap();
+    let (phase, fresh) = tokio::time::timeout(TEST_BOUND, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(phase, "fresh");
+    assert_eq!(fresh.fence.get(), original.fence.get() + 1);
+    old_release.send(()).unwrap();
+    // Queue progress after the already-ready original Finished forces the runner to keep driving
+    // both generations, rather than using a timer to guess whether the old tail was consumed.
+    fixture.enqueue("marker").await;
+    let (phase, _) = tokio::time::timeout(TEST_BOUND, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(phase, "marker");
+    stop.send_replace(true);
+    let (phase, fenced) = tokio::time::timeout(TEST_BOUND, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(phase, "fenced");
+    assert_eq!(fenced.fence, fresh.fence);
+    assert!(!task.is_finished(), "fresh original cleanup remains joined");
+    new_release.send(()).unwrap();
+    joined(task).await;
+    let retained = fixture
+        .store
+        .uncertain_claims(&fixture.node, None)
+        .await
+        .unwrap();
+    assert_eq!(retained.iter().filter(|claim| claim.assignment_id == fresh.assignment_id && claim.fence == fresh.fence).count(), 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; original pending mutation error, no native execution"]
+async fn scheduler_error_fences_pending_original_without_requeue_or_effect_replay() {
+    let fixture = Fixture::open().await;
+    fixture.enqueue("failed-original").await;
+    let listener = fixture.listener().await;
+    let mut observed = fixture
+        .store
+        .subscribe_current_changes(ChangeScope::Assignment(
+            AssignmentId::new("failed-original").unwrap(),
+        ))
+        .await
+        .unwrap();
+    let (stop, stopping) = watch::channel(false);
+    let (seen, mut launched) = mpsc::unbounded_channel();
+    let store = fixture.store.clone();
+    let operator = fixture.operator.clone();
+    let task = tokio::spawn(run(
+        fixture.store.clone(),
+        fixture.node.clone(),
+        actor("instance").unwrap(),
+        listener,
+        stopping,
+        move |claim| {
+            let store = store.clone();
+            let operator = operator.clone();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut batch = write(&store, &operator).await;
+                batch
+                    .prepare_mutation(
+                        &claim,
+                        &actor("failed-original-mutation").unwrap(),
+                        &actor("failed-operation").unwrap(),
+                        &serde_json::json!({"fixture":"original intent"}),
+                    )
+                    .await
+                    .unwrap();
+                batch.commit(&serde_json::json!({})).await.unwrap();
+                seen.send(claim).unwrap();
+                Err(ServiceError::Unavailable)
+            })
+        },
+    ));
+    let claim = tokio::time::timeout(TEST_BOUND, launched.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(TEST_BOUND, async {
+        loop {
+            observed.next().await.unwrap();
+            if !fixture
+                .store
+                .uncertain_claims(&fixture.node, None)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(fixture.store.observe_claim(&claim).await.is_err());
+    assert_eq!(
+        fixture
+            .store
+            .mutation(&actor("failed-original-mutation").unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        MutationState::Pending
+    );
+    stop.send_replace(true);
+    joined(task).await;
+    assert!(launched.try_recv().is_err());
+    assert!(
+        fixture
+            .store
+            .claim_next(
+                &fixture.node,
+                &actor("replacement").unwrap(),
+                owner_lease::OWNER_TTL
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fixture.close().await;
+}

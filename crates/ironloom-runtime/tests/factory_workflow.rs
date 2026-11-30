@@ -10,6 +10,9 @@ mod finalization_cases;
 #[path = "factory_workflow/finite_repair_cases.rs"]
 mod finite_repair_cases;
 #[cfg(target_os = "linux")]
+#[path = "factory_workflow/node_dispatch_cases.rs"]
+mod node_dispatch_cases;
+#[cfg(target_os = "linux")]
 #[path = "factory_workflow/sibling_cases.rs"]
 mod sibling_cases;
 use ironloom_core::*;
@@ -464,6 +467,8 @@ enum WorkflowCases {
     FiniteRepairs,
     #[cfg(target_os = "linux")]
     AnsweredRepairs,
+    #[cfg(target_os = "linux")]
+    NodeDispatch,
 }
 
 #[cfg(target_os = "linux")]
@@ -471,6 +476,13 @@ enum WorkflowCases {
 #[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
 async fn finite_repair_preserves_budget_and_original_obsolete_intents() {
     Box::pin(workflow_fixture(WorkflowCases::FiniteRepairs)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL and OpenFGA; scripted local HTTP only"]
+async fn node_dispatch_runs_public_question_answer_under_new_fence() {
+    Box::pin(workflow_fixture(WorkflowCases::NodeDispatch)).await;
 }
 
 async fn workflow_fixture(cases: WorkflowCases) {
@@ -655,6 +667,15 @@ async fn workflow_fixture(cases: WorkflowCases) {
         let restart =
             finite_repair_cases::Restart::new(auth.clone(), authority.clone(), root.path().into());
         match cases {
+            WorkflowCases::NodeDispatch => {
+                Box::pin(node_dispatch_cases::run(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                ))
+                .await;
+            }
             WorkflowCases::AnsweredRepairs => {
                 Box::pin(finite_repair_cases::run_questions(
                     &backend,
