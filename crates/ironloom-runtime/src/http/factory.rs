@@ -7,7 +7,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, header},
     middleware,
-    routing::get,
+    routing::{get, post},
 };
 use ironloom_core::*;
 use ironloom_service::factory::*;
@@ -33,6 +33,14 @@ impl FactoryTransport {
             catalogs: Arc::new(crate::source_downloads::OfficialSourceCatalogs),
         }
     }
+    /// Binds trusted metadata adapters without enabling download or execution operations.
+    pub fn with_sources(
+        mut self,
+        catalogs: Arc<dyn crate::source_downloads::SourceCatalogs>,
+    ) -> Self {
+        self.catalogs = catalogs;
+        self
+    }
     /// Binds the service-owned original download adapters; the transport makes no admission decisions.
     pub fn with_downloads(
         mut self,
@@ -48,6 +56,8 @@ pub fn router(state: FactoryTransport) -> Router {
     Router::new()
         .route("/api/v1/projects", get(projects))
         .route("/api/v1/models/files", get(model_files))
+        .route("/api/v1/models/inventory", get(model_inventory))
+        .route("/api/v1/models/assessments", post(model_assessment))
         .route("/api/v1/models/search", axum::routing::post(source_search))
         .route("/api/v1/models/downloads", axum::routing::post(download))
         .route("/api/v1/models/downloads/{id}", get(download_status))
@@ -494,6 +504,61 @@ async fn history(
     state
         .backend
         .history(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryParameters {
+    project_id: Option<ProjectId>,
+    after: Option<ActorId>,
+    limit: Counter,
+    publisher: Option<ActorId>,
+    host: Option<ActorId>,
+    verification: Option<ModelVerification>,
+}
+async fn model_inventory(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Query(query): Query<InventoryParameters>,
+) -> Result<Json<ModelInventoryPage>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let query = ModelInventoryQuery::new(ModelInventoryQueryData {
+        project_id: query.project_id,
+        after: query.after,
+        limit: query.limit,
+        publisher: query.publisher,
+        host: query.host,
+        verification: query.verification,
+    })
+    .map_err(|error| HttpError(ServiceError::Validation(error)))?;
+    state
+        .backend
+        .inventory(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn model_assessment(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Vec<EngineAssessment>>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let query = body(&headers, &bytes)?;
+    state
+        .backend
+        .assess_model_with(session, query, state.catalogs.as_ref())
         .await
         .map(Json)
         .map_err(HttpError)

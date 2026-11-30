@@ -70,6 +70,28 @@
             }
           ]
         },
+        "host": {
+          "description": "Exact registered source host; required with repository and revision.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inventory_id": {
+          "description": "Service-owned inventory selector, exclusive with source selector fields.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "profile_id": {
           "description": "Optional human-selected profile; its bindings restrict placements.",
           "anyOf": [
@@ -93,18 +115,30 @@
           ]
         },
         "repository_id": {
-          "description": "Selected source repository from the model card.",
-          "$ref": "#/$defs/ActorId"
+          "description": "Selected source repository, never an authenticated arbitrary URL.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "revision": {
           "description": "Exact source revision, not an implicit latest selection.",
-          "$ref": "#/$defs/ActorId"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
-        "repository_id",
-        "revision",
         "context_tokens",
         "concurrency"
       ]

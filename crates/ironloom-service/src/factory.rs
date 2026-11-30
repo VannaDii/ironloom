@@ -1681,10 +1681,14 @@ ironloom_core::contract! {
 ModelAssessmentQuery, ModelAssessmentQueryData {
     /// Optional authorized project context for profiles/source access.
     project_id: Option<ProjectId>,
-    /// Selected source repository from the model card.
-    repository_id: ActorId,
+    /// Service-owned inventory selector, exclusive with source selector fields.
+    inventory_id: Option<ActorId>,
+    /// Exact registered source host; required with repository and revision.
+    host: Option<ActorId>,
+    /// Selected source repository, never an authenticated arbitrary URL.
+    repository_id: Option<ActorId>,
     /// Exact source revision, not an implicit latest selection.
-    revision: ActorId,
+    revision: Option<ActorId>,
     /// Optional human-selected profile; its bindings restrict placements.
     profile_id: Option<ModelProfileId>,
     /// Optional explicit engine/version/backend filter; absence evaluates configured candidates.
@@ -1696,7 +1700,13 @@ ModelAssessmentQuery, ModelAssessmentQueryData {
 } |value| {
     let _ = value;
     positive("context_tokens", value.context_tokens)?;
-    positive("concurrency", value.concurrency)
+    positive("concurrency", value.concurrency)?;
+    let source=value.host.is_some() || value.repository_id.is_some() || value.revision.is_some();
+    if value.inventory_id.is_some() && source {return Err(ValidationErrors::field("inventory_id","exclusive_assessment_selector_required"));}
+    if value.inventory_id.is_none() && !(value.host.is_some() && value.repository_id.is_some() && value.revision.is_some()) {
+        return Err(ValidationErrors::field("host","complete_pinned_source_required"));
+    }
+    Ok(())
 }
 }
 ironloom_core::contract! {

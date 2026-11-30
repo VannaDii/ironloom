@@ -6618,14 +6618,18 @@ final class DownloadCommand implements WireModel {
 final class ModelAssessmentQuery implements WireModel {
   factory ModelAssessmentQuery({
     ProjectId? projectId,
-    required ActorId repositoryId,
-    required ActorId revision,
+    ActorId? inventoryId,
+    ActorId? host,
+    ActorId? repositoryId,
+    ActorId? revision,
     ModelProfileId? profileId,
     EngineIdentity? engine,
     required Counter contextTokens,
     required Counter concurrency,
   }) => ModelAssessmentQuery.fromJson({
     'project_id': _json(projectId),
+    'inventory_id': _json(inventoryId),
+    'host': _json(host),
     'repository_id': _json(repositoryId),
     'revision': _json(revision),
     'profile_id': _json(profileId),
@@ -6635,6 +6639,8 @@ final class ModelAssessmentQuery implements WireModel {
   });
   ModelAssessmentQuery._(
     this.projectId,
+    this.inventoryId,
+    this.host,
     this.repositoryId,
     this.revision,
     this.profileId,
@@ -6645,6 +6651,8 @@ final class ModelAssessmentQuery implements WireModel {
   factory ModelAssessmentQuery.fromJson(Object? json) {
     final r = _Reader(json, [
       "project_id",
+      "inventory_id",
+      "host",
       "repository_id",
       "revision",
       "profile_id",
@@ -6654,8 +6662,10 @@ final class ModelAssessmentQuery implements WireModel {
     ]);
     final value = ModelAssessmentQuery._(
       r.optional('project_id', ProjectId.fromJson),
-      r.read('repository_id', ActorId.fromJson),
-      r.read('revision', ActorId.fromJson),
+      r.optional('inventory_id', ActorId.fromJson),
+      r.optional('host', ActorId.fromJson),
+      r.optional('repository_id', ActorId.fromJson),
+      r.optional('revision', ActorId.fromJson),
       r.optional('profile_id', ModelProfileId.fromJson),
       r.optional('engine', EngineIdentity.fromJson),
       r.read('context_tokens', Counter.fromJson),
@@ -6665,8 +6675,10 @@ final class ModelAssessmentQuery implements WireModel {
     return value;
   }
   final ProjectId? projectId;
-  final ActorId repositoryId;
-  final ActorId revision;
+  final ActorId? inventoryId;
+  final ActorId? host;
+  final ActorId? repositoryId;
+  final ActorId? revision;
   final ModelProfileId? profileId;
   final EngineIdentity? engine;
   final Counter contextTokens;
@@ -6681,6 +6693,8 @@ final class ModelAssessmentQuery implements WireModel {
   @override
   Map<String, Object?> toJson() => {
     'project_id': _json(projectId),
+    'inventory_id': _json(inventoryId),
+    'host': _json(host),
     'repository_id': _json(repositoryId),
     'revision': _json(revision),
     'profile_id': _json(profileId),

@@ -15,15 +15,68 @@ pub fn from_metadata(
     model: &ModelCard,
     selected_weights: &[ModelFileMetadata],
 ) -> Result<EngineRequirements, AdapterError> {
+    if selected_weights.is_empty() {
+        return Err(AdapterError::Unsupported);
+    }
+    assess(
+        MetadataSelection {
+            options: &request.options,
+            quantization: &request.selection.quantization,
+            devices: request.selection.devices.len(),
+            identity_matches: request.selection.engine.as_ref() == Some(&capabilities.engine)
+                && request.selection.model_id == model.model_id
+                && request.selection.revision.as_ref() == Some(&model.source.revision),
+        },
+        capabilities,
+        model,
+        selected_weights,
+    )
+}
+
+/// Assesses exact source metadata without manufacturing a verified load selection.
+/// Empty or unverified file metadata leaves weight memory unknown. This performs no
+/// device capture, reservation, loading, inference or backend qualification.
+pub fn assessment(
+    options: &EngineLoadOptions,
+    capabilities: &EngineCapabilities,
+    model: &ModelCard,
+    files: &[ModelFileMetadata],
+    device_count: usize,
+) -> Result<EngineRequirements, AdapterError> {
+    assess(
+        MetadataSelection {
+            options,
+            quantization: &model.quantization,
+            devices: device_count,
+            identity_matches: true,
+        },
+        capabilities,
+        model,
+        files,
+    )
+}
+
+struct MetadataSelection<'a> {
+    options: &'a EngineLoadOptions,
+    quantization: &'a Option<ironloom_core::ActorId>,
+    devices: usize,
+    identity_matches: bool,
+}
+
+fn assess(
+    selection: MetadataSelection<'_>,
+    capabilities: &EngineCapabilities,
+    model: &ModelCard,
+    selected_weights: &[ModelFileMetadata],
+) -> Result<EngineRequirements, AdapterError> {
     let mut paths = BTreeSet::new();
-    if selected_weights.is_empty()
-        || selected_weights
-            .iter()
-            .any(|file| !paths.insert(&file.path))
+    if selected_weights
+        .iter()
+        .any(|file| !paths.insert(&file.path))
     {
         return Err(AdapterError::Unsupported);
     }
-    let mut measured = Some(0_u64);
+    let mut measured = (!selected_weights.is_empty()).then_some(0_u64);
     for file in selected_weights {
         if matches!(
             file.checksum_provenance,
@@ -42,13 +95,8 @@ pub fn from_metadata(
     }
     let mut unsupported = Vec::new();
     let mut complete_static_facts = true;
-    if request.selection.engine.as_ref() != Some(&capabilities.engine) {
-        unsupported.push("selected engine identity differs from driver");
-    }
-    if request.selection.model_id != model.model_id
-        || request.selection.revision.as_ref() != Some(&model.source.revision)
-    {
-        unsupported.push("selected model or revision differs from inventory metadata");
+    if !selection.identity_matches {
+        unsupported.push("selected identity differs from driver or inventory metadata");
     }
     for (fact, supported, reason) in [
         (
@@ -62,7 +110,7 @@ pub fn from_metadata(
             "known architecture is unsupported",
         ),
         (
-            &request.selection.quantization,
+            selection.quantization,
             &capabilities.quantizations,
             "selected quantization is unsupported",
         ),
@@ -76,7 +124,7 @@ pub fn from_metadata(
             _ => complete_static_facts = false,
         }
     }
-    match (&request.selection.quantization, &model.quantization) {
+    match (selection.quantization, &model.quantization) {
         (Some(selected), Some(actual)) => {
             if selected != actual {
                 unsupported.push("selected quantization differs from inventory metadata");
@@ -90,28 +138,28 @@ pub fn from_metadata(
     if [model.context_tokens, capabilities.max_context_tokens]
         .into_iter()
         .flatten()
-        .any(|bound| request.options.context_tokens > bound)
+        .any(|bound| selection.options.context_tokens > bound)
     {
         unsupported.push("requested context exceeds a known bound");
     }
     for (requested, support, reason) in [
         (
-            request.options.draft.is_some(),
+            selection.options.draft.is_some(),
             &capabilities.draft_models,
             "requested draft is unsupported",
         ),
         (
-            request.options.cache.is_some(),
+            selection.options.cache.is_some(),
             &capabilities.context_cache,
             "requested cache is unsupported",
         ),
         (
-            request.options.concurrency.get() > 1,
+            selection.options.concurrency.get() > 1,
             &capabilities.batching,
             "requested concurrency is unsupported",
         ),
         (
-            request.selection.devices.len() > 1,
+            selection.devices > 1,
             &capabilities.multi_gpu,
             "requested multi-device placement is unsupported",
         ),
@@ -124,7 +172,7 @@ pub fn from_metadata(
             }
         }
     }
-    if request
+    if selection
         .options
         .accelerators
         .iter()
@@ -148,8 +196,8 @@ pub fn from_metadata(
                 "Metadata does not establish complete static compatibility".into(),
             Compatibility::Unsupported => unsupported.join("; "),
         },
-        request.options.context_tokens.get(),
-        request.options.concurrency.get(),
+        selection.options.context_tokens.get(),
+        selection.options.concurrency.get(),
     );
     EngineRequirements::new(EngineRequirementsData {
         compatibility,
@@ -230,6 +278,28 @@ mod tests {
     }
     fn measured(path: &str, bytes: u64) -> ModelFileMetadata {
         file(path, Some(bytes), FileChecksumProvenance::Computed)
+    }
+    #[test]
+    fn source_assessment_needs_no_checkpoint_and_never_promotes_catalog_sizes() {
+        let (request, capabilities, model) = fixture();
+        let result = assessment(&request.options, &capabilities, &model, &[], 0).unwrap();
+        assert_eq!(result.compatibility, Compatibility::Supported);
+        assert_eq!(result.target_weight_bytes, None);
+        assert_eq!(result.total_bytes(), None);
+        let result = assessment(
+            &request.options,
+            &capabilities,
+            &model,
+            &[file(
+                "catalog",
+                Some(999),
+                FileChecksumProvenance::Publisher,
+            )],
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.target_weight_bytes, None);
+        assert_eq!(result.total_bytes(), None);
     }
     #[test]
     fn sums_only_exact_selected_measured_files_without_inventing_memory_or_fit() {

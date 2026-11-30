@@ -42,6 +42,7 @@ mod native_commands;
 mod native_connections;
 mod native_support;
 pub use native_support::native_turn_metadata;
+mod model_assessments;
 mod model_files;
 mod plan_validation;
 mod projects;

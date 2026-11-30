@@ -5,7 +5,7 @@ use ironloom_policy::{
 };
 use ironloom_runtime::{
     authentication::AuthenticationBackend,
-    backend::{BackendInfrastructure, FactoryBackend},
+    backend::{BackendInfrastructure, FactoryBackend, LocalResources},
     http::{auth::AuthTransport, factory::FactoryTransport},
 };
 use ironloom_service::factory::*;
@@ -21,6 +21,79 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+use ironloom_models::{
+    factory::{ModelCard, ModelSource, SourcePage, SourceQuery},
+    providers::AdapterError,
+    sources::downloads::{DownloadFile, FileCatalog},
+};
+use ironloom_runtime::{
+    backend::SourceAccessBinding,
+    source_downloads::{SourceCatalog, SourceCatalogs},
+};
+use std::sync::atomic::AtomicUsize;
+
+struct Catalogs {
+    mode: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+    grants: Arc<Grants>,
+}
+struct Catalog {
+    mode: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+    grants: Arc<Grants>,
+}
+impl SourceCatalogs for Catalogs {
+    fn catalog(&self, _: SourceAccessBinding) -> Result<Arc<dyn SourceCatalog>, AdapterError> {
+        Ok(Arc::new(Catalog {
+            mode: self.mode.clone(),
+            calls: self.calls.clone(),
+            grants: self.grants.clone(),
+        }))
+    }
+}
+impl FileCatalog for Catalog {
+    fn files<'a>(
+        &'a self,
+        _: &'a ModelSource,
+    ) -> BoxFuture<'a, Result<Vec<DownloadFile>, AdapterError>> {
+        panic!("Assessment must not transfer files")
+    }
+    fn authorize(
+        &self,
+        _: reqwest::RequestBuilder,
+    ) -> BoxFuture<'_, Result<reqwest::RequestBuilder, AdapterError>> {
+        panic!("No transfer request")
+    }
+}
+impl SourceCatalog for Catalog {
+    fn search(&self, _: SourceQuery) -> BoxFuture<'_, Result<SourcePage, AdapterError>> {
+        panic!("Assessment must not search")
+    }
+    fn metadata(&self, _: ActorId, _: ActorId) -> BoxFuture<'_, Result<ModelSource, AdapterError>> {
+        panic!("Use exact card metadata")
+    }
+    fn card(
+        &self,
+        repository: ActorId,
+        revision: ActorId,
+    ) -> BoxFuture<'_, Result<ModelCard, AdapterError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(repository.as_str(), "huggingface:publisher/model");
+            assert_eq!(revision.as_str(), "exact-revision");
+            let mut card = inventory()["model"].clone();
+            match self.mode.load(Ordering::SeqCst) {
+                1 => card["source"]["host"] = json!("modelscope"),
+                2 => card["source"]["revision"] = json!("later"),
+                3 => card["repository_id"] = json!("huggingface:foreign/model"),
+                4 => self.grants.0.store(false, Ordering::SeqCst),
+                _ => {}
+            }
+            Ok(ironloom_core::validation::decode(&serde_json::to_vec(&card).unwrap()).unwrap())
+        })
+    }
+}
 
 struct Grants(AtomicBool);
 impl Authority for Grants {
@@ -88,13 +161,14 @@ async fn save(store: &Store, operator: &OperatorId, inventory: &Value, files: &V
 async fn serve(
     backend: FactoryBackend,
     auth: Arc<AuthenticationBackend>,
+    catalogs: Arc<dyn SourceCatalogs>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let routes = ironloom_runtime::http::factory::router(FactoryTransport::new(
-        Arc::new(backend),
-        AuthTransport::new(auth, &base).unwrap(),
-    ));
+    let routes = ironloom_runtime::http::factory::router(
+        FactoryTransport::new(Arc::new(backend), AuthTransport::new(auth, &base).unwrap())
+            .with_sources(catalogs),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     (format!("{base}/api/v1/models/files"), server)
 }
@@ -144,6 +218,22 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
         sandbox_available: false,
         projects_root: "/fixture/projects".into(),
     };
+    let root = tempfile::tempdir().unwrap();
+    let capabilities = ironloom_core::validation::decode(&serde_json::to_vec(&json!({
+        "engine":{"name":"llama.cpp","version":"pinned","backend":"cpu","configuration_hash":"configured"},
+        "architectures":[],"formats":["gguf"],"quantizations":[],"streaming":true,"tools":false,
+        "draft_models":"unknown","context_cache":"unknown","batching":"unknown","multi_gpu":"unknown","accelerators":[]
+    })).unwrap()).unwrap();
+    let resources = Arc::new(
+        LocalResources::new(
+            root.path().into(),
+            vec![capabilities],
+            vec![],
+            vec![],
+            Counter::new(1000),
+        )
+        .unwrap(),
+    );
     let backend = FactoryBackend::new(
         store.clone(),
         auth.clone(),
@@ -151,18 +241,26 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
         infrastructure.clone(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_local_resources(resources.clone());
     backend
         .configure(
             login.session.clone(),
             serde_json::from_value(json!({
                 "command_id":"explicit-source-account","project_id":null,"expected_revision":"1",
-                "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}
+                "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}], "models":[{"profile_id":"selected", "provider":"local", "model_id":"publisher/model", "generation_controls":{"max_output_tokens":"128","max_duration_ms":"60000","repetition_window":"16"}, "billing":"local_estimate", "engine":{"name":"llama.cpp","version":"pinned","backend":"cpu","configuration_hash":"configured"}, "device_bindings":[], "local_binding":{"inventory_id":"inventory","weights":["a weights.gguf","b\nweights.gguf"],"options":{"context_tokens":"512","concurrency":"1","accelerators":[]}}}]}
             }))
             .unwrap(),
         )
         .await
         .unwrap();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let catalogs: Arc<dyn SourceCatalogs> = Arc::new(Catalogs {
+        mode: mode.clone(),
+        calls: calls.clone(),
+        grants: grants.clone(),
+    });
     let inventory = inventory();
     // Synthetic verified domain records only: no local model files or remote model bytes exist.
     save(
@@ -172,7 +270,7 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
         &manifest(&inventory),
     )
     .await;
-    let (endpoint, server) = serve(backend, auth.clone()).await;
+    let (endpoint, server) = serve(backend.clone(), auth.clone(), catalogs.clone()).await;
     let client = reqwest::Client::new();
     let cookie = format!("ironloom_session={}", login.cookie_token());
     assert_eq!(
@@ -185,6 +283,124 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
             .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
+    let inventory_endpoint = endpoint.replace("/files", "/inventory");
+    let assessment_endpoint = endpoint.replace("/files", "/assessments");
+    let installed: ModelInventoryPage = client
+        .get(&inventory_endpoint)
+        .header("cookie", &cookie)
+        .query(&[("limit", "10")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(installed.models.len(), 1);
+    let assessment = json!({"inventory_id":"inventory", "context_tokens":"512", "concurrency":"1"});
+    let result: Vec<EngineAssessment> = client
+        .post(&assessment_endpoint)
+        .header("cookie", &cookie)
+        .header("origin", endpoint.split("/api/").next().unwrap())
+        .header("x-ironloom-csrf", login.csrf_token())
+        .json(&assessment)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        result[0].requirements.compatibility,
+        ironloom_models::factory::Compatibility::Unknown
+    );
+    assert_eq!(result[0].fit.estimated_bytes, None);
+    assert_eq!(result[0].fit.fits_after_idle_eviction, None);
+    assert!(result[0].devices.is_empty());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "Inventory assessment uses saved metadata"
+    );
+    let source_assessment = json!({"host":"huggingface", "repository_id":"huggingface:publisher/model", "revision":"exact-revision", "profile_id":"selected", "context_tokens":"512", "concurrency":"1"});
+    let source_result: Vec<EngineAssessment> = client
+        .post(&assessment_endpoint)
+        .header("cookie", &cookie)
+        .header("origin", endpoint.split("/api/").next().unwrap())
+        .header("x-ironloom-csrf", login.csrf_token())
+        .json(&source_assessment)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        result[0].requirements.target_weight_bytes,
+        Some(Counter::new(84))
+    );
+    assert_eq!(source_result[0].requirements.target_weight_bytes, None);
+    assert_eq!(source_result[0].fit.estimated_bytes, None);
+    assert_eq!(
+        source_result[0].fit.qualification,
+        ironloom_models::factory::BackendQualification::Unqualified
+    );
+    for mismatch in [1, 2, 3] {
+        mode.store(mismatch, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .post(&assessment_endpoint)
+                .header("cookie", &cookie)
+                .header("origin", endpoint.split("/api/").next().unwrap())
+                .header("x-ironloom-csrf", login.csrf_token())
+                .json(&source_assessment)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::CONFLICT
+        );
+    }
+    mode.store(4, Ordering::SeqCst);
+    assert_eq!(
+        client
+            .post(&assessment_endpoint)
+            .header("cookie", &cookie)
+            .header("origin", endpoint.split("/api/").next().unwrap())
+            .header("x-ironloom-csrf", login.csrf_token())
+            .json(&source_assessment)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    grants.0.store(true, Ordering::SeqCst);
+    mode.store(0, Ordering::SeqCst);
+    for invalid in [
+        json!({"context_tokens":"512","concurrency":"1"}),
+        json!({"inventory_id":"inventory","host":"huggingface","context_tokens":"512","concurrency":"1"}),
+    ] {
+        assert_eq!(
+            client
+                .post(&assessment_endpoint)
+                .header("cookie", &cookie)
+                .header("origin", endpoint.split("/api/").next().unwrap())
+                .header("x-ironloom-csrf", login.csrf_token())
+                .json(&invalid)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+    }
     for query in [
         vec![
             ("inventory_id", "inventory"),
@@ -227,8 +443,9 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
     let _ = server.await;
     let backend = FactoryBackend::new(store.clone(), auth.clone(), grants.clone(), infrastructure)
         .await
-        .unwrap();
-    let (endpoint, server) = serve(backend.clone(), auth.clone()).await;
+        .unwrap()
+        .with_local_resources(resources);
+    let (endpoint, server) = serve(backend.clone(), auth.clone(), catalogs.clone()).await;
     let next_query = [
         ("inventory_id", "inventory"),
         ("limit", "1"),
@@ -325,6 +542,19 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
         &manifest(&inventory),
     )
     .await;
+    let installed: ModelInventoryPage = client
+        .get(endpoint.replace("/files", "/inventory"))
+        .header("cookie", &cookie)
+        .query(&[("limit", "10")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(installed.models[0].verification, ModelVerification::Pending);
     assert_eq!(
         client
             .get(&endpoint)
@@ -357,6 +587,22 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
             .status(),
         reqwest::StatusCode::FORBIDDEN
     );
+    let hidden: ModelInventoryPage = client
+        .get(endpoint.replace("/files", "/inventory"))
+        .header("cookie", &cookie)
+        .query(&[("limit", "10")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        hidden.models.is_empty(),
+        "Removed source access never exposes inventory metadata"
+    );
     backend.configure(login.session.clone(),serde_json::from_value(json!({
         "command_id":"restore-explicit-account","project_id":null,"expected_revision":"3","changes":{"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}
     })).unwrap()).await.unwrap();
@@ -381,6 +627,26 @@ async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_t
             .unwrap()
             .status(),
         reqwest::StatusCode::OK
+    );
+    backend.configure(login.session.clone(), serde_json::from_value(json!({
+        "command_id":"explicit-failed-credential","project_id":null,"expected_revision":"4",
+        "changes":{"source_accounts":[{"host":"huggingface","access":{"type":"credential","credential_id":"missing-credential"}}]}
+    })).unwrap()).await.unwrap();
+    let before = calls.load(Ordering::SeqCst);
+    let failed = client
+        .post(endpoint.replace("/files", "/assessments"))
+        .header("cookie", &cookie)
+        .header("origin", endpoint.split("/api/").next().unwrap())
+        .header("x-ironloom-csrf", login.csrf_token())
+        .json(&source_assessment)
+        .send()
+        .await
+        .unwrap();
+    assert!(!failed.status().is_success());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "Explicit failed credential must never fall back to anonymous metadata"
     );
     auth.logout(login.session).await.unwrap();
     assert_eq!(
