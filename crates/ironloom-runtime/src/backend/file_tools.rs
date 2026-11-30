@@ -220,8 +220,7 @@ impl FactoryBackend {
                         MutationState::NotApplied,
                         file_failure(&run, dialog, call, "unavailable"),
                     ),
-                    Ok(()) => {
-                        owner.ok_or(ServiceError::Conflict)?.require_active()?;
+                    Ok(()) if owner.is_some_and(|owner| owner.require_active().is_ok()) => {
                         match native_file(workspace.root(), &proposal, scoped).await {
                             Ok(content) => (
                                 MutationState::Applied,
@@ -243,6 +242,10 @@ impl FactoryBackend {
                             ),
                         }
                     }
+                    Ok(()) => (
+                        MutationState::NotApplied,
+                        file_failure(&run, dialog, call, "unavailable"),
+                    ),
                 }
             }
         };
