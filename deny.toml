@@ -15,6 +15,35 @@ allow = [
   "Zlib",
 ]
 confidence-threshold = 0.8
+# Approved only for these exact packages in the pinned mistral.rs SDK graph.
+exceptions = [
+  { name = "Inflector", version = "=0.11.4", allow = ["BSD-2-Clause"] },
+  { name = "av1-grain", version = "=0.2.5", allow = ["BSD-2-Clause"] },
+  { name = "git-version", version = "=0.3.9", allow = ["BSD-2-Clause"] },
+  { name = "git-version-macro", version = "=0.3.9", allow = ["BSD-2-Clause"] },
+  { name = "rav1e", version = "=0.8.1", allow = ["BSD-2-Clause"] },
+  { name = "v_frame", version = "=0.3.9", allow = ["BSD-2-Clause"] },
+  { name = "doctest-file", version = "=1.1.1", allow = ["0BSD"] },
+  { name = "recvmsg", version = "=1.0.0", allow = ["0BSD"] },
+  { name = "libfuzzer-sys", version = "=0.4.13", allow = ["NCSA"] },
+  { name = "colored", version = "=3.1.1", allow = ["MPL-2.0"] },
+  { name = "cssparser", version = "=0.36.0", allow = ["MPL-2.0"] },
+  { name = "cssparser-macros", version = "=0.6.1", allow = ["MPL-2.0"] },
+  { name = "dtoa-short", version = "=0.3.5", allow = ["MPL-2.0"] },
+  { name = "option-ext", version = "=0.2.0", allow = ["MPL-2.0"] },
+  { name = "selectors", version = "=0.33.0", allow = ["MPL-2.0"] },
+  { name = "symphonia", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-bundle-flac", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-bundle-mp3", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-codec-pcm", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-codec-vorbis", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-core", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-format-isomp4", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-format-ogg", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-format-riff", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-metadata", version = "=0.5.5", allow = ["MPL-2.0"] },
+  { name = "symphonia-utils-xiph", version = "=0.5.5", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"
@@ -23,4 +52,10 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Source policy matches repository URLs; Cargo.toml/Cargo.lock retain the approved exact revisions.
+allow-git = [
+  "https://github.com/EricLBuehler/mistral.rs.git",
+  "https://github.com/huggingface/hf-hub.git",
+]
