@@ -266,17 +266,30 @@ async fn serve_selected(
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|_| StartupError)?;
+    #[cfg(target_os = "linux")]
+    let dispatch = backend
+        .start_node_dispatch()
+        .await
+        .map_err(|_| StartupError)?;
+    #[cfg(target_os = "linux")]
+    let dispatch_stop = dispatch.stop_signal();
     let maintenance = backend.start_maintenance();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;
+            #[cfg(target_os = "linux")]
+            dispatch_stop.send_replace(true);
             backend.close_subscriptions();
         })
         .await
         .map_err(|_| StartupError);
+    #[cfg(target_os = "linux")]
+    let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
     maintenance.abort();
     let _ = maintenance.await;
     authority.close_grant_reader().await;
+    #[cfg(target_os = "linux")]
+    let result = result.and(dispatch_result);
     result
 }
 async fn shutdown() {
