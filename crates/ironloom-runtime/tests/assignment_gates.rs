@@ -47,7 +47,15 @@ struct Grants(
     std::sync::Mutex<Option<Arc<IntegrationIntentGate>>>,
     tokio::sync::watch::Sender<u64>,
     std::sync::Mutex<Option<Arc<PendingControlCheck>>>,
+    std::sync::Mutex<Option<ActualAssignmentAuthority>>,
 );
+#[derive(Clone)]
+struct ActualAssignmentAuthority {
+    client: ironloom_policy::live::OpenFga,
+    store: String,
+    model: String,
+    assignment: AssignmentId,
+}
 struct PendingControlCheck {
     assignment: AssignmentId,
     entered: tokio::sync::Notify,
@@ -60,6 +68,7 @@ impl Default for Grants {
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             tokio::sync::watch::channel(0).0,
+            std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
         )
     }
@@ -162,10 +171,19 @@ impl Authority for Grants {
                 gate.release.notified().await;
             }
             if self.0.load(Ordering::SeqCst) {
-                AuthorizationOutcome::Denied
-            } else {
-                AuthorizationOutcome::Allowed
+                return AuthorizationOutcome::Denied;
             }
+            let actual = self.5.lock().unwrap().clone();
+            if let Some(actual) = actual
+                && request.resource.kind == ironloom_policy::factory::ResourceKind::Assignment
+                && request.resource.id.as_str() == actual.assignment.as_str()
+            {
+                return actual
+                    .client
+                    .authorize(&actual.store, &actual.model, &request)
+                    .await;
+            }
+            AuthorizationOutcome::Allowed
         })
     }
     fn write(
@@ -1044,6 +1062,194 @@ async fn frozen_content_changes_notify_only_the_original_assignment_and_committe
 }
 
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL and explicit fixture OpenFGA; no child or model execution"]
+async fn source_append_rechecks_actual_human_and_worker_grants_before_atomic_commit() {
+    use ironloom_storage::postgres::changes::ChangeScope;
+    use sqlx::Connection;
+    let fixture = Box::pin(Fixture::open()).await;
+    let endpoint = std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap();
+    let client = ironloom_policy::live::OpenFga::new(endpoint.clone(), None).unwrap();
+    let store = client
+        .create_store(&format!("ironloom-source-append-{}", uuid::Uuid::new_v4()))
+        .await
+        .unwrap();
+    let model = client
+        .create_model(
+            &store,
+            &serde_json::from_str(include_str!(
+                "../../ironloom-policy/authorization-model.json"
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let options = sqlx::postgres::PgConnectOptions::from_str(
+        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
+    )
+    .unwrap()
+    .database(&fixture.name)
+    .disable_statement_logging();
+    let mut connection = sqlx::PgConnection::connect_with(&options).await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    let mut checks = vec![];
+    for revoke_worker in [false, true] {
+        let case = Box::pin(fixture.case(
+            if revoke_worker {
+                "source-worker-revoke"
+            } else {
+                "source-human-revoke"
+            },
+            "printf unused",
+            10_000,
+            Duration::from_secs(30),
+        ))
+        .await;
+        let owner = Relationship::new(
+            format!("operator:{}", fixture.session.operator_id.as_str()),
+            "owner",
+            format!("project:{}", fixture.project.as_str()),
+        )
+        .unwrap();
+        let delegation = Relationship::new(
+            format!("worker:{}", case.worker.as_str()),
+            "delegated",
+            format!("assignment:{}", case.claim.assignment_id.as_str()),
+        )
+        .unwrap();
+        let parent = Relationship::new(
+            format!("project:{}", fixture.project.as_str()),
+            "project",
+            format!("assignment:{}", case.claim.assignment_id.as_str()),
+        )
+        .unwrap();
+        client
+            .write(
+                &store,
+                &model,
+                &[owner.clone(), delegation.clone(), parent],
+                &[],
+            )
+            .await
+            .unwrap();
+        *fixture.grants.5.lock().unwrap() = Some(ActualAssignmentAuthority {
+            client: client.clone(),
+            store: store.clone(),
+            model: model.clone(),
+            assignment: case.claim.assignment_id.clone(),
+        });
+        fixture
+            .backend
+            .freeze_assignment_source(&case.claim, &case.worker)
+            .await
+            .unwrap();
+        // Fresh known short snapshot, immediately superseded by a still-live DB owner.
+        // Its one-shot deadline lets the real action reach the held append without status loops.
+        let short = fixture
+            .store
+            .renew_claim(&case.claim, Duration::from_secs(3))
+            .await
+            .unwrap();
+        fixture
+            .store
+            .renew_claim(&case.claim, Duration::from_secs(90))
+            .await
+            .unwrap();
+        let scope = ChangeScope::Assignment(case.claim.assignment_id.clone());
+        let id = id(case.claim.assignment_id.as_str());
+        let before = fixture
+            .store
+            .get_with_change_cursor("source_freeze", &id, &scope)
+            .await
+            .unwrap();
+        let mut held = connection.begin().await.unwrap();
+        sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+            .bind(serde_json::to_string(&scope).unwrap())
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        let action = fixture.backend.resume_assignment_source(
+            &case.claim,
+            &case.worker,
+            case.content.freeze_revision,
+        );
+        let release = async {
+            // One known original deadline, never a recurring status/readiness query. Current
+            // ownership was confirmed above; its original snapshot can expire during the wait.
+            sqlx::query("SELECT pg_sleep(GREATEST(($1::numeric/1000)-EXTRACT(EPOCH FROM clock_timestamp()),0)::double precision)").bind(short.expires_at_ms.get().to_string()).execute(&mut *held).await.unwrap();
+            let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')").bind(blocker).fetch_one(&mut *held).await.unwrap();
+            assert!(
+                blocked,
+                "the real source action must be held at its owning event append"
+            );
+            client
+                .write(
+                    &store,
+                    &model,
+                    &[],
+                    &[if revoke_worker {
+                        delegation.clone()
+                    } else {
+                        owner.clone()
+                    }],
+                )
+                .await
+                .unwrap();
+            held.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(Box::pin(action), release);
+        let after = fixture
+            .store
+            .get_with_change_cursor("source_freeze", &id, &scope)
+            .await
+            .unwrap();
+        checks.push(
+            result.is_err()
+                && before.1 == after.1
+                && before.0.as_ref().map(|r| (&r.body, r.revision))
+                    == after.0.as_ref().map(|r| (&r.body, r.revision)),
+        );
+        client
+            .write(&store, &model, &[owner, delegation], &[])
+            .await
+            .unwrap();
+        if result.is_err() {
+            let resumed = fixture
+                .backend
+                .resume_assignment_source(&case.claim, &case.worker, case.content.freeze_revision)
+                .await
+                .unwrap();
+            assert!(resumed.revision > case.content.freeze_revision);
+            let current = fixture
+                .store
+                .get_with_change_cursor("source_freeze", &id, &scope)
+                .await
+                .unwrap();
+            assert_eq!(
+                current.1.sequence,
+                before.1.sequence + 1,
+                "restored current authority permits exactly one real revision event"
+            );
+        }
+        *fixture.grants.5.lock().unwrap() = None;
+    }
+    connection.close().await.unwrap();
+    let removed = reqwest::Client::new()
+        .delete(format!("{}/stores/{store}", endpoint.trim_end_matches('/')))
+        .send()
+        .await
+        .unwrap();
+    assert!(removed.status().is_success());
+    fixture.close().await;
+    assert!(
+        checks.into_iter().all(|valid| valid),
+        "revoked current human or worker authority must roll back source state and its exact scope cursor"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires disposable PostgreSQL; ordinary scripted process only"]
 async fn source_stop_drains_the_original_gate_while_a_control_guard_is_pending() {
     let fixture = Box::pin(Fixture::open()).await;
@@ -1106,6 +1312,72 @@ async fn source_stop_drains_the_original_gate_while_a_control_guard_is_pending()
     );
     assert_eq!(fixture.launches(), 1);
     fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; real session revocation and scripted physical process"]
+async fn quiet_session_revocation_supersedes_only_the_held_gate_observation() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let case = Box::pin(fixture.case(
+        "quiet-session-revoke",
+        "printf held; sleep 30",
+        40_000,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let source = std::fs::read(&case.source).unwrap();
+    let mut running = tokio::spawn({
+        let backend = fixture.backend.clone();
+        let claim = case.claim.clone();
+        let worker = case.worker.clone();
+        let content = case.content.clone();
+        async move { backend.run_assignment_gates(claim, worker, content).await }
+    });
+    fixture.released(1).await;
+    let pending = Arc::new(PendingControlCheck {
+        assignment: case.claim.assignment_id.clone(),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    *fixture.grants.4.lock().unwrap() = Some(pending.clone());
+    fixture.grants.set(false);
+    tokio::time::timeout(Duration::from_secs(5), pending.entered.notified())
+        .await
+        .expect("actual old permission read must be held");
+    fixture
+        .store
+        .revoke_session(&fixture.session.session_id, &fixture.session.operator_id)
+        .await
+        .unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(5), &mut running).await;
+    let stopped_without_old_read = stopped.is_ok();
+    // Also drain the old implementation in the negative control before asserting its failure.
+    pending.release.notify_one();
+    let result = match stopped {
+        Ok(result) => result.unwrap(),
+        Err(_) => tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap(),
+    };
+    assert!(result.is_err());
+    let (key, record) = fixture.observation(&case).await;
+    assert_eq!(record.body["outcome"]["cancelled"], true);
+    assert_eq!(
+        fixture.store.process(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::processes::ProcessState::Stopped
+    );
+    assert_eq!(
+        std::fs::read(&case.source).unwrap(),
+        source,
+        "quiet logout must not depend on source drift"
+    );
+    assert_eq!(fixture.launches(), 1);
+    fixture.close().await;
+    assert!(
+        stopped_without_old_read,
+        "committed original-session revocation must stop/drain without releasing the old permission read"
+    );
 }
 
 #[tokio::test]
