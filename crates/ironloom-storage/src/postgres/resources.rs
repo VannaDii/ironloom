@@ -7,7 +7,7 @@ const RESOURCE_KIND: &str = "resource_authority";
 /// One current installation authority record under its shared PostgreSQL lock.
 /// Runtime validates the owning payload; observation alone cannot establish new admission.
 pub struct ResourceTransaction {
-    tx: Transaction<'static, Postgres>,
+    pub(super) tx: Transaction<'static, Postgres>,
     installation: ActorId,
     claim: Option<DispatchLease>,
     session: Option<(OperatorId, ActorId)>,

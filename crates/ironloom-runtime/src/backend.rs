@@ -100,6 +100,7 @@ pub(crate) use resources::InferenceAdmission;
 mod role_authority;
 #[cfg(target_os = "linux")]
 pub use resources::EngineHelperPolicy;
+pub use resources::ResourceObserverOwner;
 pub use resources::{
     EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy,
 };
