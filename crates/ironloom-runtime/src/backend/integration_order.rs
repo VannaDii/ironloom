@@ -889,6 +889,11 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         put_integration(&mut batch, claim, key, Some(revision), &record).await?;
+        let changes = batch
+            .dispatch_changes(&claim.assignment_id)
+            .await
+            .map_err(database)?;
+        batch.append_changes(&changes).await.map_err(database)?;
         (*batch)
             .commit(&serde_json::json!({"integration":key,"materialized":true}))
             .await
@@ -1118,6 +1123,11 @@ impl FactoryBackend {
                 )
                 .await
                 .map_err(database)?;
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
         }
         (*batch)
             .commit(&serde_json::json!({"integration":operation,"uncertain":true}))
@@ -1177,8 +1187,9 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
+        let record_changed = record.materialized.is_none();
         record.materialized = Some(result);
-        batch
+        let mut changed = batch
             .observe_mutation(
                 claim,
                 &operation,
@@ -1186,14 +1197,23 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
-        batch
+        changed |= batch
             .release_paths(
                 claim,
                 &ironloom_storage::postgres::paths::PathOperation::Mutation(operation.clone()),
             )
             .await
             .map_err(database)?;
-        put_integration(&mut batch, claim, &operation, Some(revision), &record).await?;
+        if record_changed {
+            put_integration(&mut batch, claim, &operation, Some(revision), &record).await?;
+        }
+        if changed || record_changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         (*batch)
             .commit(&serde_json::json!({"integration":operation,"observed":true}))
             .await
@@ -1505,6 +1525,11 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         put_integration(&mut batch, claim, key, Some(revision), &record).await?;
+        let changes = batch
+            .dispatch_changes(&claim.assignment_id)
+            .await
+            .map_err(database)?;
+        batch.append_changes(&changes).await.map_err(database)?;
         (*batch)
             .commit(&serde_json::json!({"integration":key,"applied":true}))
             .await
@@ -1715,8 +1740,9 @@ impl FactoryBackend {
         if record.result.as_ref().is_some_and(|old| old != &result) {
             return Err(ServiceError::Conflict);
         }
+        let record_changed = record.result.is_none();
         record.result = Some(result);
-        batch
+        let changed = batch
             .observe_mutation(
                 claim,
                 &operation,
@@ -1724,7 +1750,16 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
-        put_integration(&mut batch, claim, &key, Some(revision), &record).await?;
+        if record_changed {
+            put_integration(&mut batch, claim, &key, Some(revision), &record).await?;
+        }
+        if changed || record_changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
+        }
         (*batch)
             .commit(&serde_json::json!({"integration":key,"observed":true}))
             .await

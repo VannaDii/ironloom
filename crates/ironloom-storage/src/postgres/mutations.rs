@@ -114,24 +114,28 @@ impl Batch {
     }
     /// Records this exact owner's observation even after expiry; expiry never proves an effect ended.
     /// Only an observed terminal state permits the existing affected-path ledger to be released.
+    /// Returns whether the locked original observation actually changed.
     pub async fn observe_mutation(
         &mut self,
         claim: &DispatchLease,
         id: &ActorId,
         next: MutationState,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<bool, DatabaseError> {
         self.require_mutation_observer(claim).await?;
         let previous: String = sqlx::query_scalar("SELECT state FROM ironloom.external_mutations WHERE mutation_id=$1 AND assignment_id=$2 AND fence=$3 FOR UPDATE")
             .bind(id.as_str()).bind(claim.assignment_id.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_| DatabaseError::Conflict)?).fetch_optional(&mut *self.tx).await?.ok_or(DatabaseError::Conflict)?;
         if !MutationState::decode(&previous)?.permits(next) {
             return Err(DatabaseError::Conflict);
         }
+        if previous == next.name() {
+            return Ok(false);
+        }
         sqlx::query("UPDATE ironloom.external_mutations SET state=$1 WHERE mutation_id=$2")
             .bind(next.name())
             .bind(id.as_str())
             .execute(&mut *self.tx)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }
 #[cfg(test)]
