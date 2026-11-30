@@ -404,6 +404,7 @@ impl ProjectRepository {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", &self.identity.name)
             .env("GIT_AUTHOR_EMAIL", &self.identity.email)
@@ -808,6 +809,24 @@ mod tests {
         .unwrap();
         assert!(changed.observe().await.is_err());
         original.observe().await.unwrap();
+        // Replacement refs must not turn a foreign physical root into the original baseline.
+        let tree = original.git(&["rev-parse", "HEAD^{tree}"]).await.unwrap();
+        let tree = std::str::from_utf8(&tree).unwrap().trim();
+        let foreign = original
+            .git(&["commit-tree", tree, "-m", "Foreign root"])
+            .await
+            .unwrap();
+        let foreign = std::str::from_utf8(&foreign).unwrap().trim();
+        let expected = std::str::from_utf8(&head).unwrap().trim();
+        original
+            .git(&["update-ref", "refs/heads/main", foreign, expected])
+            .await
+            .unwrap();
+        original.git(&["replace", foreign, expected]).await.unwrap();
+        assert!(
+            original.observe().await.is_err(),
+            "replacement refs cannot impersonate the original baseline"
+        );
     }
     #[tokio::test]
     async fn missing_configured_root_and_partial_or_escaping_paths_are_not_replaced() {
