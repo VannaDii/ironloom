@@ -59,7 +59,8 @@ impl FactoryBackend {
                 .map_err(database)?;
         }
         batch.require_dispatch(claim).await.map_err(database)?;
-        self.require_source_session(&mut batch, claim).await?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"revision":frozen.revision}))
             .await
@@ -85,7 +86,8 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
-        self.require_source_session(&mut batch, claim).await?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"revision":resumed.revision}))
             .await
@@ -188,7 +190,8 @@ impl FactoryBackend {
         }
         // Authorization awaits do not extend the lease/session beyond their database deadline.
         batch.require_dispatch(claim).await.map_err(database)?;
-        self.require_source_session(&mut batch, claim).await?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"content_valid":valid}))
             .await
@@ -272,7 +275,8 @@ impl FactoryBackend {
                 .map_err(database)?;
         }
         batch.require_dispatch(claim).await.map_err(database)?;
-        self.require_source_session(&mut batch, claim).await?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"content_valid":valid}))
             .await
@@ -328,7 +332,8 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         batch.require_dispatch(claim).await.map_err(database)?;
-        self.require_source_session(&mut batch, claim).await?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"content_valid":false}))
             .await
@@ -413,10 +418,11 @@ impl FactoryBackend {
         Ok(())
     }
 
-    async fn require_source_session(
+    async fn require_source_final_authority(
         &self,
         batch: &mut Batch,
         claim: &DispatchLease,
+        worker: &WorkerId,
     ) -> Result<(), ServiceError> {
         let run = stored_run(
             batch
@@ -426,6 +432,10 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &claim.assignment_id,
         )?;
+        // Event-head acquisition can wait. Recheck current human/worker grants afterward;
+        // only then perform the final database owner/session checks before the same commit.
+        self.workspace_authority(claim, worker, &run).await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
         if !batch
             .session_active(&run.origin_session.session_id)
             .await
