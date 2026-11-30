@@ -3014,6 +3014,7 @@ fn owned_fixture_engine(
 }
 impl FixtureDatabase {
     async fn cleanup(self, fixture: Fixture) {
+        fixture.store.close().await;
         drop(fixture);
         drop(self.auth);
         self.pool.close().await;
