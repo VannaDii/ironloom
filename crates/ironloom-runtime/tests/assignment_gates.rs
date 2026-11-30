@@ -48,6 +48,7 @@ struct Grants(
     tokio::sync::watch::Sender<u64>,
     std::sync::Mutex<Option<Arc<PendingControlCheck>>>,
     std::sync::Mutex<Option<ActualAssignmentAuthority>>,
+    std::sync::Mutex<Option<Arc<PendingCommandChunk>>>,
 );
 #[derive(Clone)]
 struct ActualAssignmentAuthority {
@@ -61,6 +62,16 @@ struct PendingControlCheck {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
+struct PendingCommandChunk {
+    store: Store,
+    key: ActorId,
+    released: std::path::PathBuf,
+    armed: AtomicBool,
+    held: AtomicBool,
+    observed: tokio::sync::Notify,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 impl Default for Grants {
     fn default() -> Self {
         Self(
@@ -68,6 +79,7 @@ impl Default for Grants {
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             tokio::sync::watch::channel(0).0,
+            std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
         )
@@ -111,6 +123,30 @@ impl Authority for Grants {
 
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
+            let chunk = self.6.lock().unwrap().clone();
+            if let Some(chunk) = chunk
+                && request.resource.kind == ironloom_policy::factory::ResourceKind::File
+                && chunk.released.exists()
+                && chunk
+                    .store
+                    .process(&chunk.key)
+                    .await
+                    .unwrap()
+                    .is_some_and(|record| {
+                        record.state == ironloom_storage::postgres::processes::ProcessState::Running
+                    })
+            {
+                if chunk.armed.load(Ordering::SeqCst) {
+                    if !chunk.held.swap(true, Ordering::SeqCst) {
+                        chunk.entered.notify_one();
+                        chunk.release.notified().await;
+                    }
+                } else if request.resource.id.as_str().ends_with("/inspected.txt") {
+                    // The monitor checks directories before files. Wait for its final scoped
+                    // path, so arming cannot accidentally hold an earlier pure observation.
+                    chunk.observed.notify_one();
+                }
+            }
             let pending = self.4.lock().unwrap().clone();
             if let Some(pending) = pending
                 && request.assignment_id.as_ref() == Some(&pending.assignment)
@@ -230,6 +266,7 @@ impl ironloom_models::providers::Provider for ScriptedResponse {
 
 struct Fixture {
     backend: Arc<FactoryBackend>,
+    auth: Arc<AuthenticationBackend>,
     store: Store,
     grants: Arc<Grants>,
     session: AuthenticatedSession,
@@ -428,6 +465,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
 
         Self {
             backend,
+            auth,
             store,
             grants,
             session,
@@ -3695,4 +3733,271 @@ async fn source_commit_admitted_uncertain_effect_never_becomes_failed_tool_resul
         assert!(fixture.backend.resume_assignment_source(&case.claim, &case.worker, case.content.freeze_revision).await.is_err());
         fixture.close().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; real logout and ordinary owned command only"]
+async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let task = decode(
+        json!({"task_id":"quiet-command","role_id":"product-manager","brief":"Run only the scoped command","write_files":["inspected.txt"],"write_directories":["command-owned"],"depends_on":[]}),
+    );
+    let mut case = Box::pin(fixture.case_with_tasks(
+        "quiet-command",
+        &["printf gate"],
+        10000,
+        CONFIRMED_OWNER_TTL,
+        vec![task],
+    ))
+    .await;
+    fixture
+        .backend
+        .resume_assignment_source(&case.claim, &case.worker, case.content.freeze_revision)
+        .await
+        .unwrap();
+    let run = fixture
+        .store
+        .get("assignment", &id(case.claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let conversation = ConversationId::new(run.body["conversation_id"].as_str().unwrap()).unwrap();
+    let snapshot = fixture
+        .backend
+        .snapshot(fixture.session.clone(), conversation.clone())
+        .await
+        .unwrap();
+    let conversation = snapshot.session.conversation_id.clone();
+    let mut proposal = serde_json::to_value(snapshot.plan.as_ref().unwrap()).unwrap();
+    proposal["revision"] = json!("2");
+    proposal["allowed_permissions"] = json!(["workspace.write", "command.execute"]);
+    fixture
+        .backend
+        .publish_plan(&case.claim, decode(proposal))
+        .await
+        .unwrap();
+    let snapshot = fixture
+        .backend
+        .snapshot(fixture.session.clone(), conversation.clone())
+        .await
+        .unwrap();
+    let plan = snapshot.plan.as_ref().unwrap();
+    fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"approve-command-permission","project_id":fixture.project,"expected_revision":snapshot.revision,"action":{"type":"approve","data":{"plan":{"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash,"approved_by":fixture.session.operator_id}}}}))).await.unwrap();
+    case.claim = fixture
+        .store
+        .claim_next(
+            &fixture.node,
+            &id("quiet-command-approved-owner"),
+            CONFIRMED_OWNER_TTL,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed = fixture
+        .backend
+        .freeze_assignment_source(&case.claim, &case.worker)
+        .await
+        .unwrap();
+    fixture
+        .backend
+        .resume_assignment_source(&case.claim, &case.worker, refreshed.revision)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            case.worker.clone(),
+            workflow_provider(json!({"action":"delegate_task","task_id":"quiet-command"}))
+        ))
+        .await
+        .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    let ironloom_runtime::backend::RoleStep::Delegated(worker) =
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            case.worker.clone(),
+            BTreeMap::new(),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("genuine approved child required");
+    };
+    let workspace = fixture
+        .backend
+        .assignment_workspace(&case.claim, &worker)
+        .await
+        .unwrap();
+    std::fs::create_dir(workspace.root().join("command-owned")).unwrap();
+    let fifo = workspace.root().join("command-owned/release");
+    assert!(
+        tokio::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    // The existing scripted helper still stages the actual owned child; only this scenario has
+    // writable task paths instead of the gate fixture's deliberately empty writable scope.
+    let helper = std::fs::read_to_string(&fixture.helper)
+        .unwrap()
+        .replace(
+            "assert r['paths']['write_files']==[] and r['paths']['write_directories']==[]\n",
+            "",
+        )
+        .replace(
+            "assert r['paths']['artifact_area'].startswith('validation/gate-')\n",
+            "",
+        );
+    std::fs::write(&fixture.helper, helper).unwrap();
+    let providers = BTreeMap::from([(
+        id("fixture"),
+        Arc::new(WorkflowResponse {
+            name: "command",
+            arguments: json!({"argv":["/bin/sh","-c","read release < command-owned/release; printf held-output; sleep 30"],"timeout_ms":"40000"}),
+        }) as Arc<dyn ironloom_models::providers::Provider>,
+    )]);
+    assert!(matches!(
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            worker.clone(),
+            providers
+        ))
+        .await
+        .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    let dialog = fixture
+        .store
+        .get("role_dialog", &id(worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let call = dialog.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .next_back()
+        .unwrap()["tool_call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let key = id(&format!("command-{}-{call}", worker.as_str()));
+    let pending = Arc::new(PendingCommandChunk {
+        store: fixture.store.clone(),
+        key: key.clone(),
+        released: fixture.helper.with_extension("released"),
+        armed: AtomicBool::new(false),
+        held: AtomicBool::new(false),
+        observed: tokio::sync::Notify::new(),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    *fixture.grants.6.lock().unwrap() = Some(pending.clone());
+    let mut running = tokio::spawn({
+        let backend = fixture.backend.clone();
+        let claim = case.claim.clone();
+        async move { Box::pin(backend.advance_role(claim, worker, BTreeMap::new())).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), pending.observed.notified())
+        .await
+        .expect(
+            "initial unlocked control observation must complete while the child waits on its FIFO",
+        );
+    pending.armed.store(true, Ordering::SeqCst);
+    let mut release = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "printf 'release\n' > \"$1\"", "fixture-release"])
+        .arg(&fifo)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), release.wait())
+            .await
+            .expect("the released original payload must read its FIFO")
+            .unwrap()
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(5), pending.entered.notified())
+        .await
+        .expect("real stdout receipt must hold its permission read");
+    let pool = sqlx::PgPool::connect(
+        &std::env::var("IRONLOOM_TEST_DATABASE_URL")
+            .map(|base| {
+                let mut url = url::Url::parse(&base).unwrap();
+                url.set_path(&fixture.name);
+                url.to_string()
+            })
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut probe = pool.begin().await.unwrap();
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!("conversation:{}", conversation.as_str()))
+            .fetch_one(&mut *probe)
+            .await
+            .unwrap();
+    assert!(
+        !acquired,
+        "the held real output check must own the conversation scope"
+    );
+    probe.rollback().await.unwrap();
+    assert_eq!(
+        fixture.store.process(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::processes::ProcessState::Running
+    );
+    assert!(
+        !fixture
+            .store
+            .events(&conversation, 0, 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event["event"]["kind"] == "stdout"),
+        "the held original output receipt must not already be durable"
+    );
+    fixture.auth.logout(fixture.session.clone()).await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(5), &mut running).await;
+    let prompt = stopped.is_ok();
+    pending.release.notify_one();
+    let result = match stopped {
+        Ok(result) => result.unwrap(),
+        Err(_) => tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap(),
+    };
+    assert!(
+        matches!(result, Ok(ironloom_runtime::backend::RoleStep::Progress)),
+        "the original command must receive its correlated denied result"
+    );
+    let original = fixture.store.process(&key).await.unwrap().unwrap();
+    assert_eq!(
+        original.state,
+        ironloom_storage::postgres::processes::ProcessState::Stopped
+    );
+    assert_eq!(original.instance, case.claim.instance);
+    assert_eq!(original.fence, case.claim.fence);
+    let saved = fixture
+        .store
+        .get("command_outcome", &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let content: Value = serde_json::from_str(saved.body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["cancelled"], true);
+    assert_eq!(fixture.launches(), 1);
+    pool.close().await;
+    *fixture.grants.6.lock().unwrap() = None;
+    drop(pending);
+    fixture.close().await;
+    assert!(
+        prompt,
+        "quiet logout must stop/reap the original command without releasing its old output permission read"
+    );
 }
