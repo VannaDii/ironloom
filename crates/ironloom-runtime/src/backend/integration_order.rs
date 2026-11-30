@@ -635,8 +635,19 @@ impl FactoryBackend {
         call: Option<ToolCallId>,
     ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
         tokio::spawn(async move {
-            self.materialize_integration_owned(&claim, &worker, &target, message, call.as_ref())
-                .await
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let result = self
+                .materialize_integration_owned(
+                    &claim,
+                    &worker,
+                    &target,
+                    message,
+                    call.as_ref(),
+                    &owner.watch(),
+                )
+                .await;
+            owner.finish().await;
+            result
         })
         .await
         .map_err(|_| ServiceError::Unavailable)?
@@ -648,7 +659,9 @@ impl FactoryBackend {
         target: &AssignmentIntegrationTarget,
         message: String,
         call: Option<&ToolCallId>,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
+        owner.require_active()?;
         let key = integration_key(claim, &target.task.plan, target.position)?;
         // A repeated admitted operation is observed, never silently re-prepared or re-applied.
         if let Some(saved) = self
@@ -746,6 +759,7 @@ impl FactoryBackend {
             .resume_source(claim, target.review.target().content().freeze_revision)
             .await
             .map_err(database)?;
+        owner.require_active()?;
         if !batch
             .prepare_mutation(
                 claim,
@@ -796,12 +810,13 @@ impl FactoryBackend {
         {
             return Err(forbidden());
         }
+        owner.require_active()?;
         (*batch)
             .commit(&serde_json::json!({"integration":key,"prepared":true}))
             .await
             .map_err(database)?;
         let native = self
-            .continue_integration_materialization(claim, worker, &key, &workspace, record)
+            .continue_integration_materialization(claim, worker, &key, &workspace, record, owner)
             .await;
         if native.is_err() {
             self.mark_integration_uncertain(claim, &key).await?;
@@ -815,10 +830,12 @@ impl FactoryBackend {
         key: &ActorId,
         workspace: &ironloom_worktrees::lifecycle::Workspace,
         mut record: IntegrationRecord,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
         let (mut batch, revision) = self
             .integration_materialization_boundary(claim, worker, key, &record)
             .await?;
+        owner.require_active()?;
         let computed = workspace
             .compute_merge(&record.original)
             .await
@@ -838,6 +855,7 @@ impl FactoryBackend {
         let (mut batch, revision) = self
             .integration_materialization_boundary(claim, worker, key, &record)
             .await?;
+        owner.require_active()?;
         let observed = workspace
             .materialize_merge(record.computed.as_ref().ok_or(ServiceError::Conflict)?)
             .await
@@ -1249,18 +1267,23 @@ impl FactoryBackend {
     ) -> Result<AssignmentIntegrationResult, ServiceError> {
         let (paths, message) = content;
         tokio::spawn(async move {
-            self.finalize_integration_owned(
-                &claim,
-                &worker,
-                &materialized,
-                FinalizationRequest {
-                    review,
-                    paths,
-                    message,
-                },
-                call.as_ref(),
-            )
-            .await
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let result = self
+                .finalize_integration_owned(
+                    &claim,
+                    &worker,
+                    &materialized,
+                    FinalizationRequest {
+                        review,
+                        paths,
+                        message,
+                    },
+                    call.as_ref(),
+                    &owner.watch(),
+                )
+                .await;
+            owner.finish().await;
+            result
         })
         .await
         .map_err(|_| ServiceError::Unavailable)?
@@ -1272,7 +1295,9 @@ impl FactoryBackend {
         materialized: &AssignmentIntegrationMaterialization,
         request: FinalizationRequest,
         call: Option<&ToolCallId>,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentIntegrationResult, ServiceError> {
+        owner.require_active()?;
         if request.review.decision() != ReviewDecision::Approve
             || request.review.target().plan() != &materialized.target.task.plan
         {
@@ -1363,6 +1388,7 @@ impl FactoryBackend {
             .target()
             .content();
         let inputs = record.finalization_inputs()?;
+        owner.require_active()?;
         if !batch
             .prepare_integration_commit(claim, content.freeze_revision, &operation, &inputs)
             .await
@@ -1391,6 +1417,7 @@ impl FactoryBackend {
             &record,
         )
         .await?;
+        owner.require_active()?;
         (*batch)
             .commit(
                 &serde_json::json!({"integration":materialized.operation,"finalization":operation}),
@@ -1401,10 +1428,10 @@ impl FactoryBackend {
             .continue_integration_finalization(
                 claim,
                 worker,
-                &materialized.operation,
-                &operation,
+                (&materialized.operation, &operation),
                 &workspace,
                 record,
+                owner,
             )
             .await;
         if native.is_err() {
@@ -1416,14 +1443,16 @@ impl FactoryBackend {
         &self,
         claim: &DispatchLease,
         worker: &WorkerId,
-        key: &ActorId,
-        operation: &ActorId,
+        operations: (&ActorId, &ActorId),
         workspace: &ironloom_worktrees::lifecycle::Workspace,
         mut record: IntegrationRecord,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<AssignmentIntegrationResult, ServiceError> {
+        let (key, operation) = operations;
         let (mut batch, revision) = self
             .integration_finalization_boundary(claim, worker, key, operation, &record)
             .await?;
+        owner.require_active()?;
         let staged = workspace
             .stage_merge_finalization(record.finalization.as_ref().ok_or(ServiceError::Conflict)?)
             .await
@@ -1437,6 +1466,7 @@ impl FactoryBackend {
         let (mut batch, revision) = self
             .integration_finalization_boundary(claim, worker, key, operation, &record)
             .await?;
+        owner.require_active()?;
         let observed = workspace
             .commit_frozen_merge(record.staged.as_ref().ok_or(ServiceError::Conflict)?)
             .await

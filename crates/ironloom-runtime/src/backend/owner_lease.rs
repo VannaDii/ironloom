@@ -1,0 +1,323 @@
+//! One renewable dispatch owner shared by its actual owned tasks, never by viewers or inert handles.
+use super::*;
+use ironloom_storage::postgres::{
+    changes::{
+        Change, ChangeDelivery, ChangeScope, ChangeSubscription, LeaseTransition, StateChange,
+    },
+    dispatch::{ClaimObservation, DispatchLease},
+};
+use std::{
+    sync::{
+        Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+    time::Instant,
+};
+
+const OWNER_TTL: Duration = Duration::from_secs(90);
+const RENEW_BEFORE: Duration = Duration::from_secs(45);
+const CONFIRM_BEFORE: Duration = Duration::from_secs(30);
+type OwnerKey = (AssignmentId, ProjectId, NodeId, ActorId, Counter);
+
+#[derive(Clone, Default)]
+pub(super) struct OwnerLeases(Arc<Mutex<BTreeMap<OwnerKey, Weak<Owner>>>>);
+#[derive(Clone)]
+struct Deadline {
+    observation: ClaimObservation,
+    started: Instant,
+    expires: Instant,
+}
+impl Deadline {
+    fn new(observation: ClaimObservation, started: Instant) -> Result<Self, ServiceError> {
+        let remaining = observation
+            .claim
+            .expires_at_ms
+            .get()
+            .saturating_sub(observation.database_now_ms.get());
+        let expires = started
+            .checked_add(Duration::from_millis(remaining))
+            .ok_or(ServiceError::Unavailable)?;
+        Ok(Self {
+            observation,
+            started,
+            expires,
+        })
+    }
+    fn cutoff(&self) -> Instant {
+        self.expires
+            .checked_sub(CONFIRM_BEFORE)
+            .unwrap_or(self.started)
+    }
+}
+struct Owner {
+    deadline: watch::Sender<Deadline>,
+    lost: watch::Sender<bool>,
+    stop: watch::Sender<bool>,
+    users: AtomicUsize,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+/// Participation in actual owned execution. Dropping a JoinHandle does not drop this task's value.
+pub(super) struct OwnerLease {
+    owner: Arc<Owner>,
+    finished: bool,
+}
+impl OwnerLeases {
+    pub(super) async fn acquire(
+        &self,
+        store: &Store,
+        claim: &DispatchLease,
+    ) -> Result<OwnerLease, ServiceError> {
+        let key = (
+            claim.assignment_id.clone(),
+            claim.project_id.clone(),
+            claim.node_id.clone(),
+            claim.instance.clone(),
+            claim.fence,
+        );
+        let mut owners = self.0.lock().await;
+        owners.retain(|_, owner| owner.strong_count() > 0);
+        if let Some(owner) = owners.get(&key).and_then(Weak::upgrade) {
+            if *owner.lost.borrow()
+                || *owner.stop.borrow()
+                || Instant::now() >= owner.deadline.borrow().cutoff()
+                || owner
+                    .users
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        if count == 0 {
+                            None
+                        } else {
+                            count.checked_add(1)
+                        }
+                    })
+                    .is_err()
+            {
+                return Err(ServiceError::Conflict);
+            }
+            return Ok(OwnerLease {
+                owner,
+                finished: false,
+            });
+        }
+        // Listen first. A shorter existing claim must confirm the canonical duration before any
+        // participant is returned to work admission; the initial budget is its actual DB deadline.
+        let changes = store
+            .subscribe_current_changes(ChangeScope::Assignment(claim.assignment_id.clone()))
+            .await
+            .map_err(database)?;
+        let started = Instant::now();
+        let current = Deadline::new(store.observe_claim(claim).await.map_err(database)?, started)?;
+        let started = Instant::now();
+        let renewal = tokio::select! {
+            biased;
+            _=tokio::time::sleep_until(current.expires)=>return Err(ServiceError::Conflict),
+            result=store.renew_claim_observed(&current.observation.claim,OWNER_TTL)=>result.map_err(database)?,
+        };
+        let deadline = Deadline::new(renewal, started)?;
+        if Instant::now() >= deadline.cutoff() {
+            return Err(ServiceError::Conflict);
+        }
+        let owner = Arc::new(Owner {
+            deadline: watch::channel(deadline).0,
+            lost: watch::channel(false).0,
+            stop: watch::channel(false).0,
+            users: AtomicUsize::new(1),
+            task: Mutex::new(None),
+        });
+        let task = tokio::spawn(run_owner(store.clone(), owner.clone(), changes));
+        *owner.task.lock().await = Some(task);
+        owners.insert(key, Arc::downgrade(&owner));
+        Ok(OwnerLease {
+            owner,
+            finished: false,
+        })
+    }
+}
+#[derive(Clone)]
+pub(super) struct LeaseWatch(Arc<Owner>);
+impl OwnerLease {
+    pub(super) fn watch(&self) -> LeaseWatch {
+        LeaseWatch(self.owner.clone())
+    }
+    pub(super) fn require_active(&self) -> Result<(), ServiceError> {
+        self.watch().require_active()
+    }
+    pub(super) async fn lost(&self) {
+        self.watch().lost().await
+    }
+}
+impl LeaseWatch {
+    pub(super) fn require_active(&self) -> Result<(), ServiceError> {
+        if *self.0.lost.borrow()
+            || *self.0.stop.borrow()
+            || Instant::now() >= self.0.deadline.borrow().cutoff()
+        {
+            Err(ServiceError::Conflict)
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) async fn lost(&self) {
+        let mut loss = self.0.lost.subscribe();
+        let mut stop = self.0.stop.subscribe();
+        let mut deadline = self.0.deadline.subscribe();
+        loop {
+            if self.require_active().is_err() {
+                return;
+            }
+            let cutoff = deadline.borrow_and_update().cutoff();
+            tokio::select! {
+                _=loss.changed()=>{},
+                _=stop.changed()=>{},
+                _=deadline.changed()=>{},
+                _=tokio::time::sleep_until(cutoff)=>{},
+            }
+        }
+    }
+}
+impl OwnerLease {
+    /// Ends participation only after cleanup and durable outcomes. It never releases another
+    /// participant's assignment or substitutes for the existing proven finish/yield transaction.
+    pub(super) async fn finish(mut self) {
+        self.finished = true;
+        if self.owner.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.owner.stop.send_replace(true);
+            if let Some(task) = self.owner.task.lock().await.take() {
+                let _ = task.await;
+            }
+        }
+    }
+}
+impl Drop for OwnerLease {
+    fn drop(&mut self) {
+        if !self.finished {
+            // No async Drop promise. Unexpected task loss stops this owner; admitted uncertainty
+            // remains in its original durable journals for reconciliation, never automatic reuse.
+            self.owner.lost.send_replace(true);
+            self.owner.stop.send_replace(true);
+            self.owner.users.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+fn observe_fact(owner: &Owner, event: StateChange) -> Result<bool, ServiceError> {
+    let previous = owner.deadline.borrow().clone();
+    if event.cursor.sequence <= previous.observation.cursor.sequence {
+        return Ok(false);
+    }
+    let mut next = previous.clone();
+    next.observation.cursor = event.cursor;
+    if let Change::LeaseChanged { claim, transition } = event.change {
+        let original = &previous.observation.claim;
+        if transition != LeaseTransition::Renewed
+            || claim.assignment_id != original.assignment_id
+            || claim.project_id != original.project_id
+            || claim.node_id != original.node_id
+            || claim.instance != original.instance
+            || claim.fence != original.fence
+        {
+            return Err(ServiceError::Conflict);
+        }
+        next.observation.claim.expires_at_ms = claim.expires_at_ms;
+        next = Deadline::new(next.observation, previous.started)?;
+        if Instant::now() >= next.cutoff() {
+            return Err(ServiceError::Conflict);
+        }
+        owner.deadline.send_replace(next);
+        return Ok(true);
+    }
+    owner.deadline.send_replace(next);
+    Ok(false)
+}
+async fn run_owner(store: Store, owner: Arc<Owner>, mut changes: ChangeSubscription) {
+    let mut stop = owner.stop.subscribe();
+    let mut lost = owner.lost.subscribe();
+    let mut pending: Option<BoxFuture<'static, Result<Deadline, ServiceError>>> = None;
+    loop {
+        if *stop.borrow() || *lost.borrow() {
+            break;
+        }
+        let current = owner.deadline.borrow().clone();
+        enum Event {
+            Stop,
+            Lost,
+            Renew,
+            Fact(Result<ChangeDelivery, DatabaseError>),
+            Confirmed(Result<Deadline, ServiceError>),
+        }
+        let event = tokio::select! {
+            biased;
+            _=stop.changed()=>Event::Stop,
+            _=lost.changed()=>Event::Lost,
+            _=tokio::time::sleep_until(current.cutoff())=>Event::Lost,
+            fact=changes.next()=>Event::Fact(fact),
+            _=tokio::time::sleep_until(current.expires-RENEW_BEFORE), if pending.is_none()=>Event::Renew,
+            result=async {match &mut pending {Some(renewal)=>renewal.await,None=>std::future::pending().await}}=>Event::Confirmed(result),
+        };
+        match event {
+            Event::Stop => break,
+            Event::Lost => {
+                owner.lost.send_replace(true);
+                break;
+            }
+            Event::Renew => {
+                let store = store.clone();
+                let claim = current.observation.claim;
+                pending = Some(Box::pin(async move {
+                    let started = Instant::now();
+                    Deadline::new(
+                        store
+                            .renew_claim_observed(&claim, OWNER_TTL)
+                            .await
+                            .map_err(database)?,
+                        started,
+                    )
+                }));
+            }
+            Event::Confirmed(Ok(deadline)) => {
+                pending = None;
+                if *owner.lost.borrow() || Instant::now() >= current.cutoff() {
+                    owner.lost.send_replace(true);
+                    break;
+                }
+                if deadline.observation.cursor.sequence
+                    >= owner.deadline.borrow().observation.cursor.sequence
+                {
+                    owner.deadline.send_replace(deadline);
+                }
+            }
+            Event::Fact(Ok(ChangeDelivery::Change(event))) => match observe_fact(&owner, event) {
+                Ok(true) => {
+                    pending = None;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    owner.lost.send_replace(true);
+                    break;
+                }
+            },
+            Event::Fact(Ok(ChangeDelivery::ResyncRequired(_)) | Err(_))
+            | Event::Confirmed(Err(_)) => {
+                owner.lost.send_replace(true);
+                break;
+            }
+        }
+    }
+    // Cancel an unfinished renewal before recording uncertainty. A late response cannot reset
+    // the latched loss. The one exact fencing attempt is bounded by the last known DB deadline.
+    drop(pending);
+    if *owner.lost.borrow() {
+        let current = owner.deadline.borrow().clone();
+        tokio::select! {
+            _=tokio::time::sleep_until(current.expires)=>{},
+            _=store.uncertain_claim(&current.observation.claim)=>{},
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "owner_lease_tests.rs"]
+mod tests;

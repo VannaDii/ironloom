@@ -15,8 +15,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const GATE_KIND: &str = "gate_execution";
-const LEASE_INTERVAL: Duration = Duration::from_secs(10);
-const GATE_LEASE: Duration = Duration::from_secs(30);
 const NO_EXIT_CODE: i32 = -1;
 
 /// One exact configured required check and its confirmed, bounded observed result.
@@ -94,6 +92,7 @@ struct GateExecution {
     binding: GateBinding,
     run: AssignmentRun,
     key: ActorId,
+    owner: owner_lease::LeaseWatch,
 }
 impl GateBinding {
     fn content(&self) -> SourceValidationContent {
@@ -133,9 +132,16 @@ impl FactoryBackend {
         worker: WorkerId,
         content: SourceValidationContent,
     ) -> Result<AssignmentGateResults, ServiceError> {
-        tokio::spawn(async move { self.run_required_gates(claim, worker, content).await })
-            .await
-            .map_err(|_| ServiceError::Unavailable)?
+        tokio::spawn(async move {
+            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+            let result = self
+                .run_required_gates(claim, worker, content, owner.watch())
+                .await;
+            owner.finish().await;
+            result
+        })
+        .await
+        .map_err(|_| ServiceError::Unavailable)?
     }
     /// Rechecks current original authority, exact plan/policy and content plus every saved confirmed
     /// process result before a later consumer uses this token. Historical results remain observations.
@@ -218,9 +224,10 @@ impl FactoryBackend {
     }
     async fn run_required_gates(
         self: Arc<Self>,
-        mut claim: DispatchLease,
+        claim: DispatchLease,
         worker: WorkerId,
         content: SourceValidationContent,
+        owner: owner_lease::LeaseWatch,
     ) -> Result<AssignmentGateResults, ServiceError> {
         self.require_assignment_validation_content(&claim, &worker, &content)
             .await?;
@@ -239,15 +246,11 @@ impl FactoryBackend {
                 // A sequence of checks shorter than the per-process renewal interval still owns
                 // one continuous claim. Renew at each boundary only after the current binding check.
                 self.require_gate_binding(&claim, &worker, &binding).await?;
-                claim = self
-                    .store
-                    .renew_claim(&claim, GATE_LEASE)
-                    .await
-                    .map_err(database)?;
+                owner.require_active()?;
             }
             let result = self
                 .clone()
-                .run_required_gate(&claim, &binding, &spec)
+                .run_required_gate(&claim, &binding, &spec, &owner)
                 .await?;
             gates.push(RequiredGateResult { spec, result });
         }
@@ -477,6 +480,7 @@ impl FactoryBackend {
         claim: &DispatchLease,
         binding: &GateBinding,
         spec: &GateSpec,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<GateResult, ServiceError> {
         let run = stored_run(
             self.store
@@ -574,6 +578,17 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
+        if let Err(error) = owner.require_active() {
+            self.observe_gate(
+                claim,
+                &run,
+                &key,
+                ProcessState::NotStarted,
+                Some(unavailable_gate()),
+            )
+            .await?;
+            return Err(error);
+        }
         let mut pending = match runner.prepare(launch).await {
             Ok(pending) => pending,
             Err(_) => {
@@ -624,11 +639,12 @@ impl FactoryBackend {
             let (batch, _, _) = self
                 .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
                 .await?;
+            owner.require_active()?;
             let result = owned_process::release_payload(&mut pending).await;
             drop(batch);
             result
-        }
-        .await;
+        };
+        let release = tokio::select! { biased; _=owner.lost()=>Err(ServiceError::Conflict),result=release=>result };
         if let Err(error) = release {
             let stopped = owned_process::stop_namespace(&mut pending, &identity, &namespace).await;
             self.observe_gate(
@@ -669,6 +685,7 @@ impl FactoryBackend {
                 binding: binding.clone(),
                 run: run.clone(),
                 key: key.clone(),
+                owner: owner.clone(),
             },
             control,
             source,
@@ -854,13 +871,13 @@ impl FactoryBackend {
         use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
         use owner_control::OwnerWake;
         let GateExecution {
-            mut claim,
+            claim,
             binding,
             run,
             key,
+            owner,
         } = execution;
         enum Work {
-            Renew(Result<DispatchLease, ServiceError>),
             Recorded,
             Expired,
             Invalidated,
@@ -870,8 +887,6 @@ impl FactoryBackend {
         let mut dirty = true;
         let mut stopping = false;
         let mut source_changed = false;
-        let mut renewal_pending = false;
-        let mut renew_at = tokio::time::Instant::now() + LEASE_INTERVAL;
         loop {
             if dirty && !stopping {
                 dirty = false;
@@ -886,7 +901,8 @@ impl FactoryBackend {
                 );
             }
             let stop = tokio::select! {
-                _=done.changed()=>break,
+                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}break;},
+                _=owner.lost(), if !stopping=>true,
                 _=source.changed(), if !source_changed => {
                     source_changed=true;
                     let service=self.clone(); let original=claim.clone(); let binding=binding.clone();
@@ -898,14 +914,8 @@ impl FactoryBackend {
                     OwnerWake::Stop=>true,
                     OwnerWake::Expired(original)=>{ let store=self.store.clone(); work.push(async move {let _=store.expire_claim(&original).await;Work::Expired}.boxed());true },
                 },
-                _=tokio::time::sleep_until(renew_at), if !renewal_pending => {
-                    renewal_pending=true; let store=self.store.clone(); let original=claim.clone();
-                    work.push(async move {Work::Renew(store.renew_claim(&original,GATE_LEASE).await.map_err(database))}.boxed());false
-                },
                 result=async {match &mut guard {Some(guard)=>guard.await,None=>std::future::pending().await}}=>{guard=None;result.is_err()},
                 result=work.next(), if !work.is_empty()=>match result {
-                    Some(Work::Renew(Ok(current)))=>{claim=current;renewal_pending=false;renew_at=tokio::time::Instant::now()+LEASE_INTERVAL;false},
-                    Some(Work::Renew(Err(_)))=>true,
                     Some(Work::Recorded|Work::Expired|Work::Invalidated)|None=>false,
                 },
             };

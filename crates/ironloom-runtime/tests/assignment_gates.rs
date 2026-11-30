@@ -25,6 +25,10 @@ use std::{
     },
     time::Duration,
 };
+const CONFIRMED_OWNER_TTL: Duration = Duration::from_secs(90);
+const LOST_OWNER_TTL: Duration = Duration::from_millis(20);
+const SHORT_OWNER_TTL: Duration = Duration::from_secs(12);
+
 fn id(text: &str) -> ActorId {
     ActorId::new(text).unwrap()
 }
@@ -729,7 +733,7 @@ async fn exercise() {
     fixture.released(3).await;
     fixture
         .store
-        .renew_claim(&held.claim, Duration::from_secs(30))
+        .renew_claim(&held.claim, CONFIRMED_OWNER_TTL)
         .await
         .unwrap();
     caller.abort();
@@ -828,21 +832,31 @@ async fn exercise() {
         Duration::from_secs(3),
     ))
     .await;
-    assert!(
-        fixture
-            .backend
-            .clone()
-            .run_assignment_gates(
-                expired.claim.clone(),
-                expired.worker.clone(),
-                expired.content.clone()
-            )
-            .await
-            .is_err()
-    );
-    let (_, observed) = fixture.observation(&expired).await;
+    let running = tokio::spawn({
+        let backend = fixture.backend.clone();
+        let claim = expired.claim.clone();
+        let worker = expired.worker.clone();
+        let content = expired.content.clone();
+        async move { backend.run_assignment_gates(claim, worker, content).await }
+    });
+    fixture.released(5).await;
+    let confirmed = fixture.store.observe_claim(&expired.claim).await.unwrap();
+    assert!(confirmed.claim.expires_at_ms.get() > expired.claim.expires_at_ms.get());
+    // Lose the real running owner's confirmed deadline, after release. A short setup claim
+    // alone is no longer an expiry scenario: admission first renews it to the canonical TTL.
+    fixture
+        .store
+        .renew_claim(&confirmed.claim, LOST_OWNER_TTL)
+        .await
+        .unwrap();
+    assert!(running.await.unwrap().is_err());
+    let (key, observed) = fixture.observation(&expired).await;
     assert_eq!(observed.body["outcome"]["cancelled"], true);
     assert_eq!(observed.body["outcome"]["result"]["status"], "failed");
+    assert_eq!(
+        fixture.store.process(&key).await.unwrap().unwrap().state,
+        ironloom_storage::postgres::processes::ProcessState::Stopped
+    );
     assert_eq!(fixture.launches(), 5);
     let drifted = Box::pin(fixture.case(
         "active-drift",
@@ -2366,6 +2380,7 @@ async fn frozen_commit_denies_unrelated_staged_state_without_record_or_index_cha
 #[ignore = "requires disposable PostgreSQL; owned fixed commit continues after caller loss"]
 async fn owned_commit_caller_loss_records_completion_but_revocation_retains_staged_ownership() {
     let fixture = Fixture::open().await;
+    let mut owned_confirmations = vec![];
     for revoke in [false, true] {
         let (case, worker, review) = Box::pin(prepared_commit_case(
             &fixture,
@@ -2385,6 +2400,12 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
             release: tokio::sync::Notify::new(),
         });
         *fixture.grants.1.lock().unwrap() = Some(gate.clone());
+        let before = fixture.store.observe_claim(&case.claim).await.unwrap();
+        let short = fixture
+            .store
+            .renew_claim(&case.claim, SHORT_OWNER_TTL)
+            .await
+            .unwrap();
         let task = tokio::spawn({
             let backend = fixture.backend.clone();
             let claim = case.claim.clone();
@@ -2405,6 +2426,10 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
             .expect("commit did not reach its actually staged authority boundary");
+        // The standalone native task must confirm its own participation before staging.
+        // This read does not need the dispatch row held by the real staged authority barrier.
+        let changes = fixture.store.changes(&before.cursor, 100).await.unwrap();
+        owned_confirmations.push(changes.iter().any(|event|matches!(&event.change,ironloom_storage::postgres::changes::Change::LeaseChanged {claim,transition:ironloom_storage::postgres::changes::LeaseTransition::Renewed} if claim.fence==short.fence && claim.instance==short.instance && claim.expires_at_ms.get()>short.expires_at_ms.get()+60_000)));
         task.abort();
         assert!(matches!(task.await,Err(error) if error.is_cancelled()));
         fixture.grants.set(revoke);
@@ -2510,6 +2535,10 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
         }
     }
     fixture.close().await;
+    assert!(
+        owned_confirmations.into_iter().all(|confirmed| confirmed),
+        "each fresh standalone native continuation must confirm and retain its original owner, even after caller loss"
+    );
 }
 
 #[tokio::test]
@@ -2651,6 +2680,12 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
         .await
         .unwrap();
     assert_eq!(commit_git(root, &["rev-parse", "HEAD"]).await, head);
+    let deadline:String=sqlx::query_scalar("SELECT floor(extract(epoch from lease_expires_at)*1000)::text FROM ironloom.dispatch WHERE assignment_id=$1").bind(case.claim.assignment_id.as_str()).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        deadline,
+        expired.expires_at_ms.get().to_string(),
+        "observation after expiry must not acquire or renew the old owner"
+    );
     pool.close().await;
     fixture.close().await;
 }
