@@ -393,3 +393,104 @@ async fn owners_shutdown_retains_an_eviction_stop_after_its_caller_disappears() 
     drop(driver);
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+async fn shutdown_settles_exact_fresh_reservation_when_closing_wins_committing_admission() {
+    use ironloom_runtime::local_engines::LocalEngineOwners;
+    const ADMISSION_LOCK: i64 = 731_629;
+    let (mut fixture, database) = fresh_fixture(60_000).await;
+    let binding = fixture.case("shutdown-fresh-admission", "4096").await;
+    let driver = scripted_driver(&binding);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.release.add_permits(1);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        binding.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader,
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+            driver: driver.clone(),
+            complete: true,
+        })])
+        .unwrap()
+        .with_observer(observer),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    // Hold only the actual fresh allocation's write; the preceding pressure refresh has no loads.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION public.engine_admission_barrier() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind='resource_authority' AND jsonb_array_length(NEW.body->'loads')>0 THEN PERFORM pg_advisory_xact_lock({ADMISSION_LOCK}); END IF; RETURN NEW; END $$; CREATE TRIGGER engine_admission_barrier BEFORE UPDATE ON ironloom.records FOR EACH ROW EXECUTE FUNCTION public.engine_admission_barrier();"
+    ))).execute(&database.pool).await.unwrap();
+    let mut held = database.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ADMISSION_LOCK)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let original = owners.clone();
+    let backend = fixture.backend.clone();
+    let preparing = tokio::spawn(async move {
+        original
+            .prepare_role(
+                backend,
+                binding.claim,
+                binding.worker_id,
+                binding.role_id,
+                "Synthetic local role preparation",
+            )
+            .await
+    });
+    tokio::time::timeout(BOUND, async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND objid::bigint=$1 AND NOT granted)")
+                .bind(ADMISSION_LOCK).fetch_one(&database.pool).await.unwrap();
+            if blocked { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let mut shutdown = Box::pin(owners.shutdown());
+    assert!(
+        futures_util::poll!(&mut shutdown).is_pending(),
+        "close admissions before the original commit returns"
+    );
+    held.rollback().await.unwrap();
+    assert!(
+        tokio::time::timeout(BOUND, preparing)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    tokio::time::timeout(BOUND, shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        driver.entered.available_permits(),
+        0,
+        "no original or replacement physical load"
+    );
+    assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+    let final_state = fixture.state().await;
+    assert_eq!(
+        final_state.1["ledger"]["residents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        final_state.1["ledger"]["residents"][0]["state"], "stopped",
+        "the exact committed fresh admission cannot disappear from shutdown's registry"
+    );
+    assert!(
+        final_state.1["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}

@@ -10,7 +10,7 @@ use ironloom_models::{
 };
 use ironloom_workers::factory::{StreamKind, WorkerEvent};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex as TaskMutex, OnceLock},
     time::Duration,
 };
@@ -24,7 +24,9 @@ type OwnedTask = Shared<BoxFuture<'static, Result<(), AdapterError>>>;
 #[derive(Default)]
 struct Work {
     closed: bool,
-    tasks: Vec<OwnedTask>,
+    tasks: BTreeMap<u64, OwnedTask>,
+    next_task: u64,
+    failure: Option<AdapterError>,
     maintenance: Option<OwnedTask>,
     shutdown: Option<OwnedTask>,
 }
@@ -33,6 +35,32 @@ fn retain(task: BoxFuture<'static, Result<(), AdapterError>>) -> OwnedTask {
     async move { original.await.map_err(|_| AdapterError::Unavailable)? }
         .boxed()
         .shared()
+}
+
+// Retirement waits for the actual original JoinHandle; it never guesses from status or EOF.
+fn register(
+    registry: &Arc<TaskMutex<Work>>,
+    work: &mut Work,
+    task: BoxFuture<'static, Result<(), AdapterError>>,
+) -> Result<OwnedTask, AdapterError> {
+    let id = work.next_task;
+    work.next_task = id.checked_add(1).ok_or(AdapterError::Unavailable)?;
+    let original = retain(task);
+    work.tasks.insert(id, original.clone());
+    let completion = original.clone();
+    let registry = Arc::downgrade(registry);
+    tokio::spawn(async move {
+        let result = completion.await;
+        if let Some(registry) = registry.upgrade()
+            && let Ok(mut work) = registry.lock()
+        {
+            work.tasks.remove(&id);
+            if let Err(error) = result {
+                work.failure = Some(error);
+            }
+        }
+    });
+    Ok(original)
 }
 
 /// An original admitted resident's existing engine handle and owned maintenance tasks.
@@ -45,7 +73,7 @@ pub struct OwnedEngine {
     engine: Arc<LocalEngine>,
     load: OnceLock<watch::Receiver<LoadResult>>,
     stopped: watch::Sender<bool>,
-    work: TaskMutex<Work>,
+    work: Arc<TaskMutex<Work>>,
 }
 impl OwnedEngine {
     /// Captures an already admitted original binding and its existing engine without side effects.
@@ -64,7 +92,7 @@ impl OwnedEngine {
             engine,
             load: OnceLock::new(),
             stopped,
-            work: TaskMutex::new(Work::default()),
+            work: Arc::new(TaskMutex::new(Work::default())),
         })
     }
     fn start_owned(
@@ -76,9 +104,7 @@ impl OwnedEngine {
         if work.closed && !original_stop {
             return Err(AdapterError::Interrupted);
         }
-        let original = retain(task);
-        work.tasks.push(original.clone());
-        Ok(original)
+        register(&self.work, &mut work, task)
     }
 
     /// Closes new load/open admissions without canceling any already owned physical work.
@@ -101,10 +127,11 @@ impl OwnedEngine {
                 Some(shutdown) => shutdown.clone(),
                 None => {
                     let owner = self.clone();
-                    let tasks = work.tasks.clone();
+                    let tasks = work.tasks.values().cloned().collect();
+                    let failure = work.failure.clone();
                     let maintenance = work.maintenance.clone();
                     let shutdown = retain(Box::pin(async move {
-                        owner.finish_shutdown(tasks, maintenance).await
+                        owner.finish_shutdown(tasks, maintenance, failure).await
                     }));
                     work.shutdown = Some(shutdown.clone());
                     shutdown
@@ -118,8 +145,9 @@ impl OwnedEngine {
         self: &Arc<Self>,
         tasks: Vec<OwnedTask>,
         maintenance: Option<OwnedTask>,
+        failure: Option<AdapterError>,
     ) -> Result<(), AdapterError> {
-        let mut result = Ok(());
+        let mut result = failure.map_or(Ok(()), Err);
         for original in tasks {
             if let Err(error) = original.await {
                 result = Err(error);
@@ -188,29 +216,33 @@ impl OwnedEngine {
                     }
                 })));
                 let owner = self.clone();
-                work.tasks.push(retain(Box::pin(async move {
-                    let observed = owner
-                        .engine
-                        .load(
-                            owner.binding.load.clone(),
-                            owner.admission.reservations.clone(),
-                        )
-                        .await;
-                    let result = match observed {
-                        Ok(resident) => owner
-                            .backend
-                            .engine_loaded(&owner.admission, &resident)
-                            .await
-                            .map(|()| resident)
-                            .map_err(|_| AdapterError::Unavailable),
-                        Err(error) => {
-                            let _ = owner.backend.engine_uncertain(&owner.admission).await;
-                            Err(error)
-                        }
-                    };
-                    sender.send_replace(Some(result.clone()));
-                    result.map(|_| ())
-                })));
+                let _original_load = register(
+                    &self.work,
+                    &mut work,
+                    Box::pin(async move {
+                        let observed = owner
+                            .engine
+                            .load(
+                                owner.binding.load.clone(),
+                                owner.admission.reservations.clone(),
+                            )
+                            .await;
+                        let result = match observed {
+                            Ok(resident) => owner
+                                .backend
+                                .engine_loaded(&owner.admission, &resident)
+                                .await
+                                .map(|()| resident)
+                                .map_err(|_| AdapterError::Unavailable),
+                            Err(error) => {
+                                let _ = owner.backend.engine_uncertain(&owner.admission).await;
+                                Err(error)
+                            }
+                        };
+                        sender.send_replace(Some(result.clone()));
+                        result.map(|_| ())
+                    }),
+                )?;
             }
         }
         let mut receiver = self.load.get().ok_or(AdapterError::Unavailable)?.clone();
@@ -512,4 +544,53 @@ fn original_event(request: &InferenceRequest, event: &WorkerEvent) -> bool {
         && event.item_id == request.item_id
         && event.assignment_id == request.assignment_id
         && event.inference_id.as_ref() == Some(&request.inference_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BOUND: Duration = Duration::from_secs(2);
+    const REQUESTS: usize = 64;
+
+    #[tokio::test]
+    async fn actual_completion_retires_request_joins_and_latches_failure() {
+        let registry = Arc::new(TaskMutex::new(Work::default()));
+        for outcome in [Ok(()), Err(AdapterError::Unavailable)] {
+            for _ in 0..REQUESTS {
+                let (release, held) = oneshot::channel();
+                let observed = outcome.clone();
+                let original = {
+                    let mut work = registry.lock().unwrap();
+                    register(
+                        &registry,
+                        &mut work,
+                        Box::pin(async move {
+                            held.await.map_err(|_| AdapterError::Interrupted)?;
+                            observed
+                        }),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(
+                    registry.lock().unwrap().tasks.len(),
+                    1,
+                    "an original held task cannot retire before its actual join"
+                );
+                release.send(()).unwrap();
+                assert_eq!(original.await, outcome);
+                tokio::time::timeout(BOUND, async {
+                    while !registry.lock().unwrap().tasks.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                registry.lock().unwrap().failure,
+                outcome.err(),
+                "completed errors survive retirement for shutdown's uncertainty result"
+            );
+        }
+    }
 }
