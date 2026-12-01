@@ -1,8 +1,10 @@
 //! Physical engine composition over existing central reservations and original owned lifetimes.
+#[cfg(target_os = "linux")]
+use crate::backend::EngineHelperPolicy;
 use crate::{
     backend::{
-        EngineCallbacks, EngineHelperPolicy, EngineLoadAdmission, EngineReservation,
-        FactoryBackend, ResourceWaitCapacity,
+        EngineCallbacks, EngineLoadAdmission, EngineReservation, FactoryBackend,
+        ResourceWaitCapacity,
     },
     engine_lifetimes::{OwnedEngine, OwnedEngineProvider},
 };
@@ -16,9 +18,10 @@ use ironloom_models::{
 use ironloom_policy::resources::AdmissionFailure;
 use ironloom_service::factory::ServiceError;
 use ironloom_storage::postgres::dispatch::DispatchLease;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
     sync::{
         Arc, Mutex as ResidentMutex,
         atomic::{AtomicBool, Ordering},
@@ -67,6 +70,7 @@ pub trait LocalEngineInstallation: Send + Sync {
     /// Constructs an inert driver with this original admission's captured callbacks.
     fn driver(&self, authority: Arc<dyn EngineAuthority>) -> Result<Arc<dyn Driver>, AdapterError>;
     /// Supplies the same original executable pins for helper admission, or no helper for an SDK.
+    #[cfg(target_os = "linux")]
     fn helper(&self) -> Option<EngineHelperPolicy>;
 }
 
@@ -93,18 +97,21 @@ impl LocalEngineInstallation for PinnedMistralInstallation {
     ) -> Result<Arc<dyn Driver>, AdapterError> {
         Ok(self.driver.clone())
     }
+    #[cfg(target_os = "linux")]
     fn helper(&self) -> Option<EngineHelperPolicy> {
         None
     }
 }
 
 /// Explicit llama.cpp installation; the driver and helper policy share these exact pins.
+#[cfg(target_os = "linux")]
 pub struct PinnedLlamaInstallation {
     capabilities: EngineCapabilities,
     executable: PathBuf,
     sha256: [u8; 32],
     helper: EngineHelperPolicy,
 }
+#[cfg(target_os = "linux")]
 impl PinnedLlamaInstallation {
     /// Binds an already selected GPU driver without opening files, starting a helper or probing.
     /// CPU dispatch composition remains unsupported; capability declarations are not qualification.
@@ -130,6 +137,7 @@ impl PinnedLlamaInstallation {
         })
     }
 }
+#[cfg(target_os = "linux")]
 impl LocalEngineInstallation for PinnedLlamaInstallation {
     fn capabilities(&self) -> EngineCapabilities {
         self.capabilities.clone()
@@ -142,6 +150,7 @@ impl LocalEngineInstallation for PinnedLlamaInstallation {
             authority,
         )?))
     }
+    #[cfg(target_os = "linux")]
     fn helper(&self) -> Option<EngineHelperPolicy> {
         Some(self.helper.clone())
     }
@@ -475,6 +484,7 @@ impl LocalEngineOwners {
                 self.require_open()?;
                 let callbacks =
                     EngineCallbacks::new(backend.clone(), binding.clone(), admission.clone());
+                #[cfg(target_os = "linux")]
                 let callbacks = match installed.helper() {
                     Some(helper) => callbacks.with_helper(helper),
                     None => callbacks,
@@ -598,7 +608,7 @@ impl LocalEngineOwners {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -52,6 +52,7 @@ impl FactoryBackend {
     /// Composes existing inert installed drivers and an explicitly supplied native adapter.
     /// Missing packaged support remains unavailable. No constructor probes or initializes an SDK.
     /// Policy is read inside each existing resource transaction, not cached by this composition.
+    /// Linux and macOS retain the same original SDK owners; helper containment remains Linux-only.
     pub async fn start_local_resources(
         mut self,
         models: PathBuf,

@@ -364,6 +364,7 @@ impl FactoryBackend {
 
     /// Checks the same durable content record for the fixed original commit continuation.
     /// The caller must first validate its exact pending frozen Git journal, not an ordinary bypass.
+    #[cfg(target_os = "linux")]
     pub(super) async fn require_source_commit_content(
         &self,
         batch: &mut Batch,
@@ -381,6 +382,7 @@ impl FactoryBackend {
 
     /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
     /// retain their complete source-drain requirement and accept no caller-selected exclusion.
+    #[cfg(target_os = "linux")]
     pub(super) async fn require_integration_commit_content(
         &self,
         batch: &mut Batch,
@@ -396,6 +398,7 @@ impl FactoryBackend {
         self.require_content_record(batch, claim, expected).await
     }
 
+    #[cfg(target_os = "linux")]
     async fn require_content_record(
         &self,
         batch: &mut Batch,

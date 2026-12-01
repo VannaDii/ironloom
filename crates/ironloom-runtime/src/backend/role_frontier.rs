@@ -106,7 +106,7 @@ impl FactoryBackend {
                         ));
                     }
                     Some(Stop::Resources) => {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         if self.assignment_waited_for_resources(claim).await? {
                             return Ok(FrontierResult::Boundary(
                                 AssignmentProgress::WaitingForResources,
@@ -121,7 +121,7 @@ impl FactoryBackend {
                         return Err(ServiceError::Conflict);
                     }
                     Some(Stop::Error(error)) => {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         if self.assignment_waited_for_resources(claim).await? {
                             return Ok(FrontierResult::Boundary(
                                 AssignmentProgress::WaitingForResources,

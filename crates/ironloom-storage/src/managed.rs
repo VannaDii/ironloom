@@ -1,6 +1,8 @@
 //! Private current-format managed-service records and cross-process ownership locks.
 //! Dropping a lock never terminates a service or resets its persistent data.
 use crate::secrets::SecretCipher;
+mod executables;
+pub use executables::{ManagedExecutable, materialize_executable};
 mod probes;
 pub use probes::{ManagedProbe, ManagedProbeSnapshot, ManagedProbeStatus};
 use serde::{Deserialize, Serialize};

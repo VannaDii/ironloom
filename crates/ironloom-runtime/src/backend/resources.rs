@@ -117,14 +117,16 @@ impl LocalResources {
             if view.resources.device_id != view.identity.device_id {
                 return Err(ServiceError::Conflict);
             }
-            let (scope, key) = match &view.address {
-                NativeAddress::Cuda { uuid } => (HardwareScope::Global, format!("nvidia:{uuid}")),
-                NativeAddress::Metal { registry_id, .. } => (
-                    HardwareScope::Host,
-                    format!("metal-registry:{}", registry_id.get()),
-                ),
+            let scope = match &view.address {
+                NativeAddress::Cuda { .. } => HardwareScope::Global,
+                NativeAddress::Metal { .. } | NativeAddress::HostMemory => HardwareScope::Host,
             };
-            if view.identity.hardware_key.as_str() != key {
+            if view.identity.hardware_key
+                != view
+                    .address
+                    .hardware_key()
+                    .map_err(|_| ServiceError::Conflict)?
+            {
                 return Err(ServiceError::Conflict);
             }
             bound.push(BoundDevice {

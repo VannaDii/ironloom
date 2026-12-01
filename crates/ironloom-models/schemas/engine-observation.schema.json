@@ -69,7 +69,7 @@
           "$ref": "#/$defs/HostId"
         },
         "parent_id": {
-          "description": "Parent physical GPU for partition/virtual views.",
+          "description": "Parent physical capacity pool for partitioned GPUs or unified host memory.",
           "anyOf": [
             {
               "$ref": "#/$defs/DeviceId"

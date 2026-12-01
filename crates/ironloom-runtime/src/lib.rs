@@ -160,5 +160,5 @@ pub mod source_transfers;
 pub mod engine_lifetimes;
 
 /// Original physical local engine routing over central resource authority.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod local_engines;

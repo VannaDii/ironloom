@@ -80,7 +80,7 @@ DeviceIdentity, DeviceIdentityData {
     device_id: DeviceId,
     /// Physical host identity distinct from node ID.
     host_id: HostId,
-    /// Parent physical GPU for partition/virtual views.
+    /// Parent physical capacity pool for partitioned GPUs or unified host memory.
     parent_id: Option<DeviceId>,
     /// Vendor UUID or reconciled host-scoped hardware identity.
     hardware_key: ActorId,
