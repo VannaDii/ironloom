@@ -5552,6 +5552,15 @@ async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_re
     );
     drop(owner);
     let current = Arc::new(current);
+    let mut publication = fixture
+        .store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::ResourceObserver(
+                devices.descriptor().host.clone(),
+            ),
+        )
+        .await
+        .unwrap();
     let capture = {
         let backend = backend.clone();
         let owner = current.clone();
@@ -5569,6 +5578,29 @@ async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_re
         .forget();
     reader.release.add_permits(1);
     capture.await.unwrap().unwrap();
+    let event = tokio::time::timeout(WAIT, publication.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event,
+            ironloom_storage::postgres::changes::ChangeDelivery::Change(event)
+                if matches!(event.change, ironloom_storage::postgres::changes::Change::StateChanged {})
+        ),
+        "committed initial metadata wakes the pre-registered host stream even before next is awaited"
+    );
+    let other_adapter = NativeDevices::new(
+        devices.descriptor().host.clone(),
+        Probe::Metal,
+        reader.clone(),
+    );
+    assert!(
+        backend
+            .discovered_resource_views(&other_adapter)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let views = backend
         .discovered_resource_views(&devices)
         .await
@@ -5577,7 +5609,7 @@ async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_re
     assert_eq!(views.len(), 1);
     assert_eq!(
         views[0].resources.total_bytes,
-        Some(Counter::new(1024 * 1024))
+        Some(Counter::new(SCRIPTED_REFRESH_TOTAL_BYTES))
     );
     let (_, catalog) = catalog_state(&fixture.store).await;
     assert_eq!(catalog["ledger"]["devices"].as_array().unwrap().len(), 1);
@@ -5630,6 +5662,7 @@ async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_re
             .unwrap()
             .1
     );
+    drop(publication);
     drop(backend);
     drop(devices);
     drop(reader);
