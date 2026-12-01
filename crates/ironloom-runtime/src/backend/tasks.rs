@@ -58,6 +58,46 @@ fn task_key(
     actor(&hex::encode(Sha256::digest(bytes)))
 }
 impl FactoryBackend {
+    /// Resolves only the already-created actual worker of one exact approved task.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn existing_delivery_task(
+        &self,
+        claim: &DispatchLease,
+        root: &WorkerId,
+        plan: &PlanRevision,
+        task_id: &WorkItemId,
+    ) -> Result<ApprovedTaskContext, ServiceError> {
+        let mut batch = self.commit_batch(claim, root).await?;
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?,
+            &claim.assignment_id,
+        )?;
+        if self.current_task_plan(&mut batch, claim, &run).await? != *plan {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        let key = task_key(&claim.assignment_id, plan, task_id)?;
+        let row = batch
+            .get(TASK_KIND, &key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let context: ApprovedTaskContext = read(row.body)?;
+        self.require_task_row(&row.project, &row.assignment, &run, &context)?;
+        if context.plan != *plan
+            || context.task.task_id != *task_id
+            || self
+                .require_current_assignment_task(&mut batch, claim, &context.worker)
+                .await?
+                != context
+        {
+            return Err(ServiceError::Conflict);
+        }
+        Ok(context)
+    }
     async fn current_task_plan(
         &self,
         batch: &mut Batch,

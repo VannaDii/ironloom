@@ -60,3 +60,6 @@ pub mod observation;
 
 /// Original creator-owned repository initialization and read-only native observation.
 pub mod projects;
+
+/// Fixed authenticated publication of an exact reviewed local Git commit.
+pub mod publication;

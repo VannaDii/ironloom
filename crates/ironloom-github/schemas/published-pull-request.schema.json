@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/PublishedPullRequestData",
+  "$defs": {
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "PublishedPullRequestData": {
+      "description": "Unchecked construction draft for `PublishedPullRequest`; validate before use.",
+      "type": "object",
+      "properties": {
+        "number": {
+          "description": "GitHub's positive repository-local PR number.",
+          "$ref": "#/$defs/Counter"
+        },
+        "open": {
+          "description": "Whether this observed PR remains open; existence alone grants no merge authority.",
+          "type": "boolean"
+        },
+        "url": {
+          "description": "Canonical public GitHub URL, never a response-selected host.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "url",
+        "open"
+      ]
+    }
+  }
+}

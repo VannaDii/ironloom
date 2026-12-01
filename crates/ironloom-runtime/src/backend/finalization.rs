@@ -278,6 +278,49 @@ impl FactoryBackend {
                 }
                 FinalizationStage::Returned(handoff) => {
                     if let AssignmentFinalization::ReadyForIntegration(review) = handoff {
+                        if self.publication_selected(claim, root, review).await? {
+                            match self
+                                .poll_finalization(
+                                    Box::pin(self.continue_delivery_integrations(
+                                        claim, review, &providers, owner,
+                                    )),
+                                    owner,
+                                )
+                                .await?
+                            {
+                                integration_order::DeliveryIntegration::Complete => {}
+                                integration_order::DeliveryIntegration::Revalidate => {
+                                    record = self
+                                        .save_finalization(
+                                            claim,
+                                            &key,
+                                            &record,
+                                            FinalizationStage::Reported,
+                                        )
+                                        .await?;
+                                    continue;
+                                }
+                                integration_order::DeliveryIntegration::Boundary(boundary) => {
+                                    return Ok(boundary);
+                                }
+                            }
+                        }
+                        if let Some(delivered) = self
+                            .poll_finalization(
+                                Box::pin(self.publish_finalized_assignment(
+                                    claim,
+                                    root,
+                                    review,
+                                    &record.summary,
+                                    owner,
+                                    &providers,
+                                )),
+                                owner,
+                            )
+                            .await?
+                        {
+                            return Ok(delivered);
+                        }
                         self.poll_finalization(
                             Box::pin(self.require_assignment_review_result(claim, root, review)),
                             owner,
@@ -295,7 +338,7 @@ impl FactoryBackend {
                             .await?
                     {
                         match self
-                            .drive_finalization_repair(claim, root, &providers, owner)
+                            .drive_finalization_role(claim, root, &providers, owner)
                             .await?
                         {
                             AssignmentProgress::RoleWorkFinished(summary) => {
@@ -330,7 +373,8 @@ impl FactoryBackend {
                 .await?;
         }
     }
-    async fn drive_finalization_repair(
+    /// Drives the same configured worker through its existing owned decision and real completion.
+    pub(super) async fn drive_finalization_role(
         self: &Arc<Self>,
         claim: &DispatchLease,
         root: &WorkerId,

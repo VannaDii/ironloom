@@ -123,12 +123,7 @@ PublicationDestination, PublicationDestinationData {
     base_branch: ironloom_core::BranchName,
 } |value| {
     for (field, branch) in [("branch", &value.branch), ("base_branch", &value.base_branch)] {
-        let text = branch.as_str();
-        if text == "HEAD" || text.starts_with('-') || text.ends_with('.') || text.contains("@{")
-            || text.chars().any(|character| character.is_ascii_control() || [':', '?', '*', '[', '^', '~'].contains(&character))
-            || text.split('/').any(|component| component.starts_with('.') || component.ends_with(".lock")) {
-            return Err(ValidationErrors::field(field, "invalid_publication_branch"));
-        }
+        ironloom_core::git::publication_branch(branch).map_err(|_|ValidationErrors::field(field,"invalid_publication_branch"))?;
     }
     if value.branch == value.base_branch {
         return Err(ValidationErrors::field("base_branch", "distinct_publication_branch_required"));

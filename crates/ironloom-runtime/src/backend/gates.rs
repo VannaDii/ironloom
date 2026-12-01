@@ -429,6 +429,57 @@ impl FactoryBackend {
         self.require_saved_gate_results(expected).await
     }
 
+    /// Rechecks ordinary drained-source gates before recording a confirmed delivery.
+    pub(super) async fn require_settled_publication_gates(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentGateResults,
+    ) -> Result<(), ServiceError> {
+        self.gate_authority_in_batch(
+            batch,
+            claim,
+            &expected.binding.worker,
+            &expected.content(),
+            Some(&expected.binding),
+            run,
+        )
+        .await?;
+        self.require_validation_record(batch, claim, &expected.content())
+            .await?;
+        self.require_saved_gate_results(expected).await
+    }
+    /// Retains current gate authority for only the exact original pending publication.
+    pub(super) async fn require_publication_gates(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentGateResults,
+        original: (&ActorId, &ActorId, &Value),
+    ) -> Result<(), ServiceError> {
+        self.gate_authority_in_batch(
+            batch,
+            claim,
+            &expected.binding.worker,
+            &expected.content(),
+            Some(&expected.binding),
+            run,
+        )
+        .await?;
+        self.require_publication_content(
+            batch,
+            claim,
+            &expected.content(),
+            original.0,
+            original.1,
+            original.2,
+        )
+        .await?;
+        self.require_saved_gate_results(expected).await
+    }
+
     /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
     /// retain their complete source-drain requirement and accept no caller-selected exclusion.
     pub(super) async fn require_integration_commit_gates(

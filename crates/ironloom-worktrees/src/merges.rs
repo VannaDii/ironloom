@@ -542,6 +542,29 @@ impl Workspace {
         }
         Ok(())
     }
+    /// Confirms the exact original merge object remains an ancestor of the delivered HEAD.
+    /// This reads raw objects only; replacement refs never establish integration history.
+    pub async fn verify_merge_in_history(
+        &self,
+        original: &MergeFinalization,
+        staged: &StagedMerge,
+        expected: &MergeCommit,
+    ) -> Result<(), MergeError> {
+        self.verify_merge_commit_object(original, staged, expected)
+            .await?;
+        let result = self
+            .commit_git(&[
+                "merge-base",
+                "--is-ancestor",
+                expected.commit.as_str(),
+                "HEAD",
+            ])
+            .await?;
+        if !result.status.success() {
+            return Err(CommitError::Changed.into());
+        }
+        Ok(())
+    }
     async fn merge_changed_paths(
         &self,
         before: &ActorId,
@@ -828,6 +851,18 @@ mod tests {
             .verify_merge_commit_object(&finalization, &staged, &committed)
             .await
             .unwrap();
+        workspace
+            .verify_merge_in_history(&finalization, &staged, &committed)
+            .await
+            .unwrap();
+        git(workspace.root(), &["reset", "--soft", parent.as_str()]).await;
+        assert!(
+            workspace
+                .verify_merge_in_history(&finalization, &staged, &committed)
+                .await
+                .is_err(),
+            "an existing object removed from HEAD history is not delivered integration"
+        );
         let mut wrong = committed.clone();
         wrong.source = parent;
         assert!(

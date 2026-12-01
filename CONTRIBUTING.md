@@ -12,7 +12,7 @@ Use [`PLATFORM.md`](./PLATFORM.md) as the authoritative foundation-scope documen
 2. Keep changes inside crate boundaries.
 3. Update tests, docs, schemas, Docker, Helm, and release-facing metadata in the same change when behavior or public contracts move.
 4. Treat GitHub as the source of truth for specs, implementation pull requests, reviews, approvals, and merge history.
-5. Keep Discord interactions thread-aware and fail closed when thread context is missing or ambiguous.
+5. Fail closed when operator identity, current assignment authority, or required approval is missing.
 6. Keep pull request titles in conventional commit format and free of registered tool names.
 
 ## Validation

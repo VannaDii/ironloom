@@ -604,6 +604,74 @@ impl FactoryBackend {
         self.require_review_current(batch, claim, run).await
     }
 
+    /// Rechecks the exact independent approval after all publication effects are settled.
+    pub(super) async fn require_settled_publication_review(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentReviewResult,
+    ) -> Result<(), ServiceError> {
+        if expected.decision != ReviewDecision::Approve {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        self.require_settled_publication_gates(batch, claim, run, &expected.target.gates)
+            .await?;
+        self.require_assignment_review_record(batch, claim, &expected.target.root, expected)
+            .await?;
+        self.require_review_configuration(
+            batch,
+            run,
+            &expected.target.gates,
+            &expected.target.role,
+        )
+        .await?;
+        self.require_readonly_reviewer(batch, run, &expected.target)
+            .await?;
+        self.require_worker(
+            &run.operator_id,
+            &expected.target.worker,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        self.require_review_current(batch, claim, run).await
+    }
+    /// Rechecks the same review/configuration/worker for the fresh original publication continuation.
+    pub(super) async fn require_publication_review(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentReviewResult,
+        original: (&ActorId, &ActorId, &Value),
+    ) -> Result<(), ServiceError> {
+        if expected.decision != ReviewDecision::Approve {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        self.require_publication_gates(batch, claim, run, &expected.target.gates, original)
+            .await?;
+        self.require_assignment_review_record(batch, claim, &expected.target.root, expected)
+            .await?;
+        self.require_review_configuration(
+            batch,
+            run,
+            &expected.target.gates,
+            &expected.target.role,
+        )
+        .await?;
+        self.require_readonly_reviewer(batch, run, &expected.target)
+            .await?;
+        self.require_worker(
+            &run.operator_id,
+            &expected.target.worker,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        self.require_review_current(batch, claim, run).await
+    }
+
     /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
     /// retain their complete source-drain requirement and accept no caller-selected exclusion.
     pub(super) async fn require_integration_commit_review(

@@ -483,6 +483,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<RuntimeConfig>("crates/ironloom-config/schemas/runtime-config.schema.json")?,
         schema::<GateStatus>("crates/ironloom-gates/schemas/gate-status.schema.json")?,
         schema::<GateResult>("crates/ironloom-gates/schemas/gate-result.schema.json")?,
+        schema::<ironloom_github::publication::PublicationRequest>(
+            "crates/ironloom-github/schemas/publication-request.schema.json",
+        )?,
+        schema::<ironloom_github::publication::PublishedPullRequest>(
+            "crates/ironloom-github/schemas/published-pull-request.schema.json",
+        )?,
         schema::<RepositoryProjection>(
             "crates/ironloom-github/schemas/repository-projection.schema.json",
         )?,

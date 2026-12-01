@@ -199,6 +199,7 @@ async fn run(
                         | AssignmentProgress::WaitingForResources
                         | AssignmentProgress::Controlled
                         | AssignmentProgress::Finalization(_)
+                        | AssignmentProgress::Delivered(_)
                     )));
                     // Stop already scheduled exactly one fence for every active original claim.
                     if !stopping && !boundary {
