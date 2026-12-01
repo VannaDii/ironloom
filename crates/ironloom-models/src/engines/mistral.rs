@@ -77,7 +77,11 @@ fn selected_placement(
                 return Err(AdapterError::Unsupported);
             };
             if registry_id.get() == 0
-                || placement.device.parent_id.is_some()
+                || placement.device.parent_id.as_ref().is_some_and(|parent| {
+                    crate::devices::native::host_memory_device_id(&placement.device.host_id)
+                        .as_ref()
+                        != Ok(parent)
+                })
                 || placement.device.hardware_key.as_str()
                     != format!("metal-registry:{}", registry_id.get())
             {
@@ -801,6 +805,31 @@ mod tests {
         changed.native_device.as_mut().unwrap().device = partition.selection.devices[0].clone();
         assert_eq!(
             selected_placement(&partition, &changed),
+            Err(AdapterError::Unsupported)
+        );
+    }
+    #[test]
+    fn unified_host_budget_parent_preserves_exact_metal_execution_leaf() {
+        let (request, mut artifact) = metal_fixture();
+        let mut value = serde_json::to_value(&request).unwrap();
+        let host = &request.selection.devices[0].host_id;
+        value["selection"]["devices"][0]["parent_id"] =
+            serde_json::to_value(crate::devices::native::host_memory_device_id(host).unwrap())
+                .unwrap();
+        let selected: EngineLoadRequest =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        artifact.native_device.as_mut().unwrap().device = selected.selection.devices[0].clone();
+        assert_eq!(
+            selected_placement(&selected, &artifact),
+            Ok(SelectedPlacement::Metal {
+                ordinal: 2,
+                registry_id: 17
+            })
+        );
+        artifact.native_device.as_mut().unwrap().address =
+            crate::devices::native::NativeAddress::HostMemory;
+        assert_eq!(
+            selected_placement(&selected, &artifact),
             Err(AdapterError::Unsupported)
         );
     }

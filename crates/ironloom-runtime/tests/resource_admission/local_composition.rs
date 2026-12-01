@@ -7,6 +7,7 @@ const BOUND: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct MetalMetadata {
+    unified: bool,
     calls: std::sync::atomic::AtomicUsize,
 }
 impl ironloom_models::devices::native::ProbeRunner for MetalMetadata {
@@ -21,7 +22,13 @@ impl ironloom_models::devices::native::ProbeRunner for MetalMetadata {
         Box::pin(async move {
             assert_eq!(probe, Probe::Metal);
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(br#"[{"registry_id":"17","ordinal":"0","system_default":true,"name":"Scripted Metal device","recommended_bytes":"4096"}]"#.to_vec())
+            let mut devices = vec![
+                json!({"registry_id":"17","ordinal":"0","system_default":true,"has_unified_memory":self.unified}),
+            ];
+            if self.unified {
+                devices.push(json!({"registry_id":"18","ordinal":"1","system_default":false,"has_unified_memory":true}));
+            }
+            Ok(serde_json::to_vec(&json!({"devices":devices,"host_memory":self.unified.then(|| json!({"total_bytes":"1000","free_bytes":"400"}))})).unwrap())
         })
     }
 }
@@ -29,8 +36,19 @@ impl ironloom_models::devices::native::ProbeRunner for MetalMetadata {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted Metal metadata only, no native helper execution"]
 async fn composed_metal_metadata_never_turns_identity_into_capacity() {
+    metal_supply_case(false).await;
+}
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted unified host metadata only"]
+async fn composed_unified_aliases_share_one_fresh_host_budget() {
+    metal_supply_case(true).await;
+}
+async fn metal_supply_case(unified: bool) {
     let (fixture, database) = fresh_fixture_with_catalog(120_000, 2, 120_000, 0, false).await;
-    let reader = Arc::new(MetalMetadata::default());
+    let reader = Arc::new(MetalMetadata {
+        unified,
+        ..Default::default()
+    });
     let devices = Arc::new(NativeDevices::new(
         HostId::new("host").unwrap(),
         Probe::Metal,
@@ -75,18 +93,53 @@ async fn composed_metal_metadata_never_turns_identity_into_capacity() {
     })
     .await
     .unwrap();
-    assert_eq!(discovered.len(), 1);
-    assert!(discovered[0].resources.total_bytes.is_none());
-    assert!(discovered[0].resources.used_bytes.is_none());
+    assert_eq!(discovered.len(), if unified { 3 } else { 1 });
+    assert_eq!(
+        discovered[0].resources.total_bytes.map(Counter::get),
+        unified.then_some(1000)
+    );
+    assert_eq!(
+        discovered[0].resources.used_bytes.map(Counter::get),
+        unified.then_some(600)
+    );
     assert!(discovered[0].resources.external_used_bytes.is_none());
     let settings = backend
         .configuration(fixture.session.clone(), None)
         .await
         .unwrap();
-    assert_eq!(settings.discovered_devices.len(), 1);
-    assert!(settings.discovered_devices[0].reconciled);
-    assert!(settings.discovered_devices[0].parent_id.is_none());
-    let pool = settings.discovered_devices[0].device_id.clone();
+    assert_eq!(settings.discovered_devices.len(), discovered.len());
+    assert!(
+        settings
+            .discovered_devices
+            .iter()
+            .all(|device| device.reconciled)
+    );
+    let pool = settings
+        .discovered_devices
+        .iter()
+        .find(|device| device.parent_id.is_none())
+        .unwrap()
+        .device_id
+        .clone();
+    if unified {
+        assert_eq!(
+            pool,
+            ironloom_models::devices::native::host_memory_device_id(&HostId::new("host").unwrap())
+                .unwrap()
+        );
+        for leaf in settings
+            .discovered_devices
+            .iter()
+            .filter(|device| device.parent_id.is_some())
+        {
+            assert_eq!(leaf.parent_id.as_ref(), Some(&pool));
+        }
+        let initial = catalog_state(&fixture.store).await.1;
+        assert!(
+            initial["ledger"]["pools"].as_array().unwrap().is_empty(),
+            "discovery alone cannot authorize pressure"
+        );
+    }
     let mut pressure = fixture
         .store
         .subscribe_current_changes(ChangeScope::ResourcePool(pool.clone()))
@@ -94,7 +147,7 @@ async fn composed_metal_metadata_never_turns_identity_into_capacity() {
         .unwrap();
     backend.configure(fixture.session.clone(),decode(json!({
         "command_id":"metal-explicit-policy","project_id":null,"expected_revision":"2",
-        "changes":{"pool_policies":[{"pool_id":pool,"headroom_bytes":"0","concurrency":"1","observation_max_age_ms":"120000"}]}
+        "changes":{"pool_policies":[{"pool_id":pool,"headroom_bytes":"0","concurrency":if unified { "2" } else { "1" },"observation_max_age_ms":"120000"}]}
     }))).await.unwrap();
     let mapped = tokio::time::timeout(BOUND, async {
         loop {
@@ -107,11 +160,91 @@ async fn composed_metal_metadata_never_turns_identity_into_capacity() {
     })
     .await
     .unwrap();
-    for field in ["total_bytes", "used_bytes", "external_used_bytes"] {
+    assert_eq!(mapped["ledger"]["pools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        mapped["ledger"]["pools"][0]["total_bytes"],
+        if unified { json!("1000") } else { Value::Null }
+    );
+    assert_eq!(
+        mapped["ledger"]["pools"][0]["used_bytes"],
+        if unified { json!("600") } else { Value::Null }
+    );
+    assert_eq!(
+        mapped["ledger"]["pools"][0]["external_used_bytes"],
+        Value::Null
+    );
+    if unified {
+        use ironloom_policy::resources::{AdmissionFailure, PoolDemand, ledger::ResourceLedger};
+        let ledger: ResourceLedger = decode(mapped["ledger"].clone());
+        let now = ledger.pools[0].observed_at_ms;
+        let mut demand = PoolDemand {
+            device_id: pool.clone(),
+            bytes: 400,
+            concurrency: 1,
+        };
+        assert_eq!(ledger.check_capacity(&[demand.clone()], now), Ok(()));
+        demand.bytes = 401;
         assert_eq!(
-            mapped["ledger"]["pools"][0][field],
-            Value::Null,
-            "Metal identity/recommendation does not establish {field}"
+            ledger.check_capacity(&[demand.clone()], now),
+            Err(AdmissionFailure::Memory)
+        );
+        let leaves = ledger
+            .devices
+            .iter()
+            .filter(|mapping| mapping.evidence.parent_id.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(leaves.len(), 2);
+        assert!(leaves.iter().all(|mapping| mapping.pool_id == pool));
+        use ironloom_policy::resources::ledger::{LoadIntent, PoolAllocation};
+        let first = LoadIntent {
+            resident_id: ResidentModelId::new("shared-metal-first").unwrap(),
+            key: id("first-metal-key"),
+            node_id: fixture.node.clone(),
+            instance: id("scripted-original"),
+            expires_at_ms: Counter::new(now.get() + 120_000),
+            requested: vec![PoolAllocation {
+                reservation_id: ReservationId::new("shared-metal-reservation").unwrap(),
+                demand: PoolDemand {
+                    device_id: pool.clone(),
+                    bytes: 300,
+                    concurrency: 1,
+                },
+                partition_id: Some(leaves[0].evidence.view_id.clone()),
+            }],
+        };
+        let reserved = ledger.reserve(&first, now).unwrap();
+        assert_eq!(reserved.reservations[0].device_id, pool);
+        assert_eq!(
+            reserved.reservations[0].partition_id.as_ref(),
+            Some(&leaves[0].evidence.view_id)
+        );
+        let mut other_leaf = first.clone();
+        other_leaf.resident_id = ResidentModelId::new("shared-metal-second").unwrap();
+        other_leaf.key = id("second-metal-key");
+        other_leaf.requested[0].reservation_id =
+            ReservationId::new("second-metal-reservation").unwrap();
+        other_leaf.requested[0].partition_id = Some(leaves[1].evidence.view_id.clone());
+        assert!(
+            reserved.reserve(&other_leaf, now).is_err(),
+            "a different execution leaf cannot allocate an independent host budget"
+        );
+        assert_eq!(reserved.reservations.len(), 1);
+        assert_eq!(
+            reserved.check_capacity(
+                &[PoolDemand {
+                    device_id: pool.clone(),
+                    bytes: 101,
+                    concurrency: 1
+                }],
+                now
+            ),
+            Err(AdmissionFailure::Memory),
+            "retained reservation is added to global observed use"
+        );
+        // Aliases share a single budget; repeated pool demand is not independent capacity.
+        assert_eq!(
+            ledger.check_capacity(&[demand.clone(), demand], now),
+            Err(AdmissionFailure::Invalid)
         );
     }
     assert!(mapped["ledger"]["residents"].as_array().unwrap().is_empty());

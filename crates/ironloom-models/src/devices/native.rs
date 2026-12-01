@@ -36,6 +36,7 @@ pub fn packaged_metal_helper() -> Option<&'static [u8]> {
 const MAX_OUTPUT: usize = 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MIB: u64 = 1024 * 1024;
+const HOST_MEMORY_KEY: &str = "host-memory";
 /// Explicitly selected platform mechanism; unavailable utilities never trigger a fallback probe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,6 +184,8 @@ impl ProbeRunner for ProcessRunner {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NativeAddress {
+    /// Observation-only physical host RAM shared by unified-memory devices; never executable.
+    HostMemory,
     /// CUDA visibility can select this exact vendor UUID without exposing other devices.
     Cuda {
         /// Native GPU/MIG UUID, not an ordinal or a comma-separated group.
@@ -197,6 +200,48 @@ pub enum NativeAddress {
         /// Whether the native helper's system-default Metal device matches this identity.
         system_default: bool,
     },
+}
+impl NativeAddress {
+    /// Exact trusted hardware key for this address, independent of observed pressure.
+    pub fn hardware_key(&self) -> Result<ActorId, AdapterError> {
+        let key = match self {
+            Self::HostMemory => HOST_MEMORY_KEY.to_owned(),
+            Self::Cuda { uuid } => format!("nvidia:{uuid}"),
+            Self::Metal { registry_id, .. } => format!("metal-registry:{}", registry_id.get()),
+        };
+        ActorId::new(key).map_err(|_| AdapterError::Unavailable)
+    }
+}
+/// Stable observation-only RAM root for one enrolled physical host; not an execution device.
+pub fn host_memory_device_id(host: &HostId) -> Result<DeviceId, AdapterError> {
+    device_id(host, HOST_MEMORY_KEY)
+}
+fn device_id(host: &HostId, key: &str) -> Result<DeviceId, AdapterError> {
+    DeviceId::new(hex::encode(Sha256::digest(format!(
+        "{}\0{key}",
+        host.as_str()
+    ))))
+    .map_err(|_| AdapterError::Unavailable)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetalReport {
+    devices: Vec<MetalDeviceReport>,
+    host_memory: Option<HostMemoryReport>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetalDeviceReport {
+    registry_id: Counter,
+    ordinal: Counter,
+    system_default: bool,
+    has_unified_memory: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostMemoryReport {
+    total_bytes: Counter,
+    free_bytes: Counter,
 }
 /// Unqualified hardware view plus resource observations; central policy reconciles physical identity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -295,32 +340,63 @@ impl NativeDevices {
                 }
             }
             Probe::Metal => {
-                let value: serde_json::Value =
+                let report: MetalReport =
                     serde_json::from_slice(bytes).map_err(|_| AdapterError::Unavailable)?;
-                for device in value.as_array().ok_or(AdapterError::Unavailable)? {
-                    let registry: Counter = serde_json::from_value(device["registry_id"].clone())
-                        .map_err(|_| AdapterError::Unavailable)?;
-                    if registry.get() == 0 {
+                let unified = report
+                    .devices
+                    .iter()
+                    .any(|device| device.has_unified_memory);
+                if !unified && report.host_memory.is_some() {
+                    return Err(AdapterError::Unavailable);
+                }
+                let parent = if unified {
+                    let (total, used) = match report.host_memory {
+                        Some(memory) if memory.total_bytes.get() > 0 => {
+                            let used = memory
+                                .total_bytes
+                                .get()
+                                .checked_sub(memory.free_bytes.get())
+                                .ok_or(AdapterError::Unavailable)?;
+                            (Some(memory.total_bytes.get()), Some(used))
+                        }
+                        Some(_) => return Err(AdapterError::Unavailable),
+                        None => (None, None),
+                    };
+                    let root = self.view(
+                        HOST_MEMORY_KEY,
+                        NativeAddress::HostMemory,
+                        total,
+                        used,
+                        observed,
+                    )?;
+                    let id = root.identity.device_id.clone();
+                    result.push(root);
+                    Some(id)
+                } else {
+                    None
+                };
+                for device in report.devices {
+                    if device.registry_id.get() == 0 {
                         return Err(AdapterError::Unavailable);
                     }
-                    // Metal's recommended working set is not physical capacity, and currentAllocatedSize
-                    // covers only this helper. Neither is misreported as global device memory/pressure.
-                    result.push(
-                        self.view(
-                            &format!("metal-registry:{}", registry.get()),
-                            NativeAddress::Metal {
-                                registry_id: registry,
-                                ordinal: serde_json::from_value(device["ordinal"].clone())
-                                    .map_err(|_| AdapterError::Unavailable)?,
-                                system_default: device["system_default"]
-                                    .as_bool()
-                                    .ok_or(AdapterError::Unavailable)?,
-                            },
-                            None,
-                            None,
-                            observed,
-                        )?,
-                    );
+                    let mut view = self.view(
+                        &format!("metal-registry:{}", device.registry_id.get()),
+                        NativeAddress::Metal {
+                            registry_id: device.registry_id,
+                            ordinal: device.ordinal,
+                            system_default: device.system_default,
+                        },
+                        None,
+                        None,
+                        observed,
+                    )?;
+                    if device.has_unified_memory {
+                        let mut identity = (*view.identity).clone();
+                        identity.parent_id = parent.clone();
+                        view.identity =
+                            DeviceIdentity::new(identity).map_err(|_| AdapterError::Unavailable)?;
+                    }
+                    result.push(view);
                 }
             }
         }
@@ -359,11 +435,7 @@ impl NativeDevices {
         used: Option<u64>,
         observed: Counter,
     ) -> Result<DeviceView, AdapterError> {
-        let id = DeviceId::new(hex::encode(Sha256::digest(format!(
-            "{}\0{key}",
-            self.host.as_str()
-        ))))
-        .map_err(|_| AdapterError::Unavailable)?;
+        let id = device_id(&self.host, key)?;
         let identity = DeviceIdentity::new(DeviceIdentityData {
             device_id: id.clone(),
             host_id: self.host.clone(),

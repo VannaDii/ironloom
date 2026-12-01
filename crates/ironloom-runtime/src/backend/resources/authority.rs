@@ -1071,6 +1071,9 @@ impl FactoryBackend {
         let mut canonical = Vec::new();
         let mut placements = Vec::new();
         for device in &local.devices {
+            if matches!(device.placement.address, NativeAddress::HostMemory) {
+                continue;
+            }
             let mapping = catalog
                 .ledger
                 .devices
