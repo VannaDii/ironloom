@@ -902,6 +902,8 @@ HistoryPage, HistoryPageData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationChange, ConfigurationChangeData {
+    /// Explicit project publication routing, independent of import provenance and consent.
+    publication: Option<ironloom_config::factory::ProjectPublication>,
     /// Project-only required gate/reviewer selection, never inferred from role prose.
     validation: Option<ironloom_gates::factory::ProjectValidation>,
     /// Explicit installation setup handling/delivery confirmation.
@@ -918,7 +920,8 @@ ConfigurationChange, ConfigurationChangeData {
     source_accounts: Option<Vec<ironloom_config::factory::SourceAccountBinding>>,
 } |value| {
     let _ = value;
-    if value.validation.is_none()
+    if value.publication.is_none()
+        && value.validation.is_none()
         && value.setup.is_none()
         && value.roles.is_none()
         && value.models.is_none()
@@ -948,6 +951,9 @@ ConfigurationCommand, ConfigurationCommandData {
 } |value| {
     let _ = value;
     positive("expected_revision", value.expected_revision)?;
+    if value.project_id.is_none() && value.changes.publication.is_some() {
+        return Err(ValidationErrors::field("changes.publication","project_scope_required"));
+    }
     if value.project_id.is_none() && value.changes.validation.is_some() {
         return Err(ValidationErrors::field("changes.validation","project_scope_required"));
     }
@@ -963,6 +969,8 @@ ConfigurationCommand, ConfigurationCommandData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationSnapshot, ConfigurationSnapshotData {
+    /// Saved project-only publication target; absent never implies publication to the import source.
+    publication: Option<ironloom_config::factory::ProjectPublication>,
     /// Installation CAS revision at the last actual Git attribution change; absent is unknown.
     git_identity_revision: Option<Counter>,
     /// Existing project configuration CAS revision at the last material validation change.
@@ -994,6 +1002,9 @@ ConfigurationSnapshot, ConfigurationSnapshotData {
 } |value| {
     let _ = value;
     positive("revision", value.revision)?;
+    if value.project_id.is_none() && value.publication.is_some() {
+        return Err(ValidationErrors::field("publication", "project_scope_required"));
+    }
     if value.execution_ready != value.unmet_prerequisites.is_empty() {
         return Err(ValidationErrors::field(
             "execution_ready",

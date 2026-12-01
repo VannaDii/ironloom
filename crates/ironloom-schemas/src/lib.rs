@@ -146,6 +146,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_config::factory::ProviderEndpoint>(
             "crates/ironloom-config/schemas/provider-endpoint.schema.json",
         )?,
+        schema::<ironloom_config::factory::PublicationDestination>(
+            "crates/ironloom-config/schemas/publication-destination.schema.json",
+        )?,
+        schema::<ironloom_config::factory::ProjectPublication>(
+            "crates/ironloom-config/schemas/project-publication.schema.json",
+        )?,
         schema::<ironloom_config::factory::SourceAccountBinding>(
             "crates/ironloom-config/schemas/source-account-binding.schema.json",
         )?,

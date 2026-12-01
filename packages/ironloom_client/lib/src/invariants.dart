@@ -722,8 +722,36 @@ void _validateModel(WireModel model) {
           v.reasoningEfforts.length) {
         _fail('reasoning_efforts', 'duplicate_effort');
       }
+    case PublicationDestination v:
+      for (final entry in {
+        'branch': v.branch.value,
+        'base_branch': v.baseBranch.value,
+      }.entries) {
+        final text = entry.value;
+        if (text == 'HEAD' ||
+            text.startsWith('-') ||
+            text.endsWith('.') ||
+            text.contains('@{') ||
+            text.runes.any(
+              (rune) =>
+                  rune < 32 ||
+                  rune == 127 ||
+                  ':?*[^~'.contains(String.fromCharCode(rune)),
+            ) ||
+            text
+                .split('/')
+                .any(
+                  (part) => part.startsWith('.') || part.endsWith('.lock'),
+                )) {
+          _fail(entry.key, 'invalid_publication_branch');
+        }
+      }
+      if (v.branch == v.baseBranch) {
+        _fail('base_branch', 'distinct_publication_branch_required');
+      }
     case ConfigurationChange v:
-      if (v.validation == null &&
+      if (v.publication == null &&
+          v.validation == null &&
           v.setup == null &&
           v.roles == null &&
           v.models == null &&
@@ -734,12 +762,18 @@ void _validateModel(WireModel model) {
       }
       _configurationBindings(v.endpoints, v.sourceAccounts);
     case ConfigurationCommand v:
+      if (v.projectId == null && v.changes.publication != null) {
+        _fail('changes.publication', 'project_scope_required');
+      }
       if (v.projectId == null && v.changes.validation != null)
         _fail('changes.validation', 'project_scope_required');
       if (v.projectId != null && v.changes.setup != null) {
         _fail('changes.setup', 'installation_scope_required');
       }
     case ConfigurationSnapshot v:
+      if (v.projectId == null && v.publication != null) {
+        _fail('publication', 'project_scope_required');
+      }
       if (v.roles.map((role) => role.roleId.value).toSet().length !=
           v.roles.length) {
         _fail('roles', 'duplicate_role');
