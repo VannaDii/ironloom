@@ -495,10 +495,19 @@ async fn finalization_publishes_exact_committed_branch_and_original_pull_request
     Box::pin(workflow_fixture(WorkflowCases::Publication)).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn lost_original_pull_request_response_reconciles_without_resend() {
+    Box::pin(workflow_fixture(WorkflowCases::PublicationLost)).await;
+}
+
 enum WorkflowCases {
     All,
     #[cfg(target_os = "linux")]
     Publication,
+    #[cfg(target_os = "linux")]
+    PublicationLost,
     #[cfg(target_os = "linux")]
     WorkerGrants,
     #[cfg(target_os = "linux")]
@@ -705,7 +714,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
         let restart =
             finite_repair_cases::Restart::new(auth.clone(), authority.clone(), root.path().into());
         match cases {
-            WorkflowCases::Publication => {
+            WorkflowCases::Publication | WorkflowCases::PublicationLost => {
                 Box::pin(publication_cases::run(
                     &backend,
                     &store,
@@ -713,7 +722,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
                     &project,
                     &node,
                     &credential,
-                    root.path(),
+                    (root.path(), matches!(cases, WorkflowCases::PublicationLost)),
                 ))
                 .await;
             }

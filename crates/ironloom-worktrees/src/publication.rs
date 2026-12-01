@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 // Repository transport settings may rewrite a literal URL, add credentials/proxies, or invoke
 // programs. Fixed publication never inherits those effects, including config includes.
-const PUBLICATION_TRANSPORT_KEYS: &str = r"^(url\.|http\.|https\.|remote\.|include\.|includeif\.|credential\.|protocol\.|push\.|core\.(gitproxy|sshcommand|askpass|alternaterefscommand)$)";
+const PUBLICATION_TRANSPORT_KEYS: &str = r"^(url\.|http\.|https\.|remote\..*\.(proxy|proxyauthmethod|receivepack|uploadpack|vcs|mirror|pushurl|push)$|include\.|includeif\.|credential\.|protocol\.|push\.|core\.(gitproxy|sshcommand|askpass|alternaterefscommand)$)";
 
 /// Immutable Git inputs captured before the original external mutation is admitted.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -278,7 +278,7 @@ mod tests {
             ("credential.helper", "untrusted-helper"),
             ("protocol.https.allow", "always"),
             ("push.gpgSign", "true"),
-            ("remote.output.url", "https://foreign.invalid/repo.git"),
+            ("remote.output.proxy", "https://foreign.invalid/proxy"),
             ("core.askPass", "untrusted-prompt"),
             ("core.gitProxy", "untrusted-proxy"),
             ("core.sshCommand", "untrusted-ssh"),
@@ -322,6 +322,8 @@ mod tests {
             ("color.ui", "false"),
             ("core.quotePath", "false"),
             ("pack.threads", "1"),
+            ("remote.origin.url", "https://github.com/import/source.git"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
         ] {
             git(workspace.root(), &["config", key, value]).await;
         }

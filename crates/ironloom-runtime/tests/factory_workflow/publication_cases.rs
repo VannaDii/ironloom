@@ -174,8 +174,9 @@ pub(super) async fn run(
     project: &ProjectId,
     node: &NodeId,
     credential: &CredentialId,
-    projects_root: &std::path::Path,
+    fixture: (&std::path::Path, bool),
 ) {
+    let (projects_root, lose_create) = fixture;
     // Seed existing history before the assignment. This specifically tests delivery of genuinely
     // committed source; writable-task automatic commit preparation is a separate public case.
     let repository = projects_root.join(project.as_str()).join("repository");
@@ -228,7 +229,7 @@ pub(super) async fn run(
         pr: Mutex::new(None),
         pushes: AtomicUsize::new(0),
         creates: AtomicUsize::new(0),
-        lose_create: AtomicBool::new(false),
+        lose_create: AtomicBool::new(lose_create),
     });
     let helper = temporary.path().join("delivery-scripted-child");
     command_cases::prepare_scripted_helper(&helper).await;
@@ -294,17 +295,43 @@ pub(super) async fn run(
         .await
         .unwrap()
         .unwrap();
-    let progress = Arc::new(backend.clone())
-        .start_assignment_finalization(
-            claim.clone(),
-            BTreeMap::from([(
-                id("fixture"),
-                Arc::new(ReadonlyDelivery) as Arc<dyn ironloom_models::providers::Provider>,
-            )]),
-        )
+    let providers = BTreeMap::from([(
+        id("fixture"),
+        Arc::new(ReadonlyDelivery) as Arc<dyn ironloom_models::providers::Provider>,
+    )]);
+    let first = Arc::new(backend.clone())
+        .start_assignment_finalization(claim.clone(), providers.clone())
         .await
-        .unwrap()
         .unwrap();
+    let progress = if lose_create {
+        assert!(matches!(first, Err(ServiceError::Conflict)));
+        let gate = SchedulerGate::open().await;
+        let uncertain: i64 = sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND operation='github.pr.create' AND state='uncertain'")
+            .bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
+        assert_eq!(
+            uncertain, 1,
+            "lost response must preserve original uncertain admission"
+        );
+        assert_ne!(
+            backend
+                .snapshot(
+                    session.clone(),
+                    conversation.session.conversation_id.clone()
+                )
+                .await
+                .unwrap()
+                .execution_state,
+            Some(ironloom_queue::factory::ExecutionState::Completed)
+        );
+        gate.pool.close().await;
+        Arc::new(backend.clone())
+            .start_assignment_finalization(claim.clone(), providers)
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        first.unwrap()
+    };
     let AssignmentProgress::Delivered(result) = progress else {
         panic!("exact publication must complete")
     };
