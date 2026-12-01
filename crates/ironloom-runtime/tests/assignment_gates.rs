@@ -1,5 +1,4 @@
 //! Public required-gate lifecycle with actual PostgreSQL and scripted child processes, never model I/O.
-#![cfg(target_os = "linux")]
 use ironloom_core::*;
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome},
@@ -26,8 +25,11 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(target_os = "linux")]
 const CONFIRMED_OWNER_TTL: Duration = Duration::from_secs(90);
+#[cfg(target_os = "linux")]
 const LOST_OWNER_TTL: Duration = Duration::from_millis(20);
+#[cfg(target_os = "linux")]
 const SHORT_OWNER_TTL: Duration = Duration::from_secs(12);
 
 fn id(text: &str) -> ActorId {
@@ -284,6 +286,7 @@ impl ironloom_models::providers::Provider for ScriptedResponse {
 
 struct Fixture {
     backend: Arc<FactoryBackend>,
+    #[cfg(target_os = "linux")]
     auth: Arc<AuthenticationBackend>,
     store: Store,
     grants: Arc<Grants>,
@@ -372,9 +375,11 @@ impl Fixture {
             .unwrap();
         let root = tempfile::tempdir().unwrap();
         let helper = root.path().join("scripted-gate-helper");
-        std::fs::write(
-            &helper,
-            br#"#!/usr/bin/python3
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(
+                &helper,
+                br#"#!/usr/bin/python3
 import json,os,sys
 r=json.loads(sys.stdin.buffer.readline())['launch']
 assert r['paths']['write_files']==[] and r['paths']['write_directories']==[]
@@ -397,31 +402,32 @@ os.close(write)
 _,status=os.waitpid(pid,0)
 os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
 "#,
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = Arc::new(
-            FactoryBackend::new(
-                store.clone(),
-                auth.clone(),
-                grants.clone(),
-                BackendInfrastructure {
-                    node_id: node.clone(),
-                    providers: BTreeSet::from([id("fixture")]),
-                    engines: vec![],
-                    devices: vec![],
-                    sandbox_available: true,
-                    projects_root: root.path().into(),
-                },
             )
-            .await
-            .unwrap()
-            .with_command_runner(Arc::new(
-                ironloom_workers::sandbox::Runner::new(helper.clone(), "/usr/bin/bwrap".into())
-                    .unwrap(),
-            )),
-        );
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let backend = FactoryBackend::new(
+            store.clone(),
+            auth.clone(),
+            grants.clone(),
+            BackendInfrastructure {
+                node_id: node.clone(),
+                providers: BTreeSet::from([id("fixture")]),
+                engines: vec![],
+                devices: vec![],
+                sandbox_available: true,
+                projects_root: root.path().into(),
+            },
+        )
+        .await
+        .unwrap();
+        #[cfg(target_os = "linux")]
+        let backend = backend.with_command_runner(Arc::new(
+            ironloom_workers::sandbox::Runner::new(helper.clone(), "/usr/bin/bwrap".into())
+                .unwrap(),
+        ));
+        let backend = Arc::new(backend);
         let credential=backend.credential(session.clone(),decode(json!({"command_id":"credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture","secret":{"type":"token","value":"inert fixture material"},"grantee":null,"permissions":[],"revoke":false}))).await.unwrap().unwrap().credential_id.clone();
         backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
         let project = ProjectId::new("project").unwrap();
@@ -483,6 +489,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
 
         Self {
             backend,
+            #[cfg(target_os = "linux")]
             auth,
             store,
             grants,
@@ -619,6 +626,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
             .map(|s| s.lines().count())
             .unwrap_or(0)
     }
+    #[cfg(target_os = "linux")]
     async fn released(&self, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -634,6 +642,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
         .await
         .expect("the original staged child must actually receive its one-shot release");
     }
+    #[cfg(target_os = "linux")]
     async fn observation(&self, case: &Case) -> (ActorId, ironloom_storage::postgres::Record) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -665,11 +674,13 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
         drop(self.root);
     }
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted process only, no host containment qualification"]
 async fn original_gate_processes_drain_and_recheck_exact_policy_content_and_claim() {
     Box::pin(exercise()).await;
 }
+#[cfg(target_os = "linux")]
 async fn exercise() {
     let fixture = Box::pin(Fixture::open()).await;
     let success = Box::pin(fixture.case(
@@ -1305,6 +1316,7 @@ async fn source_append_rechecks_actual_human_and_worker_grants_before_atomic_com
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; ordinary scripted process only"]
 async fn source_stop_drains_the_original_gate_while_a_control_guard_is_pending() {
@@ -1370,6 +1382,7 @@ async fn source_stop_drains_the_original_gate_while_a_control_guard_is_pending()
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; real session revocation and scripted physical process"]
 async fn quiet_session_revocation_supersedes_only_the_held_gate_observation() {
@@ -1436,6 +1449,7 @@ async fn quiet_session_revocation_supersedes_only_the_held_gate_observation() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted processes only"]
 async fn individually_short_required_gates_renew_the_same_claim_across_the_set() {
@@ -1488,10 +1502,12 @@ async fn individually_short_required_gates_renew_the_same_claim_across_the_set()
     }
 }
 
+#[cfg(target_os = "linux")]
 struct WorkflowResponse {
     name: &'static str,
     arguments: Value,
 }
+#[cfg(target_os = "linux")]
 impl ironloom_models::providers::Provider for WorkflowResponse {
     fn stream(
         &self,
@@ -1523,6 +1539,7 @@ impl ironloom_models::providers::Provider for WorkflowResponse {
         Box::pin(async { Ok(()) })
     }
 }
+#[cfg(target_os = "linux")]
 fn workflow_provider(
     action: Value,
 ) -> BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>> {
@@ -1535,6 +1552,7 @@ fn workflow_provider(
     )])
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted review decisions only"]
 async fn configured_independent_review_uses_real_role_decisions_and_exact_frozen_target() {
@@ -1762,6 +1780,7 @@ async fn configured_independent_review_uses_real_role_decisions_and_exact_frozen
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted review decisions only"]
 async fn policy_drift_after_actual_review_response_records_obsolete_then_requires_new_target() {
@@ -1938,6 +1957,7 @@ async fn policy_drift_after_actual_review_response_records_obsolete_then_require
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 async fn prepared_review_case(
     fixture: &Fixture,
     name: &str,
@@ -1980,6 +2000,7 @@ async fn prepared_review_case(
     (case, root, gates, target)
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted review decisions only"]
 async fn source_drift_after_actual_review_response_cannot_retarget_or_revive_its_opinion() {
@@ -2044,6 +2065,7 @@ async fn source_drift_after_actual_review_response_cannot_retarget_or_revive_its
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 async fn commit_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
     let result = tokio::process::Command::new("/usr/bin/git")
         .env_clear()
@@ -2060,6 +2082,7 @@ async fn commit_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
     );
     result.stdout
 }
+#[cfg(target_os = "linux")]
 async fn prepared_commit_case(
     fixture: &Fixture,
     name: &str,
@@ -2076,6 +2099,7 @@ async fn prepared_commit_case(
     ))
     .await
 }
+#[cfg(target_os = "linux")]
 async fn prepared_commit_case_with_order(
     fixture: &Fixture,
     name: &str,
@@ -2095,6 +2119,7 @@ async fn prepared_commit_case_with_order(
     ))
     .await
 }
+#[cfg(target_os = "linux")]
 async fn prepared_commit_case_with_extra_tasks(
     fixture: &Fixture,
     name: &str,
@@ -2226,6 +2251,7 @@ async fn prepared_commit_case_with_extra_tasks(
     let review = serde_json::from_value(recorded["result"].clone()).unwrap();
     (case, worker, review)
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; fixed local Git effects and scripted gate/review only"]
 async fn approved_frozen_source_commit_preserves_dirty_source_and_replays_only_observation() {
@@ -2344,6 +2370,7 @@ async fn approved_frozen_source_commit_preserves_dirty_source_and_replays_only_o
     fixture.grants.set(false);
     fixture.close().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; preserve actual unrelated staged ownership"]
 async fn frozen_commit_denies_unrelated_staged_state_without_record_or_index_change() {
@@ -2432,6 +2459,7 @@ async fn frozen_commit_denies_unrelated_staged_state_without_record_or_index_cha
     }
     fixture.close().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; owned fixed commit continues after caller loss"]
 async fn owned_commit_caller_loss_records_completion_but_revocation_retains_staged_ownership() {
@@ -2597,6 +2625,7 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; exact native observation after failed persistence"]
 async fn source_commit_recovery_observes_original_result_after_expiry_without_reexecution() {
@@ -2784,6 +2813,7 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 async fn complete_commit_task(fixture: &Fixture, case: &Case, worker: &WorkerId) {
     assert!(matches!(fixture.backend.clone().advance_role(case.claim.clone(), worker.clone(),
         workflow_provider(json!({"action":"complete", "summary":"Implementation is ready for its explicit reviewed commit decision"}))).await.unwrap(),
@@ -2798,6 +2828,7 @@ async fn complete_commit_task(fixture: &Fixture, case: &Case, worker: &WorkerId)
         ironloom_runtime::backend::RoleStep::Completed(_)
     ));
 }
+#[cfg(target_os = "linux")]
 async fn last_task_result(fixture: &Fixture, worker: &WorkerId) -> Value {
     let dialog = fixture
         .store
@@ -2807,6 +2838,7 @@ async fn last_task_result(fixture: &Fixture, worker: &WorkerId) -> Value {
         .unwrap();
     dialog.body["messages"].as_array().unwrap().last().unwrap()["tool_result"].clone()
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; real scoped file mutation and actual owner cutoff"]
 async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutoff() {
@@ -3037,6 +3069,7 @@ async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutof
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; genuine scripted same-worker commit decision only"]
 async fn completed_task_round_uses_genuine_source_read_commit_and_preserves_original_history() {
@@ -3196,6 +3229,7 @@ async fn completed_task_round_uses_genuine_source_read_commit_and_preserves_orig
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; exact setup attribution and immutable native journals"]
 async fn setup_identity_turnover_invalidates_approval_without_rewriting_original_commit() {
@@ -3301,6 +3335,7 @@ async fn setup_identity_turnover_invalidates_approval_without_rewriting_original
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; original reviewed response never retargets new content"]
 async fn commit_round_old_response_cannot_retarget_new_review_under_same_plan() {
@@ -3462,6 +3497,7 @@ async fn commit_round_old_response_cannot_retarget_new_review_under_same_plan() 
     fixture.close().await;
 }
 
+#[cfg(target_os = "linux")]
 async fn recapture_combined_review(
     fixture: &Fixture,
     case: &mut Case,
@@ -3516,6 +3552,7 @@ async fn recapture_combined_review(
     serde_json::from_value(recorded["result"].clone()).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; actual local Git and scripted gates/review, no engine"]
 async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_combined_validation() {
@@ -3574,6 +3611,7 @@ async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_com
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; actual unrecorded Git HEAD drift, no engine"]
 async fn ordered_integration_rejects_source_head_drift_without_retarget_or_destination_effect() {
@@ -3609,6 +3647,7 @@ async fn ordered_integration_rejects_source_head_drift_without_retarget_or_desti
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; actual saved intent interrupted before Git admission"]
 async fn ordered_integration_saved_intent_rejects_drift_before_materialize_and_finalize_admission()
@@ -3657,6 +3696,7 @@ async fn ordered_integration_saved_intent_rejects_drift_before_materialize_and_f
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; admitted pending and uncertain native operations never become rejected calls"]
 async fn ordered_integration_pending_then_uncertain_admission_prevents_a_stale_failed_result() {
@@ -3735,6 +3775,7 @@ async fn ordered_integration_pending_then_uncertain_admission_prevents_a_stale_f
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; two real consumers of one saved integration intent"]
 async fn ordered_integration_resolved_call_blocks_an_already_started_original_consumer() {
@@ -3795,6 +3836,7 @@ async fn ordered_integration_resolved_call_blocks_an_already_started_original_co
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 async fn perform_order_action<T: serde::de::DeserializeOwned>(
     fixture: &Fixture,
     case: &Case,
@@ -3827,6 +3869,7 @@ async fn perform_order_action<T: serde::de::DeserializeOwned>(
     assert_eq!(result["status"], "succeeded", "{result}");
     serde_json::from_str(result["content"].as_str().unwrap()).unwrap()
 }
+#[cfg(target_os = "linux")]
 async fn order_for_source(
     fixture: &Fixture,
     source: &Case,
@@ -3849,6 +3892,7 @@ async fn order_for_source(
         "source_plan_id":plan.plan_id,"source_plan_revision":plan.revision,"source_plan_hash":plan.content_hash,"task_id":"local-commit"}),
     )
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; real Git and genuine scripted integration/repair decisions"]
 async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_conflict_repair() {
@@ -3914,6 +3958,7 @@ async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_c
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; saved source commit intent interrupted before admission"]
 async fn source_commit_saved_intent_rejects_frozen_drift_before_native_admission() {
@@ -3954,6 +3999,7 @@ async fn source_commit_saved_intent_rejects_frozen_drift_before_native_admission
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; two consumers retain one original source commit call"]
 async fn source_commit_failed_call_blocks_an_already_started_original_consumer() {
@@ -3991,6 +4037,7 @@ async fn source_commit_failed_call_blocks_an_already_started_original_consumer()
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; original admitted source commit remains uncertain not rejected"]
 async fn source_commit_admitted_uncertain_effect_never_becomes_failed_tool_result() {
@@ -4021,6 +4068,7 @@ async fn source_commit_admitted_uncertain_effect_never_becomes_failed_tool_resul
     }).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; real logout and ordinary owned command only"]
 async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
