@@ -12,3 +12,5 @@ cargo run -p ironloom-runtime --bin ironloom -- serve
 [Configuration](../api/configuration.md) · [HTTP API](../api/runtime-http.md)
 
 La ejecución completa de comandos, la admisión de recursos, los controles finales y la entrega siguen pendientes. Las pruebas simuladas no califican plataformas nativas ni inferencia real.
+
+Guardar las opciones de lecciones y entrega no completa por sí solo la configuración. La aplicación mantiene Configuración como página inicial mientras falten roles habilitados o sus opciones obligatorias de modelo y ubicación. Con las opciones completas se abre Proyectos aunque el espacio de trabajo, el aislamiento de comandos o la infraestructura del nodo no estén disponibles temporalmente; esos bloqueos se muestran por separado. Todas las páginas siguen accesibles mediante navegación manual.

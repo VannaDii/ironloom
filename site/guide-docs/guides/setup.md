@@ -12,3 +12,5 @@ cargo run -p ironloom-runtime --bin ironloom -- serve
 [Configuration](../api/configuration.md) · [HTTP API](../api/runtime-http.md)
 
 Complete command execution, resource admission, final gates and delivery remain in progress. Scripted checks do not qualify native platforms or real inference.
+
+Saving lesson and delivery choices alone does not complete Setup. The app keeps Setup as the default while enabled roles or their required model and placement choices are incomplete. Completed choices open Projects even when workspace, command containment or node infrastructure is temporarily unavailable; those blockers remain visible separately. Every page remains manually accessible.

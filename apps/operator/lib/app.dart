@@ -121,7 +121,15 @@ class _OperatorShellState extends State<OperatorShell> {
           settings = value;
           error = null;
           if (!initialized) {
-            page = value.setup == null ? 1 : 0;
+            // Saved delivery choices do not complete the required team setup.
+            // Infrastructure readiness is separate from these choices.
+            final incomplete =
+                value.setup == null ||
+                !value.roles.any((role) => role.enabled) ||
+                value.unmetPrerequisites.any(
+                  (reason) => reason.value.startsWith('role:'),
+                );
+            page = incomplete ? 1 : 0;
             initialized = true;
           }
         });

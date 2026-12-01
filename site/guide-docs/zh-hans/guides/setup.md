@@ -12,3 +12,5 @@ cargo run -p ironloom-runtime --bin ironloom -- serve
 [Configuration](../api/configuration.md) · [HTTP API](../api/runtime-http.md)
 
 完整命令执行、资源准入、最终检查和交付仍未完成。脚本测试不代表原生平台或真实推理已通过验证。
+
+仅保存经验处理和交付选项并不代表设置完成。如果尚未配置启用的角色，或其必需的模型与运行位置选项不完整，应用仍默认打开设置页。选项完整后，即使工作区、命令隔离或节点基础设施暂时不可用，也会打开项目页；这些阻碍会单独显示。用户始终可以手动访问所有页面。
