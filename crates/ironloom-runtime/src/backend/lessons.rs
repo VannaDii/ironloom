@@ -216,9 +216,10 @@ impl FactoryBackend {
             ));
         };
         self.authenticated(&session).await?;
+        let context_resource = self.resource(Some(&command.project_id)).await?;
         self.require(
             &session.operator_id,
-            self.resource(Some(&command.project_id)).await?,
+            context_resource.clone(),
             Permission::View,
         )
         .await?;
@@ -369,12 +370,8 @@ impl FactoryBackend {
                     changes.push(change);
                 }
                 batch.append_changes(&changes).await.map_err(database)?;
-                self.require(
-                    &session.operator_id,
-                    self.resource(Some(&command.project_id)).await?,
-                    Permission::View,
-                )
-                .await?;
+                self.require(&session.operator_id, context_resource, Permission::View)
+                    .await?;
                 self.require(
                     &session.operator_id,
                     resource(&current.lesson_id, &current.origin_project, &current.scope)?,
