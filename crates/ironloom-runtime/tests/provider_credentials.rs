@@ -1748,3 +1748,78 @@ async fn configured_repetition_cancels_only_the_matching_stream_and_retains_outp
         .unwrap();
     admin.close().await;
 }
+
+#[derive(Debug)]
+struct UnavailableTraceExporter(Arc<AtomicUsize>);
+impl opentelemetry_sdk::trace::SpanExporter for UnavailableTraceExporter {
+    async fn export(
+        &self,
+        _: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+            "collector unavailable".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; deterministic provider and exporter only"]
+async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
+    use tracing::instrument::WithSubscriber;
+    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("ironloom_telemetry_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut uri = url::Url::parse(&base).unwrap();
+    uri.set_path(&name);
+    let store = Store::connect(uri.as_str()).await.unwrap();
+    let exports = Arc::new(AtomicUsize::new(0));
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(UnavailableTraceExporter(exports.clone()))
+        .build();
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        traces.clone(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    async {
+        let mut fixture = Box::pin(Fixture::open(store.clone())).await;
+        let mut case = Box::pin(fixture.case("telemetry-response")).await;
+        let sender = fixture.provider.streams.lock().unwrap().get(&case.request.inference_id).unwrap().sender.clone();
+        sender.send(response_event(&case.request, "started", "")).await.unwrap();
+        sender.send(response_event(&case.request, "text_delta", "private provider output")).await.unwrap();
+        let mut event = serde_json::to_value(response_event(&case.request, "progress", "")).unwrap();
+        event["kind"] = json!("usage");
+        event["usage"] = json!({"inference_id":case.request.inference_id,"input_tokens":"10","output_tokens":"4","cached_tokens":null,"basis":"reported","billing":case.request.selection.billing,"cost_micros":null,"currency":null,"calculation_basis":null});
+        sender.send(serde_json::from_value(event).unwrap()).await.unwrap();
+        sender.send(response_event(&case.request, "completed", "")).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut case.task).await.unwrap().unwrap().unwrap();
+        assert_eq!(result.usage.unwrap().output_tokens.unwrap().get(), 4);
+        assert_eq!(store.inference_record(&case.request.inference_id).await.unwrap().unwrap().state, ironloom_storage::postgres::requests::InferenceState::Completed);
+        let events = store.events(&case.conversation, 0, 1000).await.unwrap();
+        assert!(events.iter().any(|row| row["event"]["usage"]["output_tokens"] == "4"));
+        fixture.provider.streams.lock().unwrap().remove(&case.request.inference_id);
+        drop(fixture);
+    }.with_subscriber(telemetry.dispatch()).await;
+    let _ = traces.force_flush();
+    logger.force_flush().unwrap();
+    assert!(exports.load(Ordering::SeqCst) > 0);
+    let logs = logs.get_emitted_logs().unwrap();
+    assert!(logs.iter().any(|log| log.record.trace_context().is_some()));
+    assert!(!format!("{logs:?}").contains("private provider output"));
+    telemetry.shutdown();
+    store.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}

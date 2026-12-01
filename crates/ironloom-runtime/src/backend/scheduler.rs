@@ -3,6 +3,7 @@ use super::*;
 use assignments::{AssignmentRun, stored_run};
 use ironloom_models::{factory::MessageRole, providers::Provider};
 use ironloom_storage::postgres::{HistoryWindow, dispatch::DispatchLease};
+use tracing::{Instrument, instrument::WithSubscriber};
 
 type ProviderPreparation =
     BoxFuture<'static, Result<BTreeMap<ActorId, Arc<dyn Provider>>, ServiceError>>;
@@ -94,59 +95,67 @@ impl FactoryBackend {
         configured: bool,
         finalize: bool,
     ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
-        tokio::spawn(async move {
-            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
-            let result = async {
-                owner.require_active()?;
-                let (providers, run, root) = {
-                    let opening = Box::pin(async {
-                        let providers = providers.await?;
-                        let (run, root) = self.assignment_root(&claim).await?;
-                        Ok::<_, ServiceError>((providers, run, root))
-                    });
-                    let maintenance = async {
-                        owner.lost().await;
-                        Err::<(), ServiceError>(ServiceError::Conflict)
-                    };
-                    tokio::pin!(opening, maintenance);
-                    tokio::select! {
-                        biased;
-                        result = &mut opening => result,
-                        result = &mut maintenance => result.and(Err(ServiceError::Unavailable)),
-                    }
-                }?;
-                let dispatch = roles::RoleProviders {
-                    adapters: providers,
-                    configured,
-                };
-                match self
-                    .run_role_frontier(&claim, &root.worker, &dispatch, &owner, &run)
-                    .await?
-                {
-                    role_frontier::FrontierResult::Boundary(progress) => Ok(progress),
-                    role_frontier::FrontierResult::Completed(summary) => {
-                        if finalize {
-                            #[cfg(target_os = "linux")]
-                            return self
-                                .finalize_assignment_handoff(
-                                    &claim,
-                                    &root.worker,
-                                    &summary,
-                                    dispatch,
-                                    &owner,
-                                )
-                                .await;
-                            #[cfg(not(target_os = "linux"))]
-                            return Err(ServiceError::Unavailable);
+        let span = telemetry::assignment(&claim);
+        tokio::spawn(
+            async move {
+                let measurement = ironloom_observability::telemetry::Operation::start("assignment");
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let result = async {
+                    owner.require_active()?;
+                    let (providers, run, root) = {
+                        let opening = Box::pin(async {
+                            let providers = providers.await?;
+                            let (run, root) = self.assignment_root(&claim).await?;
+                            Ok::<_, ServiceError>((providers, run, root))
+                        });
+                        let maintenance = async {
+                            owner.lost().await;
+                            Err::<(), ServiceError>(ServiceError::Conflict)
+                        };
+                        tokio::pin!(opening, maintenance);
+                        tokio::select! {
+                            biased;
+                            result = &mut opening => result,
+                            result = &mut maintenance => result.and(Err(ServiceError::Unavailable)),
                         }
-                        Ok(AssignmentProgress::RoleWorkFinished(summary))
+                    }?;
+                    self.record_project_name(&run).await;
+                    let dispatch = roles::RoleProviders {
+                        adapters: providers,
+                        configured,
+                    };
+                    match self
+                        .run_role_frontier(&claim, &root.worker, &dispatch, &owner, &run)
+                        .await?
+                    {
+                        role_frontier::FrontierResult::Boundary(progress) => Ok(progress),
+                        role_frontier::FrontierResult::Completed(summary) => {
+                            if finalize {
+                                #[cfg(target_os = "linux")]
+                                return self
+                                    .finalize_assignment_handoff(
+                                        &claim,
+                                        &root.worker,
+                                        &summary,
+                                        dispatch,
+                                        &owner,
+                                    )
+                                    .await;
+                                #[cfg(not(target_os = "linux"))]
+                                return Err(ServiceError::Unavailable);
+                            }
+                            Ok(AssignmentProgress::RoleWorkFinished(summary))
+                        }
                     }
                 }
+                .await;
+                owner.finish().await;
+                measurement.finish(result.is_ok());
+                result
             }
-            .await;
-            owner.finish().await;
-            result
-        })
+            .instrument(span)
+            .with_current_subscriber(),
+        )
     }
 
     async fn assignment_root(

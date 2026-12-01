@@ -132,6 +132,15 @@ pub async fn check_grant_events() -> Result<(), StartupError> {
 /// Starts the authenticated service against the selected existing installation.
 /// Existing managed dependencies may start or attach; Serve never initializes storage or falls back.
 pub async fn serve(bind: &str) -> Result<(), StartupError> {
+    let telemetry =
+        ironloom_observability::telemetry::Telemetry::from_env().map_err(|_| StartupError)?;
+    telemetry.install().map_err(|_| StartupError)?;
+    let result = serve_inner(bind).await;
+    // Blocking exporter settlement is separate from runtime/physical ownership cleanup.
+    let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
+    result
+}
+async fn serve_inner(bind: &str) -> Result<(), StartupError> {
     let values = std::env::vars().collect();
     let node =
         ironloom_config::infrastructure::node_configuration(&values).map_err(|_| StartupError)?;

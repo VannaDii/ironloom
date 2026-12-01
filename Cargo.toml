@@ -11,6 +11,13 @@ homepage = "https://ironloom.dev"
 publish = false
 
 [workspace.dependencies]
+opentelemetry = "=0.33.1"
+opentelemetry_sdk = "=0.33.1"
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["json"] }
+tracing-opentelemetry = "=0.34.0"
+opentelemetry-appender-tracing = "=0.33.1"
 http = "=1.5.0"
 hyper-util = { version = "=0.1.20", features = ["client-legacy"] }
 tower-layer = "=0.3.3"

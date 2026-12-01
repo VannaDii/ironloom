@@ -7,6 +7,7 @@ use ironloom_storage::postgres::{dispatch::DispatchLease, requests::InferenceSta
 use ironloom_supervisor::response::{CompletedResponse, ResponseAccumulator};
 use ironloom_workers::factory::{StreamKind, WorkerEvent};
 use std::time::Duration;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const RESPONSE_OBSERVATION_BUFFER: usize = 64;
 const REPETITION_STOP_REASON: &str = "repetition_window_exceeded";
@@ -38,77 +39,85 @@ impl FactoryBackend {
         request: InferenceRequest,
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
     ) -> tokio::task::JoinHandle<Result<CompletedResponse, ServiceError>> {
-        tokio::spawn(async move {
-            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
-            let result = async {
-                owner.require_active()?;
-                let provider = providers
-                    .get(&request.selection.provider)
-                    .ok_or(ServiceError::Unavailable)?;
-                // Only the task that newly prepared this request owns its cleanup. A duplicate
-                // admission failure must never cancel or fence the original active response.
-                let original = stored_run(
-                    self.store
-                        .get("assignment", &actor(claim.assignment_id.as_str())?)
-                        .await
-                        .map_err(database)?
-                        .ok_or(ServiceError::Unavailable)?,
-                    &claim.assignment_id,
-                )?;
-                let control =
-                    owner_control::OwnedControl::register(&self, &claim, &original).await?;
-                self.authorize_response_worker(&claim, &role, &request)
-                    .await?;
-                let run = self.prepare_response(&claim, &role, &request).await?;
-                let (finished, completion) = tokio::sync::oneshot::channel::<()>();
-                let (stop, stopped) = tokio::sync::watch::channel(false);
-                let cutoff = self.clone().maintain_response(
-                    ResponseExecution {
-                        claim: claim.clone(),
-                        run: run.clone(),
-                        role: role.clone(),
-                        request: request.clone(),
-                        owner: owner.watch(),
-                    },
-                    provider.clone(),
-                    control,
-                    stop,
-                    completion,
-                );
-                let result = self
-                    .drive_response(&claim, &run, &request, provider, &owner, stopped)
-                    .await;
-                if result.is_err() {
-                    // An admission rejection before preparation creates no uncertain external work.
-                    // Once prepared, failure/EOF never supplies stop proof or permission to retry.
-                    let uncertain = self
-                        .store
-                        .inference_record(&request.inference_id)
-                        .await
-                        .map(|record| {
-                            record.is_some_and(|record| {
-                                !record.state.terminal()
-                                    && record.instance == claim.instance
-                                    && record.fence == claim.fence
+        let span = telemetry::response(&claim, &role, &request);
+        tokio::spawn(
+            async move {
+                let measurement = ironloom_observability::telemetry::Operation::start("inference");
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let result = async {
+                    owner.require_active()?;
+                    let provider = providers
+                        .get(&request.selection.provider)
+                        .ok_or(ServiceError::Unavailable)?;
+                    // Only the task that newly prepared this request owns its cleanup. A duplicate
+                    // admission failure must never cancel or fence the original active response.
+                    let original = stored_run(
+                        self.store
+                            .get("assignment", &actor(claim.assignment_id.as_str())?)
+                            .await
+                            .map_err(database)?
+                            .ok_or(ServiceError::Unavailable)?,
+                        &claim.assignment_id,
+                    )?;
+                    let control =
+                        owner_control::OwnedControl::register(&self, &claim, &original).await?;
+                    self.authorize_response_worker(&claim, &role, &request)
+                        .await?;
+                    let run = self.prepare_response(&claim, &role, &request).await?;
+                    self.record_project_name(&run).await;
+                    let (finished, completion) = tokio::sync::oneshot::channel::<()>();
+                    let (stop, stopped) = tokio::sync::watch::channel(false);
+                    let cutoff = self.clone().maintain_response(
+                        ResponseExecution {
+                            claim: claim.clone(),
+                            run: run.clone(),
+                            role: role.clone(),
+                            request: request.clone(),
+                            owner: owner.watch(),
+                        },
+                        provider.clone(),
+                        control,
+                        stop,
+                        completion,
+                    );
+                    let result = self
+                        .drive_response(&claim, &run, &request, provider, &owner, stopped)
+                        .await;
+                    if result.is_err() {
+                        // An admission rejection before preparation creates no uncertain external work.
+                        // Once prepared, failure/EOF never supplies stop proof or permission to retry.
+                        let uncertain = self
+                            .store
+                            .inference_record(&request.inference_id)
+                            .await
+                            .map(|record| {
+                                record.is_some_and(|record| {
+                                    !record.state.terminal()
+                                        && record.instance == claim.instance
+                                        && record.fence == claim.fence
+                                })
                             })
-                        })
-                        .unwrap_or(true);
-                    if uncertain {
-                        let _ = tokio::join!(
-                            self.record_response_cancel(&claim, &run, &request),
-                            provider.cancel(request.inference_id.clone())
-                        );
-                        let _ = self.store.uncertain_claim(&claim).await;
+                            .unwrap_or(true);
+                        if uncertain {
+                            let _ = tokio::join!(
+                                self.record_response_cancel(&claim, &run, &request),
+                                provider.cancel(request.inference_id.clone())
+                            );
+                            let _ = self.store.uncertain_claim(&claim).await;
+                        }
                     }
+                    let _ = finished.send(());
+                    let _ = cutoff.await;
+                    result
                 }
-                let _ = finished.send(());
-                let _ = cutoff.await;
+                .await;
+                owner.finish().await;
+                measurement.finish(result.is_ok());
                 result
             }
-            .await;
-            owner.finish().await;
-            result
-        })
+            .instrument(span)
+            .with_current_subscriber(),
+        )
     }
     async fn drive_response(
         &self,
@@ -128,14 +137,18 @@ impl FactoryBackend {
         let original = claim.clone();
         let assignment = run.clone();
         let inference = request.clone();
-        let mut writer = tokio::spawn(async move {
-            while let Some(observation) = incoming.recv().await {
-                service
-                    .response_observation(&original, &assignment, &inference, observation)
-                    .await?;
+        let mut writer = tokio::spawn(
+            async move {
+                while let Some(observation) = incoming.recv().await {
+                    service
+                        .response_observation(&original, &assignment, &inference, observation)
+                        .await?;
+                }
+                Ok::<(), ServiceError>(())
             }
-            Ok::<(), ServiceError>(())
-        });
+            .in_current_span()
+            .with_current_subscriber(),
+        );
         let mut writer_result = None;
         let result=async {
         let mut response = ResponseAccumulator::new(request);
@@ -349,7 +362,7 @@ impl FactoryBackend {
             if let Some(cancellation) = cancellation {
                 let _ = cancellation.await;
             }
-        })
+        }.in_current_span())
     }
     // These are one-shot observations after an actual invalidation, never admission. Read current
     // session/control metadata before external authority, without retaining admission locks.
@@ -520,14 +533,18 @@ impl FactoryBackend {
         let run = run.clone();
         let request = request.clone();
         let provider = provider.clone();
-        tokio::spawn(async move {
-            // Database persistence cannot delay the real provider stop request. Neither result
-            // alone proves termination; original stream terminal/uncertainty rules still apply.
-            let _ = tokio::join!(
-                service.record_response_cancel(&claim, &run, &request),
-                provider.cancel(request.inference_id.clone())
-            );
-        })
+        tokio::spawn(
+            async move {
+                // Database persistence cannot delay the real provider stop request. Neither result
+                // alone proves termination; original stream terminal/uncertainty rules still apply.
+                let _ = tokio::join!(
+                    service.record_response_cancel(&claim, &run, &request),
+                    provider.cancel(request.inference_id.clone())
+                );
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
     }
     async fn record_response_cancel(
         &self,
@@ -1025,6 +1042,12 @@ impl FactoryBackend {
             history,
         )
         .await?;
+        if changed
+            && state.terminal()
+            && let Some(usage) = usage.as_ref()
+        {
+            ironloom_observability::telemetry::record_usage(usage);
+        }
         Ok(())
     }
 }
