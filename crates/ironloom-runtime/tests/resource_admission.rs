@@ -1205,6 +1205,7 @@ struct ScriptStop {
 struct ScriptKernel {
     stop_gate: std::sync::Mutex<Option<Arc<ScriptStop>>>,
     alive: AtomicBool,
+    fail_stop: AtomicBool,
     active: std::sync::Mutex<Option<InferenceId>>,
     requests: std::sync::Mutex<Vec<InferenceRequest>>,
     outputs: std::sync::Mutex<
@@ -1266,6 +1267,9 @@ impl ironloom_models::engines::runtime::Kernel for ScriptKernel {
             if let Some(gate) = gate {
                 gate.entered.add_permits(1);
                 gate.release.acquire().await.unwrap().forget();
+            }
+            if self.fail_stop.load(Ordering::SeqCst) {
+                return Err(ironloom_models::providers::AdapterError::Unavailable);
             }
             self.alive.store(false, Ordering::SeqCst);
             Ok(())
@@ -5671,3 +5675,7 @@ async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_re
 
 #[path = "resource_admission/pool_policy_configuration.rs"]
 mod pool_policy_configuration;
+
+#[cfg(target_os = "linux")]
+#[path = "resource_admission/engine_shutdown.rs"]
+mod engine_shutdown;

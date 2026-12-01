@@ -15,8 +15,15 @@ use ironloom_models::{
 use ironloom_policy::resources::AdmissionFailure;
 use ironloom_service::factory::ServiceError;
 use ironloom_storage::postgres::dispatch::DispatchLease;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Mutex, RwLock};
 
 /// The only resource shortages eligible for a durable unadmitted-role wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -123,6 +130,8 @@ pub struct LocalEngineOwners {
     installations: Vec<Arc<dyn LocalEngineInstallation>>,
     observer: PressureSource,
     residents: Mutex<BTreeMap<ResidentModelId, Arc<OwnedEngine>>>,
+    closing: AtomicBool,
+    preparations: RwLock<()>,
 }
 impl LocalEngineOwners {
     /// Captures explicitly installed drivers without discovery, reservation or model execution.
@@ -139,6 +148,8 @@ impl LocalEngineOwners {
             installations,
             observer: PressureSource::Unconfigured,
             residents: Mutex::new(BTreeMap::new()),
+            closing: AtomicBool::new(false),
+            preparations: RwLock::new(()),
         })
     }
 
@@ -170,6 +181,7 @@ impl LocalEngineOwners {
         binding: &crate::backend::EngineRequestBinding,
         requirements: &EngineRequirements,
     ) -> Result<EngineReservation, ServiceError> {
+        self.require_open()?;
         match &self.observer {
             PressureSource::Registered => {
                 backend
@@ -188,7 +200,11 @@ impl LocalEngineOwners {
         backend: &FactoryBackend,
         constrained: &[DeviceId],
     ) -> Result<bool, ServiceError> {
+        self.require_open()?;
+        let _preparation = self.preparations.read().await;
+        self.require_open()?;
         for candidate in backend.engine_eviction_order(constrained).await? {
+            self.require_open()?;
             let owner = self
                 .residents
                 .lock()
@@ -278,6 +294,9 @@ impl LocalEngineOwners {
         role: ActorId,
         brief: &str,
     ) -> Result<LocalPreparation, ServiceError> {
+        self.require_open()?;
+        let _preparation = self.preparations.read().await;
+        self.require_open()?;
         let binding = backend
             .prepare_role_engine(claim, worker, role, brief)
             .await?;
@@ -291,6 +310,7 @@ impl LocalEngineOwners {
         let requirements = installed
             .requirements(&artifact)
             .map_err(|_| ServiceError::Unavailable)?;
+        self.require_open()?;
         let admission = match backend.reuse_ready_engine(&binding, &requirements).await? {
             Some(admission) => admission,
             None => {
@@ -370,8 +390,11 @@ impl LocalEngineOwners {
                 }
             }
         };
+        // A missing original handle is not proof an existing allocation never launched.
+        self.require_open()?;
         let owner = {
             let mut residents = self.residents.lock().await;
+            self.require_open()?;
             match residents.get(&admission.resident_id) {
                 Some(owner) => owner.clone(),
                 None => {
@@ -379,6 +402,7 @@ impl LocalEngineOwners {
                     backend
                         .engine_original_loading(&binding, &admission)
                         .await?;
+                    self.require_open()?;
                     let callbacks =
                         EngineCallbacks::new(backend.clone(), binding.clone(), admission.clone());
                     let callbacks = match installed.helper() {
@@ -400,11 +424,49 @@ impl LocalEngineOwners {
                 }
             }
         };
+        if self.closing.load(Ordering::Acquire) {
+            owner.close().map_err(|_| ServiceError::Unavailable)?;
+            return Err(ServiceError::Unavailable);
+        }
         owner
             .provider(binding)
             .await
             .map(LocalPreparation::Ready)
             .map_err(|_| ServiceError::Unavailable)
+    }
+
+    fn require_open(&self) -> Result<(), ServiceError> {
+        if self.closing.load(Ordering::Acquire) {
+            Err(ServiceError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Prevents new preparations/openings and joins every retained original load, output drain,
+    /// physical stop and residency renewal before service storage may close. Caller cancellation
+    /// never aborts original work. Failure retains uncertain ownership; it is not release proof.
+    pub async fn shutdown(&self) -> Result<(), ServiceError> {
+        self.closing.store(true, Ordering::Release);
+        {
+            let residents = self.residents.lock().await;
+            for owner in residents.values() {
+                owner.close().map_err(|_| ServiceError::Unavailable)?;
+            }
+        }
+        let _preparations = self.preparations.write().await;
+        let owners: Vec<_> = self.residents.lock().await.values().cloned().collect();
+        for owner in &owners {
+            owner.close().map_err(|_| ServiceError::Unavailable)?;
+        }
+        let outcomes =
+            futures_util::future::join_all(owners.iter().map(OwnedEngine::shutdown)).await;
+        if outcomes.iter().any(Result::is_err) {
+            Err(ServiceError::Unavailable)
+        } else {
+            self.residents.lock().await.clear();
+            Ok(())
+        }
     }
 }
 
