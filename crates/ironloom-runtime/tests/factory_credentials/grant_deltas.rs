@@ -234,8 +234,8 @@ async fn direct_fga_revoke_survives_rotation_other_shares_and_applied_receipt_re
         authority.check(permission()).await,
         AuthorizationOutcome::Denied
     );
-    // One connection deliberately cannot perform the independent durable admission while its
-    // original credential guard holds that connection. No FGA call was admitted or sent.
+    // A single owning connection must commit admission and its later exact receipt without
+    // needing a second pool slot. Concurrent receipt replays must also make progress.
     let options: sqlx::postgres::PgConnectOptions =
         std::env::var("IRONLOOM_CREDENTIALS_TEST_DATABASE_URL")
             .unwrap()
@@ -244,7 +244,7 @@ async fn direct_fga_revoke_survives_rotation_other_shares_and_applied_receipt_re
     let limited = Store::from_pool(
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(std::time::Duration::from_millis(50))
+            .acquire_timeout(std::time::Duration::from_secs(2))
             .connect_with(options)
             .await
             .unwrap(),
@@ -271,23 +271,22 @@ async fn direct_fga_revoke_survives_rotation_other_shares_and_applied_receipt_re
         "create",
         json!({"label":"prepared","secret":{"type":"token","value":"fixture-prepared"}}),
     );
-    assert!(matches!(
-        limited_backend
-            .credential(owner.session.clone(), prepared.clone())
-            .await,
-        Err(ServiceError::Unavailable)
-    ));
-    assert_eq!(
-        backend.recover_grants().await.unwrap(),
-        1,
-        "only positively never-admitted work can recover"
+    let summary = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        limited_backend.credential(owner.session.clone(), prepared.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(summary.revision.get(), 1);
+    let (first, second) = tokio::join!(
+        limited_backend.credential(owner.session.clone(), prepared.clone()),
+        limited_backend.credential(owner.session.clone(), prepared)
     );
-    let prepared_summary = backend
-        .credential(owner.session.clone(), prepared)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(prepared_summary.revision.get(), 1);
+    assert_eq!(first.unwrap().unwrap().revision.get(), 1);
+    assert_eq!(second.unwrap().unwrap().revision.get(), 1);
+    assert_eq!(backend.recover_grants().await.unwrap(), 0);
     limited.close().await;
     // Actual stock FGA application followed by a lost result remains admitted/unknown. Neither
     // retry, maintenance, tuple equality nor a newer share may replay/clear the original effect.

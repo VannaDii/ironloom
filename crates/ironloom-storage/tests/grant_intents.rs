@@ -8,9 +8,18 @@ fn id(value: &str) -> ActorId {
 #[ignore = "requires fresh disposable IRONLOOM_GRANT_INTENTS_TEST_DATABASE_URL"]
 async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_exact_receipt_completes()
  {
-    let store = Store::connect(&std::env::var("IRONLOOM_GRANT_INTENTS_TEST_DATABASE_URL").unwrap())
-        .await
+    let options = std::env::var("IRONLOOM_GRANT_INTENTS_TEST_DATABASE_URL")
+        .unwrap()
+        .parse::<sqlx::postgres::PgConnectOptions>()
         .unwrap();
+    let store = Store::from_pool(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_with(options)
+            .await
+            .unwrap(),
+    );
     store
         .initialize(&id("grant-intent-fixture"), b"fixture-token")
         .await
@@ -63,6 +72,33 @@ async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_ex
     );
     let guard = store.resource_grants("credential", &id("a")).await.unwrap();
     assert!(guard.admit_intent(&id("foreign")).await.is_err());
+    let mut prepared = store.resource_grants("credential", &id("a")).await.unwrap();
+    assert_eq!(
+        prepared
+            .intent(&id("first"))
+            .await
+            .unwrap()
+            .unwrap()
+            .disposition,
+        GrantDisposition::Prepared,
+        "scope loss before admission remains safe to resume"
+    );
+    drop(prepared);
+    let guard = store.resource_grants("credential", &id("a")).await.unwrap();
+    let waiter_store = store.clone();
+    let waiter = tokio::spawn(async move {
+        let mut guard = waiter_store
+            .resource_grants("credential", &id("a"))
+            .await
+            .unwrap();
+        guard
+            .intent(&id("first"))
+            .await
+            .unwrap()
+            .unwrap()
+            .disposition
+    });
+    tokio::task::yield_now().await;
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         guard.admit_intent(&id("first")),
@@ -70,7 +106,14 @@ async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_ex
     .await
     .unwrap()
     .unwrap();
-    drop(guard);
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap(),
+        GrantDisposition::Admitted,
+        "queued same-resource caller sees committed admission without starving its owner"
+    );
     let mut guard = store.resource_grants("credential", &id("a")).await.unwrap();
     assert_eq!(
         guard
@@ -80,12 +123,13 @@ async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_ex
             .unwrap()
             .disposition,
         GrantDisposition::Admitted,
-        "pre-send commit survives projection rollback/caller loss"
+        "pre-send commit survives caller loss; this does not inject a lost COMMIT acknowledgement"
     );
     assert!(
         guard.admit_intent(&id("first")).await.is_err(),
         "admitted is not permission to retry"
     );
+    let guard = store.resource_grants("credential", &id("a")).await.unwrap();
     guard.complete_intent(&id("first")).await.unwrap();
     let mut guard = store.resource_grants("credential", &id("a")).await.unwrap();
     assert_eq!(

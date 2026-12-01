@@ -873,7 +873,8 @@ impl FactoryBackend {
                 }
             }
         }
-        // This autocommit touches only the durable outbox row, not the held credential row.
+        // Admission commits on the owning connection before transport; pending original intent
+        // excludes conflicting mutations even after this resource lock is released.
         // Its uncertainty can never be interpreted as permission to send the same effect again.
         guard.admit_intent(operation).await.map_err(database)?;
         const GRANT_BATCH: usize = 100;
@@ -889,7 +890,13 @@ impl FactoryBackend {
                 .await
                 .map_err(|_| ServiceError::Unavailable)?;
         }
-        guard.complete_intent(operation).await.map_err(database)
+        self.store
+            .resource_grants(KIND, &actor(id.as_str())?)
+            .await
+            .map_err(database)?
+            .complete_intent(operation)
+            .await
+            .map_err(database)
     }
 }
 

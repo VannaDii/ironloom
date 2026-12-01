@@ -734,7 +734,6 @@ impl Store {
         let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2)")
             .bind(kind).bind(id.as_str()).fetch_one(&mut *tx).await?;
         Ok(ResourceGrants {
-            pool: self.pool.clone(),
             pending,
             tx,
             kind: kind.to_owned(),
@@ -789,7 +788,6 @@ pub enum Operation {
 /// Cross-node current-resource guard for an OpenFGA projection; never applies a stale revision
 /// merely because a delayed caller retained an older desired grant set.
 pub struct ResourceGrants {
-    pool: PgPool,
     pending: bool,
     tx: Transaction<'static, Postgres>,
     kind: String,
@@ -866,14 +864,15 @@ impl ResourceGrants {
         sqlx::query("SELECT operation_id,body,admitted_at IS NOT NULL AS admitted,completed_at IS NOT NULL AS applied FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2 ORDER BY operation_id COLLATE \"C\"")
             .bind(&self.kind).bind(self.id.as_str()).fetch_all(&mut *self.tx).await?.into_iter().map(grant_intent_record).collect()
     }
-    /// Commits exact pre-send admission independently while retaining the original resource lock.
+    /// Commits exact pre-send admission on its owning connection, releasing the resource lock.
     /// Any error, including a lost commit response, forbids transport; reconcile this exact ID.
-    pub async fn admit_intent(&self, operation: &ActorId) -> Result<(), DatabaseError> {
+    pub async fn admit_intent(mut self, operation: &ActorId) -> Result<(), DatabaseError> {
         let changed = sqlx::query("UPDATE ironloom.authorization_outbox SET admitted_at=clock_timestamp() WHERE operation_id=$1 AND admitted_at IS NULL AND completed_at IS NULL AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
-            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).execute(&self.pool).await?.rows_affected();
+            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).execute(&mut *self.tx).await?.rows_affected();
         if changed != 1 {
             return Err(DatabaseError::Conflict);
         }
+        self.tx.commit().await?;
         Ok(())
     }
     /// Commits only this admitted original intent's confirmed-result receipt. Other intents are
