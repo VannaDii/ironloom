@@ -389,7 +389,7 @@ mod source_access_tests {
         let policy = serde_json::json!({"pool_id":"physical","headroom_bytes":"0","concurrency":"2","observation_max_age_ms":"1000"});
         let valid: PoolPolicyConfiguration = serde_json::from_value(policy.clone()).unwrap();
         assert_eq!(valid.headroom_bytes, ironloom_core::Counter::new(0));
-        assert!(validate_pool_policies(&[valid.clone()]).is_ok());
+        assert!(validate_pool_policies(std::slice::from_ref(&valid)).is_ok());
         assert!(validate_pool_policies(&[valid.clone(), valid]).is_err());
         for (field, invalid) in [
             ("headroom_bytes", "-1"),
