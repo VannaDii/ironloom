@@ -720,36 +720,36 @@ impl FactoryBackend {
                         grantees: state.grants.keys().cloned().collect(),
                     }),
                 };
+                let mut changes = vec![ChangeInput {
+                    scope: self.configuration_change_scope(None)?,
+                    change: Change::StateChanged {},
+                }];
                 let grant_intent = if let Some(delta) = delta {
                     let operation = actor(&format!(
                         "credential:{}:{}",
                         id.as_str(),
                         state.revision.get()
                     ))?;
-                    batch
-                        .grant_intent(
-                            &operation,
-                            &value(&CredentialGrantIntent {
-                                resource_kind: KIND.into(),
-                                resource_id: id.clone(),
-                                revision: state.revision,
-                                delta,
-                            })?,
-                        )
-                        .await
-                        .map_err(database)?;
+                    changes.extend(
+                        batch
+                            .grant_intent(
+                                &operation,
+                                &value(&CredentialGrantIntent {
+                                    resource_kind: KIND.into(),
+                                    resource_id: id.clone(),
+                                    revision: state.revision,
+                                    delta,
+                                })?,
+                            )
+                            .await
+                            .map_err(database)?,
+                    );
                     Some(operation)
                 } else {
                     None
                 };
                 batch.audit(None,"credential.changed",&serde_json::json!({"credential_id":id,"revision":state.revision,"operation":request.operation,"grantee":request.grantee,"permissions":request.permissions,"revoke":request.revoke})).await.map_err(database)?;
-                batch
-                    .append_changes(&[ChangeInput {
-                        scope: self.configuration_change_scope(None)?,
-                        change: Change::StateChanged {},
-                    }])
-                    .await
-                    .map_err(database)?;
+                batch.append_changes(&changes).await.map_err(database)?;
                 if request.operation != CredentialOperation::Create {
                     self.require(
                         &session.operator_id,
@@ -876,6 +876,9 @@ impl FactoryBackend {
         // Admission commits on the owning connection before transport; pending original intent
         // excludes conflicting mutations even after this resource lock is released.
         // Its uncertainty can never be interpreted as permission to send the same effect again.
+        if *self.reader_shutdown.borrow() {
+            return Err(ServiceError::Unavailable);
+        }
         guard.admit_intent(operation).await.map_err(database)?;
         const GRANT_BATCH: usize = 100;
         for chunk in deletes.chunks(GRANT_BATCH) {

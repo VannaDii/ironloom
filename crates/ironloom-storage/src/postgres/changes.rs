@@ -108,6 +108,11 @@ pub enum LeaseTransition {
 pub enum Change {
     /// State in this exact aggregate changed; read it only at the actual event/action boundary.
     StateChanged {},
+    /// One original authorization-outbox operation changed; contains no relationship payload.
+    GrantIntentChanged {
+        /// Existing immutable original operation, never permission to resend admitted work.
+        operation: ActorId,
+    },
     /// Exact readonly observer owner deadline; renewals do not invalidate configuration.
     ResourceObserverLease {
         /// Original nonsecret observer binding and current database deadline.
@@ -133,6 +138,11 @@ pub struct ChangeInput {
 }
 impl ChangeInput {
     fn validate(&self) -> Result<(), DatabaseError> {
+        if matches!(self.change, Change::GrantIntentChanged { .. })
+            && !matches!(self.scope, ChangeScope::Installation(_))
+        {
+            return Err(DatabaseError::Conflict);
+        }
         if let Change::LeaseChanged { claim, .. } = &self.change
             && (self.scope != ChangeScope::Assignment(claim.assignment_id.clone())
                 || claim.fence.get() == 0

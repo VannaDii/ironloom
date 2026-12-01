@@ -464,7 +464,7 @@ impl FactoryBackend {
                     .insert_record(ACCESS_KIND, &key, Some(&project), None, 1, &value(&state)?)
                     .await
                     .map_err(database)?;
-                batch
+                let grant_change = batch
                     .grant_intent(
                         &actor(&format!("project-owner:{}", project.as_str()))?,
                         &value(&ProjectGrantIntent {
@@ -480,7 +480,11 @@ impl FactoryBackend {
                     .map_err(database)?;
                 batch.audit(Some(&project), "project.created", &serde_json::json!({"project_id":project,"owner":session.operator_id,"node":self.infrastructure.node_id,"repository":request.repository})).await.map_err(database)?;
                 batch
-                    .append_changes(&[original.change()])
+                    .append_changes(
+                        &std::iter::once(original.change())
+                            .chain(grant_change)
+                            .collect::<Vec<_>>(),
+                    )
                     .await
                     .map_err(database)?;
                 if !batch
@@ -818,7 +822,7 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
-                batch
+                let grant_change = batch
                     .grant_intent(
                         &intent,
                         &value(&ProjectGrantIntent {
@@ -840,6 +844,23 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
+                batch
+                    .append_changes(&grant_change.into_iter().collect::<Vec<_>>())
+                    .await
+                    .map_err(database)?;
+                self.require(
+                    &session.operator_id,
+                    resource.clone(),
+                    Permission::SelfGrant,
+                )
+                .await?;
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(forbidden());
+                }
                 (*batch)
                     .commit(&serde_json::json!({"project_id":project,"grant_intent":intent}))
                     .await
@@ -925,6 +946,9 @@ impl FactoryBackend {
             GrantDisposition::Applied => return Ok(()),
             GrantDisposition::Admitted => return Err(ServiceError::Unavailable),
             GrantDisposition::Prepared => {}
+        }
+        if *self.reader_shutdown.borrow() {
+            return Err(ServiceError::Unavailable);
         }
         guard.admit_intent(operation).await.map_err(database)?;
         self.authority

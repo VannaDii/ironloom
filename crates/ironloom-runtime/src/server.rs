@@ -284,7 +284,10 @@ async fn serve_selected(
         .map_err(|_| StartupError)?;
     #[cfg(target_os = "linux")]
     let dispatch_stop = dispatch.stop_signal();
-    let maintenance = backend.start_maintenance();
+    let maintenance = backend
+        .start_maintenance()
+        .await
+        .map_err(|_| StartupError)?;
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;
@@ -296,8 +299,11 @@ async fn serve_selected(
         .map_err(|_| StartupError);
     #[cfg(target_os = "linux")]
     let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
-    maintenance.abort();
-    let _ = maintenance.await;
+    let maintenance_result = maintenance
+        .await
+        .map_err(|_| StartupError)?
+        .map_err(|_| StartupError);
+    let result = result.and(maintenance_result);
     authority.close_grant_reader().await;
     #[cfg(target_os = "linux")]
     let result = result.and(dispatch_result);
