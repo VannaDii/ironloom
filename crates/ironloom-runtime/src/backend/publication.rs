@@ -225,8 +225,8 @@ impl FactoryBackend {
         Ok(())
     }
     fn github_client(
-        &self,
         secret: Vec<u8>,
+        transport: Option<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
     ) -> Result<
         ironloom_github::GitHubApiClient<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
         ServiceError,
@@ -234,10 +234,42 @@ impl FactoryBackend {
         let token = String::from_utf8(secret).map_err(|_| ServiceError::Unavailable)?;
         Ok(ironloom_github::GitHubApiClient::new(
             token,
-            self.project_github
-                .clone()
+            transport
                 .unwrap_or_else(|| Arc::new(ironloom_github::GitHubHttpTransport::public_api())),
         ))
+    }
+    /// Checks existing explicit delivery consent and current owner/credential authority.
+    pub(super) async fn publication_selected(
+        &self,
+        claim: &DispatchLease,
+        root: &WorkerId,
+        review: &AssignmentReviewResult,
+    ) -> Result<bool, ServiceError> {
+        if !review
+            .target()
+            .plan()
+            .allowed_permissions
+            .iter()
+            .any(|permission| {
+                permission.as_str() == ironloom_supervisor::tools::PUBLICATION_PERMISSION
+            })
+        {
+            return Ok(false);
+        }
+        let mut batch = self.commit_batch(claim, root).await?;
+        let run = publication_run(&mut batch, claim).await?;
+        let Some((binding, _)) = self.publication_binding(&mut batch, &run).await? else {
+            return Ok(false);
+        };
+        self.publication_authority(
+            &mut batch,
+            claim,
+            &run,
+            root,
+            &binding.destination.credential_id,
+        )
+        .await?;
+        Ok(true)
     }
     async fn prepare_publication_source_commits(
         self: &Arc<Self>,
@@ -263,6 +295,11 @@ impl FactoryBackend {
                 after = Some(id);
                 let task: tasks::ApprovedTaskContext = read(saved.body)?;
                 if task.plan != *review.target().plan()
+                    || task
+                        .plan
+                        .integration_order
+                        .iter()
+                        .any(|selection| selection.task_id == task.task.task_id)
                     || (task.task.write_files.is_empty() && task.task.write_directories.is_empty())
                 {
                     continue;
@@ -542,11 +579,13 @@ impl FactoryBackend {
             let (batch, _, secret) = self
                 .publication_continuation(claim, &record, BRANCH_PUBLICATION_OPERATION, owner)
                 .await?;
-            let client = self.github_client(secret)?;
+            let transport = self.project_github.clone();
             let repository = record.request.repository.clone();
             let branch = record.request.branch.clone();
             let observed = tokio::task::spawn_blocking(move || {
-                client.publication_branch(&repository, &branch)
+                Self::github_client(secret, transport)?
+                    .publication_branch(&repository, &branch)
+                    .map_err(|_| ServiceError::Unavailable)
             })
             .await
             .map_err(|_| ServiceError::Unavailable)?
@@ -613,12 +652,15 @@ impl FactoryBackend {
                 let (batch, _, secret) = self
                     .publication_continuation(claim, &record, PR_PUBLICATION_OPERATION, owner)
                     .await?;
-                let client = self.github_client(secret)?;
+                let transport = self.project_github.clone();
                 let request = record.request.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || client.create_publication(&request))
-                        .await
-                        .map_err(|_| ServiceError::Unavailable)?;
+                let result = tokio::task::spawn_blocking(move || {
+                    Self::github_client(secret, transport)?
+                        .create_publication(&request)
+                        .map_err(|_| ServiceError::Unavailable)
+                })
+                .await
+                .map_err(|_| ServiceError::Unavailable)?;
                 drop(batch);
                 match result {
                     Ok(result) => record.result = Some(result),
@@ -652,13 +694,16 @@ impl FactoryBackend {
                 )
                 .await?;
                 owner.require_active()?;
-                let client = self.github_client(secret)?;
+                let transport = self.project_github.clone();
                 let request = record.request.clone();
-                record.result =
-                    tokio::task::spawn_blocking(move || client.observe_publication(&request))
-                        .await
-                        .map_err(|_| ServiceError::Unavailable)?
-                        .map_err(|_| ServiceError::Unavailable)?;
+                record.result = tokio::task::spawn_blocking(move || {
+                    Self::github_client(secret, transport)?
+                        .observe_publication(&request)
+                        .map_err(|_| ServiceError::Unavailable)
+                })
+                .await
+                .map_err(|_| ServiceError::Unavailable)?
+                .map_err(|_| ServiceError::Unavailable)?;
                 drop(batch);
                 if record.result.is_none() {
                     return Err(ServiceError::Conflict);
@@ -708,12 +753,17 @@ impl FactoryBackend {
         )
         .await?;
         owner.require_active()?;
-        let client = self.github_client(secret)?;
+        let transport = self.project_github.clone();
         let request = record.request.clone();
         let observed = tokio::task::spawn_blocking(move || {
-            let branch = client.publication_branch(&request.repository, &request.branch)?;
-            let pr = client.observe_publication(&request)?;
-            Ok::<_, ironloom_github::GitHubApiError>((branch, pr))
+            let client = Self::github_client(secret, transport)?;
+            let branch = client
+                .publication_branch(&request.repository, &request.branch)
+                .map_err(|_| ServiceError::Unavailable)?;
+            let pr = client
+                .observe_publication(&request)
+                .map_err(|_| ServiceError::Unavailable)?;
+            Ok::<_, ServiceError>((branch, pr))
         })
         .await
         .map_err(|_| ServiceError::Unavailable)?

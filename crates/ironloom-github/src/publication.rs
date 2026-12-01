@@ -249,6 +249,77 @@ mod tests {
         })
     }
     #[test]
+    fn localhost_http_preserves_original_request_and_exact_observation() {
+        use std::io::{BufRead, Read, Write};
+        const HTTP_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+        const MAX_FIXTURE_BYTES: usize = 131_072;
+        let original = request();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = original.clone();
+        let server = std::thread::spawn(move || {
+            for method in ["POST", "GET"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(HTTP_BOUND)).unwrap();
+                socket.set_write_timeout(Some(HTTP_BOUND)).unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("{method} /repos/owner/repo/pulls")));
+                assert!(!line.contains("merge"));
+                let mut length = 0;
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    assert!(line.len() <= MAX_FIXTURE_BYTES);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.trim().split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                        if key.eq_ignore_ascii_case("authorization") {
+                            authorized = value.trim() == "Bearer fixture-http-token";
+                        }
+                    }
+                }
+                assert!(authorized);
+                assert!(length <= MAX_FIXTURE_BYTES);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if method == "POST" {
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["head"], expected.branch.as_str());
+                    assert_eq!(body["base"], expected.base_branch.as_str());
+                    assert_eq!(body["title"], expected.title);
+                    assert_eq!(body["body"], marked_body(&expected));
+                    assert!(!body.to_string().contains("fixture-http-token"));
+                } else {
+                    assert!(body.is_empty());
+                }
+                let response = if method == "POST" {
+                    pr(&expected)
+                } else {
+                    serde_json::json!([pr(&expected)])
+                }
+                .to_string();
+                write!(socket, "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if method == "POST" {201} else {200}, response.len(), response).unwrap();
+            }
+        });
+        let client = GitHubApiClient::new(
+            "fixture-http-token",
+            crate::GitHubHttpTransport::new(format!("http://{address}")),
+        );
+        let created = client.create_publication(&original).unwrap();
+        assert_eq!(
+            client.observe_publication(&original).unwrap(),
+            Some(created)
+        );
+        server.join().unwrap();
+    }
+    #[test]
     fn lost_create_response_is_reconciled_by_exact_original_read_without_second_write() {
         let request = request();
         let transport = script(vec![

@@ -509,6 +509,20 @@ async fn finalization_prepares_genuine_worker_source_commit_before_delivery() {
     Box::pin(workflow_fixture(WorkflowCases::PublicationWrites)).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn finalization_drives_original_ordered_integration_before_delivery() {
+    Box::pin(workflow_fixture(WorkflowCases::PublicationIntegration)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn lost_delivery_caller_does_not_abandon_original_publication() {
+    Box::pin(workflow_fixture(WorkflowCases::PublicationCallerLoss)).await;
+}
+
 enum WorkflowCases {
     All,
     #[cfg(target_os = "linux")]
@@ -517,6 +531,10 @@ enum WorkflowCases {
     PublicationLost,
     #[cfg(target_os = "linux")]
     PublicationWrites,
+    #[cfg(target_os = "linux")]
+    PublicationIntegration,
+    #[cfg(target_os = "linux")]
+    PublicationCallerLoss,
     #[cfg(target_os = "linux")]
     WorkerGrants,
     #[cfg(target_os = "linux")]
@@ -725,7 +743,9 @@ async fn workflow_fixture(cases: WorkflowCases) {
         match cases {
             WorkflowCases::Publication
             | WorkflowCases::PublicationLost
-            | WorkflowCases::PublicationWrites => {
+            | WorkflowCases::PublicationWrites
+            | WorkflowCases::PublicationIntegration
+            | WorkflowCases::PublicationCallerLoss => {
                 Box::pin(publication_cases::run(
                     &backend,
                     &store,
@@ -738,6 +758,12 @@ async fn workflow_fixture(cases: WorkflowCases) {
                         match cases {
                             WorkflowCases::PublicationLost => publication_cases::Case::LostResponse,
                             WorkflowCases::PublicationWrites => publication_cases::Case::Writes,
+                            WorkflowCases::PublicationIntegration => {
+                                publication_cases::Case::Integration
+                            }
+                            WorkflowCases::PublicationCallerLoss => {
+                                publication_cases::Case::CallerLoss
+                            }
                             _ => publication_cases::Case::Committed,
                         },
                     ),

@@ -278,6 +278,33 @@ impl FactoryBackend {
                 }
                 FinalizationStage::Returned(handoff) => {
                     if let AssignmentFinalization::ReadyForIntegration(review) = handoff {
+                        if self.publication_selected(claim, root, review).await? {
+                            match self
+                                .poll_finalization(
+                                    Box::pin(self.continue_delivery_integrations(
+                                        claim, review, &providers, owner,
+                                    )),
+                                    owner,
+                                )
+                                .await?
+                            {
+                                integration_order::DeliveryIntegration::Complete => {}
+                                integration_order::DeliveryIntegration::Revalidate => {
+                                    record = self
+                                        .save_finalization(
+                                            claim,
+                                            &key,
+                                            &record,
+                                            FinalizationStage::Reported,
+                                        )
+                                        .await?;
+                                    continue;
+                                }
+                                integration_order::DeliveryIntegration::Boundary(boundary) => {
+                                    return Ok(boundary);
+                                }
+                            }
+                        }
                         if let Some(delivered) = self
                             .poll_finalization(
                                 Box::pin(self.publish_finalized_assignment(
@@ -346,6 +373,7 @@ impl FactoryBackend {
                 .await?;
         }
     }
+    /// Drives the same configured worker through its existing owned decision and real completion.
     pub(super) async fn drive_finalization_role(
         self: &Arc<Self>,
         claim: &DispatchLease,
