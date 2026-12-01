@@ -159,7 +159,14 @@ pub async fn serve(bind: &str) -> Result<(), StartupError> {
         let store = Store::connect(dependencies.database_url())
             .await
             .map_err(|_| StartupError)?;
-        let result = serve_selected(bind, &store, &dependencies, node).await;
+        let result = serve_selected(
+            bind,
+            &store,
+            &dependencies,
+            node,
+            configuration.state_root.as_deref(),
+        )
+        .await;
         // Inner transport/background tasks and their pool clones have dropped before native shutdown.
         store.close().await;
         result
@@ -173,6 +180,7 @@ async fn serve_selected(
     store: &Store,
     dependencies: &DependencyServices,
     node: ironloom_config::infrastructure::NodeConfiguration,
+    _state_root: Option<&std::path::Path>,
 ) -> Result<(), StartupError> {
     use base64::Engine;
     store.installation().await.map_err(|_| StartupError)?;
@@ -211,7 +219,7 @@ async fn serve_selected(
         auth.clone(),
         authority.clone(),
         BackendInfrastructure {
-            node_id: node.node_id,
+            node_id: node.node_id.clone(),
             projects_root: node.roots.projects.clone().into(),
             providers: Default::default(),
             engines: vec![],
@@ -230,18 +238,21 @@ async fn serve_selected(
         )
         .map_err(|_| StartupError)?,
     ));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let devices = packaged_native_devices(store, &node.node_id, _state_root).await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let local = backend
         .start_local_resources(
             node.roots.models.clone().into(),
+            #[cfg(target_os = "linux")]
             compiled_local_installations()?,
-            None,
+            devices,
         )
         .await
         .map_err(|_| StartupError)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let backend = local.backend();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let backend = Arc::new(backend);
     let serving = async {
         let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
@@ -332,11 +343,58 @@ async fn serve_selected(
         result
     }
     .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let serving = serving.and(local.finish().await.map_err(|_| StartupError));
     authority.close_grant_reader().await;
     serving
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn packaged_native_devices(
+    store: &Store,
+    node: &ironloom_core::NodeId,
+    state_root: Option<&std::path::Path>,
+) -> Result<Option<Arc<ironloom_models::devices::native::NativeDevices>>, StartupError> {
+    use ironloom_models::devices::native::{NativeDevices, Probe, packaged_metal_helper};
+    // The target-built artifact selects the adapter. Missing support never becomes a utility guess.
+    let Some(bytes) = packaged_metal_helper() else {
+        return Ok(None);
+    };
+    let Some(root) = state_root else {
+        return Ok(None);
+    };
+    let Some(enrollment) = store
+        .node_enrollment(node)
+        .await
+        .map_err(|_| StartupError)?
+    else {
+        return Ok(None);
+    };
+    let root = root.to_path_buf();
+    let runner = tokio::task::spawn_blocking(move || materialized_metal_runner(&root, bytes))
+        .await
+        .map_err(|_| StartupError)??;
+    Ok(Some(Arc::new(NativeDevices::new(
+        enrollment.host_id.clone(),
+        Probe::Metal,
+        Arc::new(runner),
+    ))))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn materialized_metal_runner(
+    state_root: &std::path::Path,
+    bytes: &[u8],
+) -> Result<ironloom_models::devices::native::ProcessRunner, StartupError> {
+    let executable = ironloom_storage::managed::materialize_executable(state_root, bytes)
+        .map_err(|_| StartupError)?;
+    ironloom_models::devices::native::ProcessRunner::packaged_metal(
+        executable.path().to_path_buf(),
+        executable.sha256(),
+    )
+    .map_err(|_| StartupError)
+}
+
 #[cfg(target_os = "linux")]
 fn compiled_local_installations()
 -> Result<Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>>, StartupError> {
@@ -390,6 +448,22 @@ async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn packaged_metadata_constructor_materializes_verified_bytes_without_execution() {
+        use ironloom_models::devices::native::{Probe, ProbeRunner};
+        const INERT_ARTIFACT: &[u8] = b"inert packaged artifact; not an executable program";
+        let root = tempfile::tempdir().unwrap();
+        let first = materialized_metal_runner(root.path(), INERT_ARTIFACT).unwrap();
+        let second = materialized_metal_runner(root.path(), INERT_ARTIFACT).unwrap();
+        assert_eq!(
+            first.configuration_binding(Probe::Metal),
+            second.configuration_binding(Probe::Metal),
+            "same verified publication retains its immutable observer descriptor"
+        );
+        assert!(materialized_metal_runner(&root.path().join("missing"), INERT_ARTIFACT).is_err());
+        // Invalid executable bytes still construct: neither materialization nor construction runs it.
+    }
     #[test]
     fn external_database_initializer_keeps_minimal_inputs_and_invalid_explicit_values_fail() {
         let mut values = BTreeMap::from([(
