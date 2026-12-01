@@ -5690,3 +5690,7 @@ mod local_composition;
 #[cfg(target_os = "linux")]
 #[path = "resource_admission/engine_shutdown.rs"]
 mod engine_shutdown;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "resource_admission/service_owner.rs"]
+mod service_owner;
