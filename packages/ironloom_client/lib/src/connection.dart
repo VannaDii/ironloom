@@ -571,57 +571,96 @@ final class IronloomClient {
   }
 
   /// Emits validated events after a durable cursor. The caller owns reconnect policy.
-  Stream<ServiceEvent> events(ReplayCursor cursor) async* {
-    final request =
-        http.Request(
-            'GET',
-            connection.endpoint('api/v1/events', {
-              'conversation_id': cursor.conversationId.value,
-            }),
-          )
-          ..headers.addAll({
-            ..._headers,
-            'Accept': 'text/event-stream',
-            'Last-Event-ID': encodeCursor(cursor),
-          });
-    final response = await httpClient.send(request).timeout(timeout);
-    if (response.statusCode != 200) {
-      // Bound and redact error response bodies rather than exposing upstream HTML/text.
-      final bytes = <int>[];
-      await for (final chunk in response.stream.timeout(timeout)) {
-        if (bytes.length + chunk.length > maxResponseBytes) {
-          throw ApiFailure(response.statusCode, null);
-        }
-        bytes.addAll(chunk);
-      }
-      ServiceError? error;
-      if (bytes.length <= maxResponseBytes) {
-        try {
-          error = decode(utf8.decode(bytes), ServiceError.fromJson);
-        } on Object {
-          /* safe public error only */
-        }
-      }
-      throw ApiFailure(response.statusCode, error);
-    }
+  Stream<ServiceEvent> events(ReplayCursor cursor) {
+    final abort = Completer<void>();
+    StreamSubscription<SseFrame>? frames;
+    var canceled = false;
     var last = cursor.sequence;
-    await for (final frame in decodeSse(response.stream)) {
-      if (frame.event == 'ironloom.error') {
-        final error = decode(frame.data, ServiceError.fromJson);
-        throw ApiFailure(_serviceStatus(error), error);
-      }
-      if (frame.event != 'ironloom.event') continue;
-      final event = decode(frame.data, ServiceEvent.fromJson);
-      if (event.cursor.conversationId.value != cursor.conversationId.value) {
-        throw ApiFailure(502, null);
-      }
-      if (frame.id != null && encodeCursor(event.cursor) != frame.id) {
-        throw ApiFailure(502, null);
-      }
-      if (event.cursor.sequence.compareTo(last) <= 0) continue;
-      last = event.cursor.sequence;
-      yield event;
-    }
+    late StreamController<ServiceEvent> output;
+    output = StreamController<ServiceEvent>(
+      onCancel: () async {
+        canceled = true;
+        if (!abort.isCompleted) abort.complete();
+        await frames?.cancel();
+      },
+      onPause: () => frames?.pause(),
+      onResume: () => frames?.resume(),
+      onListen: () async {
+        try {
+          final request =
+              http.AbortableRequest(
+                  'GET',
+                  connection.endpoint('api/v1/events', {
+                    'conversation_id': cursor.conversationId.value,
+                  }),
+                  abortTrigger: abort.future,
+                )
+                ..headers.addAll({
+                  ..._headers,
+                  'Accept': 'text/event-stream',
+                  'Last-Event-ID': encodeCursor(cursor),
+                });
+          final response = await httpClient.send(request).timeout(timeout);
+          if (response.statusCode != 200) {
+            // Bound/redact the existing public error contract; never expose upstream text.
+            final bytes = <int>[];
+            await for (final chunk in response.stream.timeout(timeout)) {
+              if (bytes.length + chunk.length > maxResponseBytes) {
+                throw ApiFailure(response.statusCode, null);
+              }
+              bytes.addAll(chunk);
+            }
+            ServiceError? error;
+            try {
+              error = decode(utf8.decode(bytes), ServiceError.fromJson);
+            } on Object {
+              /* safe public error only */
+            }
+            throw ApiFailure(response.statusCode, error);
+          }
+          if (canceled) {
+            await response.stream.listen((_) {}).cancel();
+            return;
+          }
+          frames = decodeSse(response.stream).listen(
+            (frame) {
+              try {
+                if (frame.event == 'ironloom.error') {
+                  final error = decode(frame.data, ServiceError.fromJson);
+                  throw ApiFailure(_serviceStatus(error), error);
+                }
+                if (frame.event != 'ironloom.event') return;
+                final event = decode(frame.data, ServiceEvent.fromJson);
+                if (event.cursor.conversationId.value !=
+                        cursor.conversationId.value ||
+                    (frame.id != null &&
+                        encodeCursor(event.cursor) != frame.id)) {
+                  throw ApiFailure(502, null);
+                }
+                if (event.cursor.sequence.compareTo(last) <= 0) return;
+                last = event.cursor.sequence;
+                output.add(event);
+              } catch (error, stack) {
+                output.addError(error, stack);
+                unawaited(frames?.cancel());
+                unawaited(output.close());
+              }
+            },
+            onError: (Object error, StackTrace stack) {
+              if (!canceled) output.addError(error, stack);
+              unawaited(output.close());
+            },
+            onDone: () => unawaited(output.close()),
+            cancelOnError: true,
+          );
+          if (output.isPaused) frames?.pause();
+        } catch (error, stack) {
+          if (!canceled) output.addError(error, stack);
+          unawaited(output.close());
+        }
+      },
+    );
+    return output.stream;
   }
 
   void close() => httpClient.close();
