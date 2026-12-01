@@ -7,6 +7,7 @@ use ironloom_queue::factory::ExecutionState;
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use ironloom_workers::factory::{StreamKind, WorkerEvent, WorkerEventData};
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 
 const RESOURCE_WAIT: &str = "assignment_resource_wait";
 const WAKE_PAGE_SIZE: i64 = 100;
@@ -119,6 +120,14 @@ impl FactoryBackend {
         original: AssignmentRun,
         owner: &owner_lease::OwnerLease,
     ) -> Result<(), ServiceError> {
+        let span = telemetry::worker_span(telemetry::RESOURCE_WAIT, claim, context.0, context.1);
+        async {
+            self.record_project_name(&original).await;
+            telemetry::record_worker(&original, context.1, context.0);
+            self.record_worker_task(&original, context.0).await;
+            telemetry::record_selection(&context.3.load.selection);
+            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::RESOURCE_WAIT);
+            let result = async {
         let (worker, role, reason, capacity) = context;
         let mut control = owner_control::OwnedControl::register(self, claim, &original).await?;
         let mut completions = self
@@ -351,6 +360,10 @@ impl FactoryBackend {
                 event = completions.next() => { event.map_err(database)?; }
             }
         }
+            }.await;
+            telemetry::finish(measurement, &result);
+            result
+        }.instrument(span).await
     }
     async fn resource_drain_once(
         &self,

@@ -1235,6 +1235,20 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; deterministic quiet provider only, no model I/O"]
 async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
+    use tracing::instrument::WithSubscriber;
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+            .build(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    let mut expected_inferences = Vec::new();
+    async {
     let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
     let admin = sqlx::PgPool::connect(&base).await.unwrap();
     let name = format!(
@@ -1253,6 +1267,7 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
     let mut checks = vec![];
     for action in ["grant", "pause", "cancel", "configuration", "logout"] {
         let mut case = Box::pin(fixture.case(&format!("pushed-{action}"))).await;
+        expected_inferences.push(case.request.inference_id.clone());
         let mut updates = store
             .subscribe_conversation(&case.conversation)
             .await
@@ -1414,6 +1429,60 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
             "{action}: actual pushed control must stop the quiet original response promptly; EOF stays uncertain ({detail})"
         );
     }
+    }.with_subscriber(telemetry.dispatch()).await;
+    logger.force_flush().unwrap();
+    let logs = logs.get_emitted_logs().unwrap();
+    let records: Vec<_> = logs
+        .iter()
+        .filter(|log| {
+            log.record.attributes_iter().any(|(key, value)| {
+                key.as_str() == "operation"
+                    && value == &opentelemetry::logs::AnyValue::from("inference.cancel")
+            })
+        })
+        .collect();
+    // Existing monitor and collector can independently request the same idempotent cancellation.
+    // These are attempt records, not a fabricated count of uniquely canceled requests or stop proof.
+    assert_eq!(expected_inferences.len(), 5);
+    for inference in &expected_inferences {
+        assert!(
+            records.iter().any(|record| record
+                .record
+                .attributes_iter()
+                .any(|(key, value)| key.as_str() == "ironloom.inference.id"
+                    && value
+                        == &opentelemetry::logs::AnyValue::from(inference.as_str().to_owned()))),
+            "actual control lacks its original cancellation context"
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .all(|record| expected_inferences.iter().any(|inference| record
+                .record
+                .attributes_iter()
+                .any(|(key, value)| key.as_str() == "ironloom.inference.id"
+                    && value
+                        == &opentelemetry::logs::AnyValue::from(inference.as_str().to_owned()))))
+    );
+    for record in records {
+        for field in [
+            "ironloom.assignment.id",
+            "ironloom.run.id",
+            "ironloom.worker.id",
+            "ironloom.worker.role",
+            "ironloom.worker.name",
+        ] {
+            assert!(
+                record
+                    .record
+                    .attributes_iter()
+                    .any(|(key, _)| key.as_str() == field),
+                "operation omits {field}"
+            );
+        }
+    }
+    telemetry.shutdown();
 }
 
 #[tokio::test]
@@ -1814,6 +1883,18 @@ async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
         assert_eq!(store.inference_record(&case.request.inference_id).await.unwrap().unwrap().state, ironloom_storage::postgres::requests::InferenceState::Completed);
         let events = store.events(&case.conversation, 0, 1000).await.unwrap();
         assert!(events.iter().any(|row| row["event"]["usage"]["output_tokens"] == "4"));
+        let original_run = store.get("assignment", &id(case.claim.assignment_id.as_str())).await.unwrap().unwrap();
+        assert!(original_run.body["run_id"].as_str().is_some());
+        fixture.backend.command(fixture.session.clone(), serde_json::from_value(json!({"command_id":"input-telemetry-response","project_id":case.project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":case.conversation,"text":"Inert credential-admission fixture"}}})).unwrap()).await.unwrap();
+        assert_eq!(store.get("assignment", &id(case.claim.assignment_id.as_str())).await.unwrap().unwrap().body["run_id"], original_run.body["run_id"], "exact Input replay keeps its original run");
+        let next = fixture.case("telemetry-second-run").await;
+        let next_run = store.get("assignment", &id(next.claim.assignment_id.as_str())).await.unwrap().unwrap();
+        assert_ne!(original_run.body["run_id"], next_run.body["run_id"], "a genuine new Input gets a distinct logical run");
+        // Stop this second real request through its original fixture provider; no dropped live work.
+        let next_sender = fixture.provider.streams.lock().unwrap().get(&next.request.inference_id).unwrap().sender.clone();
+        next_sender.send(response_event(&next.request, "text_delta", "second original response")).await.unwrap();
+        next_sender.send(response_event(&next.request, "completed", "")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), next.task).await.unwrap().unwrap().unwrap();
         let mut stale = case.claim.clone();
         stale.fence = Counter::new(stale.fence.get() + 1);
         let response = fixture.backend.clone().start_response(stale.clone(), id("product-manager"), case.request.clone(), BTreeMap::new());

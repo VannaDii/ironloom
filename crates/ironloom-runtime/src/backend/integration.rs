@@ -10,6 +10,7 @@ use ironloom_worktrees::{
 };
 use sha2::{Digest, Sha256};
 use tasks::ApprovedTaskContext;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const COMMIT_KIND: &str = "assignment_source_commit";
 
@@ -243,24 +244,28 @@ impl FactoryBackend {
         paths: Vec<String>,
         message: String,
     ) -> Result<AssignmentSourceCommit, ServiceError> {
-        tokio::spawn(async move {
-            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
-            let result = self
-                .commit_source_owned(
-                    claim,
-                    CommitRequest {
-                        worker,
-                        review,
-                        paths,
-                        message,
-                    },
-                    None,
-                    &owner.watch(),
-                )
-                .await;
-            owner.finish().await;
-            result
-        })
+        tokio::spawn(
+            async move {
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let result = self
+                    .commit_source_owned(
+                        claim,
+                        CommitRequest {
+                            worker,
+                            review,
+                            paths,
+                            message,
+                        },
+                        None,
+                        &owner.watch(),
+                    )
+                    .await;
+                owner.finish().await;
+                result
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
         .await
         .map_err(|_| ServiceError::Unavailable)?
     }
@@ -283,17 +288,26 @@ impl FactoryBackend {
         let backend = self.clone();
         let original_claim = claim.clone();
         let original_request = request.clone();
-        let result = tokio::spawn(async move {
-            let owner = backend
-                .owner_leases
-                .acquire(&backend.store, &original_claim)
-                .await?;
-            let result = backend
-                .commit_source_owned(original_claim, original_request, Some(call), &owner.watch())
-                .await;
-            owner.finish().await;
-            result
-        })
+        let result = tokio::spawn(
+            async move {
+                let owner = backend
+                    .owner_leases
+                    .acquire(&backend.store, &original_claim)
+                    .await?;
+                let result = backend
+                    .commit_source_owned(
+                        original_claim,
+                        original_request,
+                        Some(call),
+                        &owner.watch(),
+                    )
+                    .await;
+                owner.finish().await;
+                result
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
         .await
         .map_err(|_| ServiceError::Unavailable)?;
         match result {

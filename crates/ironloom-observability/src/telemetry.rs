@@ -23,6 +23,7 @@ const LOG_CONTEXT_FIELDS: &[&str] = &[
     "ironloom.project.id",
     "ironloom.project.name",
     "ironloom.assignment.id",
+    "ironloom.run.id",
     "ironloom.node.id",
     "ironloom.attempt.instance",
     "ironloom.attempt.fence",
@@ -33,6 +34,10 @@ const LOG_CONTEXT_FIELDS: &[&str] = &[
     "ironloom.turn.id",
     "ironloom.item.id",
     "ironloom.task.id",
+    "ironloom.tool.id",
+    "http.request.method",
+    "http.route",
+    "http.response.status_code",
     "ironloom.model.mode",
     "ironloom.model.id",
     "ironloom.model.profile",
@@ -173,7 +178,17 @@ impl Operation {
     }
     /// Records actual completion separately from errors' sensitive display strings.
     pub fn finish(self, succeeded: bool) {
-        let outcome = if succeeded { "ok" } else { "error" };
+        self.settle(if succeeded { "ok" } else { "error" }, None);
+    }
+    /// Records a code-owned redacted failure class; never pass external text or raw errors.
+    pub fn failed(self, class: &'static str) {
+        self.settle("error", Some(class));
+    }
+    /// Records a requested cancellation; this is not proof of external termination.
+    pub fn cancelled(self) {
+        self.settle("cancelled", None);
+    }
+    fn settle(self, outcome: &'static str, error_class: Option<&'static str>) {
         let labels = [
             KeyValue::new("ironloom.operation", self.name),
             KeyValue::new("ironloom.outcome", outcome),
@@ -188,7 +203,7 @@ impl Operation {
             .with_unit("s")
             .build()
             .record(self.started.elapsed().as_secs_f64(), &labels);
-        tracing::info!(target: TARGET, operation = self.name, outcome, "operation settled");
+        tracing::info!(target: TARGET, operation = self.name, outcome, error_class, "operation settled");
     }
 }
 

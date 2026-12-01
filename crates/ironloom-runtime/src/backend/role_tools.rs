@@ -10,6 +10,7 @@ use ironloom_storage::postgres::dispatch::DispatchLease;
 use ironloom_supervisor::tools::WorkflowActionData as WorkflowAction;
 use ironloom_workers::factory::{PendingQuestion, PendingQuestionData};
 use roles::RoleDialog;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const ROLE_CALL: &str = "role_call";
 /// One role decision's scheduler result; human waits do not assert assignment completion.
@@ -672,7 +673,16 @@ impl FactoryBackend {
         intent: CallIntent,
         remaining: usize,
     ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+        let span = telemetry::worker_span(
+            telemetry::WORKFLOW,
+            &claim,
+            &dialog.worker_id,
+            &dialog.role_id,
+        );
         Box::pin(async move {
+            self.record_tool_context(&run, &dialog, &call).await;
+            let timing = ironloom_observability::telemetry::Operation::start(telemetry::WORKFLOW);
+            let result = async {
             match &intent.effect {
                 Effect::Question(question) => {
                     let record = self
@@ -999,7 +1009,11 @@ impl FactoryBackend {
                 }
             }
             Ok(RoleStep::Progress)
-        })
+
+            }.await;
+            telemetry::finish(timing, &result);
+            result
+        }.instrument(span).with_current_subscriber())
     }
     // Review observation has its own frame rather than the large sibling workflow match.
     #[cfg(target_os = "linux")]
@@ -1011,51 +1025,71 @@ impl FactoryBackend {
         call: ToolInvocation,
         intent: CallIntent,
     ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
-        Box::pin(async move {
-            let Effect::Review {
-                target,
-                decision,
-                summary,
-            } = &intent.effect
-            else {
-                return Err(ServiceError::Conflict);
-            };
-            self.require_original_review_intent(&run, &dialog, &call, target, *decision, summary)
-                .await?;
-            let original = self
-                .assignment_review_target(&claim, &dialog.worker_id)
-                .await?;
-            if original != **target {
-                return Err(ServiceError::Conflict);
+        let span = telemetry::worker_span(
+            telemetry::WORKFLOW,
+            &claim,
+            &dialog.worker_id,
+            &dialog.role_id,
+        );
+        Box::pin(
+            async move {
+                self.record_tool_context(&run, &dialog, &call).await;
+                let timing =
+                    ironloom_observability::telemetry::Operation::start(telemetry::WORKFLOW);
+                let result = async {
+                    let Effect::Review {
+                        target,
+                        decision,
+                        summary,
+                    } = &intent.effect
+                    else {
+                        return Err(ServiceError::Conflict);
+                    };
+                    self.require_original_review_intent(
+                        &run, &dialog, &call, target, *decision, summary,
+                    )
+                    .await?;
+                    let original = self
+                        .assignment_review_target(&claim, &dialog.worker_id)
+                        .await?;
+                    if original != **target {
+                        return Err(ServiceError::Conflict);
+                    }
+                    let observed = self
+                        .record_assignment_review(&claim, &dialog.worker_id, *decision, summary)
+                        .await?;
+                    if observed.result.target() != target.as_ref() {
+                        return Err(ServiceError::Conflict);
+                    }
+                    let current = observed.eligibility == review::ReviewEligibility::Current;
+                    self.role_tool_result_value(
+                        &claim,
+                        &run,
+                        &mut dialog,
+                        &call,
+                        ToolResult::new(ToolResultData {
+                            tool_call_id: call.tool_call_id.clone(),
+                            status: if current {
+                                ToolResultStatus::Succeeded
+                            } else {
+                                ToolResultStatus::Failed
+                            },
+                            content: serde_json::to_string(&observed)
+                                .map_err(|_| ServiceError::Unavailable)?,
+                        })
+                        .map_err(ServiceError::Validation)?,
+                        None,
+                    )
+                    .await?;
+                    Ok(RoleStep::Progress)
+                }
+                .await;
+                telemetry::finish(timing, &result);
+                result
             }
-            let observed = self
-                .record_assignment_review(&claim, &dialog.worker_id, *decision, summary)
-                .await?;
-            if observed.result.target() != target.as_ref() {
-                return Err(ServiceError::Conflict);
-            }
-            let current = observed.eligibility == review::ReviewEligibility::Current;
-            self.role_tool_result_value(
-                &claim,
-                &run,
-                &mut dialog,
-                &call,
-                ToolResult::new(ToolResultData {
-                    tool_call_id: call.tool_call_id.clone(),
-                    status: if current {
-                        ToolResultStatus::Succeeded
-                    } else {
-                        ToolResultStatus::Failed
-                    },
-                    content: serde_json::to_string(&observed)
-                        .map_err(|_| ServiceError::Unavailable)?,
-                })
-                .map_err(ServiceError::Validation)?,
-                None,
-            )
-            .await?;
-            Ok(RoleStep::Progress)
-        })
+            .instrument(span)
+            .with_current_subscriber(),
+        )
     }
     // Git execution has an owned poll frame separate from role request/intent preparation.
     #[cfg(target_os = "linux")]
@@ -1067,91 +1101,121 @@ impl FactoryBackend {
         call: ToolInvocation,
         intent: CallIntent,
     ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
-        Box::pin(async move {
-            let content = match intent.effect {
-                Effect::IntegrateSource { round, message } => {
-                    if dialog
-                        .call_contexts
-                        .get(&call.tool_call_id)
-                        .and_then(|context| context.commit_round.as_deref())
-                        != Some(round.as_ref())
-                    {
-                        return Err(ServiceError::Conflict);
-                    }
-                    let target = round.integration_target().ok_or(ServiceError::Conflict)?;
-                    let result =
-                        match Box::pin(self.clone().materialize_assignment_integration_effect(
-                            claim.clone(),
-                            dialog.worker_id.clone(),
-                            target.clone(),
+        let span = telemetry::worker_span(
+            telemetry::WORKFLOW,
+            &claim,
+            &dialog.worker_id,
+            &dialog.role_id,
+        );
+        Box::pin(
+            async move {
+                self.record_tool_context(&run, &dialog, &call).await;
+                let timing =
+                    ironloom_observability::telemetry::Operation::start(telemetry::WORKFLOW);
+                let result = async {
+                    let content = match intent.effect {
+                        Effect::IntegrateSource { round, message } => {
+                            if dialog
+                                .call_contexts
+                                .get(&call.tool_call_id)
+                                .and_then(|context| context.commit_round.as_deref())
+                                != Some(round.as_ref())
+                            {
+                                return Err(ServiceError::Conflict);
+                            }
+                            let target =
+                                round.integration_target().ok_or(ServiceError::Conflict)?;
+                            let result = match Box::pin(
+                                self.clone().materialize_assignment_integration_effect(
+                                    claim.clone(),
+                                    dialog.worker_id.clone(),
+                                    target.clone(),
+                                    message,
+                                    call.tool_call_id.clone(),
+                                ),
+                            )
+                            .await?
+                            {
+                                integration_order::IntegrationEffect::Applied(result) => result,
+                                integration_order::IntegrationEffect::Rejected => {
+                                    self.reject_original_integration(
+                                        &claim,
+                                        &run,
+                                        &mut dialog,
+                                        &call,
+                                    )
+                                    .await?;
+                                    return Ok(RoleStep::Progress);
+                                }
+                            };
+                            Box::pin(self.require_assignment_integration_materialization(
+                                &claim,
+                                &dialog.worker_id,
+                                &result,
+                            ))
+                            .await?;
+                            serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
+                        }
+                        Effect::FinalizeIntegration {
+                            round,
+                            paths,
                             message,
-                            call.tool_call_id.clone(),
-                        ))
-                        .await?
-                        {
-                            integration_order::IntegrationEffect::Applied(result) => result,
-                            integration_order::IntegrationEffect::Rejected => {
-                                self.reject_original_integration(&claim, &run, &mut dialog, &call)
-                                    .await?;
-                                return Ok(RoleStep::Progress);
+                        } => {
+                            if dialog
+                                .call_contexts
+                                .get(&call.tool_call_id)
+                                .and_then(|context| context.commit_round.as_deref())
+                                != Some(round.as_ref())
+                            {
+                                return Err(ServiceError::Conflict);
                             }
-                        };
-                    Box::pin(self.require_assignment_integration_materialization(
-                        &claim,
-                        &dialog.worker_id,
-                        &result,
-                    ))
-                    .await?;
-                    serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
+                            let materialized = round
+                                .integration_materialization()
+                                .ok_or(ServiceError::Conflict)?;
+                            let result =
+                                match Box::pin(self.clone().finalize_assignment_integration_effect(
+                                    claim.clone(),
+                                    dialog.worker_id.clone(),
+                                    materialized.clone(),
+                                    round.review().clone(),
+                                    (paths, message),
+                                    call.tool_call_id.clone(),
+                                ))
+                                .await?
+                                {
+                                    integration_order::IntegrationEffect::Applied(result) => result,
+                                    integration_order::IntegrationEffect::Rejected => {
+                                        self.reject_original_integration(
+                                            &claim,
+                                            &run,
+                                            &mut dialog,
+                                            &call,
+                                        )
+                                        .await?;
+                                        return Ok(RoleStep::Progress);
+                                    }
+                                };
+                            Box::pin(self.require_assignment_integration_result(
+                                &claim,
+                                &dialog.worker_id,
+                                &result,
+                            ))
+                            .await?;
+                            serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
+                        }
+                        _ => return Err(ServiceError::Conflict),
+                    };
+                    self.role_tool_result(&claim, &run, &mut dialog, &call, content, None)
+                        .await?;
+                    Ok(RoleStep::Progress)
                 }
-                Effect::FinalizeIntegration {
-                    round,
-                    paths,
-                    message,
-                } => {
-                    if dialog
-                        .call_contexts
-                        .get(&call.tool_call_id)
-                        .and_then(|context| context.commit_round.as_deref())
-                        != Some(round.as_ref())
-                    {
-                        return Err(ServiceError::Conflict);
-                    }
-                    let materialized = round
-                        .integration_materialization()
-                        .ok_or(ServiceError::Conflict)?;
-                    let result =
-                        match Box::pin(self.clone().finalize_assignment_integration_effect(
-                            claim.clone(),
-                            dialog.worker_id.clone(),
-                            materialized.clone(),
-                            round.review().clone(),
-                            (paths, message),
-                            call.tool_call_id.clone(),
-                        ))
-                        .await?
-                        {
-                            integration_order::IntegrationEffect::Applied(result) => result,
-                            integration_order::IntegrationEffect::Rejected => {
-                                self.reject_original_integration(&claim, &run, &mut dialog, &call)
-                                    .await?;
-                                return Ok(RoleStep::Progress);
-                            }
-                        };
-                    Box::pin(self.require_assignment_integration_result(
-                        &claim,
-                        &dialog.worker_id,
-                        &result,
-                    ))
-                    .await?;
-                    serde_json::to_string(&result).map_err(|_| ServiceError::Unavailable)?
-                }
-                _ => return Err(ServiceError::Conflict),
-            };
-            self.role_tool_result(&claim, &run, &mut dialog, &call, content, None)
-                .await?;
-            Ok(RoleStep::Progress)
-        })
+                .await;
+                telemetry::finish(timing, &result);
+                result
+            }
+            .instrument(span)
+            .with_current_subscriber(),
+        )
     }
     /// Requires the immutable actual integration call to remain unresolved under admission locks.
     #[cfg(target_os = "linux")]
@@ -1369,6 +1433,16 @@ impl FactoryBackend {
         dialog: &RoleDialog,
         call: &ToolInvocation,
     ) -> Result<CallIntent, ServiceError> {
+        let span = telemetry::worker_span(
+            telemetry::TOOL_PREPARATION,
+            claim,
+            &dialog.worker_id,
+            &dialog.role_id,
+        );
+        async {
+            self.record_tool_context(run, dialog, call).await;
+            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::TOOL_PREPARATION);
+            let result = async {
         let key = actor(&format!(
             "{}:{}",
             dialog.worker_id.as_str(),
@@ -1701,6 +1775,10 @@ impl FactoryBackend {
                 Ok(intent)
             }
         }
+            }.await;
+            telemetry::finish(measurement, &result);
+            result
+        }.instrument(span).await
     }
 }
 

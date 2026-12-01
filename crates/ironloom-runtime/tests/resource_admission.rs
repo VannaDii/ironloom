@@ -1356,6 +1356,17 @@ impl ironloom_runtime::local_engines::LocalEngineInstallation for ScriptInstalla
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; configured local routing uses only a scripted kernel"]
 async fn configured_local_role_reuses_only_its_original_physical_handle() {
+    use tracing::instrument::WithSubscriber;
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        traces.clone(),
+        opentelemetry_sdk::logs::SdkLoggerProvider::builder().build(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    async {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
     const CONTEXT: &str = "4096";
@@ -1538,6 +1549,53 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
     drop(unknown);
     drop(driver);
     database.cleanup(fixture).await;
+    }.with_subscriber(telemetry.dispatch()).await;
+    traces.force_flush().unwrap();
+    let spans = spans.get_finished_spans().unwrap();
+    for operation in [
+        "engine.prepare",
+        "engine.load",
+        "engine.evict",
+        "engine.cleanup",
+        "tool.workflow",
+    ] {
+        let span = spans.iter().find(|span| {
+            span.attributes
+                .iter()
+                .any(|field| field.key.as_str() == "operation" && field.value.as_str() == operation)
+        });
+        assert!(span.is_some(), "actual owned path must export {operation}");
+        let span = span.unwrap();
+        for field in [
+            "ironloom.project.id",
+            "ironloom.assignment.id",
+            "ironloom.worker.id",
+            "ironloom.worker.role",
+            "ironloom.attempt.fence",
+        ] {
+            assert!(
+                span.attributes
+                    .iter()
+                    .any(|value| value.key.as_str() == field),
+                "{operation} omits {field}"
+            );
+        }
+    }
+    assert!(
+        spans
+            .iter()
+            .filter(|span| span
+                .attributes
+                .iter()
+                .any(|field| field.key.as_str() == "operation"
+                    && field.value.as_str() == "engine.load"))
+            .all(|span| span
+                .attributes
+                .iter()
+                .any(|field| field.key.as_str() == "ironloom.model.id"))
+    );
+    assert!(!format!("{spans:?}").contains("Scripted local role result"));
+    telemetry.shutdown();
 }
 #[cfg(target_os = "linux")]
 struct LargeInstallation(Arc<ScriptDriver>);
@@ -1693,6 +1751,19 @@ async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_b
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; actual capacity refusal and original ledgers"]
 async fn resource_drain_waits_for_committed_terminal_events_after_wait_publication() {
+    use tracing::instrument::WithSubscriber;
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+            .build(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    async {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     use ironloom_storage::postgres::{
         Batch,
@@ -2111,6 +2182,40 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
         drop(changes);
         database.cleanup(fixture).await;
     }
+    }.with_subscriber(telemetry.dispatch()).await;
+    logger.force_flush().unwrap();
+    let logs = logs.get_emitted_logs().unwrap();
+    let records: Vec<_> = logs
+        .iter()
+        .filter(|log| {
+            log.record.attributes_iter().any(|(key, value)| {
+                key.as_str() == "operation"
+                    && value == &opentelemetry::logs::AnyValue::from("resource.wait")
+            })
+        })
+        .collect();
+    assert!(
+        !records.is_empty(),
+        "actual registered resource wait must emit its settled outcome"
+    );
+    for record in records {
+        for field in [
+            "ironloom.assignment.id",
+            "ironloom.run.id",
+            "ironloom.worker.id",
+            "ironloom.worker.role",
+            "ironloom.worker.name",
+        ] {
+            assert!(
+                record
+                    .record
+                    .attributes_iter()
+                    .any(|(key, _)| key.as_str() == field),
+                "operation omits {field}"
+            );
+        }
+    }
+    telemetry.shutdown();
 }
 
 #[cfg(target_os = "linux")]
@@ -2370,6 +2475,10 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
         assert_eq!(
             resumed_run.body["origin_session"], run.body["origin_session"],
             "controller must not replace execution identity"
+        );
+        assert_eq!(
+            resumed_run.body["run_id"], run.body["run_id"],
+            "new claim keeps the same logical run"
         );
         finish_configured_local(
             fixture.backend.clone().start_configured_assignment(resumed),

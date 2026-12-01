@@ -1,6 +1,6 @@
 //! Service-owned local residency and output lifetimes, independent of HTTP viewer lifetimes.
-use crate::backend::InferenceAdmission;
 use crate::backend::{EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, FactoryBackend};
+use crate::backend::{InferenceAdmission, telemetry};
 use futures_util::{FutureExt, future::Shared};
 use ironloom_core::{BoxFuture, InferenceId};
 use ironloom_models::{
@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const OUTPUT_CAPACITY: usize = 128;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,7 +32,7 @@ struct Work {
     shutdown: Option<OwnedTask>,
 }
 fn retain(task: BoxFuture<'static, Result<(), AdapterError>>) -> OwnedTask {
-    let original = tokio::spawn(task);
+    let original = tokio::spawn(task.in_current_span().with_current_subscriber());
     async move { original.await.map_err(|_| AdapterError::Unavailable)? }
         .boxed()
         .shared()
@@ -147,38 +148,56 @@ impl OwnedEngine {
         maintenance: Option<OwnedTask>,
         failure: Option<AdapterError>,
     ) -> Result<(), AdapterError> {
-        let mut result = failure.map_or(Ok(()), Err);
-        for original in tasks {
-            if let Err(error) = original.await {
-                result = Err(error);
+        let span = telemetry::worker_span(
+            telemetry::ENGINE_CLEANUP,
+            &self.binding.claim,
+            &self.binding.worker_id,
+            &self.binding.role_id,
+        );
+        async {
+            self.backend.record_engine_context(&self.binding).await;
+            let timing =
+                ironloom_observability::telemetry::Operation::start(telemetry::ENGINE_CLEANUP);
+            let result = async {
+                let mut result = failure.map_or(Ok(()), Err);
+                for original in tasks {
+                    if let Err(error) = original.await {
+                        result = Err(error);
+                    }
+                }
+                if result.is_ok() && !*self.stopped.borrow() {
+                    result = if self.load.get().is_none() {
+                        // The closed registration gate proves this inert handle never started a load.
+                        self.backend
+                            .engine_unloaded(&self.admission)
+                            .await
+                            .map_err(|_| AdapterError::Unavailable)
+                    } else {
+                        self.stop_engine(self.binding.clone(), true, true).await
+                    };
+                }
+                if result.is_err() {
+                    let _ = self.backend.engine_uncertain(&self.admission).await;
+                }
+                let confirmed_stop = result.is_ok();
+                self.stopped.send_replace(true);
+                if let Some(maintenance) = maintenance
+                    && let Err(error) = maintenance.await
+                    && !confirmed_stop
+                {
+                    // A renewal racing a confirmed original stop cannot revive that allocation.
+                    // Without stop proof its failure still preserves uncertainty, never release.
+                    let _ = self.backend.engine_uncertain(&self.admission).await;
+                    result = Err(error);
+                }
+                result
             }
+            .await;
+            telemetry::finish_adapter(timing, &result);
+            result
         }
-        if result.is_ok() && !*self.stopped.borrow() {
-            result = if self.load.get().is_none() {
-                // The closed registration gate proves this inert handle never started a load.
-                self.backend
-                    .engine_unloaded(&self.admission)
-                    .await
-                    .map_err(|_| AdapterError::Unavailable)
-            } else {
-                self.stop_engine(self.binding.clone(), true, true).await
-            };
-        }
-        if result.is_err() {
-            let _ = self.backend.engine_uncertain(&self.admission).await;
-        }
-        let confirmed_stop = result.is_ok();
-        self.stopped.send_replace(true);
-        if let Some(maintenance) = maintenance
-            && let Err(error) = maintenance.await
-            && !confirmed_stop
-        {
-            // A renewal racing a confirmed original stop cannot revive that allocation.
-            // Without stop proof its failure still preserves uncertainty, never release.
-            let _ = self.backend.engine_uncertain(&self.admission).await;
-            result = Err(error);
-        }
-        result
+        .instrument(span)
+        .await
     }
 
     async fn physical_load(self: &Arc<Self>) -> Result<Residency, AdapterError> {
@@ -220,27 +239,42 @@ impl OwnedEngine {
                     &self.work,
                     &mut work,
                     Box::pin(async move {
-                        let observed = owner
-                            .engine
-                            .load(
-                                owner.binding.load.clone(),
-                                owner.admission.reservations.clone(),
-                            )
-                            .await;
-                        let result = match observed {
-                            Ok(resident) => owner
-                                .backend
-                                .engine_loaded(&owner.admission, &resident)
-                                .await
-                                .map(|()| resident)
-                                .map_err(|_| AdapterError::Unavailable),
-                            Err(error) => {
-                                let _ = owner.backend.engine_uncertain(&owner.admission).await;
-                                Err(error)
-                            }
-                        };
-                        sender.send_replace(Some(result.clone()));
-                        result.map(|_| ())
+                        let span = telemetry::worker_span(
+                            telemetry::ENGINE_LOAD,
+                            &owner.binding.claim,
+                            &owner.binding.worker_id,
+                            &owner.binding.role_id,
+                        );
+                        async {
+                            owner.backend.record_engine_context(&owner.binding).await;
+                            let timing = ironloom_observability::telemetry::Operation::start(
+                                telemetry::ENGINE_LOAD,
+                            );
+                            let observed = owner
+                                .engine
+                                .load(
+                                    owner.binding.load.clone(),
+                                    owner.admission.reservations.clone(),
+                                )
+                                .await;
+                            let result = match observed {
+                                Ok(resident) => owner
+                                    .backend
+                                    .engine_loaded(&owner.admission, &resident)
+                                    .await
+                                    .map(|()| resident)
+                                    .map_err(|_| AdapterError::Unavailable),
+                                Err(error) => {
+                                    let _ = owner.backend.engine_uncertain(&owner.admission).await;
+                                    Err(error)
+                                }
+                            };
+                            telemetry::finish_adapter(timing, &result);
+                            sender.send_replace(Some(result.clone()));
+                            result.map(|_| ())
+                        }
+                        .instrument(span)
+                        .await
                     }),
                 )?;
             }
@@ -362,6 +396,7 @@ impl OwnedEngine {
         eviction: bool,
         shutdown: bool,
     ) -> Result<(), AdapterError> {
+        let observed_binding = binding.clone();
         let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let authority = EngineCallbacks::new(self.backend.clone(), binding, self.admission.clone())
             .with_stop_admission(admitted.clone());
@@ -375,27 +410,48 @@ impl OwnedEngine {
         let (sender, receiver) = oneshot::channel();
         let stop = self.start_owned(
             Box::pin(async move {
-                let stopped = match engine.unload(owner.admission.resident_id.clone()).await {
-                    Ok(()) => owner
-                        .backend
-                        .engine_unloaded(&owner.admission)
-                        .await
-                        .map_err(|_| AdapterError::Unavailable),
-                    Err(error) => Err(error),
-                };
-                if stopped.is_ok() {
-                    let _ = owner.stopped.send_replace(true);
-                } else if admitted.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = owner.backend.engine_uncertain(&owner.admission).await;
+                let span = telemetry::worker_span(
+                    if eviction {
+                        telemetry::ENGINE_EVICTION
+                    } else {
+                        telemetry::ENGINE_STOP
+                    },
+                    &observed_binding.claim,
+                    &observed_binding.worker_id,
+                    &observed_binding.role_id,
+                );
+                async {
+                    owner.backend.record_engine_context(&observed_binding).await;
+                    let timing = ironloom_observability::telemetry::Operation::start(if eviction {
+                        telemetry::ENGINE_EVICTION
+                    } else {
+                        telemetry::ENGINE_STOP
+                    });
+                    let stopped = match engine.unload(owner.admission.resident_id.clone()).await {
+                        Ok(()) => owner
+                            .backend
+                            .engine_unloaded(&owner.admission)
+                            .await
+                            .map_err(|_| AdapterError::Unavailable),
+                        Err(error) => Err(error),
+                    };
+                    if stopped.is_ok() {
+                        let _ = owner.stopped.send_replace(true);
+                    } else if admitted.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = owner.backend.engine_uncertain(&owner.admission).await;
+                    }
+                    telemetry::finish_adapter(timing, &stopped);
+                    // A disappearing eviction/unload caller cannot cancel an admitted physical stop.
+                    let _ = sender.send(stopped.clone());
+                    if stopped.is_err() && !admitted.load(std::sync::atomic::Ordering::Acquire) {
+                        // A rejected pre-admission stop did not alter the original kernel.
+                        Ok(())
+                    } else {
+                        stopped
+                    }
                 }
-                // A disappearing eviction/unload caller cannot cancel an admitted physical stop.
-                let _ = sender.send(stopped.clone());
-                if stopped.is_err() && !admitted.load(std::sync::atomic::Ordering::Acquire) {
-                    // A rejected pre-admission stop did not alter the original kernel.
-                    Ok(())
-                } else {
-                    stopped
-                }
+                .instrument(span)
+                .await
             }),
             shutdown,
         )?;

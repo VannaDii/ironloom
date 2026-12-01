@@ -42,11 +42,15 @@ impl FactoryBackend {
         let span = telemetry::response(&claim, &role, &request);
         tokio::spawn(
             async move {
-                let measurement = ironloom_observability::telemetry::Operation::start("inference");
+                let measurement =
+                    ironloom_observability::telemetry::Operation::start(telemetry::INFERENCE);
+                if let Some(run) = self.record_claim_context(&claim).await {
+                    telemetry::record_worker(&run, &role, &request.worker_id);
+                }
                 let owner = match self.owner_leases.acquire(&self.store, &claim).await {
                     Ok(owner) => owner,
                     Err(error) => {
-                        measurement.finish(false);
+                        telemetry::finish::<()>(measurement, &Err(error.clone()));
                         return Err(error);
                     }
                 };
@@ -72,6 +76,8 @@ impl FactoryBackend {
                     let run = self.prepare_response(&claim, &role, &request).await?;
                     self.record_project_name(&run).await;
                     telemetry::record_worker(&run, &role, &request.worker_id);
+                    telemetry::record_selection(&request.selection);
+                    self.record_worker_task(&run, &request.worker_id).await;
                     let (finished, completion) = tokio::sync::oneshot::channel::<()>();
                     let (stop, stopped) = tokio::sync::watch::channel(false);
                     let cutoff = self.clone().maintain_response(
@@ -119,7 +125,7 @@ impl FactoryBackend {
                 }
                 .await;
                 owner.finish().await;
-                measurement.finish(result.is_ok());
+                telemetry::finish(measurement, &result);
                 result
             }
             .instrument(span)
@@ -369,7 +375,7 @@ impl FactoryBackend {
             if let Some(cancellation) = cancellation {
                 let _ = cancellation.await;
             }
-        }.in_current_span())
+        }.in_current_span().with_current_subscriber())
     }
     // These are one-shot observations after an actual invalidation, never admission. Read current
     // session/control metadata before external authority, without retaining admission locks.
@@ -544,10 +550,18 @@ impl FactoryBackend {
             async move {
                 // Database persistence cannot delay the real provider stop request. Neither result
                 // alone proves termination; original stream terminal/uncertainty rules still apply.
-                let _ = tokio::join!(
+                let timing = ironloom_observability::telemetry::Operation::start(
+                    telemetry::INFERENCE_CANCEL,
+                );
+                let (receipt, stop) = tokio::join!(
                     service.record_response_cancel(&claim, &run, &request),
                     provider.cancel(request.inference_id.clone())
                 );
+                if receipt.is_ok() && stop.is_ok() {
+                    timing.cancelled();
+                } else {
+                    timing.failed("cancellation_unconfirmed");
+                }
             }
             .in_current_span()
             .with_current_subscriber(),

@@ -93,6 +93,7 @@ pub fn router(state: FactoryTransport) -> Router {
                 response
             },
         ))
+        .layer(middleware::from_fn(super::telemetry::observe))
         .with_state(state)
 }
 #[derive(Deserialize)]

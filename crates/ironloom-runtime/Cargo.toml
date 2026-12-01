@@ -57,6 +57,7 @@ libproc = "=0.15.0"
 sysctl = "=0.6.0"
 
 [dev-dependencies]
+tower-service.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 ed25519-dalek.workspace = true

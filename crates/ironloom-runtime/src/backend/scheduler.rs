@@ -98,11 +98,13 @@ impl FactoryBackend {
         let span = telemetry::assignment(&claim);
         tokio::spawn(
             async move {
-                let measurement = ironloom_observability::telemetry::Operation::start("assignment");
+                let measurement =
+                    ironloom_observability::telemetry::Operation::start(telemetry::ASSIGNMENT);
+                let _ = self.record_claim_context(&claim).await;
                 let owner = match self.owner_leases.acquire(&self.store, &claim).await {
                     Ok(owner) => owner,
                     Err(error) => {
-                        measurement.finish(false);
+                        telemetry::finish::<()>(measurement, &Err(error.clone()));
                         return Err(error);
                     }
                 };
@@ -157,7 +159,7 @@ impl FactoryBackend {
                 }
                 .await;
                 owner.finish().await;
-                measurement.finish(result.is_ok());
+                telemetry::finish(measurement, &result);
                 result
             }
             .instrument(span)

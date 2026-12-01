@@ -323,7 +323,7 @@ async fn payload_watermarks_reconnect_coalesce_and_quiet_revocation_without_stat
         .await
         .unwrap();
     seed.put("assignment", &id(assignment.as_str()), Some(&project), Some(&id(assignment.as_str())), None, &json!({
-        "assignment_id": assignment, "project_id": project, "conversation_id":"fixture-conversation", "turn_id":"fixture-turn", "operator_id":login.session.operator_id, "origin_session":login.session,
+        "assignment_id": assignment, "run_id":"fixture-run", "project_id": project, "conversation_id":"fixture-conversation", "turn_id":"fixture-turn", "operator_id":login.session.operator_id, "origin_session":login.session,
         "owner_node":"projection-node", "revision":"1", "state":"running", "pause_requested":false, "control_command":null, "control_operator":null, "next_roles":[], "roles":[], "models":[],
         "setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}
     })).await.unwrap();

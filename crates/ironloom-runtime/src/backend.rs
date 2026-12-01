@@ -36,7 +36,7 @@ mod configuration_bindings;
 mod controls;
 mod conversations;
 mod state_projections;
-mod telemetry;
+pub(crate) mod telemetry;
 pub use state_projections::{StateProjection, StateProjectionSubscription};
 mod credential_material;
 mod credentials;

@@ -14,6 +14,7 @@ pub fn sse_event(event: &ServiceEvent) -> Result<axum::response::sse::Event, Ser
 pub mod auth;
 /// Authenticated application commands and durable state queries.
 pub mod factory;
+mod telemetry;
 
 /// Read-only Flutter operator assets with service-prefix-aware navigation.
 pub mod operator_assets;
