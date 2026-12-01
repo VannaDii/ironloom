@@ -182,7 +182,7 @@ impl FactoryBackend {
                 .get(INTEGRATION_KIND, &key)
                 .await
                 .map_err(database)?
-                .map(|saved| integration_record(saved, claim))
+                .map(|saved| integration_record(saved, claim).map(Box::new))
                 .transpose()?;
             if let Some(saved) = &record {
                 if saved.target.task != task
@@ -208,13 +208,16 @@ impl FactoryBackend {
                     continue;
                 }
             } else {
-                let target = self
-                    .prepare_assignment_integration_target(claim, &task.worker, review)
-                    .await?;
+                let target = Box::pin(self.prepare_assignment_integration_target(
+                    claim,
+                    &task.worker,
+                    review,
+                ))
+                .await?;
                 if target.position() != position {
                     return Err(ServiceError::Conflict);
                 }
-                self.prepare_assignment_integration_round(claim, &task.worker, &target)
+                Box::pin(self.prepare_assignment_integration_round(claim, &task.worker, &target))
                     .await?;
             }
             if record
@@ -227,14 +230,14 @@ impl FactoryBackend {
                 {
                     return Ok(DeliveryIntegration::Boundary(boundary));
                 }
-                record = Some(integration_record(
+                record = Some(Box::new(integration_record(
                     self.store
                         .get(INTEGRATION_KIND, &key)
                         .await
                         .map_err(database)?
                         .ok_or(ServiceError::Conflict)?,
                     claim,
-                )?);
+                )?));
             }
             let record = record.ok_or(ServiceError::Conflict)?;
             let materialized = record.materialized.as_ref().ok_or(ServiceError::Conflict)?;
@@ -249,11 +252,11 @@ impl FactoryBackend {
                 let repaired = current.repair_materialization() == Some(materialized)
                     && self.delivery_round_completed(claim, &current).await?;
                 if !repaired {
-                    self.prepare_assignment_integration_repair_round(
+                    Box::pin(self.prepare_assignment_integration_repair_round(
                         claim,
                         &task.worker,
                         materialized,
-                    )
+                    ))
                     .await?;
                     match self
                         .drive_finalization_role(claim, &task.worker, providers, owner)
@@ -276,12 +279,12 @@ impl FactoryBackend {
                 round.integration_materialization() != Some(materialized)
                     || round.review() != review
             }) {
-                self.prepare_assignment_integration_finalization_round(
+                Box::pin(self.prepare_assignment_integration_finalization_round(
                     claim,
                     &task.worker,
                     materialized,
                     review,
-                )
+                ))
                 .await?;
             }
             match self
@@ -291,16 +294,16 @@ impl FactoryBackend {
                 AssignmentProgress::RoleWorkFinished(_) => {}
                 boundary => return Ok(DeliveryIntegration::Boundary(boundary)),
             }
-            let finished = integration_record(
+            let finished = Box::new(integration_record(
                 self.store
                     .get(INTEGRATION_KIND, &key)
                     .await
                     .map_err(database)?
                     .ok_or(ServiceError::Conflict)?,
                 claim,
-            )?;
+            )?);
             let result = finished.result.as_ref().ok_or(ServiceError::Conflict)?;
-            self.require_assignment_integration_result(claim, &task.worker, result)
+            Box::pin(self.require_assignment_integration_result(claim, &task.worker, result))
                 .await?;
         }
         // Source-changing materialization can complete before the finalization stage CAS on
