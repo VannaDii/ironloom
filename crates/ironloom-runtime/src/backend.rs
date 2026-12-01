@@ -61,7 +61,6 @@ pub use source_access::SourceAccessBinding;
 mod command_tools;
 #[cfg(target_os = "linux")]
 mod finalization;
-#[cfg(target_os = "linux")]
 mod owner_control;
 mod owner_lease;
 #[cfg(target_os = "linux")]
@@ -95,6 +94,7 @@ pub use gates::{AssignmentGateResults, RequiredGateResult};
 mod resource_observer;
 pub use resource_observer::SharedResourceObserver;
 mod resources;
+#[cfg(target_os = "linux")]
 pub(crate) use resources::EngineReservation;
 #[cfg(target_os = "linux")]
 mod resource_wait;
