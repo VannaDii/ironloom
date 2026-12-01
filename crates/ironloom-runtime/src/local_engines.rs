@@ -70,6 +70,34 @@ pub trait LocalEngineInstallation: Send + Sync {
     fn helper(&self) -> Option<EngineHelperPolicy>;
 }
 
+/// Inert existing embedded adapter; absent compiled support is explicitly unavailable.
+/// Construction never initializes an SDK worker or selects a model/device fallback.
+pub struct PinnedMistralInstallation {
+    driver: Arc<dyn Driver>,
+}
+impl PinnedMistralInstallation {
+    /// Accepts only the existing compiled adapter's exact version/backend contract.
+    pub fn new(capabilities: EngineCapabilities) -> Result<Self, ServiceError> {
+        let driver = ironloom_models::engines::compiled_mistral_driver(capabilities)
+            .map_err(|_| ServiceError::Unavailable)?;
+        Ok(Self { driver })
+    }
+}
+impl LocalEngineInstallation for PinnedMistralInstallation {
+    fn capabilities(&self) -> EngineCapabilities {
+        self.driver.capabilities()
+    }
+    fn driver(
+        &self,
+        _authority: Arc<dyn EngineAuthority>,
+    ) -> Result<Arc<dyn Driver>, AdapterError> {
+        Ok(self.driver.clone())
+    }
+    fn helper(&self) -> Option<EngineHelperPolicy> {
+        None
+    }
+}
+
 /// Explicit llama.cpp installation; the driver and helper policy share these exact pins.
 pub struct PinnedLlamaInstallation {
     capabilities: EngineCapabilities,

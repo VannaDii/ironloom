@@ -29,7 +29,6 @@ use std::{
     sync::Arc,
 };
 
-const CONFIGURATION_KIND: &str = "configuration";
 mod assignments;
 mod boundaries;
 mod commands;
@@ -93,6 +92,10 @@ mod owned_process;
 pub use gates::{AssignmentGateResults, RequiredGateResult};
 mod resource_observer;
 pub use resource_observer::SharedResourceObserver;
+#[cfg(target_os = "linux")]
+mod local_resources;
+#[cfg(target_os = "linux")]
+pub use local_resources::LocalResourceComposition;
 mod resources;
 #[cfg(target_os = "linux")]
 pub(crate) use resources::EngineReservation;
@@ -373,6 +376,7 @@ impl FactoryBackend {
         profiles: &[ModelProfileConfiguration],
         endpoints: &[ironloom_config::factory::ProviderEndpoint],
         preferences: &[ironloom_config::factory::DevicePreference],
+        devices: &[DeviceIdentity],
         mut batch: Option<&mut Batch>,
     ) -> Result<BTreeSet<ModelProfileId>, ServiceError> {
         let mut available = BTreeSet::new();
@@ -470,13 +474,8 @@ impl FactoryBackend {
                 {
                     continue;
                 }
-                if ironloom_config::team::permitted_devices(
-                    profile,
-                    None,
-                    preferences,
-                    &self.infrastructure.devices,
-                )
-                .is_empty()
+                if ironloom_config::team::permitted_devices(profile, None, preferences, devices)
+                    .is_empty()
                 {
                     continue;
                 }
@@ -493,6 +492,12 @@ impl FactoryBackend {
         local: Option<&StoredConfiguration>,
         mut batch: Option<&mut Batch>,
     ) -> Result<ConfigurationSnapshot, ServiceError> {
+        let discovered = match batch.as_deref_mut() {
+            Some(batch) if self.registered_local_resources() => {
+                self.configuration_batch_devices(batch).await?
+            }
+            _ => self.infrastructure.devices.clone(),
+        };
         let empty = BTreeSet::new();
         let facts = ReadinessFacts {
             usable_profiles: &empty,
@@ -511,7 +516,7 @@ impl FactoryBackend {
             global.and_then(|state| state.validation_revision),
             None,
             global.map(|state| &state.changes),
-            self.infrastructure.devices.clone(),
+            discovered.clone(),
             &facts,
         )
         .map_err(ServiceError::Validation)?;
@@ -525,7 +530,7 @@ impl FactoryBackend {
                 local.and_then(|state| state.validation_revision),
                 Some(&base),
                 local.map(|state| &state.changes),
-                self.infrastructure.devices.clone(),
+                discovered.clone(),
                 &facts,
             )
             .map_err(ServiceError::Validation)?
@@ -538,6 +543,7 @@ impl FactoryBackend {
                 &effective.models,
                 &effective.endpoints,
                 &effective.device_preferences,
+                &discovered,
                 batch.as_deref_mut(),
             )
             .await?;
@@ -601,6 +607,46 @@ impl FactoryBackend {
             Permission::View,
         )
         .await?;
+        if self.registered_local_resources() {
+            let mut tx = self
+                .store
+                .resource_configuration()
+                .await
+                .map_err(database)?;
+            let global = tx
+                .configuration_record(&configuration_key(None)?)
+                .await
+                .map_err(database)?
+                .map(|record| configuration_record(record, None))
+                .transpose()?;
+            let local = if let Some(project) = &project {
+                tx.configuration_record(&configuration_key(Some(project))?)
+                    .await
+                    .map_err(database)?
+                    .map(|record| configuration_record(record, Some(project)))
+                    .transpose()?
+            } else {
+                None
+            };
+            let enrollment = tx
+                .node_enrollment(&self.infrastructure.node_id)
+                .await
+                .map_err(database)?;
+            let catalog = tx.state().await.map_err(database)?;
+            let mut current = self.clone();
+            current.infrastructure.devices =
+                self.configuration_catalog_devices(catalog, enrollment)?;
+            tx.commit().await.map_err(database)?;
+            return current
+                .effective_configuration(
+                    &session.operator_id,
+                    project.as_ref(),
+                    global.as_ref(),
+                    local.as_ref(),
+                    None,
+                )
+                .await;
+        }
         let (global, local) = self.configuration_records(project.as_ref()).await?;
         self.effective_configuration(
             &session.operator_id,
@@ -1245,7 +1291,7 @@ fn configuration_key(project: Option<&ProjectId>) -> Result<ActorId, ServiceErro
     actor(
         &project
             .map(|id| format!("project:{}", id.as_str()))
-            .unwrap_or_else(|| "installation".into()),
+            .unwrap_or_else(|| INSTALLATION_CONFIGURATION_KEY.into()),
     )
 }
 fn configuration_record(

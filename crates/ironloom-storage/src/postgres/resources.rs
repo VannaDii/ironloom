@@ -85,6 +85,30 @@ async fn resource_transaction(
     })
 }
 impl ResourceTransaction {
+    /// Reads exact enrolled-node metadata on this existing resource transaction's connection.
+    /// Runtime retains installation/host binding checks; this port grants no capture authority.
+    pub async fn node_enrollment(
+        &mut self,
+        node: &ironloom_core::NodeId,
+    ) -> Result<Option<crate::factory::NodeEnrollment>, DatabaseError> {
+        let body: Option<Value> =
+            sqlx::query_scalar("SELECT enrollment FROM ironloom.nodes WHERE node_id=$1")
+                .bind(node.as_str())
+                .fetch_optional(&mut *self.tx)
+                .await?;
+        decode_enrollment(body, node)
+    }
+    /// Reads saved operator configuration on this same owning connection.
+    /// Runtime selects the already-authorized installation/project key. This fixed-kind metadata
+    /// port grants no worker admission; generic domain reads retain their dispatch-claim guard.
+    pub async fn configuration_record(
+        &mut self,
+        key: &ActorId,
+    ) -> Result<Option<Record>, DatabaseError> {
+        sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2")
+            .bind(ironloom_core::CONFIGURATION_KIND).bind(key.as_str())
+            .fetch_optional(&mut *self.tx).await?.map(record).transpose()
+    }
     /// Reads the original admitted inference under the existing dispatch and resource locks.
     /// Observation transactions cannot grant a request or borrow another assignment's identity.
     pub async fn inference_record(

@@ -33,6 +33,89 @@ impl ResourceObserverOwner {
 }
 
 impl FactoryBackend {
+    /// Resolves selected publication and installation policy on the existing owning connection.
+    /// Historical discovery supplies identity/address only; allocation still needs mapped pressure.
+    pub(super) async fn current_local_resources(
+        &self,
+        tx: &mut ResourceTransaction,
+        catalog: &ResourceCatalogData,
+    ) -> Result<Arc<LocalResources>, ServiceError> {
+        let installed = self
+            .local_resources
+            .as_ref()
+            .ok_or(ServiceError::Unavailable)?;
+        let Some(descriptor) = &installed.registered else {
+            return Ok(installed.clone());
+        };
+        let enrollment = tx
+            .node_enrollment(&self.infrastructure.node_id)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        if enrollment.host_id != descriptor.host
+            || enrollment.installation_id.as_str() != self.installation.as_str()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let policies = tx
+            .configuration_record(&configuration_key(None)?)
+            .await
+            .map_err(database)?
+            .map(|record| configuration_record(record, None))
+            .transpose()?
+            .and_then(|state| state.changes.pool_policies.clone())
+            .unwrap_or_default();
+        let configuration = descriptor_configuration(descriptor)?;
+        let publication = tx
+            .resource_discovery(&descriptor.host, &configuration)
+            .await
+            .map_err(database)?;
+        let views = if let Some((_, payload)) = publication {
+            let snapshot: DiscoverySnapshot =
+                serde_json::from_value(payload).map_err(|_| ServiceError::Unavailable)?;
+            if snapshot.descriptor != *descriptor || snapshot.received_at_ms.get() == 0 {
+                return Err(ServiceError::Conflict);
+            }
+            validate_discovery(descriptor, &snapshot.views)?;
+            snapshot.views
+        } else {
+            vec![]
+        };
+        // Retain every actual view for exact capture validation, including unconfigured pools.
+        // Only explicit canonical policies select publication/allocation interests below.
+        let mut configured = Vec::new();
+        for policy in policies {
+            let Some(mapping) = catalog.ledger.devices.iter().find(|mapping| {
+                mapping.pool_id == policy.pool_id
+                    && mapping.evidence.view_id == policy.pool_id
+                    && mapping.evidence.parent_id.is_none()
+            }) else {
+                continue;
+            };
+            if !views.iter().any(|view| {
+                view.identity.parent_id.is_none()
+                    && view.identity.host_id == descriptor.host
+                    && view.identity.hardware_key == mapping.evidence.hardware_key
+            }) {
+                continue;
+            }
+            configured.push(PoolPolicy {
+                device_id: policy.pool_id.clone(),
+                headroom_bytes: policy.headroom_bytes,
+                concurrency: policy.concurrency,
+                observation_max_age_ms: policy.observation_max_age_ms,
+            });
+        }
+        let mut resolved = LocalResources::new(
+            installed.root.clone(),
+            installed.engines.clone(),
+            views,
+            configured,
+            installed.owner_lease_ms,
+        )?;
+        resolved.registered = Some(descriptor.clone());
+        Ok(Arc::new(resolved))
+    }
     /// Claims this installation's enrolled physical host and selected immutable observer.
     /// This starts only the common lease runner, never a device capture or polling loop.
     pub async fn start_resource_observer(
@@ -42,7 +125,9 @@ impl FactoryBackend {
     ) -> Result<ResourceObserverOwner, ServiceError> {
         let mut tx = self.store.resource_observation().await.map_err(database)?;
         let (_, catalog) = resource_state(&mut tx).await?;
-        let binding = self.resource_observer_binding(devices, instance, &catalog)?;
+        let binding = self
+            .resource_observer_binding(&mut tx, devices, instance, &catalog)
+            .await?;
         tx.commit().await.map_err(database)?;
         let claim = self
             .store
@@ -74,8 +159,9 @@ impl FactoryBackend {
         self.refresh_resource_capture(None, devices, Some(owner))
             .await
     }
-    fn resource_observer_binding(
+    async fn resource_observer_binding(
         &self,
+        tx: &mut ResourceTransaction,
         devices: &NativeDevices,
         instance: &ActorId,
         catalog: &ResourceCatalogData,
@@ -86,11 +172,11 @@ impl FactoryBackend {
             .devices
             .iter()
             .any(|mapping| mapping.evidence.host_id == *host);
-        let Some(local) = self
-            .local_resources
-            .as_ref()
-            .filter(|local| mapped && !local.policies.is_empty())
-        else {
+        let local = match self.local_resources.as_ref() {
+            Some(_) => Some(self.current_local_resources(tx, catalog).await?),
+            None => None,
+        };
+        let Some(local) = local.filter(|local| mapped && !local.policies.is_empty()) else {
             return Ok(ObserverBinding {
                 node_id: self.infrastructure.node_id.clone(),
                 instance: instance.clone(),
@@ -116,13 +202,20 @@ impl FactoryBackend {
                         && mapping.evidence.scope == view.scope
                 })
                 .ok_or(ServiceError::Conflict)?;
-            pools.insert(mapping.pool_id.clone());
+            if local.policies.iter().any(|policy| {
+                policy.device_id == mapping.pool_id || policy.device_id == mapping.evidence.view_id
+            }) {
+                pools.insert(mapping.pool_id.clone());
+            }
             views.push(mapping);
         }
         for policy in &local.policies {
             let mapping = views
                 .iter()
-                .find(|mapping| mapping.evidence.view_id == policy.device_id)
+                .find(|mapping| {
+                    mapping.evidence.view_id == policy.device_id
+                        || mapping.pool_id == policy.device_id
+                })
                 .ok_or(ServiceError::Conflict)?;
             let pool = catalog
                 .ledger
@@ -172,7 +265,9 @@ impl FactoryBackend {
     ) -> Result<(ObserverBinding, Option<std::time::Duration>), ServiceError> {
         let mut tx = self.store.resource_observation().await.map_err(database)?;
         let (_, catalog) = resource_state(&mut tx).await?;
-        let binding = self.resource_observer_binding(devices, instance, &catalog)?;
+        let binding = self
+            .resource_observer_binding(&mut tx, devices, instance, &catalog)
+            .await?;
         let now = tx.database_time_ms().await.map_err(database)?;
         let mut delay = None;
         for id in binding.target.pools() {
@@ -217,7 +312,9 @@ impl FactoryBackend {
         }
         let mut tx = self.store.resource_observation().await.map_err(database)?;
         let (revision, catalog) = resource_state(&mut tx).await?;
-        if self.resource_observer_binding(devices, &owner.claim.binding.instance, &catalog)?
+        if self
+            .resource_observer_binding(&mut tx, devices, &owner.claim.binding.instance, &catalog)
+            .await?
             != owner.claim.binding
         {
             return Err(ServiceError::Conflict);
@@ -235,7 +332,14 @@ impl FactoryBackend {
         let mut tx = self.store.resource_observation().await.map_err(database)?;
         let (current, catalog) = resource_state(&mut tx).await?;
         if current != revision
-            || self.resource_observer_binding(devices, &owner.claim.binding.instance, &catalog)?
+            || self
+                .resource_observer_binding(
+                    &mut tx,
+                    devices,
+                    &owner.claim.binding.instance,
+                    &catalog,
+                )
+                .await?
                 != owner.claim.binding
         {
             return Err(ServiceError::Conflict);
@@ -375,16 +479,23 @@ impl FactoryBackend {
         }
         let mut transaction = self.refresh_transaction(session).await?;
         let (captured, captured_catalog) = resource_state(&mut transaction).await?;
+        let local = self
+            .current_local_resources(&mut transaction, &captured_catalog)
+            .await?;
         transaction
             .require_resource_capture(&enrollment.host_id, claim)
             .await
             .map_err(database)?;
         if let Some(owner) = claim
-            && self.resource_observer_binding(
-                devices,
-                &owner.binding.instance,
-                &captured_catalog,
-            )? != owner.binding
+            && self
+                .resource_observer_binding(
+                    &mut transaction,
+                    devices,
+                    &owner.binding.instance,
+                    &captured_catalog,
+                )
+                .await?
+                != owner.binding
         {
             return Err(ServiceError::Conflict);
         }
@@ -493,7 +604,14 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         if let Some(owner) = claim {
-            if self.resource_observer_binding(devices, &owner.binding.instance, &next)?
+            if self
+                .resource_observer_binding(
+                    &mut transaction,
+                    devices,
+                    &owner.binding.instance,
+                    &next,
+                )
+                .await?
                 != owner.binding
             {
                 return Err(ServiceError::Conflict);
@@ -533,8 +651,13 @@ struct DiscoverySnapshot {
     received_at_ms: Counter,
 }
 fn discovery_configuration(devices: &NativeDevices) -> Result<ActorId, ServiceError> {
+    descriptor_configuration(devices.descriptor())
+}
+fn descriptor_configuration(
+    descriptor: &ironloom_models::devices::native::NativeObserverDescriptor,
+) -> Result<ActorId, ServiceError> {
     actor(&hex::encode(Sha256::digest(
-        serde_json::to_vec(devices.descriptor()).map_err(|_| ServiceError::Unavailable)?,
+        serde_json::to_vec(descriptor).map_err(|_| ServiceError::Unavailable)?,
     )))
 }
 fn validate_discovery(
