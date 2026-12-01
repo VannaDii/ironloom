@@ -7,6 +7,7 @@ import 'instructions.dart';
 import 'endpoint_editors.dart';
 import 'local_binding_editor.dart';
 import 'validation_settings.dart';
+import 'publication_settings.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -224,6 +225,14 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         if (widget.project == null) ProjectConfiguration(client: widget.client),
         Instructions(client: widget.client, project: widget.project),
+        if (widget.project != null && settings != null)
+          PublicationSettings(
+            key: ValueKey(
+              'publication:${widget.project!.value}:${settings.revision}',
+            ),
+            value: settings.publication,
+            onSave: (value) => save(ConfigurationChange(publication: value)),
+          ),
         if (widget.project != null && settings != null)
           ValidationSettings(
             key: ValueKey(

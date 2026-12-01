@@ -31,6 +31,12 @@ pub fn effective_snapshot(
         current: revision,
         git_identity: git_identity_revision,
     } = revision;
+    let publication = changes
+        .and_then(|change| change.publication.clone())
+        .or_else(|| {
+            base.filter(|base| project.is_some() && base.project_id == project)
+                .and_then(|base| base.publication.clone())
+        });
     let validation = changes
         .and_then(|change| change.validation.clone())
         .or_else(|| {
@@ -74,6 +80,7 @@ pub fn effective_snapshot(
         .or_else(|| base.map(|base| base.source_accounts.clone()))
         .unwrap_or_default();
     ConfigurationSnapshot::new(ConfigurationSnapshotData {
+        publication,
         git_identity_revision: git_identity_revision
             .or_else(|| base.and_then(|base| base.git_identity_revision)),
         validation,
@@ -98,6 +105,10 @@ pub fn merge_overrides(
 ) -> Result<ConfigurationChange, ValidationErrors> {
     use crate::factory::ConfigurationChangeData;
     ConfigurationChange::new(ConfigurationChangeData {
+        publication: change
+            .publication
+            .clone()
+            .or_else(|| previous.and_then(|value| value.publication.clone())),
         validation: change
             .validation
             .clone()
@@ -151,6 +162,7 @@ mod tests {
             "device_preferences":[],"endpoints":[],"source_accounts":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
         })).unwrap();
         let change = ConfigurationChange::new(ConfigurationChangeData {
+            publication: None,
             validation: None,
             setup: None,
             roles: None,

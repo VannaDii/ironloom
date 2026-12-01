@@ -110,6 +110,39 @@ SourceAccountBinding, SourceAccountBindingData {
     access: SourceAccountAccess,
 } |value| { let _=value; Ok(()) }
 }
+ironloom_core::contract! {
+/// Explicit GitHub publication target, separate from project import provenance and delivery consent.
+PublicationDestination, PublicationDestinationData {
+    /// Exact GitHub owner/repository selected by the project manager.
+    repository: ironloom_core::RepositorySlug,
+    /// Protected credential reference; saving this value never exposes or uses its secret.
+    credential_id: CredentialId,
+    /// Exact branch to publish; never inferred from the imported repository.
+    branch: ironloom_core::BranchName,
+    /// Exact base branch for the proposed pull request.
+    base_branch: ironloom_core::BranchName,
+} |value| {
+    for (field, branch) in [("branch", &value.branch), ("base_branch", &value.base_branch)] {
+        let text = branch.as_str();
+        if text == "HEAD" || text.starts_with('-') || text.ends_with('.') || text.contains("@{")
+            || text.chars().any(|character| character.is_ascii_control() || [':', '?', '*', '[', '^', '~'].contains(&character))
+            || text.split('/').any(|component| component.starts_with('.') || component.ends_with(".lock")) {
+            return Err(ValidationErrors::field(field, "invalid_publication_branch"));
+        }
+    }
+    if value.branch == value.base_branch {
+        return Err(ValidationErrors::field("base_branch", "distinct_publication_branch_required"));
+    }
+    Ok(())
+}
+}
+ironloom_core::contract! {
+/// Project-only publication selection; an explicit absent destination disables publication routing.
+ProjectPublication, ProjectPublicationData {
+    /// None explicitly clears the target; it does not select an imported or default repository.
+    destination: Option<PublicationDestination>,
+} |value| { let _=value; Ok(()) }
+}
 /// Required explicit setup choice; no implicit default.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
