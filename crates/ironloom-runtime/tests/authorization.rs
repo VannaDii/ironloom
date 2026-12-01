@@ -379,10 +379,20 @@ async fn coordinated_live_grants_keep_private_projects_and_credential_management
         AuthorizationOutcome::Denied
     );
     // Assignment rights are derived from their actual project, never fabricated actor grants.
+    let read_operator = OperatorId::new(format!("source-reader-{}", uuid::Uuid::new_v4())).unwrap();
+    store
+        .register_local(
+            &read_operator,
+            read_operator.as_str(),
+            "unused-fixture-hash",
+        )
+        .await
+        .unwrap();
+    let read_actor = format!("operator:{}", read_operator.as_str());
     let source_parent = relation("project:scope-a", "project", "assignment:source-a");
     let destination_parent = relation("project:scope-a", "project", "assignment:assignment-a");
-    let human_view = relation("operator:bob", "viewer", "project:scope-a");
-    let human_operate = relation("operator:bob", "operator", "project:scope-a");
+    let human_view = relation(&read_actor, "viewer", "project:scope-a");
+    let human_operate = relation(&read_actor, "operator", "project:scope-a");
     let delegation = relation("worker:worker-a", "delegated", "assignment:assignment-a");
     reopened
         .write(vec![source_parent.clone(), human_view.clone()], vec![])
@@ -390,7 +400,7 @@ async fn coordinated_live_grants_keep_private_projects_and_credential_management
         .unwrap();
     let source_request = || {
         delegated(check(
-            &bob,
+            &read_operator,
             ResourceKind::Assignment,
             "source-a",
             Some("scope-a"),
@@ -400,7 +410,7 @@ async fn coordinated_live_grants_keep_private_projects_and_credential_management
     assert_eq!(
         reopened
             .check(check(
-                &bob,
+                &read_operator,
                 ResourceKind::Assignment,
                 "source-a",
                 Some("scope-a"),
@@ -425,7 +435,7 @@ async fn coordinated_live_grants_keep_private_projects_and_credential_management
     assert_eq!(
         reopened
             .check(delegated(check(
-                &bob,
+                &read_operator,
                 ResourceKind::Assignment,
                 "source-a",
                 Some("scope-a"),
@@ -459,7 +469,7 @@ async fn coordinated_live_grants_keep_private_projects_and_credential_management
         .write(
             vec![
                 relation("project:scope-b", "project", "assignment:foreign-source"),
-                relation("operator:bob", "viewer", "project:scope-b"),
+                relation(&read_actor, "viewer", "project:scope-b"),
             ],
             vec![],
         )
@@ -473,7 +483,7 @@ async fn coordinated_live_grants_keep_private_projects_and_credential_management
         assert_eq!(
             reopened
                 .check(delegated(check(
-                    &bob,
+                    &read_operator,
                     ResourceKind::Assignment,
                     source,
                     Some(project),
