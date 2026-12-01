@@ -70,6 +70,11 @@ fn marked_body(request: &PublicationRequest) -> String {
         request.operation.as_str()
     )
 }
+fn repository_matches(selected: &RepositorySlug, observed: &Value) -> bool {
+    observed
+        .as_str()
+        .is_some_and(|name| selected.as_str().eq_ignore_ascii_case(name))
+}
 fn observed(
     request: &PublicationRequest,
     value: &Value,
@@ -79,8 +84,8 @@ fn observed(
         || value["head"]["ref"] != request.branch.as_str()
         || value["base"]["ref"] != request.base_branch.as_str()
         || value["head"]["sha"] != request.commit.as_str()
-        || value["head"]["repo"]["full_name"] != request.repository.as_str()
-        || value["base"]["repo"]["full_name"] != request.repository.as_str()
+        || !repository_matches(&request.repository, &value["head"]["repo"]["full_name"])
+        || !repository_matches(&request.repository, &value["base"]["repo"]["full_name"])
         || value["title"] != request.title
         || value["body"] != marked_body(request)
         || !matches!(value["state"].as_str(), Some("open" | "closed"))
@@ -91,7 +96,9 @@ fn observed(
         number: Counter::new(number),
         url: format!(
             "https://github.com/{}/pull/{number}",
-            request.repository.as_str()
+            value["base"]["repo"]["full_name"]
+                .as_str()
+                .ok_or_else(exact_error)?
         ),
         open: value["state"] == "open",
     })
@@ -297,6 +304,36 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+    #[test]
+    fn canonical_repository_case_is_the_same_destination_but_branch_case_is_exact() {
+        let original = request();
+        let mut selected = (*original).clone();
+        selected.repository = RepositorySlug::new("OWNER/Repo").unwrap();
+        let selected = PublicationRequest::new(selected).unwrap();
+        let mut response = pr(&selected);
+        response["head"]["repo"]["full_name"] = Value::String("owner/repo".into());
+        response["base"]["repo"]["full_name"] = Value::String("Owner/Repo".into());
+        let transport = script(vec![
+            (201, response.clone()),
+            (200, serde_json::json!([response.clone()])),
+        ]);
+        let client = GitHubApiClient::new("token", transport);
+        let created = client.create_publication(&selected).unwrap();
+        assert_eq!(
+            client.observe_publication(&selected).unwrap().as_ref(),
+            Some(&created)
+        );
+        assert_eq!(
+            selected.repository.as_str(),
+            "OWNER/Repo",
+            "original spelling remains immutable"
+        );
+        response["head"]["ref"] = Value::String("Delivery/exact".into());
+        assert!(observed(&selected, &response).is_err());
+        response = pr(&selected);
+        response["base"]["repo"]["full_name"] = Value::String("other/repo".into());
+        assert!(observed(&selected, &response).is_err());
     }
     #[test]
     fn anonymous_writes_and_duplicate_receipts_fail_closed() {

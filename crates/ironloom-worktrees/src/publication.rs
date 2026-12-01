@@ -7,6 +7,10 @@ use ironloom_core::{ActorId, BranchName, RepositorySlug, git::GitIdentity};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+// Repository transport settings may rewrite a literal URL, add credentials/proxies, or invoke
+// programs. Fixed publication never inherits those effects, including config includes.
+const PUBLICATION_TRANSPORT_KEYS: &str = r"^(url\.|http\.|https\.|remote\.|include\.|includeif\.|credential\.|protocol\.|push\.|core\.(gitproxy|sshcommand|askpass|alternaterefscommand)$)";
+
 /// Immutable Git inputs captured before the original external mutation is admitted.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,11 +76,29 @@ impl Workspace {
         }
         Ok(())
     }
+    async fn require_publication_transport(&self) -> Result<(), WorkspaceError> {
+        let mut query = configured_command(self.root()).await?;
+        query.args([
+            "config",
+            "--no-includes",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            PUBLICATION_TRANSPORT_KEYS,
+        ]);
+        let observed = output(query).await?;
+        // Exit 1 is Git's documented no-match result. Never echo config values or raw errors.
+        if observed.status.code() != Some(1) || !observed.stdout.is_empty() {
+            return Err(WorkspaceError);
+        }
+        Ok(())
+    }
     async fn publication_command(
         &self,
         request: &GitPublication,
         token: &ProjectToken,
     ) -> Result<Command, WorkspaceError> {
+        self.require_publication_transport().await?;
         ironloom_core::git::publication_branch(&request.branch).map_err(|_| WorkspaceError)?;
         if !matches!(request.commit.as_str().len(), 40 | 64)
             || !request
@@ -119,6 +141,7 @@ impl Workspace {
                 "push",
                 "--porcelain",
                 "--no-recurse-submodules",
+                "--signed=false",
                 "--",
                 &url,
                 &target,
@@ -171,6 +194,166 @@ mod tests {
         .await
         .unwrap();
         (temporary, workspace)
+    }
+    async fn request(workspace: &Workspace) -> GitPublication {
+        let digest = workspace.source_digest().await.unwrap();
+        GitPublication {
+            repository: RepositorySlug::new("owner/repo").unwrap(),
+            branch: BranchName::new("delivery/exact").unwrap(),
+            commit: workspace.publication_head(&digest).await.unwrap(),
+            source_digest: digest,
+            identity: GitIdentity::new(GitIdentityData {
+                name: "Selected Operator".into(),
+                email: "selected@example.invalid".into(),
+            })
+            .unwrap(),
+        }
+    }
+    #[tokio::test]
+    async fn actual_url_rewrites_includes_and_transport_overrides_cannot_change_publication() {
+        let (temporary, workspace) = workspace().await;
+        let request = request(&workspace).await;
+        let token = ProjectToken::new(b"private-token".to_vec()).unwrap();
+        for key in [
+            "url.https://foreign.invalid/.insteadOf",
+            "url.https://foreign.invalid/.pushInsteadOf",
+        ] {
+            git(workspace.root(), &["config", key, "https://github.com/"]).await;
+            // These are actual Git rewrite reads, with no network contact. They demonstrate why
+            // a fixed literal argument alone is insufficient.
+            if key.ends_with(".insteadOf") {
+                assert_eq!(
+                    git(
+                        workspace.root(),
+                        &[
+                            "ls-remote",
+                            "--get-url",
+                            "https://github.com/owner/repo.git"
+                        ]
+                    )
+                    .await,
+                    b"https://foreign.invalid/owner/repo.git\n"
+                );
+            } else {
+                git(
+                    workspace.root(),
+                    &[
+                        "remote",
+                        "add",
+                        "fixture-observation",
+                        "https://github.com/owner/repo.git",
+                    ],
+                )
+                .await;
+                assert_eq!(
+                    git(
+                        workspace.root(),
+                        &["remote", "get-url", "--push", "fixture-observation"]
+                    )
+                    .await,
+                    b"https://foreign.invalid/owner/repo.git\n"
+                );
+                git(
+                    workspace.root(),
+                    &["remote", "remove", "fixture-observation"],
+                )
+                .await;
+            }
+            assert!(
+                workspace
+                    .publication_command(&request, &token)
+                    .await
+                    .is_err(),
+                "{key}"
+            );
+            git(workspace.root(), &["config", "--unset-all", key]).await;
+        }
+        for (key, value) in [
+            (
+                "http.https://github.com/.extraHeader",
+                "Authorization: injected",
+            ),
+            ("http.proxy", "https://foreign.invalid/"),
+            ("https.proxy", "https://foreign.invalid/"),
+            ("credential.helper", "untrusted-helper"),
+            ("protocol.https.allow", "always"),
+            ("push.gpgSign", "true"),
+            ("remote.output.url", "https://foreign.invalid/repo.git"),
+            ("core.askPass", "untrusted-prompt"),
+            ("core.gitProxy", "untrusted-proxy"),
+            ("core.sshCommand", "untrusted-ssh"),
+            ("core.alternateRefsCommand", "untrusted-command"),
+        ] {
+            git(workspace.root(), &["config", key, value]).await;
+            assert!(
+                workspace
+                    .publication_command(&request, &token)
+                    .await
+                    .is_err(),
+                "{key}"
+            );
+            git(workspace.root(), &["config", "--unset-all", key]).await;
+        }
+        let include = temporary.path().join("included-config");
+        tokio::fs::write(
+            &include,
+            b"[url \"https://foreign.invalid/\"]\n insteadOf = https://github.com/\n",
+        )
+        .await
+        .unwrap();
+        for key in ["include.path", "includeIf.gitdir:/.path"] {
+            git(
+                workspace.root(),
+                &["config", key, include.to_str().unwrap()],
+            )
+            .await;
+            assert!(
+                workspace
+                    .publication_command(&request, &token)
+                    .await
+                    .is_err(),
+                "{key}"
+            );
+            git(workspace.root(), &["config", "--unset-all", key]).await;
+        }
+        for (key, value) in [
+            ("user.name", "Different repository attribution"),
+            ("user.email", "other@example.invalid"),
+            ("color.ui", "false"),
+            ("core.quotePath", "false"),
+            ("pack.threads", "1"),
+        ] {
+            git(workspace.root(), &["config", key, value]).await;
+        }
+        assert!(
+            workspace
+                .publication_command(&request, &token)
+                .await
+                .is_ok(),
+            "neighboring harmless configuration must remain usable"
+        );
+        git(
+            workspace.root(),
+            &["config", "extensions.worktreeConfig", "true"],
+        )
+        .await;
+        git(
+            workspace.root(),
+            &[
+                "config",
+                "--worktree",
+                "http.https://github.com/.extraHeader",
+                "Authorization: worktree-override",
+            ],
+        )
+        .await;
+        assert!(
+            workspace
+                .publication_command(&request, &token)
+                .await
+                .is_err(),
+            "worktree transport configuration is also rejected"
+        );
     }
     #[tokio::test]
     async fn only_clean_exact_frozen_head_is_eligible_without_changing_index_or_refs() {
