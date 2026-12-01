@@ -2920,6 +2920,7 @@
         "roles": [],
         "models": [],
         "device_preferences": [],
+        "pool_policies": [],
         "discovered_devices": [],
         "execution_ready": false,
         "unmet_prerequisites": [
@@ -2940,6 +2941,7 @@
         "roles": [],
         "models": [],
         "device_preferences": [],
+        "pool_policies": [],
         "discovered_devices": [],
         "execution_ready": true,
         "unmet_prerequisites": [
@@ -4603,6 +4605,7 @@
         ],
         "models": [],
         "device_preferences": [],
+        "pool_policies": [],
         "discovered_devices": [],
         "execution_ready": false,
         "unmet_prerequisites": [
@@ -6886,6 +6889,7 @@
         "roles": [],
         "models": [],
         "device_preferences": [],
+        "pool_policies": [],
         "discovered_devices": [],
         "execution_ready": false,
         "unmet_prerequisites": [
