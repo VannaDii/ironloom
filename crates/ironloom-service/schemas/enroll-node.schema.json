@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/EnrollNodeData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "CommandId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom CommandId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "CredentialId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom CredentialId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "EnrollNodeData": {
+      "description": "Unchecked construction draft for `EnrollNode`; validate before use.",
+      "type": "object",
+      "properties": {
+        "command_id": {
+          "description": "Actor-scoped immutable enrollment command identity.",
+          "$ref": "#/$defs/CommandId"
+        },
+        "host_id": {
+          "description": "Provisioned physical host shared by all views of this machine.",
+          "$ref": "#/$defs/HostId"
+        },
+        "key_access_ref": {
+          "description": "Infrastructure-provisioned wrapped-key access reference, not plaintext key material.",
+          "$ref": "#/$defs/CredentialId"
+        },
+        "node_id": {
+          "description": "Must equal the receiving service's configured stable identity.",
+          "$ref": "#/$defs/NodeId"
+        },
+        "protocol_revision": {
+          "description": "Explicit coordinated installation protocol revision.",
+          "$ref": "#/$defs/Counter"
+        },
+        "public_key": {
+          "description": "Provisioned public node authentication key; never a generated browser secret.",
+          "$ref": "#/$defs/ActorId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "command_id",
+        "node_id",
+        "host_id",
+        "public_key",
+        "key_access_ref",
+        "protocol_revision"
+      ]
+    },
+    "HostId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom HostId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "NodeId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom NodeId value.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

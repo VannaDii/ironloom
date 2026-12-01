@@ -1027,6 +1027,29 @@ impl Batch {
                 .await?;
         decode_enrollment(body, node)
     }
+    /// Enrolls one installation-bound node within the caller's existing authorized command.
+    /// Existing enrollment is immutable: only an exact replay may reuse its node identity.
+    pub async fn enroll_node(
+        &mut self,
+        enrollment: &crate::factory::NodeEnrollment,
+    ) -> Result<(), DatabaseError> {
+        let installation: String =
+            sqlx::query_scalar("SELECT installation_id FROM ironloom.installation WHERE singleton")
+                .fetch_one(&mut *self.tx)
+                .await?;
+        if installation != enrollment.installation_id.as_str() {
+            return Err(DatabaseError::Conflict);
+        }
+        let body = serde_json::to_value(enrollment).map_err(|_| DatabaseError::Corrupt)?;
+        let changed = sqlx::query("INSERT INTO ironloom.nodes(node_id,host_id,approved_by,enrollment) VALUES($1,$2,$3,$4) ON CONFLICT(node_id) DO UPDATE SET enrollment=EXCLUDED.enrollment WHERE ironloom.nodes.enrollment=EXCLUDED.enrollment")
+            .bind(enrollment.node_id.as_str()).bind(enrollment.host_id.as_str())
+            .bind(enrollment.approved_by.as_str()).bind(body)
+            .execute(&mut *self.tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
+    }
     /// Lists bounded current records inside this transaction, preserving one mutation's locks.
     pub async fn list(
         &mut self,

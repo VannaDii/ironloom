@@ -5233,6 +5233,73 @@ final class SessionSummary implements WireModel {
   };
 }
 
+final class EnrollNode implements WireModel {
+  factory EnrollNode({
+    required CommandId commandId,
+    required NodeId nodeId,
+    required HostId hostId,
+    required ActorId publicKey,
+    required CredentialId keyAccessRef,
+    required Counter protocolRevision,
+  }) => EnrollNode.fromJson({
+    'command_id': _json(commandId),
+    'node_id': _json(nodeId),
+    'host_id': _json(hostId),
+    'public_key': _json(publicKey),
+    'key_access_ref': _json(keyAccessRef),
+    'protocol_revision': _json(protocolRevision),
+  });
+  EnrollNode._(
+    this.commandId,
+    this.nodeId,
+    this.hostId,
+    this.publicKey,
+    this.keyAccessRef,
+    this.protocolRevision,
+  );
+  factory EnrollNode.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "command_id",
+      "node_id",
+      "host_id",
+      "public_key",
+      "key_access_ref",
+      "protocol_revision",
+    ]);
+    final value = EnrollNode._(
+      r.read('command_id', CommandId.fromJson),
+      r.read('node_id', NodeId.fromJson),
+      r.read('host_id', HostId.fromJson),
+      r.read('public_key', ActorId.fromJson),
+      r.read('key_access_ref', CredentialId.fromJson),
+      r.read('protocol_revision', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final CommandId commandId;
+  final NodeId nodeId;
+  final HostId hostId;
+  final ActorId publicKey;
+  final CredentialId keyAccessRef;
+  final Counter protocolRevision;
+  @override
+  void validate() {
+    _positive('protocol_revision', protocolRevision);
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'command_id': _json(commandId),
+    'node_id': _json(nodeId),
+    'host_id': _json(hostId),
+    'public_key': _json(publicKey),
+    'key_access_ref': _json(keyAccessRef),
+    'protocol_revision': _json(protocolRevision),
+  };
+}
+
 final class ConversationSnapshot implements WireModel {
   factory ConversationSnapshot({
     required SessionSummary session,

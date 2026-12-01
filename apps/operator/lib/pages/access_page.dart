@@ -18,6 +18,10 @@ class _AccessPageState extends State<AccessPage> {
   final label = TextEditingController(),
       node = TextEditingController(),
       registration = TextEditingController(),
+      host = TextEditingController(),
+      nodeKey = TextEditingController(),
+      keyAccess = TextEditingController(),
+      protocol = TextEditingController(),
       grantee = TextEditingController();
   NativeConnectionState? connection;
   final grants = <Permission>{};
@@ -29,7 +33,16 @@ class _AccessPageState extends State<AccessPage> {
 
   @override
   void dispose() {
-    for (final field in [label, node, registration, grantee]) {
+    for (final field in [
+      label,
+      node,
+      registration,
+      grantee,
+      host,
+      nodeKey,
+      keyAccess,
+      protocol,
+    ]) {
       field.dispose();
     }
     super.dispose();
@@ -70,6 +83,25 @@ class _AccessPageState extends State<AccessPage> {
       ),
     );
     await load();
+  }
+
+  Future<void> enrollNode() async {
+    final enrolled = await widget.client.enrollNode(
+      EnrollNode(
+        commandId: CommandId(const Uuid().v4()),
+        nodeId: NodeId(node.text.trim()),
+        hostId: HostId(host.text.trim()),
+        publicKey: ActorId(nodeKey.text.trim()),
+        keyAccessRef: CredentialId(keyAccess.text.trim()),
+        protocolRevision: Counter(protocol.text.trim()),
+      ),
+    );
+    if (mounted) {
+      setState(
+        () => notice =
+            'Enrolled ${enrolled.nodeId.value} on ${enrolled.hostId.value}',
+      );
+    }
   }
 
   Future<void> inspectNode() async {
@@ -306,6 +338,30 @@ class _AccessPageState extends State<AccessPage> {
           ],
         ),
       Section(
+        'Service node enrollment',
+        children: [
+          const Text(
+            'An administrator enrolls this service’s configured node using infrastructure-provisioned host and key references. This form does not generate keys or enroll another remote node.',
+          ),
+          for (final field in [
+            (node, 'Configured service node ID'),
+            (host, 'Provisioned physical host ID'),
+            (nodeKey, 'Provisioned node public key'),
+            (keyAccess, 'Wrapped-key access reference'),
+            (protocol, 'Installation protocol revision'),
+          ]) ...[
+            const SizedBox(height: 12),
+            TextField(
+              controller: field.$1,
+              decoration: InputDecoration(labelText: field.$2),
+              onChanged: (_) => setState(() => connection = null),
+            ),
+          ],
+          const SizedBox(height: 12),
+          AsyncAction(label: 'Enroll this service node', action: enrollNode),
+        ],
+      ),
+      Section(
         'Native remote-host control',
         children: [
           const Text(
@@ -326,12 +382,6 @@ class _AccessPageState extends State<AccessPage> {
                 label: Text('Server refreshes credentials'),
               ),
             ],
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: node,
-            decoration: const InputDecoration(labelText: 'Enrolled node ID'),
-            onChanged: (_) => setState(() => connection = null),
           ),
           const SizedBox(height: 12),
           AsyncAction(label: 'Load node connection', action: inspectNode),

@@ -125,6 +125,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_service::factory::CredentialCommand>(
             "crates/ironloom-service/schemas/credential-command.schema.json",
         )?,
+        schema::<ironloom_service::factory::EnrollNode>(
+            "crates/ironloom-service/schemas/enroll-node.schema.json",
+        )?,
         schema::<ironloom_service::factory::NativeConnectionCommand>(
             "crates/ironloom-service/schemas/native-connection-command.schema.json",
         )?,
