@@ -29,6 +29,8 @@ El servicio monta configuración, instrucciones, conversaciones y SSE bajo la ru
 
 El aislamiento de comandos Linux usa un proceso auxiliar, espacios de nombres de bubblewrap, rutas de escritura explícitas y seccomp. Los fallos de aislamiento impiden ejecutar el comando. Las pruebas nativas cubren aislamiento, enlaces simbólicos y limpieza de descendientes. El contenedor incluye bubblewrap/Git con UID/GID 1000. El flujo completo, la validación de ejecución Alpine y el trabajo Mac/GPU siguen pendientes.
 
+Al iniciar, el servicio Linux registra su ejecutable actual como auxiliar de comandos y el `/usr/bin/bwrap` del paquete, sin buscar en PATH ni lanzar una prueba de inicio. La disponibilidad del aislamiento sigue sin confirmarse: registrar el adaptador no demuestra el aislamiento del host. Cada comando o puerta de validación conserva la preparación bloqueada del espacio de nombres, las identidades persistidas y la autorización actual antes de liberar la ejecución. Este enlace no instala un ejecutor en otras plataformas.
+
 
 Las reservas de ejecución vinculan el nodo, la instancia exacta del servicio y un contador de propiedad monotónico. Una reserva caducada no se renueva ni se reintenta automáticamente; los procesos o cambios externos sin resolver impiden la recuperación explícita. El proceso auxiliar protege la terminación del padre desde el inicio. Las pruebas nativas pasan; la política Docker de este host impide crear espacios de nombres, por lo que los trabajadores del contenedor no se ejecutan. El flujo completo sigue en desarrollo.
 
