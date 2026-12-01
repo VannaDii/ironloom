@@ -378,6 +378,111 @@ async fn coordinated_live_grants_keep_private_projects_and_credential_management
             .await,
         AuthorizationOutcome::Denied
     );
+    // Assignment rights are derived from their actual project, never fabricated actor grants.
+    let source_parent = relation("project:scope-a", "project", "assignment:source-a");
+    let destination_parent = relation("project:scope-a", "project", "assignment:assignment-a");
+    let human_view = relation("operator:bob", "viewer", "project:scope-a");
+    let human_operate = relation("operator:bob", "operator", "project:scope-a");
+    let delegation = relation("worker:worker-a", "delegated", "assignment:assignment-a");
+    reopened
+        .write(vec![source_parent.clone(), human_view.clone()], vec![])
+        .await
+        .unwrap();
+    let source_request = || {
+        delegated(check(
+            &bob,
+            ResourceKind::Assignment,
+            "source-a",
+            Some("scope-a"),
+            Permission::View,
+        ))
+    };
+    assert_eq!(
+        reopened
+            .check(check(
+                &bob,
+                ResourceKind::Assignment,
+                "source-a",
+                Some("scope-a"),
+                Permission::View
+            ))
+            .await,
+        AuthorizationOutcome::Allowed
+    );
+    assert_eq!(
+        reopened.check(source_request()).await,
+        AuthorizationOutcome::Denied,
+        "human source View alone cannot operate the destination"
+    );
+    reopened
+        .write(vec![human_operate.clone()], vec![human_view])
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.check(source_request()).await,
+        AuthorizationOutcome::Allowed
+    );
+    assert_eq!(
+        reopened
+            .check(delegated(check(
+                &bob,
+                ResourceKind::Assignment,
+                "source-a",
+                Some("scope-a"),
+                Permission::Operate
+            )))
+            .await,
+        AuthorizationOutcome::Denied
+    );
+    for required in [
+        human_operate,
+        delegation,
+        source_parent.clone(),
+        destination_parent,
+    ] {
+        reopened
+            .write(vec![], vec![required.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.check(source_request()).await,
+            AuthorizationOutcome::Denied
+        );
+        reopened.write(vec![required], vec![]).await.unwrap();
+        assert_eq!(
+            reopened.check(source_request()).await,
+            AuthorizationOutcome::Allowed
+        );
+    }
+    // Human access to both projects cannot forge either assignment's project membership.
+    reopened
+        .write(
+            vec![
+                relation("project:scope-b", "project", "assignment:foreign-source"),
+                relation("operator:bob", "viewer", "project:scope-b"),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    for (source, project) in [
+        ("foreign-source", "scope-a"),
+        ("foreign-source", "scope-b"),
+        ("source-a", "scope-b"),
+    ] {
+        assert_eq!(
+            reopened
+                .check(delegated(check(
+                    &bob,
+                    ResourceKind::Assignment,
+                    source,
+                    Some(project),
+                    Permission::View
+                )))
+                .await,
+            AuthorizationOutcome::Denied
+        );
+    }
     // Readiness detects the required authorization dependency without inspecting team/model setup.
     assert!(reopened.ready().await.is_ok());
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
