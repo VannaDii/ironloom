@@ -496,9 +496,11 @@ impl FactoryBackend {
                 .first()
                 .and_then(|message| message.text.as_deref())
                 .ok_or(ServiceError::Unavailable)?;
-            let (run, mut dialog) = self
+            let (run, dialog) = self
                 .role_dialog(&claim, &worker, &existing.role_id, brief)
                 .await?;
+            #[cfg(target_os = "linux")]
+            let mut dialog = dialog;
             if let Some(record) = self
                 .store
                 .get("role_outcome", &actor(worker.as_str())?)

@@ -152,7 +152,9 @@ impl FactoryBackend {
     > {
         tokio::spawn(async move {
             let (run, mut dialog) = self.role_dialog(&claim, &worker, &role, &brief).await?;
-            let mut providers = dispatch.adapters;
+            let providers = dispatch.adapters;
+            #[cfg(target_os = "linux")]
+            let mut providers = providers;
             let needs_provider = match dialog.request.as_ref() {
                 Some(request) => self
                     .store
