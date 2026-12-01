@@ -23,30 +23,6 @@ use std::{
     },
 };
 
-struct InterruptedGrants {
-    inner: Arc<LiveAuthority>,
-    fail: AtomicBool,
-}
-impl Authority for InterruptedGrants {
-    fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
-        self.inner.check(request)
-    }
-    fn write(
-        &self,
-        writes: Vec<Relationship>,
-        deletes: Vec<Relationship>,
-    ) -> BoxFuture<'_, Result<(), AuthorizationError>> {
-        Box::pin(async move {
-            if self.fail.swap(false, Ordering::SeqCst) {
-                return Err(AuthorizationError::Unavailable);
-            }
-            self.inner.write(writes, deletes).await
-        })
-    }
-    fn bootstrap(&self, operator: OperatorId) -> BoxFuture<'_, Result<(), AuthorizationError>> {
-        self.inner.bootstrap(operator)
-    }
-}
 fn request(
     command: &str,
     id: Option<&CredentialId>,
@@ -80,10 +56,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         .await
         .unwrap(),
     );
-    let authority = Arc::new(InterruptedGrants {
-        inner: live,
-        fail: AtomicBool::new(false),
-    });
+    let authority = live;
     let cipher = SecretCipher::new(&[9; 32]);
     let auth = Arc::new(
         AuthenticationBackend::new(
@@ -154,14 +127,11 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         "create",
         json!({"label":"private-source","secret":{"type":"token","value":"private-fixture-secret"}}),
     );
-    // PostgreSQL commits before an interrupted external grant write. Retrying recovers that exact ID.
-    authority.fail.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        backend
-            .credential(alice.session.clone(), create.clone())
-            .await,
-        Err(ServiceError::Unavailable)
-    ));
+    // Confirmed original creation has a receipt; replay must not reassert any grants.
+    backend
+        .credential(alice.session.clone(), create.clone())
+        .await
+        .unwrap();
     assert_eq!(
         store
             .changes(&cursor, CHANGE_PAGE_LIMIT)
@@ -169,7 +139,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .unwrap()
             .len(),
         initial_changes + 1,
-        "credential metadata and its event commit even if external grant projection fails"
+        "credential metadata and its event commit once"
     );
     assert!(
         backend
@@ -186,7 +156,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
     )
     .await
     .unwrap();
-    assert_eq!(restarted.recover_grants().await.unwrap(), 1);
+    assert_eq!(restarted.recover_grants().await.unwrap(), 0);
     let current = restarted
         .credential(alice.session.clone(), create.clone())
         .await
@@ -517,13 +487,10 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         "share",
         json!({"grantee":bob.session.operator_id,"permissions":["view","use_credential","replace_credential"],"revoke":true}),
     );
-    authority.fail.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        restarted
-            .credential(alice.session.clone(), revoked.clone())
-            .await,
-        Err(ServiceError::Unavailable)
-    ));
+    restarted
+        .credential(alice.session.clone(), revoked.clone())
+        .await
+        .unwrap();
     restarted.recover_grants().await.unwrap();
     restarted
         .credential(alice.session.clone(), revoked)
@@ -651,3 +618,6 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
     );
     store.close().await;
 }
+
+#[path = "factory_credentials/grant_deltas.rs"]
+mod grant_deltas;
