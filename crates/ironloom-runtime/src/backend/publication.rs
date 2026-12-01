@@ -239,6 +239,62 @@ impl FactoryBackend {
                 .unwrap_or_else(|| Arc::new(ironloom_github::GitHubHttpTransport::public_api())),
         ))
     }
+    async fn prepare_publication_source_commits(
+        self: &Arc<Self>,
+        claim: &DispatchLease,
+        review: &AssignmentReviewResult,
+        providers: &roles::RoleProviders,
+        owner: &owner_lease::OwnerLease,
+    ) -> Result<Option<AssignmentProgress>, ServiceError> {
+        let mut after = None;
+        loop {
+            let rows = self
+                .store
+                .assignment_records(
+                    tasks::TASK_WORKER_KIND,
+                    &claim.assignment_id,
+                    after.as_ref(),
+                    MAX_SESSION_PAGE as u32,
+                )
+                .await
+                .map_err(database)?;
+            let exhausted = rows.len() < MAX_SESSION_PAGE as usize;
+            for (id, saved) in rows {
+                after = Some(id);
+                let task: tasks::ApprovedTaskContext = read(saved.body)?;
+                if task.plan != *review.target().plan()
+                    || (task.task.write_files.is_empty() && task.task.write_directories.is_empty())
+                {
+                    continue;
+                }
+                owner.require_active()?;
+                if self
+                    .source_commit_round_completed(claim, &task.worker, review)
+                    .await?
+                {
+                    continue;
+                }
+                self.prepare_assignment_commit_round(claim, &task.worker, review)
+                    .await?;
+                match self
+                    .drive_finalization_role(claim, &task.worker, providers, owner)
+                    .await?
+                {
+                    AssignmentProgress::RoleWorkFinished(_) => {}
+                    boundary => return Ok(Some(boundary)),
+                }
+                if !self
+                    .source_commit_round_completed(claim, &task.worker, review)
+                    .await?
+                {
+                    return Err(ServiceError::Conflict);
+                }
+            }
+            if exhausted {
+                return Ok(None);
+            }
+        }
+    }
     pub(super) async fn publish_finalized_assignment(
         self: &Arc<Self>,
         claim: &DispatchLease,
@@ -246,6 +302,7 @@ impl FactoryBackend {
         review: &AssignmentReviewResult,
         summary: &str,
         owner: &owner_lease::OwnerLease,
+        providers: &roles::RoleProviders,
     ) -> Result<Option<AssignmentProgress>, ServiceError> {
         if !review
             .target()
@@ -280,6 +337,31 @@ impl FactoryBackend {
             let Some((binding, _)) = self.publication_binding(&mut batch, &run).await? else {
                 return Ok(None);
             };
+            self.publication_authority(
+                &mut batch,
+                claim,
+                &run,
+                root,
+                &binding.destination.credential_id,
+            )
+            .await?;
+            drop(batch);
+            if let Some(boundary) = self
+                .prepare_publication_source_commits(claim, review, providers, owner)
+                .await?
+            {
+                return Ok(Some(boundary));
+            }
+            self.require_assignment_review_result(claim, root, review)
+                .await?;
+            let mut batch = self.commit_batch(claim, root).await?;
+            let run = publication_run(&mut batch, claim).await?;
+            let Some((current, _)) = self.publication_binding(&mut batch, &run).await? else {
+                return Err(ServiceError::ApprovalRequired);
+            };
+            if current != binding {
+                return Err(ServiceError::ApprovalRequired);
+            }
             let workspace = self
                 .attach_recorded_workspace(&mut batch, &run, &claim.node_id)
                 .await?;

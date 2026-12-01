@@ -97,7 +97,10 @@ impl GitHubTransport for Remote {
         }
     }
 }
-struct ReadonlyDelivery;
+struct ReadonlyDelivery {
+    requests: AtomicUsize,
+    writes: bool,
+}
 impl ironloom_models::providers::Provider for ReadonlyDelivery {
     fn stream(
         &self,
@@ -109,6 +112,8 @@ impl ironloom_models::providers::Provider for ReadonlyDelivery {
             ironloom_models::providers::AdapterError,
         >,
     > {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let writes = self.writes;
         Box::pin(async move {
             let count = request
                 .messages
@@ -143,6 +148,38 @@ impl ironloom_models::providers::Provider for ReadonlyDelivery {
                         arguments: json!({"action":"complete","summary":"Original approved source inspected for delivery"}),
                     }
                 }
+            } else if writes
+                && request.messages.iter().any(|message| {
+                    message
+                        .text
+                        .as_ref()
+                        .is_some_and(|text| text.contains("\"commit_round\""))
+                })
+            {
+                let committed = request.messages.iter().any(|message| {
+                    message.tool_result.as_ref().is_some_and(|result| {
+                        result.tool_call_id.as_str() == "delivery-source-commit"
+                    })
+                });
+                if !committed {
+                    PolicyCall {
+                        call: "delivery-source-commit",
+                        name: "workflow",
+                        arguments: json!({"action":"commit_source","paths":["delivered.txt"],"message":"feat: approved source chosen by original worker"}),
+                    }
+                } else {
+                    PolicyCall {
+                        call: "delivery-commit-complete",
+                        name: "workflow",
+                        arguments: json!({"action":"complete","summary":"Original worker commit decision complete"}),
+                    }
+                }
+            } else if writes && count == 0 {
+                PolicyCall {
+                    call: "delivery-task-write",
+                    name: "files",
+                    arguments: json!({"action":"write","path":"delivered.txt","contents":"Actual approved task edits"}),
+                }
             } else if count == 0 {
                 PolicyCall {
                     call: "delivery-task-read",
@@ -167,6 +204,13 @@ impl ironloom_models::providers::Provider for ReadonlyDelivery {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Case {
+    Committed,
+    LostResponse,
+    Writes,
+}
+
 pub(super) async fn run(
     backend: &FactoryBackend,
     store: &Store,
@@ -174,9 +218,11 @@ pub(super) async fn run(
     project: &ProjectId,
     node: &NodeId,
     credential: &CredentialId,
-    fixture: (&std::path::Path, bool),
+    fixture: (&std::path::Path, Case),
 ) {
-    let (projects_root, lose_create) = fixture;
+    let (projects_root, case) = fixture;
+    let lose_create = matches!(case, Case::LostResponse);
+    let writes = matches!(case, Case::Writes);
     // Seed existing history before the assignment. This specifically tests delivery of genuinely
     // committed source; writable-task automatic commit preparation is a separate public case.
     let repository = projects_root.join(project.as_str()).join("repository");
@@ -274,8 +320,8 @@ pub(super) async fn run(
         .unwrap()
         .unwrap();
     Box::pin(backend.publish_plan(&proposal,serde_json::from_value(json!({"plan_id":"delivery-plan","revision":"1","project_id":project,"scope":"Publish exact approved source",
-        "assumptions":[],"integration_order":[],"tasks":[{"task_id":"inspect-source","role_id":"product-manager","brief":"Inspect committed source","write_files":[],"write_directories":[],"depends_on":[]}],
-        "acceptance_criteria":["Current gates and independent review pass"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":["publication.publish"]})).unwrap())).await.unwrap();
+        "assumptions":[],"integration_order":[],"tasks":[{"task_id":"inspect-source","role_id":"product-manager","brief":"Inspect committed source","write_files":if writes { vec!["delivered.txt"] } else { vec![] },"write_directories":[],"depends_on":[]}],
+        "acceptance_criteria":["Current gates and independent review pass"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":if writes {vec!["publication.publish","workspace.write"]} else {vec!["publication.publish"]}})).unwrap())).await.unwrap();
     let snapshot = backend
         .snapshot(
             session.clone(),
@@ -295,9 +341,13 @@ pub(super) async fn run(
         .await
         .unwrap()
         .unwrap();
+    let provider = Arc::new(ReadonlyDelivery {
+        requests: AtomicUsize::new(0),
+        writes,
+    });
     let providers = BTreeMap::from([(
         id("fixture"),
-        Arc::new(ReadonlyDelivery) as Arc<dyn ironloom_models::providers::Provider>,
+        provider.clone() as Arc<dyn ironloom_models::providers::Provider>,
     )]);
     let first = Arc::new(backend.clone())
         .start_assignment_finalization(claim.clone(), providers.clone())
@@ -324,11 +374,18 @@ pub(super) async fn run(
             Some(ironloom_queue::factory::ExecutionState::Completed)
         );
         gate.pool.close().await;
-        Arc::new(backend.clone())
+        let requests = provider.requests.load(Ordering::SeqCst);
+        let result = Arc::new(backend.clone())
             .start_assignment_finalization(claim.clone(), providers)
             .await
             .unwrap()
-            .unwrap()
+            .unwrap();
+        assert_eq!(
+            provider.requests.load(Ordering::SeqCst),
+            requests,
+            "reconciliation must not restart completed role work"
+        );
+        result
     } else {
         first.unwrap()
     };
@@ -340,6 +397,34 @@ pub(super) async fn run(
         result.pull_request.url,
         "https://github.com/fixture/output/pull/23"
     );
+    if writes {
+        let output = tokio::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .arg("--git-dir")
+            .arg(&remote.directory)
+            .args([
+                "show",
+                &format!("{}:delivered.txt", result.request.commit.as_str()),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "Actual approved task edits"
+        );
+        let rounds = store
+            .assignment_records("assignment_decision_round", &claim.assignment_id, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            rounds.len(),
+            1,
+            "production must prepare the actual mapped worker commit round"
+        );
+        assert_eq!(rounds[0].1.body["purpose"]["kind"], "source_commit");
+    }
     assert_eq!(remote.pushes.load(Ordering::SeqCst), 1);
     assert_eq!(remote.creates.load(Ordering::SeqCst), 1);
     let snapshot = backend

@@ -286,6 +286,7 @@ impl FactoryBackend {
                                     review,
                                     &record.summary,
                                     owner,
+                                    &providers,
                                 )),
                                 owner,
                             )
@@ -310,7 +311,7 @@ impl FactoryBackend {
                             .await?
                     {
                         match self
-                            .drive_finalization_repair(claim, root, &providers, owner)
+                            .drive_finalization_role(claim, root, &providers, owner)
                             .await?
                         {
                             AssignmentProgress::RoleWorkFinished(summary) => {
@@ -345,7 +346,7 @@ impl FactoryBackend {
                 .await?;
         }
     }
-    async fn drive_finalization_repair(
+    pub(super) async fn drive_finalization_role(
         self: &Arc<Self>,
         claim: &DispatchLease,
         root: &WorkerId,

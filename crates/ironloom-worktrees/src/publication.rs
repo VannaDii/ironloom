@@ -181,6 +181,18 @@ mod tests {
             ],
         )
         .await;
+        // Imported projects retain this ordinary origin in the shared repository config.
+        // Publication uses an explicit destination rather than selecting this remote.
+        git(
+            &repository,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/import/source.git",
+            ],
+        )
+        .await;
         let project = ProjectId::new("project").unwrap();
         let base = Workspace::repository_revision(temporary.path(), &project)
             .await
@@ -322,8 +334,6 @@ mod tests {
             ("color.ui", "false"),
             ("core.quotePath", "false"),
             ("pack.threads", "1"),
-            ("remote.origin.url", "https://github.com/import/source.git"),
-            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
         ] {
             git(workspace.root(), &["config", key, value]).await;
         }

@@ -426,6 +426,72 @@ impl FactoryBackend {
         }
         Ok(Some(round))
     }
+    /// Tests the genuine new Complete of this exact original source-commit decision.
+    /// Historical task completion cannot skip a newly prepared round on replay.
+    pub(super) async fn source_commit_round_completed(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        review: &AssignmentReviewResult,
+    ) -> Result<bool, ServiceError> {
+        let mut batch = self.commit_batch(claim, worker).await?;
+        let Some(saved) = batch
+            .get(ROUND_KIND, &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(false);
+        };
+        let round: AssignmentDecisionRound = read(saved.body)?;
+        if !round.is_source_commit() || round.worker() != worker || round.review() != review {
+            return Ok(false);
+        }
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != round.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let Some(outcome) = batch
+            .get("role_outcome", &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(false);
+        };
+        if outcome.revision <= round.prior_outcome_revision {
+            return Ok(false);
+        }
+        if outcome.project.as_ref() != Some(&claim.project_id)
+            || outcome.assignment.as_ref() != Some(&claim.assignment_id)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let outcome: RoleOutcome =
+            serde_json::from_value(outcome.body).map_err(|_| ServiceError::Unavailable)?;
+        let saved = batch
+            .get("role_dialog", &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let dialog: RoleDialog = read(saved.body)?;
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?,
+            &claim.assignment_id,
+        )?;
+        let call = self
+            .require_completed_role_call(&mut batch, &run, &dialog, &outcome.summary)
+            .await?;
+        Ok(dialog
+            .call_contexts
+            .get(&call)
+            .is_some_and(|context| context.commit_round.as_deref() == Some(&round)))
+    }
     /// Serialized exact-target admission; never excludes a pending source mutation journal.
     pub(super) async fn require_commit_round_record(
         &self,
