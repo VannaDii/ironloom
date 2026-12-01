@@ -51,6 +51,10 @@ url.workspace = true
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "=0.15.0"
+sysctl = "=0.6.0"
+
 [dev-dependencies]
 ed25519-dalek.workspace = true
 sqlx.workspace = true

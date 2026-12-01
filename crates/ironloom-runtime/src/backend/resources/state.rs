@@ -94,11 +94,49 @@ pub(super) struct ProcessDomain {
 /// Original service process; caller instance identifiers cannot substitute for this observation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ProcessOwner {
-    /// Original service PID, boot and start ticks.
-    pub identity: HelperIdentity,
-    /// Original namespace and proc observation scope.
-    pub domain: ProcessDomain,
+#[serde(tag = "platform", rename_all = "snake_case")]
+pub(super) enum ProcessOwner {
+    /// Original Linux process and its exact proc observation view.
+    Linux {
+        /// Original service PID, boot and start ticks.
+        identity: HelperIdentity,
+        /// Original namespace and proc observation scope.
+        domain: ProcessDomain,
+    },
+    /// Original macOS service process containing SDK allocations, never a helper or subtree.
+    MacSdk {
+        /// Kernel boot-session UUID at original admission.
+        boot_session: ActorId,
+        /// Original service process ID.
+        pid: Counter,
+        /// Original kernel process birth in absolute clock ticks.
+        birth_absolute: Counter,
+    },
+}
+impl ProcessOwner {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Linux { identity, domain } => {
+                identity.pid.get() > 0
+                    && identity.pid.get() <= i32::MAX as u64
+                    && identity.start.get() > 0
+                    && identity.start >= domain.init_start
+                    && identity.boot == domain.boot
+                    && domain.pid_namespace_inode > 0
+                    && domain.init_start.get() > 0
+            }
+            Self::MacSdk {
+                boot_session,
+                pid,
+                birth_absolute,
+            } => {
+                uuid::Uuid::parse_str(boot_session.as_str()).is_ok_and(|id| !id.is_nil())
+                    && pid.get() > 0
+                    && pid.get() <= i32::MAX as u64
+                    && birth_absolute.get() > 0
+            }
+        }
+    }
 }
 /// Protected current helper record; this is not an operator or transport view.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -134,13 +172,7 @@ impl Validate for ResourceCatalogData {
         for load in &self.loads {
             if !ids.insert(&load.resident_id)
                 || load.dispatch_fence.get() == 0
-                || load.process_owner.identity.pid.get() == 0
-                || load.process_owner.identity.pid.get() > i32::MAX as u64
-                || load.process_owner.identity.start.get() == 0
-                || load.process_owner.identity.start < load.process_owner.domain.init_start
-                || load.process_owner.identity.boot != load.process_owner.domain.boot
-                || load.process_owner.domain.pid_namespace_inode == 0
-                || load.process_owner.domain.init_start.get() == 0
+                || !load.process_owner.valid()
                 || load.weights.is_empty()
                 || load.weights.iter().collect::<BTreeSet<_>>().len() != load.weights.len()
             {
@@ -181,6 +213,12 @@ impl Validate for ResourceCatalogData {
                 return Err(invalid_catalog());
             }
             if let Some(helper) = &load.helper {
+                let ProcessOwner::Linux {
+                    identity: parent, ..
+                } = &load.process_owner
+                else {
+                    return Err(invalid_catalog());
+                };
                 if (helper.phase == HelperPhase::Stopped)
                     != (resident.state
                         == ironloom_policy::resources::ledger::ResidentState::Stopped)
@@ -194,7 +232,7 @@ impl Validate for ResourceCatalogData {
                     return Err(invalid_catalog());
                 }
                 let identities = std::iter::once(&helper.parent).chain(helper.child.iter());
-                if helper.parent != load.process_owner.identity
+                if &helper.parent != parent
                     || identities.clone().any(|identity| {
                         identity.pid.get() == 0
                             || identity.pid.get() > i32::MAX as u64
