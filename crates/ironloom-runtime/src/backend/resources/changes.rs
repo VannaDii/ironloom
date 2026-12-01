@@ -23,6 +23,18 @@ impl FactoryBackend {
         previous: Option<u64>,
         next: &ResourceCatalog,
     ) -> Result<(), ServiceError> {
+        self.append_resource_catalog_discovery(transaction, previous, next, None)
+            .await
+    }
+
+    /// Includes the exact initial host publication in the same complete sorted append set.
+    pub(super) async fn append_resource_catalog_discovery(
+        &self,
+        transaction: &mut ResourceTransaction,
+        previous: Option<u64>,
+        next: &ResourceCatalog,
+        discovery: Option<&ironloom_core::HostId>,
+    ) -> Result<(), ServiceError> {
         // The existing catalog lock is retained; rereading also covers callers that mutate their
         // captured value in place. Derive scopes from the real old row, never a fabricated hint.
         let (actual, before) = resource_state(transaction).await?;
@@ -45,6 +57,9 @@ impl FactoryBackend {
             }
         }
         let mut scopes = catalog_scopes(&before, next);
+        if let Some(host) = discovery {
+            scopes.insert(ChangeScope::ResourceObserver(host.clone()));
+        }
         if !scopes.is_empty() {
             scopes.insert(ChangeScope::Node(self.infrastructure.node_id.clone()));
             if let Some(claim) = transaction.claim() {

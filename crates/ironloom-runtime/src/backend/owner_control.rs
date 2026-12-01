@@ -152,6 +152,9 @@ impl OwnedControl {
                     continue;
                 }
             }
+            if matches!(event.change, Change::GrantIntentChanged { .. }) {
+                continue;
+            }
             // A real owner transition is already a committed stop fact, including a different
             // fence. Never wait behind a pending permission read to stop the original process.
             if matches!(event.change, Change::LeaseChanged { .. }) {

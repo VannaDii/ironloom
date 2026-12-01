@@ -152,7 +152,9 @@ impl FactoryBackend {
     > {
         tokio::spawn(async move {
             let (run, mut dialog) = self.role_dialog(&claim, &worker, &role, &brief).await?;
-            let mut providers = dispatch.adapters;
+            let providers = dispatch.adapters;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let mut providers = providers;
             let needs_provider = match dialog.request.as_ref() {
                 Some(request) => self
                     .store
@@ -212,7 +214,7 @@ impl FactoryBackend {
                     .map_err(ServiceError::Validation)?;
             // Saved completed/uncertain requests never acquire or launch another physical load.
             if dispatch.configured && needs_provider && profile.engine.is_some() {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     let owner = self
                         .local_engines
@@ -237,7 +239,7 @@ impl FactoryBackend {
                     };
                     providers.insert(profile.provider.clone(), provider);
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 return Err(ServiceError::Unavailable);
             }
             let request = match dialog.request.clone() {

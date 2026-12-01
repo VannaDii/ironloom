@@ -40,3 +40,11 @@ npm run docs:build
 ```
 
 Cuando un cambio de funcionalidad afecte una superficie documentada, actualiza los documentos fuente en inglés y todos los documentos localizados dentro del mismo cambio.
+
+## Auxiliar de metadatos Metal incluido
+
+macOS compila `metal.swift` con Swift y el SDK del destino, respetando la arquitectura y el destino de despliegue de Cargo/rustc. La ausencia de herramientas hace fallar la compilación. Los bytes exactos se incluyen y almacenamiento los publica y verifica de forma atómica bajo la raíz privada existente. Se rechazan cambios, enlaces simbólicos y permisos inseguros; no se requiere manifiesto ni ruta del operador. Linux no invoca Swift.
+
+`embedded-mistral` habilita la función de compilación Metal del SDK fijado solo en macOS. Esto no convierte el adaptador CPU actual en un motor Metal. Compilar y extraer no observa dispositivos, inicializa modelos ni ejecuta inferencia, y no cualifica hardware.
+
+La función Metal del SDK también requiere el compilador Xcode Metal Toolchain; el auxiliar Swift por sí solo no lo requiere. Su ausencia hace fallar la compilación y no autoriza desactivar los shaders ni recurrir a CPU.

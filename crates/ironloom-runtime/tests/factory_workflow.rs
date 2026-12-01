@@ -10,6 +10,9 @@ mod finalization_cases;
 #[path = "factory_workflow/finite_repair_cases.rs"]
 mod finite_repair_cases;
 #[cfg(target_os = "linux")]
+#[path = "factory_workflow/maintenance_cases.rs"]
+mod maintenance_cases;
+#[cfg(target_os = "linux")]
 #[path = "factory_workflow/node_dispatch_cases.rs"]
 mod node_dispatch_cases;
 #[path = "factory_workflow/projection_cases.rs"]
@@ -327,7 +330,14 @@ impl Authority for FileGrantFixture {
             let lose_worker_result = writes.iter().any(|tuple| {
                 serde_json::to_value(tuple).unwrap()["user"] == "worker:grant-unknown-worker"
             });
+            let hold_maintenance = writes.iter().any(|tuple| {
+                serde_json::to_value(tuple).unwrap()["user"] == "worker:maintenance-held-worker"
+            });
             self.authority.write(writes, deletes).await?;
+            if hold_maintenance {
+                self.scheduler_gate.entered.notify_one();
+                self.scheduler_gate.release.notified().await;
+            }
             if lose_worker_result {
                 return Err(ironloom_policy::live::AuthorizationError::Unavailable);
             }
@@ -523,6 +533,18 @@ async fn lost_delivery_caller_does_not_abandon_original_publication() {
     Box::pin(workflow_fixture(WorkflowCases::PublicationCallerLoss)).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL and stock OpenFGA; deterministic providers only"]
+async fn permission_recovery_uses_committed_events_and_settles_original_write_on_shutdown() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        workflow_fixture(WorkflowCases::Maintenance),
+    )
+    .await
+    .unwrap();
+}
+
 enum WorkflowCases {
     All,
     #[cfg(target_os = "linux")]
@@ -537,6 +559,8 @@ enum WorkflowCases {
     PublicationCallerLoss,
     #[cfg(target_os = "linux")]
     WorkerGrants,
+    #[cfg(target_os = "linux")]
+    Maintenance,
     #[cfg(target_os = "linux")]
     FiniteRepairs,
     #[cfg(target_os = "linux")]
@@ -767,6 +791,25 @@ async fn workflow_fixture(cases: WorkflowCases) {
                             _ => publication_cases::Case::Committed,
                         },
                     ),
+                ))
+                .await;
+            }
+            WorkflowCases::Maintenance => {
+                Box::pin(maintenance_cases::run(
+                    &backend,
+                    &store,
+                    &authority,
+                    &auth,
+                    &alice.session,
+                    &project,
+                    BackendInfrastructure {
+                        node_id: node.clone(),
+                        providers: BTreeSet::from([id("fixture")]),
+                        engines: vec![],
+                        devices: vec![],
+                        sandbox_available: true,
+                        projects_root: root.path().into(),
+                    },
                 ))
                 .await;
             }
@@ -4401,10 +4444,12 @@ async fn approved_task_fixture(
         backend, store, session, project, node, gate, failure,
     ))
     .await;
+    #[cfg(target_os = "linux")]
     Box::pin(sibling_cases::run(
         backend, store, session, project, node, gate,
     ))
     .await;
+    #[cfg(target_os = "linux")]
     Box::pin(finalization_cases::run(
         backend, store, session, project, node, gate,
     ))

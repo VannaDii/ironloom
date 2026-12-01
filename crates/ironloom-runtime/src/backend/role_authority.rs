@@ -101,7 +101,7 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
-                batch
+                let grant_change = batch
                     .grant_intent(
                         &worker,
                         &value(&WorkerGrantIntent {
@@ -112,6 +112,12 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
+                batch
+                    .append_changes(&grant_change.into_iter().collect::<Vec<_>>())
+                    .await
+                    .map_err(database)?;
+                self.role_authority(claim, run).await?;
+                batch.require_dispatch(claim).await.map_err(database)?;
                 (*batch).commit(&body).await.map_err(database)?;
             }
         }
@@ -222,7 +228,22 @@ impl FactoryBackend {
         )
         .map_err(|_| ServiceError::Unavailable)?;
         // Commit original admission before transport; an unknown response must never regrant.
-        guard.admit_intent(operation).await.map_err(database)?;
+        guard.prepare_admission(operation).await.map_err(database)?;
+        self.require(
+            &run.operator_id,
+            Resource::new(ResourceData {
+                kind: ResourceKind::Assignment,
+                id: actor(run.assignment_id.as_str())?,
+                project_id: Some(run.project_id.clone()),
+            })
+            .map_err(ServiceError::Validation)?,
+            Permission::Operate,
+        )
+        .await?;
+        if *self.reader_shutdown.borrow() {
+            return Err(ServiceError::Unavailable);
+        }
+        guard.commit_admission().await.map_err(database)?;
         self.authority
             .write(vec![delegation], vec![])
             .await

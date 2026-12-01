@@ -50,8 +50,24 @@ impl FactoryBackend {
         project: Option<&ProjectId>,
         host: &ActorId,
     ) -> Result<(Hub, ActorId, Option<Vec<u8>>), ServiceError> {
+        // Source-account resolution can run inside an owning resource transaction. It needs
+        // current authorized policy, not the manual Devices view's second catalog transaction.
+        self.authenticated(session).await?;
+        self.require(
+            &session.operator_id,
+            self.resource(project).await?,
+            Permission::View,
+        )
+        .await?;
+        let (global, local) = self.configuration_records(project).await?;
         let configuration = self
-            .configuration(session.clone(), project.cloned())
+            .effective_configuration(
+                &session.operator_id,
+                project,
+                global.as_ref(),
+                local.as_ref(),
+                None,
+            )
             .await?;
         let hub = match host.as_str() {
             "huggingface" => Hub::HuggingFace,

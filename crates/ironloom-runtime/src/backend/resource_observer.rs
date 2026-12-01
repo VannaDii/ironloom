@@ -3,7 +3,7 @@ use super::*;
 use ironloom_models::devices::native::NativeDevices;
 use ironloom_storage::postgres::{
     changes::{ChangeDelivery, ChangeSubscription, LeaseTransition},
-    resource_observers::ObserverSnapshot,
+    resource_observers::{ObserverSnapshot, ObserverTarget},
 };
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
@@ -13,6 +13,10 @@ pub struct SharedResourceObserver {
     task: Option<JoinHandle<Result<(), ServiceError>>>,
 }
 impl SharedResourceObserver {
+    /// Lets the owning composition signal the same original task without dropping its join.
+    pub(super) fn stop_signal(&self) -> watch::Sender<bool> {
+        self.stop.clone()
+    }
     /// Joins natural completion/error of this exact task without requesting shutdown.
     /// Cancellation retains the original task; Drop signals stop and never aborts a read.
     pub async fn wait(mut self) -> Result<(), ServiceError> {
@@ -42,6 +46,26 @@ impl FactoryBackend {
         devices: Arc<NativeDevices>,
         instance: ActorId,
     ) -> Result<SharedResourceObserver, ServiceError> {
+        self.spawn_shared_resource_observer_owned(devices, instance, None)
+            .await
+    }
+    /// Binds this same original observer task to the composition's existing stop signal.
+    /// Registration may await storage; a stop received there prevents a new claim/read from starting.
+    pub(super) async fn spawn_shared_resource_observer_until(
+        self: &Arc<Self>,
+        devices: Arc<NativeDevices>,
+        instance: ActorId,
+        stop: watch::Receiver<bool>,
+    ) -> Result<SharedResourceObserver, ServiceError> {
+        self.spawn_shared_resource_observer_owned(devices, instance, Some(stop))
+            .await
+    }
+    async fn spawn_shared_resource_observer_owned(
+        self: &Arc<Self>,
+        devices: Arc<NativeDevices>,
+        instance: ActorId,
+        parent: Option<watch::Receiver<bool>>,
+    ) -> Result<SharedResourceObserver, ServiceError> {
         let changes = self
             .store
             .subscribe_current_changes(ChangeScope::ResourceObserver(
@@ -54,7 +78,8 @@ impl FactoryBackend {
             .await?;
         let mut configuration = Vec::new();
         let mut scopes = binding
-            .pools
+            .target
+            .pools()
             .iter()
             .cloned()
             .map(ChangeScope::ResourcePool)
@@ -88,8 +113,9 @@ impl FactoryBackend {
             .map_err(database)?;
         let (stop, receiver) = watch::channel(false);
         let service = self.clone();
+        let child_stop = stop.clone();
         let task = tokio::spawn(async move {
-            run(
+            let work = run(
                 service,
                 devices,
                 instance,
@@ -97,8 +123,24 @@ impl FactoryBackend {
                 snapshot,
                 started,
                 receiver,
-            )
-            .await
+            );
+            let Some(mut parent) = parent else {
+                return work.await;
+            };
+            if *parent.borrow() {
+                return Ok(());
+            }
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                _=parent.changed()=> {
+                    child_stop.send_replace(true);
+                    // Already-started acquisition/capture/release work settles under its original
+                    // identity; forwarding stop is neither abort nor proof of completion.
+                    work.await
+                },
+                result=&mut work=>result,
+            }
         });
         Ok(SharedResourceObserver {
             stop,
@@ -273,6 +315,15 @@ async fn drive(
         if *stop.borrow() {
             return Ok(());
         }
+        if owner.claim().binding.target == ObserverTarget::Discovery {
+            // No configured pool policy supplies a cadence. One actual discovery is enough;
+            // normal mapped composition registers pool interests before any refresh schedule.
+            return if received {
+                Ok(())
+            } else {
+                Err(ServiceError::Unavailable)
+            };
+        }
         let (binding, delay) = service
             .resource_observer_schedule(devices, instance, received)
             .await?;
@@ -280,7 +331,7 @@ async fn drive(
             return Err(ServiceError::Conflict);
         }
         let due = Instant::now()
-            .checked_add(delay)
+            .checked_add(delay.ok_or(ServiceError::Unavailable)?)
             .ok_or(ServiceError::Unavailable)?;
         loop {
             let events = configuration

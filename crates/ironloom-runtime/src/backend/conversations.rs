@@ -320,12 +320,31 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
-                batch.grant_intent(&actor(conversation.as_str())?, &serde_json::json!({"kind":"conversation_parent","project":request.project_id,"conversation":conversation})).await.map_err(database)?;
+                let grant_change = batch.grant_intent(&actor(conversation.as_str())?, &serde_json::json!({"kind":"conversation_parent","project":request.project_id,"conversation":conversation})).await.map_err(database)?;
                 batch
                     .human_interaction(&request.project_id)
                     .await
                     .map_err(database)?;
                 batch.audit(Some(&request.project_id), "create_conversation", &serde_json::json!({"operation":"create_conversation","conversation":conversation})).await.map_err(database)?;
+                batch
+                    .append_changes(&grant_change.into_iter().collect::<Vec<_>>())
+                    .await
+                    .map_err(database)?;
+                self.require(
+                    &session.operator_id,
+                    self.resource(Some(&request.project_id)).await?,
+                    Permission::Operate,
+                )
+                .await?;
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Authentication(
+                        AuthenticationError::Unauthenticated,
+                    ));
+                }
                 (*batch)
                     .commit(&value(&snapshot)?)
                     .await

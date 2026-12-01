@@ -9,7 +9,28 @@ use serde::{Deserialize, Serialize};
 
 const OBSERVER_KIND: &str = "resource_observer";
 
-/// Immutable selected observer and canonical physical pools, never an election key.
+/// Publication context for the same enrolled-host election, never another lease lifecycle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ObserverTarget {
+    /// Initial real metadata and canonical identities, without capacity policy or load authority.
+    Discovery,
+    /// Existing fully configured mapping; all current mapped-context checks remain required.
+    Mapped {
+        /// Sorted, unique, nonempty canonical pools published by this adapter.
+        pools: Vec<DeviceId>,
+    },
+}
+impl ObserverTarget {
+    /// Returns mapped pool interests; discovery never supplies allocation pressure.
+    pub fn pools(&self) -> &[DeviceId] {
+        match self {
+            Self::Discovery => &[],
+            Self::Mapped { pools } => pools,
+        }
+    }
+}
+/// Immutable selected observer and publication context, never an election key.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObserverBinding {
@@ -19,12 +40,13 @@ pub struct ObserverBinding {
     pub instance: ActorId,
     /// Immutable selected adapter/configuration fingerprint.
     pub configuration: ActorId,
-    /// Sorted, unique, nonempty canonical pools published by this adapter.
-    pub pools: Vec<DeviceId>,
+    /// Explicit discovery or fully mapped publication context.
+    pub target: ObserverTarget,
 }
 impl ObserverBinding {
     fn validate(&self) -> Result<(), DatabaseError> {
-        if self.pools.is_empty() || self.pools.windows(2).any(|pair| pair[0] >= pair[1]) {
+        if matches!(&self.target, ObserverTarget::Mapped { pools } if pools.is_empty() || pools.windows(2).any(|pair| pair[0] >= pair[1]))
+        {
             return Err(DatabaseError::Conflict);
         }
         Ok(())
@@ -99,12 +121,28 @@ struct Publication {
     configuration: ActorId,
     catalog_revision: Counter,
 }
+// Identity/address provenance is retained independently of transient allocation pressure.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryPublication {
+    fence: Counter,
+    configuration: ActorId,
+    catalog_revision: Counter,
+    metadata: Value,
+}
+fn required_discovery<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DiscoveryPublication>, D::Error> {
+    Option::deserialize(deserializer)
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObserverRecord {
     claim: ObserverDeadline,
     released: bool,
     publication: Option<Publication>,
+    #[serde(deserialize_with = "required_discovery")]
+    discovery: Option<DiscoveryPublication>,
 }
 impl Store {
     /// Claims only the enrolled physical host. Node/configuration aliases cannot elect another owner.
@@ -142,7 +180,10 @@ impl Store {
         let record = ObserverRecord {
             claim: claim.clone(),
             released: false,
-            publication: previous.and_then(|record| record.publication),
+            publication: previous
+                .as_ref()
+                .and_then(|record| record.publication.clone()),
+            discovery: previous.and_then(|record| record.discovery),
         };
         tx.save_observer(&record).await?;
         tx.observer_change(&claim, LeaseTransition::Claimed).await?;
@@ -270,6 +311,17 @@ impl ResourceTransaction {
         }) {
             return Err(DatabaseError::Corrupt);
         }
+        if record.discovery.as_ref().is_some_and(|publication| {
+            publication.fence.get() == 0
+                || publication.catalog_revision.get() == 0
+                || publication.fence > record.claim.fence
+                || !publication.metadata.is_object()
+                || (publication.fence == record.claim.fence
+                    && (record.claim.binding.target != ObserverTarget::Discovery
+                        || publication.configuration != record.claim.binding.configuration))
+        }) {
+            return Err(DatabaseError::Corrupt);
+        }
         if record.claim.host_id != *host
             || record.claim.installation_id.as_str() != self.installation().as_str()
         {
@@ -384,6 +436,9 @@ impl ResourceTransaction {
         claim: &ObserverDeadline,
         catalog_revision: u64,
     ) -> Result<(), DatabaseError> {
+        if !matches!(claim.binding.target, ObserverTarget::Mapped { .. }) {
+            return Err(DatabaseError::Conflict);
+        }
         let mut record = self.require_resource_observer(claim).await?;
         let catalog = self.state().await?.ok_or(DatabaseError::NotFound)?;
         if catalog.revision != catalog_revision {
@@ -395,6 +450,48 @@ impl ResourceTransaction {
             catalog_revision: Counter::new(catalog_revision),
         });
         self.save_observer(&record).await
+    }
+    /// Publishes nonsecret initial metadata under the same live host fence and saved catalog.
+    /// Runtime owns payload validation. Discovery cannot establish current allocation pressure.
+    /// Call after all catalog/event writes and immediately before the original commit.
+    pub async fn publish_resource_discovery(
+        &mut self,
+        claim: &ObserverDeadline,
+        catalog_revision: u64,
+        metadata: &Value,
+    ) -> Result<(), DatabaseError> {
+        if claim.binding.target != ObserverTarget::Discovery {
+            return Err(DatabaseError::Conflict);
+        }
+        let mut record = self.require_resource_observer(claim).await?;
+        let catalog = self.state().await?.ok_or(DatabaseError::NotFound)?;
+        if catalog.revision != catalog_revision {
+            return Err(DatabaseError::Conflict);
+        }
+        record.discovery = Some(DiscoveryPublication {
+            fence: claim.fence,
+            configuration: claim.binding.configuration.clone(),
+            catalog_revision: Counter::new(catalog_revision),
+            metadata: metadata.clone(),
+        });
+        self.save_observer(&record).await
+    }
+    /// Returns retained initial metadata and its exact catalog revision, never allocation authority.
+    /// Enrollment and the originally selected build configuration must still match independently.
+    pub async fn resource_discovery(
+        &mut self,
+        host: &HostId,
+        configuration: &ActorId,
+    ) -> Result<Option<(Counter, Value)>, DatabaseError> {
+        let Some(record) = self.observer_record(host).await? else {
+            return Ok(None);
+        };
+        self.observer_enrollment(host, &record.claim.binding)
+            .await?;
+        Ok(record.discovery.and_then(|publication| {
+            (publication.configuration == *configuration)
+                .then_some((publication.catalog_revision, publication.metadata))
+        }))
     }
     /// Requires current-fence pressure for a registered host's NEW fit. Missing registration is explicit.
     /// Historical pressure, Ready residents and reservations are never rewritten or released here.
@@ -419,7 +516,7 @@ impl ResourceTransaction {
         let Some(record) = self.observer_record(host).await? else {
             return Ok(ObserverPressure::Absent);
         };
-        if !record.claim.binding.pools.contains(pool) {
+        if !record.claim.binding.target.pools().contains(pool) {
             return Err(DatabaseError::Conflict);
         }
         self.observer_enrollment(host, &record.claim.binding)

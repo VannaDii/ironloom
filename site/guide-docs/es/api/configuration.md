@@ -26,3 +26,9 @@ La configuración del proyecto acepta `publication: { destination: { repository,
 El guardado usa el identificador de comando, la revisión esperada y el permiso Manage vigente. Un nuevo destino de repositorio/credencial requiere la comprobación existente ReplaceCredential. Omitir `publication` conserva el valor; `publication: { destination: null }` lo elimina. La respuesta no contiene secretos. El editor ofrece guardar y borrar.
 
 Guardar no publica, crea pull requests, fusiona ni despliega y no concede consentimiento. La publicación posterior debe comprobar el destino exacto, Operate/delegación del trabajador, UseCredential y el consentimiento explícito vigentes.
+
+## Política del grupo físico compartido
+
+La configuración de instalación acepta `pool_policies`, una lista de reemplazo de `{ pool_id, headroom_bytes, concurrency, observation_max_age_ms }`. `pool_id` es el `DeviceId` raíz canónico ya conciliado; se rechazan identificadores desconocidos, alias, particiones y duplicados. Los contadores son cadenas decimales: el margen puede ser cero; la concurrencia y la edad máxima deben ser positivas. Omitir la lista la conserva; `[]` la elimina. No se infieren valores ni se añaden valores predeterminados.
+
+El editor de dispositivos de instalación guarda esta política compartida con Manage, revisión esperada y repetición del comando. Los proyectos muestran los valores heredados como solo lectura. Repetir un comando aplicado devuelve su resultado original aunque cambie el descubrimiento. Guardar solo cambia configuración y notificación; no modifica observaciones, residentes, reservas ni propiedad incierta. Este cambio persiste la política; su aplicación mediante la composición protegida del catálogo y motores queda separada. La admisión local requiere política explícita; los perfiles remotos no requieren un grupo local. La edad máxima conserva el significado actual de frescura, sin otra fase de configuración ni garantía de cabida del modelo.

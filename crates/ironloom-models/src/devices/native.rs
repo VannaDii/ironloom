@@ -17,9 +17,26 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+/// Exact target-built Metal helper packaged inside the service, absent on other platforms.
+/// Reading these bytes never executes the helper or discovers devices.
+pub fn packaged_metal_helper() -> Option<&'static [u8]> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ironloom-metal-probe"
+        )))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 const MAX_OUTPUT: usize = 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MIB: u64 = 1024 * 1024;
+const HOST_MEMORY_KEY: &str = "host-memory";
 /// Explicitly selected platform mechanism; unavailable utilities never trigger a fallback probe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +58,7 @@ pub trait ProbeRunner: Send + Sync {
 pub struct ProcessRunner {
     nvidia: Option<PathBuf>,
     metal: Option<PathBuf>,
+    metal_digest: Option<[u8; 32]>,
 }
 impl ProcessRunner {
     /// Does not search PATH, start a process, discover hardware or choose a backend.
@@ -52,7 +70,37 @@ impl ProcessRunner {
         {
             return Err(AdapterError::Unsupported);
         }
-        Ok(Self { nvidia, metal })
+        Ok(Self {
+            nvidia,
+            metal,
+            metal_digest: None,
+        })
+    }
+    /// Selects only a storage-materialized target-built Metal executable and its exact byte digest.
+    /// No file read, process launch or device observation occurs during construction.
+    pub fn packaged_metal(path: PathBuf, digest: [u8; 32]) -> Result<Self, AdapterError> {
+        let mut runner = Self::new(None, Some(path))?;
+        runner.metal_digest = Some(digest);
+        Ok(runner)
+    }
+    async fn verify(&self, probe: Probe, path: &std::path::Path) -> Result<(), AdapterError> {
+        if probe == Probe::Metal
+            && let Some(expected) = self.metal_digest
+        {
+            let metadata = tokio::fs::symlink_metadata(path)
+                .await
+                .map_err(|_| AdapterError::Unavailable)?;
+            if !metadata.is_file() {
+                return Err(AdapterError::Unsupported);
+            }
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|_| AdapterError::Unavailable)?;
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected {
+                return Err(AdapterError::Unsupported);
+            }
+        }
+        Ok(())
     }
 }
 impl ProbeRunner for ProcessRunner {
@@ -70,6 +118,11 @@ impl ProbeRunner for ProcessRunner {
             }
             None => hash.update([0]),
         }
+        if probe == Probe::Metal
+            && let Some(digest) = self.metal_digest
+        {
+            hash.update(digest);
+        }
         ActorId::new(hex::encode(hash.finalize())).expect("hexadecimal configuration digest")
     }
     fn read(&self, probe: Probe) -> BoxFuture<'_, Result<Vec<u8>, AdapterError>> {
@@ -79,6 +132,7 @@ impl ProbeRunner for ProcessRunner {
                 Probe::Metal => self.metal.as_ref(),
             }
             .ok_or(AdapterError::Unsupported)?;
+            self.verify(probe, path).await?;
             let mut command = tokio::process::Command::new(path);
             if probe == Probe::Nvidia {
                 command.args([
@@ -127,8 +181,11 @@ impl ProbeRunner for ProcessRunner {
     }
 }
 /// Backend address from trusted native metadata, separate from canonical identity reconciliation.
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NativeAddress {
+    /// Observation-only physical host RAM shared by unified-memory devices; never executable.
+    HostMemory,
     /// CUDA visibility can select this exact vendor UUID without exposing other devices.
     Cuda {
         /// Native GPU/MIG UUID, not an ordinal or a comma-separated group.
@@ -144,7 +201,51 @@ pub enum NativeAddress {
         system_default: bool,
     },
 }
+impl NativeAddress {
+    /// Exact trusted hardware key for this address, independent of observed pressure.
+    pub fn hardware_key(&self) -> Result<ActorId, AdapterError> {
+        let key = match self {
+            Self::HostMemory => HOST_MEMORY_KEY.to_owned(),
+            Self::Cuda { uuid } => format!("nvidia:{uuid}"),
+            Self::Metal { registry_id, .. } => format!("metal-registry:{}", registry_id.get()),
+        };
+        ActorId::new(key).map_err(|_| AdapterError::Unavailable)
+    }
+}
+/// Stable observation-only RAM root for one enrolled physical host; not an execution device.
+pub fn host_memory_device_id(host: &HostId) -> Result<DeviceId, AdapterError> {
+    device_id(host, HOST_MEMORY_KEY)
+}
+fn device_id(host: &HostId, key: &str) -> Result<DeviceId, AdapterError> {
+    DeviceId::new(hex::encode(Sha256::digest(format!(
+        "{}\0{key}",
+        host.as_str()
+    ))))
+    .map_err(|_| AdapterError::Unavailable)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetalReport {
+    devices: Vec<MetalDeviceReport>,
+    host_memory: Option<HostMemoryReport>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetalDeviceReport {
+    registry_id: Counter,
+    ordinal: Counter,
+    system_default: bool,
+    has_unified_memory: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostMemoryReport {
+    total_bytes: Counter,
+    free_bytes: Counter,
+}
 /// Unqualified hardware view plus resource observations; central policy reconciles physical identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceView {
     /// Host-scoped UUID/registry identity, always unreconciled until service reconciliation.
     pub identity: DeviceIdentity,
@@ -239,32 +340,63 @@ impl NativeDevices {
                 }
             }
             Probe::Metal => {
-                let value: serde_json::Value =
+                let report: MetalReport =
                     serde_json::from_slice(bytes).map_err(|_| AdapterError::Unavailable)?;
-                for device in value.as_array().ok_or(AdapterError::Unavailable)? {
-                    let registry: Counter = serde_json::from_value(device["registry_id"].clone())
-                        .map_err(|_| AdapterError::Unavailable)?;
-                    if registry.get() == 0 {
+                let unified = report
+                    .devices
+                    .iter()
+                    .any(|device| device.has_unified_memory);
+                if !unified && report.host_memory.is_some() {
+                    return Err(AdapterError::Unavailable);
+                }
+                let parent = if unified {
+                    let (total, used) = match report.host_memory {
+                        Some(memory) if memory.total_bytes.get() > 0 => {
+                            let used = memory
+                                .total_bytes
+                                .get()
+                                .checked_sub(memory.free_bytes.get())
+                                .ok_or(AdapterError::Unavailable)?;
+                            (Some(memory.total_bytes.get()), Some(used))
+                        }
+                        Some(_) => return Err(AdapterError::Unavailable),
+                        None => (None, None),
+                    };
+                    let root = self.view(
+                        HOST_MEMORY_KEY,
+                        NativeAddress::HostMemory,
+                        total,
+                        used,
+                        observed,
+                    )?;
+                    let id = root.identity.device_id.clone();
+                    result.push(root);
+                    Some(id)
+                } else {
+                    None
+                };
+                for device in report.devices {
+                    if device.registry_id.get() == 0 {
                         return Err(AdapterError::Unavailable);
                     }
-                    // Metal's recommended working set is not physical capacity, and currentAllocatedSize
-                    // covers only this helper. Neither is misreported as global device memory/pressure.
-                    result.push(
-                        self.view(
-                            &format!("metal-registry:{}", registry.get()),
-                            NativeAddress::Metal {
-                                registry_id: registry,
-                                ordinal: serde_json::from_value(device["ordinal"].clone())
-                                    .map_err(|_| AdapterError::Unavailable)?,
-                                system_default: device["system_default"]
-                                    .as_bool()
-                                    .ok_or(AdapterError::Unavailable)?,
-                            },
-                            None,
-                            None,
-                            observed,
-                        )?,
-                    );
+                    let mut view = self.view(
+                        &format!("metal-registry:{}", device.registry_id.get()),
+                        NativeAddress::Metal {
+                            registry_id: device.registry_id,
+                            ordinal: device.ordinal,
+                            system_default: device.system_default,
+                        },
+                        None,
+                        None,
+                        observed,
+                    )?;
+                    if device.has_unified_memory {
+                        let mut identity = (*view.identity).clone();
+                        identity.parent_id = parent.clone();
+                        view.identity =
+                            DeviceIdentity::new(identity).map_err(|_| AdapterError::Unavailable)?;
+                    }
+                    result.push(view);
                 }
             }
         }
@@ -303,11 +435,7 @@ impl NativeDevices {
         used: Option<u64>,
         observed: Counter,
     ) -> Result<DeviceView, AdapterError> {
-        let id = DeviceId::new(hex::encode(Sha256::digest(format!(
-            "{}\0{key}",
-            self.host.as_str()
-        ))))
-        .map_err(|_| AdapterError::Unavailable)?;
+        let id = device_id(&self.host, key)?;
         let identity = DeviceIdentity::new(DeviceIdentityData {
             device_id: id.clone(),
             host_id: self.host.clone(),
@@ -353,4 +481,48 @@ fn mib(value: &str) -> Result<Option<u64>, AdapterError> {
         .and_then(|n| n.checked_mul(MIB))
         .map(Some)
         .ok_or(AdapterError::Unavailable)
+}
+
+#[cfg(test)]
+mod packaged_tests {
+    use super::*;
+    #[tokio::test]
+    async fn exact_digest_is_bound_and_tampering_fails_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("inert");
+        tokio::fs::write(&path, b"original").await.unwrap();
+        let digest = Sha256::digest(b"original").into();
+        let runner = ProcessRunner::packaged_metal(path.clone(), digest).unwrap();
+        runner.verify(Probe::Metal, &path).await.unwrap();
+        let other =
+            ProcessRunner::packaged_metal(path.clone(), Sha256::digest(b"different").into())
+                .unwrap();
+        assert_ne!(
+            runner.configuration_binding(Probe::Metal),
+            other.configuration_binding(Probe::Metal)
+        );
+        assert!(matches!(
+            other.verify(Probe::Metal, &path).await,
+            Err(AdapterError::Unsupported)
+        ));
+        tokio::fs::write(&path, b"modified").await.unwrap();
+        assert!(matches!(
+            runner.verify(Probe::Metal, &path).await,
+            Err(AdapterError::Unsupported)
+        ));
+        #[cfg(unix)]
+        {
+            tokio::fs::remove_file(&path).await.unwrap();
+            std::os::unix::fs::symlink(root.path().join("foreign"), &path).unwrap();
+            assert!(runner.verify(Probe::Metal, &path).await.is_err());
+        }
+    }
+    #[test]
+    fn packaged_bytes_follow_actual_build_target_only() {
+        assert_eq!(packaged_metal_helper().is_some(), cfg!(target_os = "macos"));
+        if let Some(bytes) = packaged_metal_helper() {
+            assert!(!bytes.is_empty());
+        }
+        assert!(ProcessRunner::packaged_metal("relative".into(), [0; 32]).is_err());
+    }
 }

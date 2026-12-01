@@ -62,6 +62,9 @@ void _validateModel(WireModel model) {
       if (!v.reasoningApplicable && v.reasoningEffort != null) {
         _fail('reasoning_effort', 'unsupported_effort');
       }
+    case PoolPolicyConfiguration v:
+      _positive('concurrency', v.concurrency);
+      _positive('observation_max_age_ms', v.observationMaxAgeMs);
     case DeviceIdentity v:
       if (v.parentId?.value == v.deviceId.value) {
         _fail('parent_id', 'self_parent');
@@ -756,12 +759,17 @@ void _validateModel(WireModel model) {
           v.roles == null &&
           v.models == null &&
           v.devicePreferences == null &&
+          v.poolPolicies == null &&
           v.endpoints == null &&
           v.sourceAccounts == null) {
         _fail(r'$', 'configuration_change_required');
       }
+      if (v.poolPolicies case final policies?) _poolPolicies(policies);
       _configurationBindings(v.endpoints, v.sourceAccounts);
     case ConfigurationCommand v:
+      if (v.projectId != null && v.changes.poolPolicies != null) {
+        _fail('changes.pool_policies', 'installation_scope_required');
+      }
       if (v.projectId == null && v.changes.publication != null) {
         _fail('changes.publication', 'project_scope_required');
       }
@@ -771,6 +779,7 @@ void _validateModel(WireModel model) {
         _fail('changes.setup', 'installation_scope_required');
       }
     case ConfigurationSnapshot v:
+      _poolPolicies(v.poolPolicies);
       if (v.projectId == null && v.publication != null) {
         _fail('publication', 'project_scope_required');
       }
@@ -1042,5 +1051,12 @@ void _planTasks(List<PlanTask> tasks) {
     }
     if (ready == null) _fail('depends_on', 'dependency_cycle');
     remaining.remove(ready);
+  }
+}
+
+void _poolPolicies(List<PoolPolicyConfiguration> policies) {
+  if (policies.map((policy) => policy.poolId.value).toSet().length !=
+      policies.length) {
+    _fail('pool_policies', 'duplicate_pool');
   }
 }

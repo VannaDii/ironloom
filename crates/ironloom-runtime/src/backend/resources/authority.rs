@@ -50,6 +50,8 @@ pub struct EngineLoadAdmission {
 /// Internal admission outcome keeps capacity shortage distinct from stale authority or CAS.
 pub(crate) enum EngineReservation {
     Admitted(EngineLoadAdmission),
+    /// Only this successful transaction created the never-launched allocation.
+    Fresh(EngineLoadAdmission),
     Missing,
     Observation(Counter),
     Capacity(AdmissionFailure, Counter),
@@ -229,7 +231,9 @@ impl FactoryBackend {
         requirements: &EngineRequirements,
     ) -> Result<EngineLoadAdmission, ServiceError> {
         match self.reserve_engine_capacity(binding, requirements).await? {
-            EngineReservation::Admitted(admission) => Ok(admission),
+            EngineReservation::Admitted(admission) | EngineReservation::Fresh(admission) => {
+                Ok(admission)
+            }
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
             EngineReservation::Missing | EngineReservation::Observation(_) => {
                 Err(ServiceError::Unavailable)
@@ -251,7 +255,9 @@ impl FactoryBackend {
             EngineReservation::Admitted(admission) => Ok(Some(admission)),
             EngineReservation::Missing => Ok(None),
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
-            EngineReservation::Observation(_) => Err(ServiceError::Unavailable),
+            EngineReservation::Observation(_) | EngineReservation::Fresh(_) => {
+                Err(ServiceError::Unavailable)
+            }
         }
     }
 
@@ -448,7 +454,7 @@ impl FactoryBackend {
             result.owner.expires_at_ms,
         )
         .await?;
-        Ok(EngineReservation::Admitted(result))
+        Ok(EngineReservation::Fresh(result))
     }
     /// Rechecks the exact service-issued reservation set and returns its original resident identity.
     /// This does not allocate, launch, silently reuse an uncertain owner, or extend an expired lease.
@@ -885,10 +891,6 @@ impl FactoryBackend {
         Ok(context)
     }
     async fn engine_context(&self, origin: &Origin<'_>) -> Result<Context, ServiceError> {
-        let local = self
-            .local_resources
-            .as_ref()
-            .ok_or(ServiceError::Unavailable)?;
         let original = stored_run(
             self.store
                 .get("assignment", &actor(origin.claim.assignment_id.as_str())?)
@@ -1063,9 +1065,15 @@ impl FactoryBackend {
             )
             .await?;
         let (previous, catalog) = resource_state(&mut transaction).await?;
+        let local = self
+            .current_local_resources(&mut transaction, &catalog)
+            .await?;
         let mut canonical = Vec::new();
         let mut placements = Vec::new();
         for device in &local.devices {
+            if matches!(device.placement.address, NativeAddress::HostMemory) {
+                continue;
+            }
             let mapping = catalog
                 .ledger
                 .devices
@@ -1078,6 +1086,14 @@ impl FactoryBackend {
                         && mapping.evidence.parent_id == device.placement.device.parent_id
                 })
                 .ok_or(ServiceError::Unavailable)?;
+            if local.registered.is_some()
+                && !local
+                    .policies
+                    .iter()
+                    .any(|policy| policy.device_id == mapping.pool_id)
+            {
+                continue;
+            }
             let raw = &device.placement.device;
             let identity = ironloom_models::factory::DeviceIdentity::new(DeviceIdentityData {
                 device_id: if raw.parent_id.is_some() {

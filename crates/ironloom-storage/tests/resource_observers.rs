@@ -1,11 +1,11 @@
 //! Actual PostgreSQL host election, retained fences and publication provenance without hardware.
-use ironloom_core::{ActorId, DeviceId, HostId, NodeId, OperatorId};
+use ironloom_core::{ActorId, Counter, DeviceId, HostId, NodeId, OperatorId};
 use ironloom_storage::{
     factory::{FactoryStore, NodeEnrollment},
     postgres::{
         DatabaseError, Store,
         changes::{CHANGE_PAGE_LIMIT, Change, ChangeCursor, ChangeScope},
-        resource_observers::ObserverBinding,
+        resource_observers::{ObserverBinding, ObserverTarget},
     },
 };
 use serde_json::json;
@@ -189,7 +189,7 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
     let changes = store
         .changes(
             &ChangeCursor {
-                scope: ChangeScope::ResourceObserver(host),
+                scope: ChangeScope::ResourceObserver(host.clone()),
                 sequence: 0,
             },
             CHANGE_PAGE_LIMIT,
@@ -206,6 +206,79 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
             .iter()
             .all(|event| matches!(event.change, Change::ResourceObserverLease { .. }))
     );
+    store.release_resource_observer(&third).await.unwrap();
+    let mut discovery = original.clone();
+    discovery.target = ObserverTarget::Discovery;
+    let discovery = store
+        .claim_resource_observer(&host, &discovery, Duration::from_secs(2))
+        .await
+        .unwrap()
+        .claim;
+    let mut invalid = original.clone();
+    invalid.target = ObserverTarget::Mapped { pools: vec![] };
+    assert!(matches!(
+        store
+            .claim_resource_observer(&host, &invalid, Duration::from_secs(2))
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    let mut tx = store.resource_observation().await.unwrap();
+    tx.save(
+        Some(1),
+        &json!({"physical":"retained","reservations":["original"]}),
+    )
+    .await
+    .unwrap();
+    tx.publish_resource_discovery(&discovery, 2, &json!({"real":"scripted-metadata"}))
+        .await
+        .unwrap();
+    drop(tx);
+    let mut tx = store.resource_observation().await.unwrap();
+    assert_eq!(tx.state().await.unwrap().unwrap().revision, 1);
+    assert!(
+        tx.resource_discovery(&host, &original.configuration)
+            .await
+            .unwrap()
+            .is_none(),
+        "publication rolls back with catalog"
+    );
+    tx.save(
+        Some(1),
+        &json!({"physical":"retained","reservations":["original"]}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            tx.publish_resource_observer(&discovery, 2).await,
+            Err(DatabaseError::Conflict)
+        ),
+        "discovery is never mapped pressure"
+    );
+    tx.publish_resource_discovery(&discovery, 2, &json!({"real":"scripted-metadata"}))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = store.resource_observation().await.unwrap();
+    assert_eq!(
+        tx.resource_discovery(&host, &original.configuration)
+            .await
+            .unwrap(),
+        Some((Counter::new(2), json!({"real":"scripted-metadata"})))
+    );
+    assert!(
+        tx.resource_discovery(&host, &id("other-build"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        tx.resource_observer_current(&host, &DeviceId::new("pool").unwrap())
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    store.release_resource_observer(&discovery).await.unwrap();
     drop(registered);
     store.close().await;
     pool.close().await;
@@ -223,6 +296,8 @@ fn binding(node: &str, configuration: &str) -> ObserverBinding {
         node_id: NodeId::new(node).unwrap(),
         instance: id("instance"),
         configuration: id(configuration),
-        pools: vec![DeviceId::new("pool").unwrap()],
+        target: ObserverTarget::Mapped {
+            pools: vec![DeviceId::new("pool").unwrap()],
+        },
     }
 }

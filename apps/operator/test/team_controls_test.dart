@@ -21,6 +21,7 @@ void main() {
         'device_preferences': [],
         'endpoints': <Object?>[],
         'source_accounts': <Object?>[],
+        'pool_policies': <Object?>[],
         'discovered_devices': [],
         'execution_ready': false,
         'unmet_prerequisites': ['role_models'],

@@ -159,7 +159,14 @@ pub async fn serve(bind: &str) -> Result<(), StartupError> {
         let store = Store::connect(dependencies.database_url())
             .await
             .map_err(|_| StartupError)?;
-        let result = serve_selected(bind, &store, &dependencies, node).await;
+        let result = serve_selected(
+            bind,
+            &store,
+            &dependencies,
+            node,
+            configuration.state_root.as_deref(),
+        )
+        .await;
         // Inner transport/background tasks and their pool clones have dropped before native shutdown.
         store.close().await;
         result
@@ -173,6 +180,7 @@ async fn serve_selected(
     store: &Store,
     dependencies: &DependencyServices,
     node: ironloom_config::infrastructure::NodeConfiguration,
+    _state_root: Option<&std::path::Path>,
 ) -> Result<(), StartupError> {
     use base64::Engine;
     store.installation().await.map_err(|_| StartupError)?;
@@ -211,7 +219,7 @@ async fn serve_selected(
         auth.clone(),
         authority.clone(),
         BackendInfrastructure {
-            node_id: node.node_id,
+            node_id: node.node_id.clone(),
             projects_root: node.roots.projects.clone().into(),
             providers: Default::default(),
             engines: vec![],
@@ -230,37 +238,53 @@ async fn serve_selected(
         )
         .map_err(|_| StartupError)?,
     ));
-    let backend = Arc::new(backend);
-    let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
-    let limits = crate::configured_download_limits().map_err(|_| StartupError)?;
-    let downloads = Arc::new(
-        crate::source_downloads::SourceDownloads::new(
-            store.clone(),
-            backend.clone(),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let devices = packaged_native_devices(store, &node.node_id, _state_root).await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let local = backend
+        .start_local_resources(
             node.roots.models.clone().into(),
-            ironloom_models::sources::downloads::DownloadLimits {
-                per_file_bytes: limits.per_file_bytes.get(),
-                transfer_bytes: limits.per_transfer_bytes.get(),
-            },
-            Arc::new(crate::source_downloads::OfficialSourceCatalogs),
+            compiled_local_installations()?,
+            devices,
         )
-        .map_err(|_| StartupError)?,
-    );
-    let app = axum::Router::new()
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
-        .merge(crate::http::readiness_router(authority.clone()));
-    let prefix = url::Url::parse(&public_url)
-        .map_err(|_| StartupError)?
-        .path()
-        .trim_end_matches('/')
-        .to_owned();
-    let routes = router(transport.clone()).merge(crate::http::factory::router(
-        crate::http::factory::FactoryTransport::new(backend.clone(), transport)
-            .with_downloads(downloads),
-    ));
-    let routes =
-        match ironloom_config::infrastructure::operator_assets_root(&std::env::vars().collect())
+        .await
+        .map_err(|_| StartupError)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let backend = local.backend();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let backend = Arc::new(backend);
+    let serving = async {
+        let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
+        let limits = crate::configured_download_limits().map_err(|_| StartupError)?;
+        let downloads = Arc::new(
+            crate::source_downloads::SourceDownloads::new(
+                store.clone(),
+                backend.clone(),
+                node.roots.models.clone().into(),
+                ironloom_models::sources::downloads::DownloadLimits {
+                    per_file_bytes: limits.per_file_bytes.get(),
+                    transfer_bytes: limits.per_transfer_bytes.get(),
+                },
+                Arc::new(crate::source_downloads::OfficialSourceCatalogs),
+            )
+            .map_err(|_| StartupError)?,
+        );
+        let app = axum::Router::new()
+            .route("/healthz", axum::routing::get(|| async { "ok" }))
+            .merge(crate::http::readiness_router(authority.clone()));
+        let prefix = url::Url::parse(&public_url)
             .map_err(|_| StartupError)?
+            .path()
+            .trim_end_matches('/')
+            .to_owned();
+        let routes = router(transport.clone()).merge(crate::http::factory::router(
+            crate::http::factory::FactoryTransport::new(backend.clone(), transport)
+                .with_downloads(downloads),
+        ));
+        let routes = match ironloom_config::infrastructure::operator_assets_root(
+            &std::env::vars().collect(),
+        )
+        .map_err(|_| StartupError)?
         {
             Some(root) => routes.merge(
                 crate::http::operator_assets::router(root, &prefix)
@@ -269,40 +293,145 @@ async fn serve_selected(
             ),
             None => routes,
         };
-    let app = if prefix.is_empty() {
-        app.merge(routes)
-    } else {
-        app.nest_service(&prefix, routes)
-    };
-    let listener = tokio::net::TcpListener::bind(bind)
-        .await
-        .map_err(|_| StartupError)?;
-    #[cfg(target_os = "linux")]
-    let dispatch = backend
-        .start_node_dispatch()
-        .await
-        .map_err(|_| StartupError)?;
-    #[cfg(target_os = "linux")]
-    let dispatch_stop = dispatch.stop_signal();
-    let maintenance = backend.start_maintenance();
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown().await;
-            #[cfg(target_os = "linux")]
-            dispatch_stop.send_replace(true);
+        let app = if prefix.is_empty() {
+            app.merge(routes)
+        } else {
+            app.nest_service(&prefix, routes)
+        };
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(|_| StartupError)?;
+        #[cfg(target_os = "linux")]
+        let dispatch = backend
+            .start_node_dispatch()
+            .await
+            .map_err(|_| StartupError)?;
+        #[cfg(target_os = "linux")]
+        let dispatch_stop = dispatch.stop_signal();
+        let maintenance = backend.start_maintenance().await;
+        if maintenance.is_err() {
             backend.close_subscriptions();
-        })
-        .await
-        .map_err(|_| StartupError);
-    #[cfg(target_os = "linux")]
-    let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
-    maintenance.abort();
-    let _ = maintenance.await;
+        }
+        #[cfg(target_os = "linux")]
+        let (maintenance, dispatch) =
+            settle_maintenance_registration(maintenance, dispatch).await?;
+        #[cfg(not(target_os = "linux"))]
+        let maintenance = maintenance.map_err(|_| StartupError)?;
+        let transport_backend = backend.clone();
+        let result = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown().await;
+                #[cfg(target_os = "linux")]
+                dispatch_stop.send_replace(true);
+                transport_backend.close_subscriptions();
+            })
+            .await
+            .map_err(|_| StartupError);
+        // A serve error can finish before its shutdown future runs. Stop new recovery admission on
+        // both exits, then keep all owning pools alive while the actual current work settles.
+        backend.close_subscriptions();
+        #[cfg(target_os = "linux")]
+        let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
+        let maintenance_result = maintenance
+            .await
+            .map_err(|_| StartupError)?
+            .map_err(|_| StartupError);
+        let result = result.and(maintenance_result);
+        #[cfg(target_os = "linux")]
+        let result = result.and(dispatch_result);
+        result
+    }
+    .await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let serving = serving.and(local.finish().await.map_err(|_| StartupError));
     authority.close_grant_reader().await;
-    #[cfg(target_os = "linux")]
-    let result = result.and(dispatch_result);
-    result
+    serving
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn packaged_native_devices(
+    store: &Store,
+    node: &ironloom_core::NodeId,
+    state_root: Option<&std::path::Path>,
+) -> Result<Option<Arc<ironloom_models::devices::native::NativeDevices>>, StartupError> {
+    use ironloom_models::devices::native::{NativeDevices, Probe, packaged_metal_helper};
+    // The target-built artifact selects the adapter. Missing support never becomes a utility guess.
+    let Some(bytes) = packaged_metal_helper() else {
+        return Ok(None);
+    };
+    let Some(root) = state_root else {
+        return Ok(None);
+    };
+    let Some(enrollment) = store
+        .node_enrollment(node)
+        .await
+        .map_err(|_| StartupError)?
+    else {
+        return Ok(None);
+    };
+    let root = root.to_path_buf();
+    let runner = tokio::task::spawn_blocking(move || materialized_metal_runner(&root, bytes))
+        .await
+        .map_err(|_| StartupError)??;
+    Ok(Some(Arc::new(NativeDevices::new(
+        enrollment.host_id.clone(),
+        Probe::Metal,
+        Arc::new(runner),
+    ))))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn materialized_metal_runner(
+    state_root: &std::path::Path,
+    bytes: &[u8],
+) -> Result<ironloom_models::devices::native::ProcessRunner, StartupError> {
+    let executable = ironloom_storage::managed::materialize_executable(state_root, bytes)
+        .map_err(|_| StartupError)?;
+    ironloom_models::devices::native::ProcessRunner::packaged_metal(
+        executable.path().to_path_buf(),
+        executable.sha256(),
+    )
+    .map_err(|_| StartupError)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compiled_local_installations()
+-> Result<Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>>, StartupError> {
+    let profiles = [
+        ironloom_models::engines::compiled_mistral_capabilities(),
+        ironloom_models::engines::compiled_mistral_metal_capabilities(),
+    ];
+    let mut installations: Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>> = Vec::new();
+    for profile in profiles {
+        if let Some(capabilities) = profile.map_err(|_| StartupError)? {
+            installations.push(Arc::new(
+                crate::local_engines::PinnedMistralInstallation::new(capabilities)
+                    .map_err(|_| StartupError)?,
+            ));
+        }
+    }
+    Ok(installations)
+}
+#[cfg(target_os = "linux")]
+type MaintenanceTask = tokio::task::JoinHandle<Result<(), ironloom_service::factory::ServiceError>>;
+
+/// Retains and joins original dispatch work before a failed maintenance registration can trigger
+/// dependency teardown. Success returns the same owned handles for the normal shutdown sequence.
+#[cfg(target_os = "linux")]
+pub(crate) async fn settle_maintenance_registration(
+    maintenance: Result<MaintenanceTask, ironloom_service::factory::ServiceError>,
+    dispatch: crate::backend::NodeDispatch,
+) -> Result<(MaintenanceTask, crate::backend::NodeDispatch), StartupError> {
+    match maintenance {
+        Ok(maintenance) => Ok((maintenance, dispatch)),
+        Err(_) => {
+            // Stop admission and join actual fencing/drain work while all owning pools stay open.
+            let _ = dispatch.finish().await;
+            Err(StartupError)
+        }
+    }
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -323,6 +452,22 @@ async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn packaged_metadata_constructor_materializes_verified_bytes_without_execution() {
+        use ironloom_models::devices::native::{Probe, ProbeRunner};
+        const INERT_ARTIFACT: &[u8] = b"inert packaged artifact; not an executable program";
+        let root = tempfile::tempdir().unwrap();
+        let first = materialized_metal_runner(root.path(), INERT_ARTIFACT).unwrap();
+        let second = materialized_metal_runner(root.path(), INERT_ARTIFACT).unwrap();
+        assert_eq!(
+            first.configuration_binding(Probe::Metal),
+            second.configuration_binding(Probe::Metal),
+            "same verified publication retains its immutable observer descriptor"
+        );
+        assert!(materialized_metal_runner(&root.path().join("missing"), INERT_ARTIFACT).is_err());
+        // Invalid executable bytes still construct: neither materialization nor construction runs it.
+    }
     #[test]
     fn external_database_initializer_keeps_minimal_inputs_and_invalid_explicit_values_fail() {
         let mut values = BTreeMap::from([(

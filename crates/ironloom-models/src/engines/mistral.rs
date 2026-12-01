@@ -1,4 +1,4 @@
-//! Embedded CPU mistral.rs SDK, with private runner lifetime and no automatic tool execution.
+//! Embedded explicitly placed mistral.rs SDK, with private runner lifetime and no automatic tool execution.
 use super::runtime::{Artifact, Driver, Kernel, KernelState};
 use crate::{
     factory::*,
@@ -10,8 +10,7 @@ use crate::{
 use ironloom_core::{BoxFuture, Counter, InferenceId};
 use ironloom_workers::factory::{StreamKind, WorkerEvent, WorkerEventData};
 use mistralrs::{
-    Model, Request, RequestBuilder, RequestLike, Response, TextMessageRole, TextModelBuilder,
-    TokenSource,
+    Request, RequestBuilder, RequestLike, Response, TextMessageRole, TextModelBuilder, TokenSource,
 };
 use serde_json::json;
 use std::{
@@ -29,30 +28,118 @@ const MAX_SUPPORT_BYTES: u64 = 256 * 1024 * 1024;
 const INDEX_FILE: &str = "model.safetensors.index.json";
 /// Official EricLBuehler/mistral.rs SDK revision, package mistralrs 0.10.0.
 pub const REVISION: &str = "21da642fdd2210c30ca4028e1eabdd28e9c602fd";
-/// Inert embedded integration; this compiled profile supports CPU safetensors without Python.
+/// Inert embedded integration for explicit CPU or compiled macOS Metal safetensors placement.
 pub struct MistralDriver {
     capabilities: EngineCapabilities,
 }
 impl MistralDriver {
     /// Requires explicit engine/version/backend; constructing does not initialize the SDK.
     pub fn new(capabilities: EngineCapabilities) -> Result<Self, AdapterError> {
+        let backend = capabilities.engine.backend.as_str();
+        let supported = backend == super::CPU_BACKEND
+            || cfg!(target_os = "macos") && backend == super::METAL_BACKEND;
         if capabilities.engine.name.as_str() != "mistral.rs"
             || capabilities.engine.version.as_str() != REVISION
-            || capabilities.engine.backend.as_str() != "cpu"
+            || !supported
         {
             return Err(AdapterError::Unsupported);
         }
         Ok(Self { capabilities })
     }
 }
+// Pure validation runs before any SDK device or worker is created.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SelectedPlacement {
+    Cpu,
+    Metal { ordinal: usize, registry_id: u64 },
+}
+fn selected_placement(
+    request: &EngineLoadRequest,
+    artifact: &Artifact,
+) -> Result<SelectedPlacement, AdapterError> {
+    let backend = request
+        .selection
+        .engine
+        .as_ref()
+        .ok_or(AdapterError::Unsupported)?
+        .backend
+        .as_str();
+    match (backend, artifact.native_device.as_ref()) {
+        (super::CPU_BACKEND, None) => Ok(SelectedPlacement::Cpu),
+        (super::METAL_BACKEND, Some(placement)) => {
+            super::placement::exact(request, placement)?;
+            let crate::devices::native::NativeAddress::Metal {
+                ordinal,
+                registry_id,
+                ..
+            } = &placement.address
+            else {
+                return Err(AdapterError::Unsupported);
+            };
+            if registry_id.get() == 0
+                || placement.device.parent_id.as_ref().is_some_and(|parent| {
+                    crate::devices::native::host_memory_device_id(&placement.device.host_id)
+                        .as_ref()
+                        != Ok(parent)
+                })
+                || placement.device.hardware_key.as_str()
+                    != format!("metal-registry:{}", registry_id.get())
+            {
+                return Err(AdapterError::Unsupported);
+            }
+            Ok(SelectedPlacement::Metal {
+                ordinal: usize::try_from(ordinal.get()).map_err(|_| AdapterError::Unsupported)?,
+                registry_id: registry_id.get(),
+            })
+        }
+        _ => Err(AdapterError::Unsupported),
+    }
+}
+impl SelectedPlacement {
+    #[cfg(any(target_os = "macos", test))]
+    fn require_registry(expected: u64, actual: u64) -> Result<(), AdapterError> {
+        if actual != expected {
+            return Err(AdapterError::Unsupported);
+        }
+        Ok(())
+    }
+    // Called only inside the actual admitted load. An ordinal is not identity proof.
+    fn open(self) -> Result<mistralrs::Device, AdapterError> {
+        match self {
+            Self::Cpu => Ok(mistralrs::Device::Cpu),
+            #[cfg(target_os = "macos")]
+            Self::Metal {
+                ordinal,
+                registry_id,
+            } => {
+                let device =
+                    mistralrs::Device::new_metal(ordinal).map_err(|_| AdapterError::Unavailable)?;
+                let actual = device
+                    .as_metal_device()
+                    .map_err(|_| AdapterError::Unavailable)?
+                    .metal_device()
+                    .registry_id();
+                Self::require_registry(registry_id, actual)?;
+                Ok(device)
+            }
+            #[cfg(not(target_os = "macos"))]
+            Self::Metal { .. } => Err(AdapterError::Unsupported),
+        }
+    }
+}
+
 struct Facts {
     alive: bool,
     stopping: bool,
     active: Option<InferenceId>,
     last_used: Option<Counter>,
 }
+struct RunnerState<T> {
+    runner: Option<T>,
+    result: Option<Result<(), AdapterError>>,
+}
 struct Inner {
-    model: Mutex<Option<Arc<Model>>>,
+    runner: Mutex<RunnerState<Arc<mistralrs::MistralRs>>>,
     sender: mpsc::Sender<Request>,
     facts: StdMutex<Facts>,
     tools: bool,
@@ -81,10 +168,10 @@ impl Driver for MistralDriver {
             if request.selection.engine.as_ref() != Some(&self.capabilities.engine)
                 || request.options.concurrency.get() != 1
                 || artifact.weights.is_empty()
-                || artifact.native_device.is_some()
             {
                 return Err(AdapterError::Unsupported);
             }
+            let placement = selected_placement(request, &artifact)?;
             if !artifact.root.is_absolute() {
                 return Err(AdapterError::Unsupported);
             }
@@ -94,10 +181,10 @@ impl Driver for MistralDriver {
             let view = verified_view(&root, &artifact.weights).await?;
             // The SDK receives an isolated view whose generated index resolves only the admitted
             // canonical files. Source indexes/extra shards never select another weight set.
+            let device = placement.open()?;
             let mut builder = TextModelBuilder::new(view.path().to_string_lossy())
                 .with_token_source(TokenSource::None)
-                .with_device(mistralrs::Device::Cpu)
-                .with_force_cpu()
+                .with_device(device)
                 .with_device_mapping(mistralrs::DeviceMapMetadata::dummy())
                 .with_max_num_seqs(1)
                 .with_prefix_cache_n(mistralrs::PrefixCacheCapacity::DISABLED)
@@ -105,6 +192,9 @@ impl Driver for MistralDriver {
                     usize::try_from(request.options.context_tokens.get())
                         .map_err(|_| AdapterError::Unsupported)?,
                 );
+            if placement == SelectedPlacement::Cpu {
+                builder = builder.with_force_cpu();
+            }
             let tokenizer = artifact
                 .tokenizer
                 .unwrap_or_else(|| "tokenizer.json".into());
@@ -120,18 +210,19 @@ impl Driver for MistralDriver {
             let tools = self.capabilities.tools && artifact.tools == CapabilitySupport::Supported;
             let (ready, waiting) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
-                let result = builder
-                    .build()
+                let result = build_runner(builder)
                     .await
                     .map_err(|_| AdapterError::Unavailable)
                     .and_then(|model| {
                         let sender = model
-                            .inner()
                             .get_sender(None)
                             .map_err(|_| AdapterError::Unavailable)?;
                         Ok(Arc::new(Inner {
                             sender,
-                            model: Mutex::new(Some(Arc::new(model))),
+                            runner: Mutex::new(RunnerState {
+                                runner: Some(model),
+                                result: None,
+                            }),
                             facts: StdMutex::new(Facts {
                                 alive: true,
                                 stopping: false,
@@ -370,45 +461,95 @@ async fn dispatch(
         .map_err(|_| AdapterError::Unavailable)?;
     Ok(output)
 }
+// This is the SDK's public TextModelBuilder construction, retaining the runner rather than
+// wrapping it in Model. Only this adapter owns its Arc; request tasks borrow the private sender.
+async fn build_runner(
+    builder: TextModelBuilder,
+) -> Result<Arc<mistralrs::MistralRs>, AdapterError> {
+    let (pipeline, scheduler, config) =
+        mistralrs::model_builder_trait::build_text_pipeline(builder)
+            .await
+            .map_err(|_| AdapterError::Unavailable)?;
+    let engine = config.engine_config;
+    let mut builder = mistralrs::core::MistralRsBuilder::new(
+        pipeline,
+        scheduler,
+        engine.throughput_logging_enabled,
+        engine.search_embedding_model,
+    );
+    if let Some(callback) = engine.search_callback {
+        builder = builder.with_search_callback(callback);
+    }
+    for (name, callback) in engine.tool_callbacks {
+        builder = builder.with_tool_callback_with_tool(name, callback);
+    }
+    if let Some(value) = config.mcp_client_config {
+        builder = builder.with_mcp_client(value);
+    }
+    if let Some(value) = config.loader_config {
+        builder = builder.with_loader_config(value);
+    }
+    if let Some(value) = config.code_exec_config {
+        builder = builder.with_code_execution(value);
+    }
+    if let Some(value) = config.shell_config {
+        builder = builder.with_shell_execution(value);
+    }
+    Ok(builder
+        .with_no_kv_cache(engine.no_kv_cache)
+        .with_no_prefix_cache(engine.no_prefix_cache)
+        .with_prefix_cache_n(engine.prefix_cache_n)
+        .build()
+        .await)
+}
+
+async fn finish_runner<T, F, Fut>(
+    state: &Mutex<RunnerState<T>>,
+    finish: F,
+) -> Result<(), AdapterError>
+where
+    F: FnOnce(T) -> Fut,
+    Fut: std::future::Future<Output = Result<(), AdapterError>>,
+{
+    let mut state = state.lock().await;
+    if let Some(result) = &state.result {
+        return result.clone();
+    }
+    let runner = state.runner.take().ok_or(AdapterError::Interrupted)?;
+    let result = finish(runner).await;
+    state.result = Some(result.clone());
+    result
+}
+
 async fn stop(inner: Arc<Inner>) -> Result<(), AdapterError> {
+    // The task retains the original runner and verified view even when its caller disappears
+    // or the bounded wait expires. A subsequent caller waits for the same serialized result.
     let task = tokio::spawn(async move {
-        let mut slot = inner.model.lock().await;
-        let Some(model) = slot.take() else {
-            return Ok(());
-        };
         inner
             .facts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stopping = true;
-        // TerminateAllSeqsNextStep is global upstream state: NEVER use it. This sender is private.
-        // Capture once during service-admitted loading. get_sender() may auto-reboot/reload;
-        // cancellation and status must never invoke that SDK behavior.
-        let _ = inner.sender.send(Request::Terminate).await;
-        let wait = tokio::time::timeout(STOP_TIMEOUT, async {
-            while Arc::strong_count(&model) > 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let result = finish_runner(&inner.runner, |runner| async move {
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || runtime.block_on(runner.shutdown()))
+                .await
+                .map_err(|_| AdapterError::Interrupted)?
+                .map_err(|_| AdapterError::Interrupted)
         })
         .await;
-        if wait.is_err() {
-            *slot = Some(model);
-            return Err(AdapterError::Interrupted);
+        if result.is_ok() {
+            let mut facts = inner.facts.lock().unwrap_or_else(|e| e.into_inner());
+            facts.alive = false;
+            facts.stopping = false;
+            facts.active = None;
         }
-        // Last Model drops the private runner; its upstream Drop terminates and joins engine threads.
-        tokio::task::spawn_blocking(move || drop(model))
-            .await
-            .map_err(|_| AdapterError::Unavailable)?;
-        let mut facts = inner.facts.lock().unwrap_or_else(|e| e.into_inner());
-        facts.alive = false;
-        facts.stopping = false;
-        facts.active = None;
-        Ok(())
+        result
     });
     tokio::time::timeout(STOP_TIMEOUT, task)
         .await
         .map_err(|_| AdapterError::Interrupted)?
-        .map_err(|_| AdapterError::Unavailable)?
+        .map_err(|_| AdapterError::Interrupted)?
 }
 impl Provider for MistralKernel {
     fn stream(
@@ -432,8 +573,10 @@ impl Provider for MistralKernel {
                 return Err(AdapterError::Unsupported);
             }
             let input = messages(&request)?;
-            let slot = inner.model.lock().await;
-            let model = slot.as_ref().ok_or(AdapterError::Unavailable)?.clone();
+            let slot = inner.runner.lock().await;
+            if slot.runner.is_none() || slot.result.is_some() {
+                return Err(AdapterError::Unavailable);
+            }
             {
                 let mut facts = inner.facts.lock().unwrap_or_else(|e| e.into_inner());
                 if !facts.alive
@@ -504,7 +647,6 @@ impl Provider for MistralKernel {
                     }
                 }
                 .await;
-                drop(model); // Release borrowed runner before scoped stop waits for final join.
                 if result.is_err() {
                     if let Ok(usage) = normal.accounting_event() {
                         let _ = tokio::time::timeout(STOP_TIMEOUT, sender.send(usage)).await;
@@ -528,7 +670,7 @@ impl Provider for MistralKernel {
                     }
                 } else {
                     inner.facts.lock().unwrap_or_else(|e| e.into_inner()).active = None;
-                    // The SDK runner borrow and original active state are released before
+                    // The original active state is released before
                     // publishing completion, independently of the output receiver's lifetime.
                     if let Some(completion) = completion {
                         let _ = tokio::time::timeout(STOP_TIMEOUT, sender.send(completion)).await;
@@ -580,6 +722,235 @@ impl Kernel for MistralKernel {
 mod tests {
     use super::*;
     use mistralrs::RequestLike;
+    fn metal_fixture() -> (EngineLoadRequest, Artifact) {
+        let request: EngineLoadRequest = ironloom_core::validation::decode(&serde_json::to_vec(&json!({
+            "selection":{"profile_id":"profile","provider":"local","billing":"local_estimate","model_id":"model","revision":"pinned","checkpoint_hash":"verified",
+                "engine":{"name":"mistral.rs","version":REVISION,"backend":"metal","configuration_hash":"fixture"},
+                "devices":[{"device_id":"gpu","host_id":"host","hardware_key":"metal-registry:17","reconciled":true}]},
+            "options":{"context_tokens":"512","concurrency":"1","accelerators":[]}
+        })).unwrap()).unwrap();
+        let artifact = Artifact {
+            root: "/unused".into(),
+            weights: vec!["weights.safetensors".into()],
+            selected_files: vec![],
+            tokenizer: None,
+            template: None,
+            native_device: Some(super::super::runtime::NativePlacement {
+                device: request.selection.devices[0].clone(),
+                address: crate::devices::native::NativeAddress::Metal {
+                    registry_id: Counter::new(17),
+                    ordinal: Counter::new(2),
+                    system_default: false,
+                },
+            }),
+            requirements: ironloom_core::validation::decode(
+                br#"{"compatibility":"supported","reason":"fixture"}"#,
+            )
+            .unwrap(),
+            tools: CapabilitySupport::Unknown,
+            reasoning_efforts: None,
+        };
+        (request, artifact)
+    }
+    #[test]
+    fn explicit_metal_selection_is_pure_and_requires_exact_admitted_identity() {
+        let (request, artifact) = metal_fixture();
+        assert_eq!(SelectedPlacement::require_registry(17, 17), Ok(()));
+        assert_eq!(
+            SelectedPlacement::require_registry(17, 18),
+            Err(AdapterError::Unsupported)
+        );
+        assert_eq!(
+            selected_placement(&request, &artifact),
+            Ok(SelectedPlacement::Metal {
+                ordinal: 2,
+                registry_id: 17
+            })
+        );
+        // The system-default hint has no authority: the same exact selected ordinal/ID is required.
+        let mut changed = artifact.clone();
+        changed.native_device.as_mut().unwrap().address =
+            crate::devices::native::NativeAddress::Metal {
+                registry_id: Counter::new(18),
+                ordinal: Counter::new(2),
+                system_default: true,
+            };
+        assert_eq!(
+            selected_placement(&request, &changed),
+            Err(AdapterError::Unsupported)
+        );
+        changed.native_device = None;
+        assert_eq!(
+            selected_placement(&request, &changed),
+            Err(AdapterError::Unsupported)
+        );
+        let mut value = serde_json::to_value(&request).unwrap();
+        let mut other = value["selection"]["devices"][0].clone();
+        other["device_id"] = "other".into();
+        value["selection"]["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        let multiple =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            selected_placement(&multiple, &artifact),
+            Err(AdapterError::Unsupported)
+        );
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["selection"]["devices"][0]["parent_id"] = "physical".into();
+        let partition: EngineLoadRequest =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut changed = artifact.clone();
+        changed.native_device.as_mut().unwrap().device = partition.selection.devices[0].clone();
+        assert_eq!(
+            selected_placement(&partition, &changed),
+            Err(AdapterError::Unsupported)
+        );
+    }
+    #[test]
+    fn unified_host_budget_parent_preserves_exact_metal_execution_leaf() {
+        let (request, mut artifact) = metal_fixture();
+        let mut value = serde_json::to_value(&request).unwrap();
+        let host = &request.selection.devices[0].host_id;
+        value["selection"]["devices"][0]["parent_id"] =
+            serde_json::to_value(crate::devices::native::host_memory_device_id(host).unwrap())
+                .unwrap();
+        let selected: EngineLoadRequest =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        artifact.native_device.as_mut().unwrap().device = selected.selection.devices[0].clone();
+        assert_eq!(
+            selected_placement(&selected, &artifact),
+            Ok(SelectedPlacement::Metal {
+                ordinal: 2,
+                registry_id: 17
+            })
+        );
+        artifact.native_device.as_mut().unwrap().address =
+            crate::devices::native::NativeAddress::HostMemory;
+        assert_eq!(
+            selected_placement(&selected, &artifact),
+            Err(AdapterError::Unsupported)
+        );
+    }
+    #[test]
+    fn explicit_cpu_never_adopts_a_native_device_or_an_unsupported_backend() {
+        let (request, artifact) = metal_fixture();
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["selection"]["engine"]["backend"] = "cpu".into();
+        let cpu = ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            selected_placement(&cpu, &artifact),
+            Err(AdapterError::Unsupported)
+        );
+        let mut changed = artifact.clone();
+        changed.native_device = None;
+        assert_eq!(
+            selected_placement(&cpu, &changed),
+            Ok(SelectedPlacement::Cpu)
+        );
+        value["selection"]["engine"]["backend"] = "cuda".into();
+        let unsupported =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            selected_placement(&unsupported, &changed),
+            Err(AdapterError::Unsupported)
+        );
+        let capabilities = super::super::compiled_mistral_capabilities()
+            .unwrap()
+            .unwrap();
+        assert!(MistralDriver::new(capabilities).is_ok());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut value = serde_json::to_value(
+                super::super::compiled_mistral_capabilities()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            value["engine"]["backend"] = "metal".into();
+            let capabilities =
+                ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(matches!(
+                MistralDriver::new(capabilities),
+                Err(AdapterError::Unsupported)
+            ));
+        }
+    }
+    #[tokio::test]
+    async fn owned_shutdown_waits_for_join_and_survives_lost_waiter_without_repeating() {
+        let (release, held) = std::sync::mpsc::channel();
+        let joined = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let terminal = joined.clone();
+        let worker = std::thread::spawn(move || {
+            held.recv().unwrap();
+            terminal.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let state = Arc::new(Mutex::new(RunnerState {
+            runner: Some(worker),
+            result: None,
+        }));
+        let original = state.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            finish_runner(&original, |worker| async move {
+                entered.send(()).unwrap();
+                tokio::task::spawn_blocking(move || worker.join().unwrap())
+                    .await
+                    .unwrap();
+                Ok(())
+            })
+            .await
+        });
+        started.await.unwrap();
+        assert!(!joined.load(std::sync::atomic::Ordering::SeqCst));
+        // Dropping the request's join handle detaches the original shutdown; it does not cancel it.
+        drop(task);
+        let pending = state.clone();
+        let mut next = tokio::spawn(async move {
+            finish_runner(&pending, |_| async {
+                panic!("must not repeat original shutdown")
+            })
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut next)
+                .await
+                .is_err()
+        );
+        assert!(!joined.load(std::sync::atomic::Ordering::SeqCst));
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), next)
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(())
+        );
+        assert!(joined.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(state.lock().await.result, Some(Ok(())));
+    }
+
+    #[tokio::test]
+    async fn failed_owned_shutdown_remains_uncertain_for_every_later_caller() {
+        let state = Mutex::new(RunnerState {
+            runner: Some(()),
+            result: None,
+        });
+        assert_eq!(
+            finish_runner(&state, |_| async { Err(AdapterError::Interrupted) }).await,
+            Err(AdapterError::Interrupted)
+        );
+        assert_eq!(
+            finish_runner(&state, |_| async {
+                panic!("must not retry an uncertain runner")
+            })
+            .await,
+            Err(AdapterError::Interrupted)
+        );
+        assert!(state.lock().await.runner.is_none());
+    }
+
     #[tokio::test]
     async fn sdk_view_rejects_index_escape_and_undeclared_shards_without_loading() {
         let root = tempfile::tempdir().unwrap();

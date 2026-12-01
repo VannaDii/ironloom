@@ -19,7 +19,7 @@ pub(crate) use callbacks::InferenceAdmission;
 pub use helpers::EngineHelperPolicy;
 use ironloom_core::validation::ValidationErrors;
 use ironloom_models::{
-    devices::native::{DeviceView, NativeAddress},
+    devices::native::{DeviceView, NativeAddress, NativeObserverDescriptor},
     engines::runtime::NativePlacement,
     factory::{DeviceResourceObservation, EngineCapabilities, EngineLoadRequest},
 };
@@ -58,6 +58,7 @@ pub struct LocalResources {
     devices: Vec<BoundDevice>,
     policies: Vec<PoolPolicy>,
     owner_lease_ms: Counter,
+    registered: Option<NativeObserverDescriptor>,
 }
 impl LocalResources {
     /// Returns only already-bound driver metadata; never discovers or probes an engine.
@@ -116,14 +117,16 @@ impl LocalResources {
             if view.resources.device_id != view.identity.device_id {
                 return Err(ServiceError::Conflict);
             }
-            let (scope, key) = match &view.address {
-                NativeAddress::Cuda { uuid } => (HardwareScope::Global, format!("nvidia:{uuid}")),
-                NativeAddress::Metal { registry_id, .. } => (
-                    HardwareScope::Host,
-                    format!("metal-registry:{}", registry_id.get()),
-                ),
+            let scope = match &view.address {
+                NativeAddress::Cuda { .. } => HardwareScope::Global,
+                NativeAddress::Metal { .. } | NativeAddress::HostMemory => HardwareScope::Host,
             };
-            if view.identity.hardware_key.as_str() != key {
+            if view.identity.hardware_key
+                != view
+                    .address
+                    .hardware_key()
+                    .map_err(|_| ServiceError::Conflict)?
+            {
                 return Err(ServiceError::Conflict);
             }
             bound.push(BoundDevice {
@@ -160,7 +163,21 @@ impl LocalResources {
             devices: bound,
             policies,
             owner_lease_ms,
+            registered: None,
         })
+    }
+    /// Binds immutable installed metadata; device mappings and explicit installation policy are
+    /// resolved from their current durable records at each owning transaction boundary.
+    /// Construction performs no probe, creates no pool and initializes no engine.
+    pub fn registered(
+        root: PathBuf,
+        engines: Vec<EngineCapabilities>,
+        descriptor: NativeObserverDescriptor,
+        owner_lease_ms: Counter,
+    ) -> Result<Self, ServiceError> {
+        let mut value = Self::new(root, engines, vec![], vec![], owner_lease_ms)?;
+        value.registered = Some(descriptor);
+        Ok(value)
     }
 }
 /// Original service-created role/load binding; browser input never supplies execution authority.
@@ -184,6 +201,164 @@ impl FactoryBackend {
     pub fn with_local_resources(mut self, resources: Arc<LocalResources>) -> Self {
         self.local_resources = Some(resources);
         self
+    }
+    /// Distinguishes durable server bindings from the existing explicit fixture constructor.
+    pub(super) fn registered_local_resources(&self) -> bool {
+        self.local_resources
+            .as_ref()
+            .is_some_and(|local| local.registered.is_some())
+    }
+    /// Projects canonical enrolled-host identities only; it never supplies allocation pressure.
+    pub(super) fn configuration_catalog_devices(
+        &self,
+        catalog: Option<Record>,
+        enrollment: Option<ironloom_storage::factory::NodeEnrollment>,
+    ) -> Result<Vec<DeviceIdentity>, ServiceError> {
+        let descriptor = self
+            .local_resources
+            .as_ref()
+            .and_then(|local| local.registered.as_ref())
+            .ok_or(ServiceError::Unavailable)?;
+        let enrollment = enrollment.ok_or_else(forbidden)?;
+        if enrollment.host_id != descriptor.host
+            || enrollment.installation_id.as_str() != self.installation.as_str()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let Some(record) = catalog else {
+            return Ok(vec![]);
+        };
+        let catalog: ResourceCatalog = read(record.body)?;
+        if record.project.is_some()
+            || record.assignment.is_some()
+            || catalog.ledger.installation_id != self.installation
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        let mut devices = BTreeMap::new();
+        for mapping in catalog
+            .ledger
+            .devices
+            .iter()
+            .filter(|mapping| mapping.evidence.host_id == descriptor.host)
+        {
+            let raw = &mapping.evidence;
+            let identity = DeviceIdentity::new(ironloom_models::factory::DeviceIdentityData {
+                device_id: if raw.parent_id.is_some() {
+                    raw.view_id.clone()
+                } else {
+                    mapping.pool_id.clone()
+                },
+                host_id: raw.host_id.clone(),
+                parent_id: raw.parent_id.as_ref().map(|_| mapping.pool_id.clone()),
+                hardware_key: raw.hardware_key.clone(),
+                reconciled: true,
+            })
+            .map_err(ServiceError::Validation)?;
+            if let Some(previous) = devices.insert(identity.device_id.clone(), identity.clone())
+                && previous != identity
+            {
+                return Err(ServiceError::Conflict);
+            }
+        }
+        Ok(devices.into_values().collect())
+    }
+    /// Reads device identity on the same already-authorized configuration command connection.
+    pub(super) async fn configuration_batch_devices(
+        &self,
+        batch: &mut Batch,
+    ) -> Result<Vec<DeviceIdentity>, ServiceError> {
+        let enrollment = batch
+            .node_enrollment(&self.infrastructure.node_id)
+            .await
+            .map_err(database)?;
+        let catalog = batch.resource_catalog().await.map_err(database)?;
+        self.configuration_catalog_devices(catalog, enrollment)
+    }
+    /// Holds the canonical registry while checking an installation configuration mutation.
+    pub(super) async fn validate_configured_pool_policies(
+        &self,
+        batch: &mut Batch,
+        policies: &[ironloom_config::factory::PoolPolicyConfiguration],
+    ) -> Result<(), ServiceError> {
+        let row = batch.resource_catalog().await.map_err(database)?;
+        let catalog: Option<ResourceCatalog> = row.map(|row| read(row.body)).transpose()?;
+        for policy in policies {
+            let known = catalog.as_ref().is_some_and(|catalog| {
+                catalog.ledger.devices.iter().any(|mapping| {
+                    mapping.pool_id == policy.pool_id
+                        && mapping.evidence.view_id == policy.pool_id
+                        && mapping.evidence.parent_id.is_none()
+                })
+            });
+            if !known {
+                return Err(ServiceError::Validation(ValidationErrors::field(
+                    "changes.pool_policies",
+                    "canonical_root_pool_required",
+                )));
+            }
+        }
+        Ok(())
+    }
+    /// Applies only saved installation policy to already discovered physical pools.
+    /// New/changed pools carry unknown pressure until the live mapped observer publishes; original
+    /// allocations, residents and uncertain outcomes are retained unchanged.
+    pub async fn prepare_registered_resource_policies(&self) -> Result<(), ServiceError> {
+        let mut tx = self
+            .store
+            .resource_configuration()
+            .await
+            .map_err(database)?;
+        let (previous, catalog) = resource_state(&mut tx).await?;
+        let local = self.current_local_resources(&mut tx, &catalog).await?;
+        if self
+            .local_resources
+            .as_ref()
+            .is_none_or(|installed| installed.registered.is_none())
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        let mut next = (*catalog).clone();
+        let mut ledger = (*next.ledger).clone();
+        for policy in &local.policies {
+            let existing = ledger
+                .pools
+                .iter_mut()
+                .find(|pool| pool.device_id == policy.device_id);
+            if let Some(pool) = existing {
+                if pool.headroom_bytes != policy.headroom_bytes
+                    || pool.concurrency != policy.concurrency
+                    || pool.max_age_ms != policy.observation_max_age_ms
+                {
+                    pool.headroom_bytes = policy.headroom_bytes;
+                    pool.concurrency = policy.concurrency;
+                    pool.max_age_ms = policy.observation_max_age_ms;
+                    pool.total_bytes = None;
+                    pool.used_bytes = None;
+                    pool.external_used_bytes = None;
+                    pool.observed_at_ms = Counter::new(0);
+                }
+            } else {
+                ledger.pools.push(PoolRecord {
+                    device_id: policy.device_id.clone(),
+                    total_bytes: None,
+                    used_bytes: None,
+                    external_used_bytes: None,
+                    observed_at_ms: Counter::new(0),
+                    max_age_ms: policy.observation_max_age_ms,
+                    headroom_bytes: policy.headroom_bytes,
+                    concurrency: policy.concurrency,
+                });
+            }
+        }
+        next.ledger = ResourceLedger::new(ledger).map_err(ServiceError::Validation)?;
+        let next = ResourceCatalog::new(next).map_err(ServiceError::Validation)?;
+        if next == catalog {
+            return tx.commit().await.map_err(database);
+        }
+        self.append_resource_catalog(&mut tx, previous, &next)
+            .await?;
+        tx.commit().await.map_err(database)
     }
     /// Reconciles a trusted discovery snapshot against enrolled physical-host identity and one
     /// durable capacity registry. Ambiguous identity never creates another physical pool.

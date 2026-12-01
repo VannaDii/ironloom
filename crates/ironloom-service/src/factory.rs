@@ -902,6 +902,8 @@ HistoryPage, HistoryPageData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationChange, ConfigurationChangeData {
+    /// Installation-only replacement of explicit canonical physical pool policies.
+    pool_policies: Option<Vec<ironloom_config::factory::PoolPolicyConfiguration>>,
     /// Explicit project publication routing, independent of import provenance and consent.
     publication: Option<ironloom_config::factory::ProjectPublication>,
     /// Project-only required gate/reviewer selection, never inferred from role prose.
@@ -926,6 +928,7 @@ ConfigurationChange, ConfigurationChangeData {
         && value.roles.is_none()
         && value.models.is_none()
         && value.device_preferences.is_none()
+        && value.pool_policies.is_none()
         && value.endpoints.is_none()
         && value.source_accounts.is_none()
     {
@@ -933,6 +936,9 @@ ConfigurationChange, ConfigurationChangeData {
             "$",
             "configuration_change_required",
         ));
+    }
+    if let Some(policies) = &value.pool_policies {
+        ironloom_config::factory::validate_pool_policies(policies)?;
     }
     configuration_bindings(value.endpoints.as_deref(),value.source_accounts.as_deref())
 }
@@ -957,6 +963,9 @@ ConfigurationCommand, ConfigurationCommandData {
     if value.project_id.is_none() && value.changes.validation.is_some() {
         return Err(ValidationErrors::field("changes.validation","project_scope_required"));
     }
+    if value.project_id.is_some() && value.changes.pool_policies.is_some() {
+        return Err(ValidationErrors::field("changes.pool_policies", "installation_scope_required"));
+    }
     if value.project_id.is_some() && value.changes.setup.is_some() {
         return Err(ValidationErrors::field(
             "changes.setup",
@@ -969,6 +978,8 @@ ConfigurationCommand, ConfigurationCommandData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationSnapshot, ConfigurationSnapshotData {
+    /// Shared installation policies; project views cannot override these values.
+    pool_policies: Vec<ironloom_config::factory::PoolPolicyConfiguration>,
     /// Saved project-only publication target; absent never implies publication to the import source.
     publication: Option<ironloom_config::factory::ProjectPublication>,
     /// Installation CAS revision at the last actual Git attribution change; absent is unknown.
@@ -1001,6 +1012,7 @@ ConfigurationSnapshot, ConfigurationSnapshotData {
     unmet_prerequisites: Vec<ActorId>,
 } |value| {
     let _ = value;
+    ironloom_config::factory::validate_pool_policies(&value.pool_policies)?;
     positive("revision", value.revision)?;
     if value.project_id.is_none() && value.publication.is_some() {
         return Err(ValidationErrors::field("publication", "project_scope_required"));
