@@ -92,9 +92,9 @@ mod owned_process;
 pub use gates::{AssignmentGateResults, RequiredGateResult};
 mod resource_observer;
 pub use resource_observer::SharedResourceObserver;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_resources;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local_resources::LocalResourceComposition;
 mod resources;
 #[cfg(target_os = "linux")]

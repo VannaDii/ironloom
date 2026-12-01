@@ -5,7 +5,143 @@ use ironloom_storage::postgres::changes::ChangeScope;
 
 const BOUND: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+struct MetalMetadata {
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl ironloom_models::devices::native::ProbeRunner for MetalMetadata {
+    fn configuration_binding(&self, probe: Probe) -> ActorId {
+        assert_eq!(probe, Probe::Metal);
+        id("scripted-packaged-metal-metadata")
+    }
+    fn read(
+        &self,
+        probe: Probe,
+    ) -> BoxFuture<'_, Result<Vec<u8>, ironloom_models::providers::AdapterError>> {
+        Box::pin(async move {
+            assert_eq!(probe, Probe::Metal);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(br#"[{"registry_id":"17","ordinal":"0","system_default":true,"name":"Scripted Metal device","recommended_bytes":"4096"}]"#.to_vec())
+        })
+    }
+}
+
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted Metal metadata only, no native helper execution"]
+async fn composed_metal_metadata_never_turns_identity_into_capacity() {
+    let (fixture, database) = fresh_fixture_with_catalog(120_000, 2, 120_000, 0, false).await;
+    let reader = Arc::new(MetalMetadata::default());
+    let devices = Arc::new(NativeDevices::new(
+        HostId::new("host").unwrap(),
+        Probe::Metal,
+        reader.clone(),
+    ));
+    let mut events = fixture
+        .store
+        .subscribe_current_changes(ChangeScope::ResourceObserver(HostId::new("host").unwrap()))
+        .await
+        .unwrap();
+    let composition = FactoryBackend::new(
+        fixture.store.clone(),
+        database.auth.clone(),
+        fixture.grants.clone(),
+        BackendInfrastructure {
+            node_id: fixture.node.clone(),
+            projects_root: fixture.root.path().join("projects"),
+            providers: BTreeSet::new(),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: false,
+        },
+    )
+    .await
+    .unwrap()
+    .start_local_resources(
+        fixture.root.path().join("models"),
+        #[cfg(target_os = "linux")]
+        vec![],
+        Some(devices.clone()),
+    )
+    .await
+    .unwrap();
+    let backend = composition.backend();
+    let discovered = tokio::time::timeout(BOUND, async {
+        loop {
+            events.next().await.unwrap();
+            if let Some(views) = backend.discovered_resource_views(&devices).await.unwrap() {
+                break views;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(discovered.len(), 1);
+    assert!(discovered[0].resources.total_bytes.is_none());
+    assert!(discovered[0].resources.used_bytes.is_none());
+    assert!(discovered[0].resources.external_used_bytes.is_none());
+    let settings = backend
+        .configuration(fixture.session.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(settings.discovered_devices.len(), 1);
+    assert!(settings.discovered_devices[0].reconciled);
+    assert!(settings.discovered_devices[0].parent_id.is_none());
+    let pool = settings.discovered_devices[0].device_id.clone();
+    let mut pressure = fixture
+        .store
+        .subscribe_current_changes(ChangeScope::ResourcePool(pool.clone()))
+        .await
+        .unwrap();
+    backend.configure(fixture.session.clone(),decode(json!({
+        "command_id":"metal-explicit-policy","project_id":null,"expected_revision":"2",
+        "changes":{"pool_policies":[{"pool_id":pool,"headroom_bytes":"0","concurrency":"1","observation_max_age_ms":"120000"}]}
+    }))).await.unwrap();
+    let mapped = tokio::time::timeout(BOUND, async {
+        loop {
+            pressure.next().await.unwrap();
+            let state = catalog_state(&fixture.store).await.1;
+            if state["ledger"]["pools"][0]["observed_at_ms"] != "0" {
+                break state;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    for field in ["total_bytes", "used_bytes", "external_used_bytes"] {
+        assert_eq!(
+            mapped["ledger"]["pools"][0][field],
+            Value::Null,
+            "Metal identity/recommendation does not establish {field}"
+        );
+    }
+    assert!(mapped["ledger"]["residents"].as_array().unwrap().is_empty());
+    assert!(
+        mapped["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    composition.finish().await.unwrap();
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        2,
+        "only actual discovery and the policy-bound capture"
+    );
+    assert!(
+        backend
+            .discovered_resource_views(&devices)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(pressure);
+    drop(events);
+    drop(backend);
+    database.cleanup(fixture).await;
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires disposable PostgreSQL; production lifecycle joins only inert original engine work"]
 async fn composed_finish_retains_original_engine_load_and_stop_after_caller_loss() {
     for caller_loss in [false, true] {
@@ -203,6 +339,7 @@ async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_rea
     .unwrap()
     .start_local_resources(
         fixture.root.path().join("models"),
+        #[cfg(target_os = "linux")]
         vec![],
         Some(devices.clone()),
     )
@@ -368,6 +505,7 @@ async fn saved_policy_composition_preserves_original_uncertain_residency_and_res
     .unwrap()
     .start_local_resources(
         fixture.root.path().join("models"),
+        #[cfg(target_os = "linux")]
         vec![],
         Some(devices.clone()),
     )
@@ -502,6 +640,7 @@ async fn initial_policy_wait_shutdown_settles_without_starting_another_observer(
     .unwrap()
     .start_local_resources(
         fixture.root.path().join("models"),
+        #[cfg(target_os = "linux")]
         vec![],
         Some(devices.clone()),
     )
