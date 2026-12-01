@@ -194,6 +194,7 @@ impl FactoryBackend {
         ))
     }
     /// Resolves exact current publication material on its owning locked connection, without refresh.
+    #[cfg(target_os = "linux")]
     pub(super) async fn publication_credential_material(
         &self,
         batch: &mut Batch,

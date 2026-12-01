@@ -381,6 +381,7 @@ impl FactoryBackend {
     }
 
     /// Rechecks the original publication journal and unchanged frozen content, without allowing replay.
+    #[cfg(target_os = "linux")]
     pub(super) async fn require_publication_content(
         &self,
         batch: &mut Batch,
