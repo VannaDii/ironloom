@@ -533,6 +533,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block2"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
+dependencies = [
+ "objc2",
+]
+
+[[package]]
 name = "bm25"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -679,6 +688,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d11c8be87cfbaef9ebb62fb3f850d1fc8e00cc1d11d393fdbe55a4d5c2cdb325"
 dependencies = [
  "byteorder",
+ "candle-metal-kernels",
  "float8",
  "gemm",
  "half",
@@ -687,6 +697,8 @@ dependencies = [
  "memmap2",
  "num-traits",
  "num_cpus",
+ "objc2-foundation",
+ "objc2-metal",
  "parking_lot",
  "rand 0.9.5",
  "rand_distr 0.5.1",
@@ -700,15 +712,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "candle-metal-kernels"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9fdf9f3fb13fb677fec22802f85515e4bdf9a2b8fa153efb5454eced755932"
+dependencies = [
+ "block2",
+ "half",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "once_cell",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "candle-nn"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "437fabe77547c2447c7bdf3cc946e19db29a2832440176b419f77c80b0a9a05e"
 dependencies = [
  "candle-core",
+ "candle-metal-kernels",
  "half",
  "libc",
  "num-traits",
+ "objc2-metal",
  "rayon",
  "safetensors",
  "serde",
@@ -1573,6 +1603,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.0",
+ "block2",
  "objc2",
 ]
 
@@ -3761,6 +3792,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "malloc_buf"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.36.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4008,6 +4048,7 @@ dependencies = [
  "bytemuck",
  "bytemuck_derive",
  "candle-core",
+ "candle-metal-kernels",
  "candle-nn",
  "cfgrammar",
  "chrono",
@@ -4015,6 +4056,7 @@ dependencies = [
  "csv",
  "derive_more",
  "dirs",
+ "dispatch2",
  "either",
  "float8",
  "futures",
@@ -4041,10 +4083,14 @@ dependencies = [
  "mistralrs-audio",
  "mistralrs-code-exec",
  "mistralrs-mcp",
+ "mistralrs-metal-compile",
+ "mistralrs-paged-attn",
  "mistralrs-quant",
  "mistralrs-sandbox",
  "mistralrs-vision",
  "num-traits",
+ "objc",
+ "objc2-metal",
  "openai-harmony",
  "ordered-float",
  "parking_lot",
@@ -4125,6 +4171,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "mistralrs-metal-compile"
+version = "0.10.0"
+source = "git+https://github.com/EricLBuehler/mistral.rs.git?rev=21da642fdd2210c30ca4028e1eabdd28e9c602fd#21da642fdd2210c30ca4028e1eabdd28e9c602fd"
+dependencies = [
+ "candle-metal-kernels",
+ "objc2-metal",
+]
+
+[[package]]
+name = "mistralrs-paged-attn"
+version = "0.10.0"
+source = "git+https://github.com/EricLBuehler/mistral.rs.git?rev=21da642fdd2210c30ca4028e1eabdd28e9c602fd#21da642fdd2210c30ca4028e1eabdd28e9c602fd"
+dependencies = [
+ "anyhow",
+ "candle-core",
+ "candle-metal-kernels",
+ "dispatch2",
+ "float8",
+ "half",
+ "mistralrs-metal-compile",
+ "objc2-foundation",
+ "objc2-metal",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "mistralrs-quant"
 version = "0.10.0"
 source = "git+https://github.com/EricLBuehler/mistral.rs.git?rev=21da642fdd2210c30ca4028e1eabdd28e9c602fd#21da642fdd2210c30ca4028e1eabdd28e9c602fd"
@@ -4132,7 +4204,9 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "candle-core",
+ "candle-metal-kernels",
  "candle-nn",
+ "dispatch2",
  "fancy-regex 0.14.0",
  "float8",
  "futures",
@@ -4142,6 +4216,9 @@ dependencies = [
  "lazy_static",
  "libc",
  "memmap2",
+ "mistralrs-metal-compile",
+ "objc2-foundation",
+ "objc2-metal",
  "paste",
  "rayon",
  "regex",
@@ -4440,6 +4517,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "915b1b472bc21c53464d6c8461c9d3af805ba1ef837e1cac254428f4a77177b1"
+dependencies = [
+ "malloc_buf",
+]
+
+[[package]]
 name = "objc2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4472,7 +4558,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags 2.13.0",
+ "block2",
+ "libc",
  "objc2",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -4483,6 +4572,20 @@ checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
 dependencies = [
  "libc",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-metal"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
+dependencies = [
+ "bitflags 2.13.0",
+ "block2",
+ "dispatch2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
 ]
 
 [[package]]

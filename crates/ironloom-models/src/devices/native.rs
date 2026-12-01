@@ -17,6 +17,22 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+/// Exact target-built Metal helper packaged inside the service, absent on other platforms.
+/// Reading these bytes never executes the helper or discovers devices.
+pub fn packaged_metal_helper() -> Option<&'static [u8]> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ironloom-metal-probe"
+        )))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 const MAX_OUTPUT: usize = 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MIB: u64 = 1024 * 1024;
@@ -41,6 +57,7 @@ pub trait ProbeRunner: Send + Sync {
 pub struct ProcessRunner {
     nvidia: Option<PathBuf>,
     metal: Option<PathBuf>,
+    metal_digest: Option<[u8; 32]>,
 }
 impl ProcessRunner {
     /// Does not search PATH, start a process, discover hardware or choose a backend.
@@ -52,7 +69,37 @@ impl ProcessRunner {
         {
             return Err(AdapterError::Unsupported);
         }
-        Ok(Self { nvidia, metal })
+        Ok(Self {
+            nvidia,
+            metal,
+            metal_digest: None,
+        })
+    }
+    /// Selects only a storage-materialized target-built Metal executable and its exact byte digest.
+    /// No file read, process launch or device observation occurs during construction.
+    pub fn packaged_metal(path: PathBuf, digest: [u8; 32]) -> Result<Self, AdapterError> {
+        let mut runner = Self::new(None, Some(path))?;
+        runner.metal_digest = Some(digest);
+        Ok(runner)
+    }
+    async fn verify(&self, probe: Probe, path: &std::path::Path) -> Result<(), AdapterError> {
+        if probe == Probe::Metal
+            && let Some(expected) = self.metal_digest
+        {
+            let metadata = tokio::fs::symlink_metadata(path)
+                .await
+                .map_err(|_| AdapterError::Unavailable)?;
+            if !metadata.is_file() {
+                return Err(AdapterError::Unsupported);
+            }
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|_| AdapterError::Unavailable)?;
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected {
+                return Err(AdapterError::Unsupported);
+            }
+        }
+        Ok(())
     }
 }
 impl ProbeRunner for ProcessRunner {
@@ -70,6 +117,11 @@ impl ProbeRunner for ProcessRunner {
             }
             None => hash.update([0]),
         }
+        if probe == Probe::Metal
+            && let Some(digest) = self.metal_digest
+        {
+            hash.update(digest);
+        }
         ActorId::new(hex::encode(hash.finalize())).expect("hexadecimal configuration digest")
     }
     fn read(&self, probe: Probe) -> BoxFuture<'_, Result<Vec<u8>, AdapterError>> {
@@ -79,6 +131,7 @@ impl ProbeRunner for ProcessRunner {
                 Probe::Metal => self.metal.as_ref(),
             }
             .ok_or(AdapterError::Unsupported)?;
+            self.verify(probe, path).await?;
             let mut command = tokio::process::Command::new(path);
             if probe == Probe::Nvidia {
                 command.args([
@@ -356,4 +409,44 @@ fn mib(value: &str) -> Result<Option<u64>, AdapterError> {
         .and_then(|n| n.checked_mul(MIB))
         .map(Some)
         .ok_or(AdapterError::Unavailable)
+}
+
+#[cfg(test)]
+mod packaged_tests {
+    use super::*;
+    #[tokio::test]
+    async fn exact_digest_is_bound_and_tampering_fails_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("inert");
+        tokio::fs::write(&path, b"original").await.unwrap();
+        let digest = Sha256::digest(b"original").into();
+        let runner = ProcessRunner::packaged_metal(path.clone(), digest).unwrap();
+        runner.verify(Probe::Metal, &path).await.unwrap();
+        let other =
+            ProcessRunner::packaged_metal(path.clone(), Sha256::digest(b"different").into())
+                .unwrap();
+        assert_ne!(
+            runner.configuration_binding(Probe::Metal),
+            other.configuration_binding(Probe::Metal)
+        );
+        tokio::fs::write(&path, b"modified").await.unwrap();
+        assert!(matches!(
+            runner.verify(Probe::Metal, &path).await,
+            Err(AdapterError::Unsupported)
+        ));
+        #[cfg(unix)]
+        {
+            tokio::fs::remove_file(&path).await.unwrap();
+            std::os::unix::fs::symlink(root.path().join("foreign"), &path).unwrap();
+            assert!(runner.verify(Probe::Metal, &path).await.is_err());
+        }
+    }
+    #[test]
+    fn packaged_bytes_follow_actual_build_target_only() {
+        assert_eq!(packaged_metal_helper().is_some(), cfg!(target_os = "macos"));
+        if let Some(bytes) = packaged_metal_helper() {
+            assert!(!bytes.is_empty());
+        }
+        assert!(ProcessRunner::packaged_metal("relative".into(), [0; 32]).is_err());
+    }
 }

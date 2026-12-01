@@ -40,3 +40,11 @@ npm run docs:build
 ```
 
 When functionality changes affect a documented surface, update the English source docs and every localized docs tree in the same change.
+
+## Packaged Metal metadata helper
+
+macOS builds compile `metal.swift` with the target Swift compiler and macOS SDK, matching Cargo/rustc architecture and deployment target. Missing target tools fail the build. Exact compiled bytes are embedded, then storage atomically publishes and verifies them under the existing private state root. Changed bytes, symlinks and unsafe permissions fail closed; no operator manifest or path selection is needed. Linux builds do not invoke Swift.
+
+The existing `embedded-mistral` feature enables the pinned SDK Metal compile feature on macOS only. This does not change the current CPU-only adapter into a Metal engine. Building and extracting the helper performs no device observation, model initialization or inference, and provides no hardware qualification.
+
+The SDK Metal feature also requires the Xcode Metal Toolchain compiler component; the Swift metadata helper alone does not require that component. A missing Metal compiler is a build failure, not permission to disable shader compilation or fall back to CPU.
