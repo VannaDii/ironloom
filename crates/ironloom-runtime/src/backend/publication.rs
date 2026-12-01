@@ -919,13 +919,11 @@ fn publication_branch_inputs(record: &PublicationRecord) -> Result<Value, Servic
     value(&original)
 }
 fn publication_pr_inputs(record: &PublicationRecord) -> Result<Value, ServiceError> {
-    value(&(
-        &record.request,
-        &record.binding,
-        &record.review,
-        &record.worker,
-    ))
+    Ok(
+        serde_json::json!({"request":record.request,"binding":record.binding,"review":record.review,"worker":record.worker}),
+    )
 }
+
 async fn publication_run(
     batch: &mut Batch,
     claim: &DispatchLease,

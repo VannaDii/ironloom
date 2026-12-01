@@ -15,6 +15,9 @@ mod node_dispatch_cases;
 #[path = "factory_workflow/projection_cases.rs"]
 mod projection_cases;
 #[cfg(target_os = "linux")]
+#[path = "factory_workflow/publication_cases.rs"]
+mod publication_cases;
+#[cfg(target_os = "linux")]
 #[path = "factory_workflow/sibling_cases.rs"]
 mod sibling_cases;
 #[cfg(target_os = "linux")]
@@ -485,8 +488,17 @@ async fn worker_grant_original_receipts_and_unknowns_never_restore_revocation() 
     Box::pin(workflow_fixture(WorkflowCases::WorkerGrants)).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn finalization_publishes_exact_committed_branch_and_original_pull_request() {
+    Box::pin(workflow_fixture(WorkflowCases::Publication)).await;
+}
+
 enum WorkflowCases {
     All,
+    #[cfg(target_os = "linux")]
+    Publication,
     #[cfg(target_os = "linux")]
     WorkerGrants,
     #[cfg(target_os = "linux")]
@@ -693,6 +705,18 @@ async fn workflow_fixture(cases: WorkflowCases) {
         let restart =
             finite_repair_cases::Restart::new(auth.clone(), authority.clone(), root.path().into());
         match cases {
+            WorkflowCases::Publication => {
+                Box::pin(publication_cases::run(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                    &node,
+                    &credential,
+                    root.path(),
+                ))
+                .await;
+            }
             WorkflowCases::WorkerGrants => {
                 Box::pin(worker_grant_cases::run(
                     &backend,
