@@ -17,6 +17,9 @@ mod projection_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/sibling_cases.rs"]
 mod sibling_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/worker_grant_cases.rs"]
+mod worker_grant_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -318,7 +321,13 @@ impl Authority for FileGrantFixture {
         deletes: Vec<Relationship>,
     ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
         Box::pin(async move {
+            let lose_worker_result = writes.iter().any(|tuple| {
+                serde_json::to_value(tuple).unwrap()["user"] == "worker:grant-unknown-worker"
+            });
             self.authority.write(writes, deletes).await?;
+            if lose_worker_result {
+                return Err(ironloom_policy::live::AuthorizationError::Unavailable);
+            }
             self.invalidations.send_modify(|revision| *revision += 1);
             Ok(())
         })
@@ -469,8 +478,17 @@ async fn answered_repair_question_continues_same_worker_under_fresh_claim() {
     Box::pin(workflow_fixture(WorkflowCases::AnsweredRepairs)).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL and stock OpenFGA; deterministic providers only"]
+async fn worker_grant_original_receipts_and_unknowns_never_restore_revocation() {
+    Box::pin(workflow_fixture(WorkflowCases::WorkerGrants)).await;
+}
+
 enum WorkflowCases {
     All,
+    #[cfg(target_os = "linux")]
+    WorkerGrants,
     #[cfg(target_os = "linux")]
     FiniteRepairs,
     #[cfg(target_os = "linux")]
@@ -675,6 +693,17 @@ async fn workflow_fixture(cases: WorkflowCases) {
         let restart =
             finite_repair_cases::Restart::new(auth.clone(), authority.clone(), root.path().into());
         match cases {
+            WorkflowCases::WorkerGrants => {
+                Box::pin(worker_grant_cases::run(
+                    &backend,
+                    &store,
+                    &authority,
+                    &alice.session,
+                    &project,
+                    &node,
+                ))
+                .await;
+            }
             WorkflowCases::NodeDispatch => {
                 Box::pin(node_dispatch_cases::run(
                     &backend,

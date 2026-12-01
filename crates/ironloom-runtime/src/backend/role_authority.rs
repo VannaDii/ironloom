@@ -6,6 +6,14 @@ use ironloom_policy::live::Relationship;
 use ironloom_storage::postgres::dispatch::DispatchLease;
 
 const WORKER_KIND: &str = "role_worker";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerGrantIntent {
+    resource_kind: String,
+    resource_id: ActorId,
+    assignment_id: AssignmentId,
+}
 impl FactoryBackend {
     /// Persists one exact configured worker identity and its initial grant intent before inference I/O.
     pub(super) async fn authorize_response_worker(
@@ -96,14 +104,18 @@ impl FactoryBackend {
                 batch
                     .grant_intent(
                         &worker,
-                        &serde_json::json!({"resource_kind":WORKER_KIND,"resource_id":worker}),
+                        &value(&WorkerGrantIntent {
+                            resource_kind: WORKER_KIND.into(),
+                            resource_id: worker.clone(),
+                            assignment_id: run.assignment_id.clone(),
+                        })?,
                     )
                     .await
                     .map_err(database)?;
                 (*batch).commit(&body).await.map_err(database)?;
             }
         }
-        self.recover_worker_grants(&worker).await?;
+        self.recover_worker_grants(&worker, &worker).await?;
         self.require_worker(
             &run.operator_id,
             worker_id,
@@ -113,14 +125,34 @@ impl FactoryBackend {
         .await
     }
     /// Replays only a pending first projection, never a deliberately revoked completed delegation.
-    pub(super) async fn recover_worker_grants(&self, worker: &ActorId) -> Result<(), ServiceError> {
-        let guard = self
+    pub(super) async fn recover_worker_grants(
+        &self,
+        worker: &ActorId,
+        operation: &ActorId,
+    ) -> Result<(), ServiceError> {
+        use ironloom_storage::postgres::GrantDisposition;
+        let mut guard = self
             .store
             .resource_grants(WORKER_KIND, worker)
             .await
             .map_err(database)?;
-        if !guard.pending() {
-            return Ok(());
+        let saved = guard
+            .intent(operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let intent: WorkerGrantIntent =
+            serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+        if intent.resource_kind != WORKER_KIND
+            || intent.resource_id != *worker
+            || operation != worker
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        match saved.disposition {
+            GrantDisposition::Applied => return Ok(()),
+            GrantDisposition::Admitted => return Err(ServiceError::Unavailable),
+            GrantDisposition::Prepared => {}
         }
         let record = guard.current().ok_or(ServiceError::Unavailable)?;
         let assignment = record
@@ -162,7 +194,8 @@ impl FactoryBackend {
         let (_, configured) =
             ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
                 .map_err(ServiceError::Validation)?;
-        if worker_id.as_str() != worker.as_str()
+        if intent.assignment_id != run.assignment_id
+            || worker_id.as_str() != worker.as_str()
             || profile != configured.profile_id
             || !run.next_roles.contains(&role)
             || record.project.as_ref() != Some(&run.project_id)
@@ -182,21 +215,25 @@ impl FactoryBackend {
             Permission::Operate,
         )
         .await?;
+        let delegation = Relationship::new(
+            format!("worker:{}", intent.resource_id.as_str()),
+            "delegated",
+            format!("assignment:{}", intent.assignment_id.as_str()),
+        )
+        .map_err(|_| ServiceError::Unavailable)?;
+        // Commit original admission before transport; an unknown response must never regrant.
+        guard.admit_intent(operation).await.map_err(database)?;
         self.authority
-            .write(
-                vec![
-                    Relationship::new(
-                        format!("worker:{}", worker.as_str()),
-                        "delegated",
-                        format!("assignment:{}", run.assignment_id.as_str()),
-                    )
-                    .map_err(|_| ServiceError::Unavailable)?,
-                ],
-                vec![],
-            )
+            .write(vec![delegation], vec![])
             .await
             .map_err(|_| ServiceError::Unavailable)?;
-        guard.complete().await.map_err(database)
+        self.store
+            .resource_grants(WORKER_KIND, worker)
+            .await
+            .map_err(database)?
+            .complete_intent(operation)
+            .await
+            .map_err(database)
     }
     /// Checks current human authority and the exact worker's explicit assignment delegation.
     pub(super) async fn require_worker(
