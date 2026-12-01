@@ -1317,12 +1317,12 @@ fn scripted_driver(binding: &EngineRequestBinding) -> Arc<ScriptDriver> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ScriptInstallation {
     driver: Arc<ScriptDriver>,
     complete: bool,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ironloom_runtime::local_engines::LocalEngineInstallation for ScriptInstallation {
     fn capabilities(&self) -> EngineCapabilities {
         self.driver.capabilities.clone()
@@ -1346,6 +1346,7 @@ impl ironloom_runtime::local_engines::LocalEngineInstallation for ScriptInstalla
     > {
         Ok(self.driver.clone())
     }
+    #[cfg(target_os = "linux")]
     fn helper(&self) -> Option<ironloom_runtime::backend::EngineHelperPolicy> {
         None
     }
@@ -1562,6 +1563,7 @@ impl ironloom_runtime::local_engines::LocalEngineInstallation for LargeInstallat
     > {
         Ok(self.0.clone())
     }
+    #[cfg(target_os = "linux")]
     fn helper(&self) -> Option<ironloom_runtime::backend::EngineHelperPolicy> {
         None
     }
@@ -3648,11 +3650,14 @@ async fn rejected_foreign_facade_open_cannot_mutate_or_cancel_the_original_activ
     );
 }
 
+#[cfg(target_os = "linux")]
 const PROCESS_HANDOFF_ENV: &str = "IRONLOOM_RESOURCE_PROCESS_HANDOFF";
+#[cfg(target_os = "linux")]
 const PROCESS_OWNER_LEASE_MS: u64 = 900;
 
 #[tokio::test]
 #[ignore = "subprocess entry selected only by the actual process reconciliation fixture"]
+#[cfg(target_os = "linux")]
 async fn resource_owner_subprocess() {
     use ironloom_models::engines::Engine;
     let Some(directory) = std::env::var_os(PROCESS_HANDOFF_ENV).map(std::path::PathBuf::from)
@@ -3751,6 +3756,7 @@ async fn save_resource_fixture(store: &Store, body: &Value) {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and current Linux /proc; scripted process only"]
+#[cfg(target_os = "linux")]
 async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_claims() {
     let handoff_root = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -4043,6 +4049,7 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
     admin.close().await;
 }
 
+#[cfg(target_os = "linux")]
 const FUTURE_NODE_SKEW_MS: u64 = 5_000;
 const SCRIPTED_REFRESH_TOTAL_BYTES: u64 = 1024 * 1024;
 struct ScriptedRefreshRead {

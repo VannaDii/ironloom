@@ -1,4 +1,5 @@
 //! Public required-gate lifecycle with actual PostgreSQL and scripted child processes, never model I/O.
+#![cfg(target_os = "linux")]
 use ironloom_core::*;
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome},

@@ -39,7 +39,7 @@ impl FactoryBackend {
             .await
     }
     /// Reuses the existing Resume transaction with explicit service provenance and no human action.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn wake_resource_command(
         &self,
         session: AuthenticatedSession,

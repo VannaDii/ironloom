@@ -76,7 +76,6 @@ async fn metal_supply_case(unified: bool) {
     .unwrap()
     .start_local_resources(
         fixture.root.path().join("models"),
-        #[cfg(target_os = "linux")]
         vec![],
         Some(devices.clone()),
     )
@@ -274,7 +273,6 @@ async fn metal_supply_case(unified: bool) {
 }
 
 #[tokio::test]
-#[cfg(target_os = "linux")]
 #[ignore = "requires disposable PostgreSQL; production lifecycle joins only inert original engine work"]
 async fn composed_finish_retains_original_engine_load_and_stop_after_caller_loss() {
     for caller_loss in [false, true] {
@@ -472,7 +470,6 @@ async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_rea
     .unwrap()
     .start_local_resources(
         fixture.root.path().join("models"),
-        #[cfg(target_os = "linux")]
         vec![],
         Some(devices.clone()),
     )
@@ -638,7 +635,6 @@ async fn saved_policy_composition_preserves_original_uncertain_residency_and_res
     .unwrap()
     .start_local_resources(
         fixture.root.path().join("models"),
-        #[cfg(target_os = "linux")]
         vec![],
         Some(devices.clone()),
     )
@@ -773,7 +769,6 @@ async fn initial_policy_wait_shutdown_settles_without_starting_another_observer(
     .unwrap()
     .start_local_resources(
         fixture.root.path().join("models"),
-        #[cfg(target_os = "linux")]
         vec![],
         Some(devices.clone()),
     )

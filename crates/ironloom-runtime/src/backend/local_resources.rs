@@ -1,6 +1,5 @@
 //! Server composition of installed drivers, current durable pool bindings and the existing observer.
 use super::*;
-#[cfg(target_os = "linux")]
 use crate::local_engines::{LocalEngineInstallation, LocalEngineOwners};
 use ironloom_models::devices::native::NativeDevices;
 use ironloom_storage::postgres::changes::{ChangeDelivery, LeaseTransition};
@@ -10,7 +9,6 @@ use tokio::{sync::watch, task::JoinHandle};
 /// Drop signals stop only; the already-owned task retains cleanup and makes no async-Drop promise.
 pub struct LocalResourceComposition {
     backend: Arc<FactoryBackend>,
-    #[cfg(target_os = "linux")]
     owners: Arc<LocalEngineOwners>,
     stop: watch::Sender<bool>,
     observation: Option<JoinHandle<Result<(), ServiceError>>>,
@@ -25,7 +23,6 @@ impl LocalResourceComposition {
     pub async fn finish(mut self) -> Result<(), ServiceError> {
         self.stop.send_replace(true);
         let observation = self.observation.take();
-        #[cfg(target_os = "linux")]
         let owners = self.owners.clone();
         tokio::spawn(async move {
             let observer = async move {
@@ -39,13 +36,8 @@ impl LocalResourceComposition {
             };
             // Close engine admission while an existing observer read settles. Neither original
             // cleanup is skipped on error, and their storage stays alive through both joins.
-            #[cfg(target_os = "linux")]
-            {
-                let (observed, stopped) = tokio::join!(observer, owners.shutdown());
-                observed.and(stopped)
-            }
-            #[cfg(not(target_os = "linux"))]
-            observer.await
+            let (observed, stopped) = tokio::join!(observer, owners.shutdown());
+            observed.and(stopped)
         })
         .await
         .map_err(|_| ServiceError::Unavailable)?
@@ -60,20 +52,17 @@ impl FactoryBackend {
     /// Composes existing inert installed drivers and an explicitly supplied native adapter.
     /// Missing packaged support remains unavailable. No constructor probes or initializes an SDK.
     /// Policy is read inside each existing resource transaction, not cached by this composition.
-    /// Linux retains its physical engine owners; macOS currently composes metadata only.
+    /// Linux and macOS retain the same original SDK owners; helper containment remains Linux-only.
     pub async fn start_local_resources(
         mut self,
         models: PathBuf,
-        #[cfg(target_os = "linux")] installations: Vec<Arc<dyn LocalEngineInstallation>>,
+        installations: Vec<Arc<dyn LocalEngineInstallation>>,
         devices: Option<Arc<NativeDevices>>,
     ) -> Result<LocalResourceComposition, ServiceError> {
-        #[cfg(target_os = "linux")]
         let capabilities = installations
             .iter()
             .map(|installed| installed.capabilities())
             .collect::<Vec<_>>();
-        #[cfg(not(target_os = "linux"))]
-        let capabilities: Vec<ironloom_models::factory::EngineCapabilities> = Vec::new();
         for capability in &capabilities {
             self.infrastructure
                 .providers
@@ -82,7 +71,6 @@ impl FactoryBackend {
                 self.infrastructure.engines.push(capability.engine.clone());
             }
         }
-        #[cfg(target_os = "linux")]
         let owners = Arc::new(LocalEngineOwners::new(installations)?.with_registered_observer());
         if let Some(devices) = &devices {
             self = self.with_local_resources(Arc::new(LocalResources::registered(
@@ -95,10 +83,7 @@ impl FactoryBackend {
                 ),
             )?));
         }
-        #[cfg(target_os = "linux")]
-        {
-            self = self.with_local_engines(&owners);
-        }
+        self = self.with_local_engines(&owners);
         let backend = Arc::new(self);
         let (stop, receiver) = watch::channel(false);
         // Register before initial discovery/policy publication or the first finite snapshot.
@@ -130,7 +115,6 @@ impl FactoryBackend {
         });
         Ok(LocalResourceComposition {
             backend,
-            #[cfg(target_os = "linux")]
             owners,
             stop,
             observation: Some(observation),
