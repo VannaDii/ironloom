@@ -6,7 +6,8 @@ use crate::{
     },
     engine_lifetimes::{OwnedEngine, OwnedEngineProvider},
 };
-use ironloom_core::{ActorId, DeviceId, ResidentModelId, WorkerId};
+use futures_util::{FutureExt, future::Shared};
+use ironloom_core::{ActorId, BoxFuture, DeviceId, ResidentModelId, WorkerId};
 use ironloom_models::{
     engines::runtime::{Artifact, Driver, EngineAuthority, LocalEngine},
     factory::{EngineCapabilities, EngineRequirements},
@@ -131,13 +132,16 @@ enum ResidentHandle {
     Unstarted(Arc<FactoryBackend>, EngineLoadAdmission),
     Engine(Arc<OwnedEngine>),
 }
+type Shutdown = Shared<BoxFuture<'static, Result<(), ServiceError>>>;
+
 /// Service-owned original engine handles with an explicitly selected pressure source mode.
 pub struct LocalEngineOwners {
     installations: Vec<Arc<dyn LocalEngineInstallation>>,
     observer: PressureSource,
-    residents: ResidentMutex<BTreeMap<ResidentModelId, ResidentHandle>>,
+    residents: Arc<ResidentMutex<BTreeMap<ResidentModelId, ResidentHandle>>>,
     closing: AtomicBool,
-    preparations: RwLock<()>,
+    preparations: Arc<RwLock<()>>,
+    shutdown: ResidentMutex<Option<Shutdown>>,
 }
 impl LocalEngineOwners {
     /// Captures explicitly installed drivers without discovery, reservation or model execution.
@@ -153,9 +157,10 @@ impl LocalEngineOwners {
         Ok(Self {
             installations,
             observer: PressureSource::Unconfigured,
-            residents: ResidentMutex::new(BTreeMap::new()),
+            residents: Arc::new(ResidentMutex::new(BTreeMap::new())),
             closing: AtomicBool::new(false),
-            preparations: RwLock::new(()),
+            preparations: Arc::new(RwLock::new(())),
+            shutdown: ResidentMutex::new(None),
         })
     }
 
@@ -491,53 +496,77 @@ impl LocalEngineOwners {
     }
 
     /// Prevents new preparations/openings and joins every retained original load, output drain,
-    /// physical stop and residency renewal before service storage may close. Caller cancellation
-    /// never aborts original work. Failure retains uncertain ownership; it is not release proof.
+    /// physical stop and residency renewal before service storage may close. The original cleanup
+    /// starts before awaiting preparations; caller cancellation cannot discard that continuation.
+    /// Later callers join its same result. Failure retains uncertainty; it is not release proof.
     pub async fn shutdown(&self) -> Result<(), ServiceError> {
-        self.closing.store(true, Ordering::Release);
-        {
-            let residents = self
-                .residents
+        let cleanup = {
+            let mut retained = self
+                .shutdown
                 .lock()
                 .map_err(|_| ServiceError::Unavailable)?;
-            for handle in residents.values() {
-                if let ResidentHandle::Engine(owner) = handle {
-                    owner.close().map_err(|_| ServiceError::Unavailable)?;
+            match &*retained {
+                Some(cleanup) => cleanup.clone(),
+                None => {
+                    self.closing.store(true, Ordering::Release);
+                    {
+                        let residents = self
+                            .residents
+                            .lock()
+                            .map_err(|_| ServiceError::Unavailable)?;
+                        for handle in residents.values() {
+                            if let ResidentHandle::Engine(owner) = handle {
+                                owner.close().map_err(|_| ServiceError::Unavailable)?;
+                            }
+                        }
+                    }
+                    let residents = self.residents.clone();
+                    let preparations = self.preparations.clone();
+                    // Start the same original cleanup before its caller can disappear at an await.
+                    let original = tokio::spawn(async move {
+                        let _preparations = preparations.write_owned().await;
+                        let originals: Vec<_> = residents
+                            .lock()
+                            .map_err(|_| ServiceError::Unavailable)?
+                            .values()
+                            .cloned()
+                            .collect();
+                        let outcomes = futures_util::future::join_all(originals.into_iter().map(
+                            |handle| async move {
+                                match handle {
+                                    ResidentHandle::Engine(owner) => owner
+                                        .shutdown()
+                                        .await
+                                        .map_err(|_| ServiceError::Unavailable),
+                                    // Only our exact newly committed reservation can reach this entry. The closed
+                                    // admission gate and joined preparation prove no load can still begin.
+                                    ResidentHandle::Unstarted(backend, admission) => {
+                                        backend.engine_unloaded(&admission).await
+                                    }
+                                }
+                            },
+                        ))
+                        .await;
+                        if outcomes.iter().any(Result::is_err) {
+                            Err(ServiceError::Unavailable)
+                        } else {
+                            residents
+                                .lock()
+                                .map_err(|_| ServiceError::Unavailable)?
+                                .clear();
+                            Ok(())
+                        }
+                    });
+                    let cleanup =
+                        async move { original.await.map_err(|_| ServiceError::Unavailable)? }
+                            .boxed()
+                            .shared();
+                    *retained = Some(cleanup.clone());
+                    cleanup
                 }
             }
-        }
-        let _preparations = self.preparations.write().await;
-        let originals: Vec<_> = self
-            .residents
-            .lock()
-            .map_err(|_| ServiceError::Unavailable)?
-            .values()
-            .cloned()
-            .collect();
-        let outcomes =
-            futures_util::future::join_all(originals.into_iter().map(|handle| async move {
-                match handle {
-                    ResidentHandle::Engine(owner) => owner
-                        .shutdown()
-                        .await
-                        .map_err(|_| ServiceError::Unavailable),
-                    // Only our exact newly committed reservation can reach this entry. The closed
-                    // admission gate and joined preparation prove no load can still begin.
-                    ResidentHandle::Unstarted(backend, admission) => {
-                        backend.engine_unloaded(&admission).await
-                    }
-                }
-            }))
-            .await;
-        if outcomes.iter().any(Result::is_err) {
-            Err(ServiceError::Unavailable)
-        } else {
-            self.residents
-                .lock()
-                .map_err(|_| ServiceError::Unavailable)?
-                .clear();
-            Ok(())
-        }
+        };
+        cleanup.await
     }
 }
 

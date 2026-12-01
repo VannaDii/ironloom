@@ -166,7 +166,7 @@ async fn shutdown_retains_unknown_stop_and_settles_proven_never_started_handle()
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
-async fn owners_shutdown_joins_preparation_that_already_started_its_original_load() {
+async fn owners_shutdown_joins_preparation_even_after_shutdown_caller_disappears() {
     use ironloom_runtime::local_engines::LocalEngineOwners;
     let (mut fixture, database) = fresh_fixture(60_000).await;
     let binding = fixture.case("shutdown-preparation", "4096").await;
@@ -204,18 +204,29 @@ async fn owners_shutdown_joins_preparation_that_already_started_its_original_loa
     });
     entered(&driver.entered).await;
     let original = owners.clone();
-    let shutdown = tokio::spawn(async move { original.shutdown().await });
-    tokio::task::yield_now().await;
+    let (registered, started) = tokio::sync::oneshot::channel();
+    let shutdown = tokio::spawn(async move {
+        let mut pending = Box::pin(original.shutdown());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        registered.send(()).unwrap();
+        pending.await
+    });
+    tokio::time::timeout(BOUND, started).await.unwrap().unwrap();
     assert!(
         !shutdown.is_finished(),
         "preparation owns the original load until settlement"
     );
+    shutdown.abort();
+    assert!(shutdown.await.unwrap_err().is_cancelled());
     driver.release.add_permits(1);
     let _ = tokio::time::timeout(BOUND, preparing)
         .await
         .unwrap()
         .unwrap();
+    // No replacement shutdown request has been made: the original cleanup must reach stop.
     entered(&gate.entered).await;
+    let original = owners.clone();
+    let shutdown = tokio::spawn(async move { original.shutdown().await });
     assert!(
         owners
             .prepare_role(
