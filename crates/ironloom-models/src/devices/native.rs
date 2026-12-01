@@ -429,6 +429,10 @@ mod packaged_tests {
             runner.configuration_binding(Probe::Metal),
             other.configuration_binding(Probe::Metal)
         );
+        assert!(matches!(
+            other.verify(Probe::Metal, &path).await,
+            Err(AdapterError::Unsupported)
+        ));
         tokio::fs::write(&path, b"modified").await.unwrap();
         assert!(matches!(
             runner.verify(Probe::Metal, &path).await,

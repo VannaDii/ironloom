@@ -10,6 +10,8 @@ use std::{
 const EXECUTABLES: &str = "executables";
 #[cfg(unix)]
 const EXECUTABLE_MODE: u32 = 0o500;
+#[cfg(unix)]
+const UNSAFE_ROOT_WRITES: u32 = 0o022;
 
 /// Verified immutable packaged executable location and content identity; contains no execution authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,7 +30,8 @@ impl ManagedExecutable {
     }
 }
 /// Publishes trusted build bytes without executing them or replacing existing unknown state.
-/// The supplied state root must already exist with private permissions. Concurrent publishers of
+/// The supplied state root must already exist and be protected against writes by other users.
+/// Its executable child remains private even when the root is readable. Concurrent publishers of
 /// identical bytes converge on one verified file; corrupt, linked or unsafe existing files fail closed.
 pub fn materialize_executable(
     root: &Path,
@@ -37,7 +40,17 @@ pub fn materialize_executable(
     if !root.is_absolute() || bytes.is_empty() {
         return Err(ManagedError);
     }
-    require_private_directory(root)?;
+    let root_metadata = fs::symlink_metadata(root).map_err(|_| ManagedError)?;
+    if !root_metadata.is_dir() {
+        return Err(ManagedError);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if root_metadata.permissions().mode() & UNSAFE_ROOT_WRITES != 0 {
+            return Err(ManagedError);
+        }
+    }
     let directory = root.join(EXECUTABLES);
     if !directory.exists() {
         match private_directory(&directory) {
@@ -142,6 +155,22 @@ mod tests {
             fs::read_dir(root.path().join(EXECUTABLES)).unwrap().count(),
             1
         );
+    }
+    #[test]
+    fn readable_existing_root_does_not_require_a_new_setup_permission() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = materialize_executable(root.path(), b"inert").unwrap();
+        assert_eq!(
+            fs::metadata(executable.path().parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(materialize_executable(root.path(), b"inert").is_err());
     }
     #[test]
     fn tampered_linked_and_unsafe_files_are_rejected_without_replacement() {
