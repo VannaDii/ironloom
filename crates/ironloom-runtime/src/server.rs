@@ -279,7 +279,7 @@ async fn serve_selected(
             .to_owned();
         let routes = router(transport.clone()).merge(crate::http::factory::router(
             crate::http::factory::FactoryTransport::new(backend.clone(), transport)
-                .with_downloads(downloads),
+                .with_downloads(downloads.clone()),
         ));
         let routes = match ironloom_config::infrastructure::operator_assets_root(
             &std::env::vars().collect(),
@@ -317,6 +317,18 @@ async fn serve_selected(
             settle_maintenance_registration(maintenance, dispatch).await?;
         #[cfg(not(target_os = "linux"))]
         let maintenance = maintenance.map_err(|_| StartupError)?;
+        let native = backend
+            .clone()
+            .start_native_connections(_state_root.map(std::path::Path::to_path_buf), downloads)
+            .await;
+        if native.is_err() {
+            backend.close_subscriptions();
+            #[cfg(target_os = "linux")]
+            let _ = dispatch.finish().await;
+            let _ = maintenance.await;
+            return Err(StartupError);
+        }
+        let native = native.map_err(|_| StartupError)?;
         let transport_backend = backend.clone();
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -330,13 +342,15 @@ async fn serve_selected(
         // A serve error can finish before its shutdown future runs. Stop new recovery admission on
         // both exits, then keep all owning pools alive while the actual current work settles.
         backend.close_subscriptions();
+        // Keep the backend and store alive until the same admitted enrollment/socket work settles.
+        let native_result = native.finish().await.map_err(|_| StartupError);
         #[cfg(target_os = "linux")]
         let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
         let maintenance_result = maintenance
             .await
             .map_err(|_| StartupError)?
             .map_err(|_| StartupError);
-        let result = result.and(maintenance_result);
+        let result = result.and(native_result).and(maintenance_result);
         #[cfg(target_os = "linux")]
         let result = result.and(dispatch_result);
         result

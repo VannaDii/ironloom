@@ -45,6 +45,8 @@ mod lessons;
 mod maintenance;
 mod native_commands;
 mod native_connections;
+mod native_lifecycle;
+pub use native_lifecycle::NativeConnections;
 mod native_support;
 mod node_enrollment;
 pub use native_support::native_turn_metadata;
@@ -160,6 +162,8 @@ pub struct FactoryBackend {
     installation: ActorId,
     infrastructure: BackendInfrastructure,
     remote_http: bool,
+    #[cfg(test)]
+    native_test_target: Option<RelayTarget>,
     project_github: Option<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
     #[cfg(target_os = "linux")]
     publication_writer: Option<Arc<dyn PublicationWriter>>,
@@ -251,6 +255,8 @@ impl FactoryBackend {
             installation,
             infrastructure,
             remote_http: false,
+            #[cfg(test)]
+            native_test_target: None,
             project_github: None,
             #[cfg(target_os = "linux")]
             publication_writer: None,
