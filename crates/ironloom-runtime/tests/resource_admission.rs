@@ -1361,9 +1361,13 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
     let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(spans.clone())
         .build();
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
     let telemetry = ironloom_observability::telemetry::Telemetry::new(
         traces.clone(),
-        opentelemetry_sdk::logs::SdkLoggerProvider::builder().build(),
+        logger.clone(),
         opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
     );
     async {
@@ -1470,6 +1474,7 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
     assert_eq!(driver.entered.available_permits(), 1);
     let ready = fixture.state().await;
     let reconstructed = LocalEngineOwners::new(vec![installation]).unwrap();
+    let reconstructed_started = std::time::Instant::now();
     assert!(
         reconstructed
             .prepare_role(
@@ -1483,6 +1488,23 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
             .is_err(),
         "Ready metadata cannot recreate a missing physical handle"
     );
+    let reconstructed_elapsed = reconstructed_started.elapsed();
+    logger.force_flush().unwrap();
+    let observed = logs.get_emitted_logs().unwrap();
+    let reuse = observed.iter().filter(|log| log.record.attributes_iter().any(|(key, value)| {
+        key.as_str() == "operation" && value == &opentelemetry::logs::AnyValue::from("engine.reuse")
+    })).collect::<Vec<_>>();
+    assert_eq!(reuse.len(), 1, "initial physical load is not reuse");
+    assert!(reuse[0].record.attributes_iter().any(|(key, value)| {
+        key.as_str() == "outcome" && value == &opentelemetry::logs::AnyValue::from("error")
+    }), "Ready metadata without its original handle must not report successful reuse");
+    let duration = reuse[0].record.attributes_iter().find_map(|(key, value)| {
+        if key.as_str() == "duration_s" && let opentelemetry::logs::AnyValue::Double(value) = value {
+            Some(*value)
+        } else { None }
+    }).unwrap();
+    assert!(duration > 0.0 && duration <= reconstructed_elapsed.as_secs_f64(),
+        "reuse duration belongs to the awaited attempt, not a later synthetic success");
     assert_eq!(fixture.state().await, ready);
     fixture.grants.deny_manage.store(false, Ordering::SeqCst);
     let second = fixture.case("physical-second", CONTEXT).await;
@@ -1551,6 +1573,35 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
     database.cleanup(fixture).await;
     }.with_subscriber(telemetry.dispatch()).await;
     traces.force_flush().unwrap();
+    logger.force_flush().unwrap();
+    let observed = logs.get_emitted_logs().unwrap();
+    let reuse = observed
+        .iter()
+        .filter(|log| {
+            log.record.attributes_iter().any(|(key, value)| {
+                key.as_str() == "operation"
+                    && value == &opentelemetry::logs::AnyValue::from("engine.reuse")
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reuse.len(),
+        2,
+        "one missing-handle attempt and one actual configured reuse"
+    );
+    for outcome in ["error", "ok"] {
+        assert_eq!(
+            reuse
+                .iter()
+                .filter(|log| log.record.attributes_iter().any(|(key, value)| {
+                    key.as_str() == "outcome"
+                        && value == &opentelemetry::logs::AnyValue::from(outcome.to_owned())
+                }))
+                .count(),
+            1,
+            "reuse settles its actual result exactly once"
+        );
+    }
     let spans = spans.get_finished_spans().unwrap();
     for operation in [
         "engine.prepare",

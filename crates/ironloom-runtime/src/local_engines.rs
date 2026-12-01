@@ -359,6 +359,7 @@ impl LocalEngineOwners {
         async {
             let timing =
                 ironloom_observability::telemetry::Operation::start(telemetry::ENGINE_PREPARATION);
+            let mut reuse_timing = None;
             let result = async {
                 self.require_open()?;
                 let _preparation = self.preparations.read().await;
@@ -378,12 +379,11 @@ impl LocalEngineOwners {
                     .requirements(&artifact)
                     .map_err(|_| ServiceError::Unavailable)?;
                 self.require_open()?;
+                let reuse_started =
+                    ironloom_observability::telemetry::Operation::start(telemetry::ENGINE_REUSE);
                 let admission = match backend.reuse_ready_engine(&binding, &requirements).await? {
                     Some(admission) => {
-                        ironloom_observability::telemetry::Operation::start(
-                            telemetry::ENGINE_REUSE,
-                        )
-                        .finish(true);
+                        reuse_timing = Some(reuse_started);
                         admission
                     }
                     None => {
@@ -564,6 +564,11 @@ impl LocalEngineOwners {
                     .map_err(|_| ServiceError::Unavailable)
             }
             .await;
+            if let Some(reuse) = reuse_timing {
+                // Ready metadata is only a candidate: settle after the original handle and
+                // current provider checks, including missing-handle and closing failures.
+                telemetry::finish(reuse, &result);
+            }
             telemetry::finish(timing, &result);
             result
         }

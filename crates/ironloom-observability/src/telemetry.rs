@@ -198,12 +198,13 @@ impl Operation {
             .u64_counter("ironloom.operation.count")
             .build()
             .add(1, &labels);
+        let duration_s = self.started.elapsed().as_secs_f64();
         meter
             .f64_histogram("ironloom.operation.duration")
             .with_unit("s")
             .build()
-            .record(self.started.elapsed().as_secs_f64(), &labels);
-        tracing::info!(target: TARGET, operation = self.name, outcome, error_class, "operation settled");
+            .record(duration_s, &labels);
+        tracing::info!(target: TARGET, operation = self.name, outcome, error_class, duration_s, "operation settled");
     }
 }
 

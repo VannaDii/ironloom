@@ -488,7 +488,55 @@ async fn human_input_atomically_creates_owned_queue_history_and_instruction_copi
 #[tokio::test]
 #[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
 async fn answered_repair_question_continues_same_worker_under_fresh_claim() {
-    Box::pin(workflow_fixture(WorkflowCases::AnsweredRepairs)).await;
+    use tracing::instrument::WithSubscriber;
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+            .build(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    Box::pin(workflow_fixture(WorkflowCases::AnsweredRepairs))
+        .with_subscriber(telemetry.dispatch())
+        .await;
+    logger.force_flush().unwrap();
+    let observed = logs.get_emitted_logs().unwrap();
+    let sibling = observed
+        .iter()
+        .filter(|log| {
+            [
+                ("operation", "tool.workflow"),
+                ("ironloom.tool.id", "finite-repair-sibling-question"),
+            ]
+            .iter()
+            .all(|(expected_key, expected_value)| {
+                log.record.attributes_iter().any(|(key, value)| {
+                    key.as_str() == *expected_key
+                        && value == &opentelemetry::logs::AnyValue::from(*expected_value)
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sibling.len(),
+        1,
+        "the original denied sibling has one actual workflow outcome"
+    );
+    for (expected_key, expected_value) in [("outcome", "error"), ("error_class", "workflow_failed")]
+    {
+        assert!(
+            sibling[0].record.attributes_iter().any(|(key, value)| {
+                key.as_str() == expected_key
+                    && value == &opentelemetry::logs::AnyValue::from(expected_value)
+            }),
+            "persisting a denied result is scheduler progress, not successful tool execution"
+        );
+    }
+    telemetry.shutdown();
 }
 
 #[cfg(target_os = "linux")]

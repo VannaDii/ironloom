@@ -337,3 +337,27 @@ impl FactoryBackend {
         }
     }
 }
+
+/// Reports the correlated persisted workflow result separately from scheduler progress.
+pub(super) fn finish_workflow<T>(
+    measurement: ironloom_observability::telemetry::Operation,
+    result: &Result<T, ServiceError>,
+    dialog: &roles::RoleDialog,
+    call: &ironloom_models::factory::ToolInvocation,
+) {
+    if result.is_ok()
+        && dialog
+            .messages
+            .iter()
+            .rev()
+            .filter_map(|message| message.tool_result.as_ref())
+            .find(|outcome| outcome.tool_call_id == call.tool_call_id)
+            .is_some_and(|outcome| {
+                outcome.status == ironloom_models::factory::ToolResultStatus::Failed
+            })
+    {
+        measurement.failed("workflow_failed");
+    } else {
+        finish(measurement, result);
+    }
+}

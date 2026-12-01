@@ -1011,7 +1011,7 @@ impl FactoryBackend {
             Ok(RoleStep::Progress)
 
             }.await;
-            telemetry::finish(timing, &result);
+            telemetry::finish_workflow(timing, &result, &dialog, &call);
             result
         }.instrument(span).with_current_subscriber())
     }
@@ -1084,7 +1084,7 @@ impl FactoryBackend {
                     Ok(RoleStep::Progress)
                 }
                 .await;
-                telemetry::finish(timing, &result);
+                telemetry::finish_workflow(timing, &result, &dialog, &call);
                 result
             }
             .instrument(span)
@@ -1210,7 +1210,7 @@ impl FactoryBackend {
                     Ok(RoleStep::Progress)
                 }
                 .await;
-                telemetry::finish(timing, &result);
+                telemetry::finish_workflow(timing, &result, &dialog, &call);
                 result
             }
             .instrument(span)
