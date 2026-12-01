@@ -120,7 +120,20 @@ struct Publication {
     fence: Counter,
     configuration: ActorId,
     catalog_revision: Counter,
-    discovery: Option<Value>,
+}
+// Identity/address provenance is retained independently of transient allocation pressure.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryPublication {
+    fence: Counter,
+    configuration: ActorId,
+    catalog_revision: Counter,
+    metadata: Value,
+}
+fn required_discovery<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DiscoveryPublication>, D::Error> {
+    Option::deserialize(deserializer)
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +141,8 @@ struct ObserverRecord {
     claim: ObserverDeadline,
     released: bool,
     publication: Option<Publication>,
+    #[serde(deserialize_with = "required_discovery")]
+    discovery: Option<DiscoveryPublication>,
 }
 impl Store {
     /// Claims only the enrolled physical host. Node/configuration aliases cannot elect another owner.
@@ -165,7 +180,10 @@ impl Store {
         let record = ObserverRecord {
             claim: claim.clone(),
             released: false,
-            publication: previous.and_then(|record| record.publication),
+            publication: previous
+                .as_ref()
+                .and_then(|record| record.publication.clone()),
+            discovery: previous.and_then(|record| record.discovery),
         };
         tx.save_observer(&record).await?;
         tx.observer_change(&claim, LeaseTransition::Claimed).await?;
@@ -290,6 +308,17 @@ impl ResourceTransaction {
                 || publication.fence > record.claim.fence
                 || (publication.fence == record.claim.fence
                     && publication.configuration != record.claim.binding.configuration)
+        }) {
+            return Err(DatabaseError::Corrupt);
+        }
+        if record.discovery.as_ref().is_some_and(|publication| {
+            publication.fence.get() == 0
+                || publication.catalog_revision.get() == 0
+                || publication.fence > record.claim.fence
+                || !publication.metadata.is_object()
+                || (publication.fence == record.claim.fence
+                    && (record.claim.binding.target != ObserverTarget::Discovery
+                        || publication.configuration != record.claim.binding.configuration))
         }) {
             return Err(DatabaseError::Corrupt);
         }
@@ -419,7 +448,6 @@ impl ResourceTransaction {
             fence: claim.fence,
             configuration: claim.binding.configuration.clone(),
             catalog_revision: Counter::new(catalog_revision),
-            discovery: None,
         });
         self.save_observer(&record).await
     }
@@ -440,11 +468,11 @@ impl ResourceTransaction {
         if catalog.revision != catalog_revision {
             return Err(DatabaseError::Conflict);
         }
-        record.publication = Some(Publication {
+        record.discovery = Some(DiscoveryPublication {
             fence: claim.fence,
             configuration: claim.binding.configuration.clone(),
             catalog_revision: Counter::new(catalog_revision),
-            discovery: Some(metadata.clone()),
+            metadata: metadata.clone(),
         });
         self.save_observer(&record).await
     }
@@ -460,11 +488,9 @@ impl ResourceTransaction {
         };
         self.observer_enrollment(host, &record.claim.binding)
             .await?;
-        Ok(record.publication.and_then(|publication| {
+        Ok(record.discovery.and_then(|publication| {
             (publication.configuration == *configuration)
-                .then_some(publication.discovery)
-                .flatten()
-                .map(|metadata| (publication.catalog_revision, metadata))
+                .then_some((publication.catalog_revision, publication.metadata))
         }))
     }
     /// Requires current-fence pressure for a registered host's NEW fit. Missing registration is explicit.

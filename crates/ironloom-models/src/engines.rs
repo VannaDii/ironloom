@@ -63,3 +63,75 @@ pub mod llama_props;
 
 mod llama_connection;
 mod llama_output;
+
+/// Returns the pinned embedded revision only when that existing feature was actually compiled.
+/// This reads no model metadata, creates no SDK worker and enables no feature.
+pub fn compiled_mistral_revision() -> Option<&'static str> {
+    #[cfg(feature = "embedded-mistral")]
+    {
+        Some(mistral::REVISION)
+    }
+    #[cfg(not(feature = "embedded-mistral"))]
+    {
+        None
+    }
+}
+
+/// Constructs the existing inert embedded adapter only when present in this build.
+/// Exact capability declarations remain trusted installation input, not operator/browser metadata.
+pub fn compiled_mistral_driver(
+    capabilities: EngineCapabilities,
+) -> Result<std::sync::Arc<dyn runtime::Driver>, AdapterError> {
+    #[cfg(feature = "embedded-mistral")]
+    {
+        Ok(std::sync::Arc::new(mistral::MistralDriver::new(
+            capabilities,
+        )?))
+    }
+    #[cfg(not(feature = "embedded-mistral"))]
+    {
+        let _ = capabilities;
+        Err(AdapterError::Unsupported)
+    }
+}
+
+/// Returns conservative facts of the existing compiled CPU profile, without SDK initialization.
+/// Unknown architecture/quantization support stays undeclared; these facts cannot qualify a load.
+pub fn compiled_mistral_capabilities() -> Result<Option<EngineCapabilities>, AdapterError> {
+    use crate::factory::{
+        CapabilitySupport, EngineCapabilitiesData, EngineIdentity, EngineIdentityData,
+    };
+    use ironloom_core::ActorId;
+    use sha2::{Digest, Sha256};
+    let Some(revision) = compiled_mistral_revision() else {
+        return Ok(None);
+    };
+    let id = |text: &str| ActorId::new(text).map_err(|_| AdapterError::Unsupported);
+    // Every bit here is fixed by this adapter profile, not environment/model/browser metadata.
+    let fingerprint = hex::encode(Sha256::digest(format!(
+        "{revision}:cpu:safetensors:streaming:conservative-v1"
+    )));
+    let engine = EngineIdentity::new(EngineIdentityData {
+        name: id("mistral.rs")?,
+        version: id(revision)?,
+        backend: id("cpu")?,
+        configuration_hash: id(&fingerprint)?,
+    })
+    .map_err(|_| AdapterError::Unsupported)?;
+    EngineCapabilities::new(EngineCapabilitiesData {
+        engine,
+        architectures: vec![],
+        formats: vec![id("safetensors")?],
+        quantizations: vec![],
+        streaming: true,
+        tools: false,
+        draft_models: CapabilitySupport::Unknown,
+        context_cache: CapabilitySupport::Unknown,
+        batching: CapabilitySupport::Unknown,
+        multi_gpu: CapabilitySupport::Unsupported,
+        accelerators: vec![],
+        max_context_tokens: None,
+    })
+    .map(Some)
+    .map_err(|_| AdapterError::Unsupported)
+}

@@ -13,6 +13,9 @@ pub struct SharedResourceObserver {
     task: Option<JoinHandle<Result<(), ServiceError>>>,
 }
 impl SharedResourceObserver {
+    pub(super) fn stop_signal(&self) -> watch::Sender<bool> {
+        self.stop.clone()
+    }
     /// Joins natural completion/error of this exact task without requesting shutdown.
     /// Cancellation retains the original task; Drop signals stop and never aborts a read.
     pub async fn wait(mut self) -> Result<(), ServiceError> {

@@ -885,10 +885,6 @@ impl FactoryBackend {
         Ok(context)
     }
     async fn engine_context(&self, origin: &Origin<'_>) -> Result<Context, ServiceError> {
-        let local = self
-            .local_resources
-            .as_ref()
-            .ok_or(ServiceError::Unavailable)?;
         let original = stored_run(
             self.store
                 .get("assignment", &actor(origin.claim.assignment_id.as_str())?)
@@ -1063,6 +1059,9 @@ impl FactoryBackend {
             )
             .await?;
         let (previous, catalog) = resource_state(&mut transaction).await?;
+        let local = self
+            .current_local_resources(&mut transaction, &catalog)
+            .await?;
         let mut canonical = Vec::new();
         let mut placements = Vec::new();
         for device in &local.devices {
@@ -1078,6 +1077,14 @@ impl FactoryBackend {
                         && mapping.evidence.parent_id == device.placement.device.parent_id
                 })
                 .ok_or(ServiceError::Unavailable)?;
+            if local.registered.is_some()
+                && !local
+                    .policies
+                    .iter()
+                    .any(|policy| policy.device_id == mapping.pool_id)
+            {
+                continue;
+            }
             let raw = &device.placement.device;
             let identity = ironloom_models::factory::DeviceIdentity::new(DeviceIdentityData {
                 device_id: if raw.parent_id.is_some() {

@@ -230,37 +230,51 @@ async fn serve_selected(
         )
         .map_err(|_| StartupError)?,
     ));
-    let backend = Arc::new(backend);
-    let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
-    let limits = crate::configured_download_limits().map_err(|_| StartupError)?;
-    let downloads = Arc::new(
-        crate::source_downloads::SourceDownloads::new(
-            store.clone(),
-            backend.clone(),
+    #[cfg(target_os = "linux")]
+    let local = backend
+        .start_local_resources(
             node.roots.models.clone().into(),
-            ironloom_models::sources::downloads::DownloadLimits {
-                per_file_bytes: limits.per_file_bytes.get(),
-                transfer_bytes: limits.per_transfer_bytes.get(),
-            },
-            Arc::new(crate::source_downloads::OfficialSourceCatalogs),
+            compiled_local_installations()?,
+            None,
         )
-        .map_err(|_| StartupError)?,
-    );
-    let app = axum::Router::new()
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
-        .merge(crate::http::readiness_router(authority.clone()));
-    let prefix = url::Url::parse(&public_url)
-        .map_err(|_| StartupError)?
-        .path()
-        .trim_end_matches('/')
-        .to_owned();
-    let routes = router(transport.clone()).merge(crate::http::factory::router(
-        crate::http::factory::FactoryTransport::new(backend.clone(), transport)
-            .with_downloads(downloads),
-    ));
-    let routes =
-        match ironloom_config::infrastructure::operator_assets_root(&std::env::vars().collect())
+        .await
+        .map_err(|_| StartupError)?;
+    #[cfg(target_os = "linux")]
+    let backend = local.backend();
+    #[cfg(not(target_os = "linux"))]
+    let backend = Arc::new(backend);
+    let serving = async {
+        let transport = AuthTransport::new(auth, &public_url).map_err(|_| StartupError)?;
+        let limits = crate::configured_download_limits().map_err(|_| StartupError)?;
+        let downloads = Arc::new(
+            crate::source_downloads::SourceDownloads::new(
+                store.clone(),
+                backend.clone(),
+                node.roots.models.clone().into(),
+                ironloom_models::sources::downloads::DownloadLimits {
+                    per_file_bytes: limits.per_file_bytes.get(),
+                    transfer_bytes: limits.per_transfer_bytes.get(),
+                },
+                Arc::new(crate::source_downloads::OfficialSourceCatalogs),
+            )
+            .map_err(|_| StartupError)?,
+        );
+        let app = axum::Router::new()
+            .route("/healthz", axum::routing::get(|| async { "ok" }))
+            .merge(crate::http::readiness_router(authority.clone()));
+        let prefix = url::Url::parse(&public_url)
             .map_err(|_| StartupError)?
+            .path()
+            .trim_end_matches('/')
+            .to_owned();
+        let routes = router(transport.clone()).merge(crate::http::factory::router(
+            crate::http::factory::FactoryTransport::new(backend.clone(), transport)
+                .with_downloads(downloads),
+        ));
+        let routes = match ironloom_config::infrastructure::operator_assets_root(
+            &std::env::vars().collect(),
+        )
+        .map_err(|_| StartupError)?
         {
             Some(root) => routes.merge(
                 crate::http::operator_assets::router(root, &prefix)
@@ -269,53 +283,72 @@ async fn serve_selected(
             ),
             None => routes,
         };
-    let app = if prefix.is_empty() {
-        app.merge(routes)
-    } else {
-        app.nest_service(&prefix, routes)
-    };
-    let listener = tokio::net::TcpListener::bind(bind)
-        .await
-        .map_err(|_| StartupError)?;
-    #[cfg(target_os = "linux")]
-    let dispatch = backend
-        .start_node_dispatch()
-        .await
-        .map_err(|_| StartupError)?;
-    #[cfg(target_os = "linux")]
-    let dispatch_stop = dispatch.stop_signal();
-    let maintenance = backend.start_maintenance().await;
-    if maintenance.is_err() {
+        let app = if prefix.is_empty() {
+            app.merge(routes)
+        } else {
+            app.nest_service(&prefix, routes)
+        };
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(|_| StartupError)?;
+        #[cfg(target_os = "linux")]
+        let dispatch = backend
+            .start_node_dispatch()
+            .await
+            .map_err(|_| StartupError)?;
+        #[cfg(target_os = "linux")]
+        let dispatch_stop = dispatch.stop_signal();
+        let maintenance = backend.start_maintenance().await;
+        if maintenance.is_err() {
+            backend.close_subscriptions();
+        }
+        #[cfg(target_os = "linux")]
+        let (maintenance, dispatch) =
+            settle_maintenance_registration(maintenance, dispatch).await?;
+        #[cfg(not(target_os = "linux"))]
+        let maintenance = maintenance.map_err(|_| StartupError)?;
+        let transport_backend = backend.clone();
+        let result = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown().await;
+                #[cfg(target_os = "linux")]
+                dispatch_stop.send_replace(true);
+                transport_backend.close_subscriptions();
+            })
+            .await
+            .map_err(|_| StartupError);
+        // A serve error can finish before its shutdown future runs. Stop new recovery admission on
+        // both exits, then keep all owning pools alive while the actual current work settles.
         backend.close_subscriptions();
+        #[cfg(target_os = "linux")]
+        let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
+        let maintenance_result = maintenance
+            .await
+            .map_err(|_| StartupError)?
+            .map_err(|_| StartupError);
+        let result = result.and(maintenance_result);
+        authority.close_grant_reader().await;
+        #[cfg(target_os = "linux")]
+        let result = result.and(dispatch_result);
+        result
     }
+    .await;
     #[cfg(target_os = "linux")]
-    let (maintenance, dispatch) = settle_maintenance_registration(maintenance, dispatch).await?;
-    #[cfg(not(target_os = "linux"))]
-    let maintenance = maintenance.map_err(|_| StartupError)?;
-    let transport_backend = backend.clone();
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown().await;
-            #[cfg(target_os = "linux")]
-            dispatch_stop.send_replace(true);
-            transport_backend.close_subscriptions();
-        })
-        .await
-        .map_err(|_| StartupError);
-    // A serve error can finish before its shutdown future runs. Stop new recovery admission on
-    // both exits, then keep all owning pools alive while the actual current work settles.
-    backend.close_subscriptions();
-    #[cfg(target_os = "linux")]
-    let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
-    let maintenance_result = maintenance
-        .await
-        .map_err(|_| StartupError)?
-        .map_err(|_| StartupError);
-    let result = result.and(maintenance_result);
-    authority.close_grant_reader().await;
-    #[cfg(target_os = "linux")]
-    let result = result.and(dispatch_result);
-    result
+    let serving = serving.and(local.finish().await.map(|_| ()).map_err(|_| StartupError));
+    serving
+}
+#[cfg(target_os = "linux")]
+fn compiled_local_installations()
+-> Result<Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>>, StartupError> {
+    let Some(capabilities) =
+        ironloom_models::engines::compiled_mistral_capabilities().map_err(|_| StartupError)?
+    else {
+        return Ok(vec![]);
+    };
+    Ok(vec![Arc::new(
+        crate::local_engines::PinnedMistralInstallation::new(capabilities)
+            .map_err(|_| StartupError)?,
+    )])
 }
 #[cfg(target_os = "linux")]
 type MaintenanceTask = tokio::task::JoinHandle<Result<(), ironloom_service::factory::ServiceError>>;
