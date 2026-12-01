@@ -347,8 +347,9 @@ impl FactoryBackend {
                     .context_change(KIND, &key, next)
                     .await
                     .map_err(database)?;
-                if request.operation != LessonOperation::Edit {
-                    batch
+                let mut changes = Vec::new();
+                if request.operation != LessonOperation::Edit
+                    && let Some(change) = batch
                         .grant_intent(
                             &actor(&format!("lesson:{}:{next}", key.as_str()))?,
                             &value(&LessonVisibilityIntent {
@@ -363,7 +364,59 @@ impl FactoryBackend {
                             })?,
                         )
                         .await
-                        .map_err(database)?;
+                        .map_err(database)?
+                {
+                    changes.push(change);
+                }
+                batch.append_changes(&changes).await.map_err(database)?;
+                self.require(
+                    &session.operator_id,
+                    self.resource(Some(&command.project_id)).await?,
+                    Permission::View,
+                )
+                .await?;
+                self.require(
+                    &session.operator_id,
+                    resource(&current.lesson_id, &current.origin_project, &current.scope)?,
+                    Permission::Manage,
+                )
+                .await?;
+                if request.operation == LessonOperation::SetScope {
+                    let target = request.scope.as_ref().ok_or(ServiceError::Conflict)?;
+                    let broadens = matches!(
+                        (&current.scope, target),
+                        (
+                            RecordScope::Assignment,
+                            RecordScope::Project | RecordScope::Installation
+                        ) | (RecordScope::Project, RecordScope::Installation)
+                    );
+                    if broadens {
+                        self.require(
+                            &session.operator_id,
+                            resource(&current.lesson_id, &current.origin_project, &current.scope)?,
+                            Permission::Share,
+                        )
+                        .await?;
+                    }
+                    if *target == RecordScope::Installation
+                        && current.scope != RecordScope::Installation
+                    {
+                        self.require(
+                            &session.operator_id,
+                            self.resource(None).await?,
+                            Permission::Share,
+                        )
+                        .await?;
+                    }
+                }
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Authentication(
+                        AuthenticationError::Unauthenticated,
+                    ));
                 }
                 batch.audit(Some(&command.project_id),"lesson_mutation",&serde_json::json!({"lesson_id":key,"revision":next.to_string(),"operation":request.operation})).await.map_err(database)?;
                 let receipt = CommandReceipt::new(CommandReceiptData {
@@ -528,6 +581,9 @@ impl FactoryBackend {
             .filter(|tuple| !after.contains(tuple))
             .cloned()
             .collect();
+        if *self.reader_shutdown.borrow() {
+            return Err(ServiceError::Unavailable);
+        }
         guard.admit_intent(operation).await.map_err(database)?;
         if !writes.is_empty() || !deletes.is_empty() {
             self.authority

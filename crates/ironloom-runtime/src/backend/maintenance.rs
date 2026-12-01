@@ -293,11 +293,6 @@ impl FactoryBackend {
     }
 
     async fn recover_grant_event(&self, operation: &ActorId, body: Value) {
-        // The separately reviewed lesson exact-effect implementation must be composed before
-        // enabling lesson events. Never route automatic events into its old full-state replay.
-        if body.get("resource_kind").and_then(Value::as_str) == Some("lesson") {
-            return;
-        }
         // One failed/unknown original does not prevent other independent committed operations.
         // This owned await is deliberately not selected against stop; its receipt must settle.
         let _ = self.recover_grant_operation(operation, body).await;

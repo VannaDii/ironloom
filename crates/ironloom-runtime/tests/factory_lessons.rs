@@ -284,6 +284,14 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
             .lessons
             .is_empty()
     );
+    let mut lesson_events = store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::Installation(
+                InstallationId::new(installation.as_str()).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
     let promotion = mutate(
         "promote-lesson",
         &origin,
@@ -319,13 +327,39 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
     )
     .await
     .unwrap();
-    assert!(restarted.recover_grants().await.unwrap() > 0);
+    let maintenance = restarted.start_maintenance().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut changes = 0;
+        while changes < 3 {
+            if let ironloom_storage::postgres::changes::ChangeDelivery::Change(event) = lesson_events.next().await.unwrap()
+                && let ironloom_storage::postgres::changes::Change::GrantIntentChanged { operation } = event.change
+                && operation == id("lesson:shared-lesson:2")
+            {
+                changes += 1;
+            }
+        }
+    }).await.expect("actual lesson enqueue/admission/receipt wake the same durable feed");
     assert!(store.grant_intents(None).await.unwrap().is_empty());
+    restarted.close_subscriptions();
+    maintenance.await.unwrap().unwrap();
+    reopened.close().await;
+    let settled_cursor = lesson_events.cursor().clone();
     let receipt = backend
         .lesson_command(alice.session.clone(), promotion.clone())
         .await
         .unwrap();
     assert!(receipt.cursor.is_none());
+    assert!(
+        store
+            .changes(
+                &settled_cursor,
+                ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "applied exact replay must not regenerate permission events"
+    );
     assert_eq!(
         backend
             .lessons(bob.session.clone(), query(&context))
@@ -351,6 +385,17 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
         .await
         .unwrap();
     assert!(receipt.cursor.is_none());
+    assert!(
+        store
+            .changes(
+                &settled_cursor,
+                ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "content edit must not enqueue or publish permission effects"
+    );
     assert_eq!(
         backend
             .lessons(alice.session.clone(), query(&origin))
