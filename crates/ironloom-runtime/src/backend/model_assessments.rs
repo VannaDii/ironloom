@@ -209,15 +209,13 @@ impl FactoryBackend {
                 }
             }
             let devices = self
-                .local_resources
-                .as_ref()
+                .selected_local_resources()
                 .map(|resources| {
                     resources.assessment_devices(profile, &configuration.device_preferences)
                 })
                 .unwrap_or_default();
             let requirements = if let Some(capabilities) = self
-                .local_resources
-                .as_ref()
+                .selected_local_resources()
                 .and_then(|resources| resources.assessment_capabilities(engine))
             {
                 requirements::assessment(&options, capabilities, &model, &files, devices.len())

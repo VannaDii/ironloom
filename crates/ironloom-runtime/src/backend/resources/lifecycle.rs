@@ -74,8 +74,7 @@ impl FactoryBackend {
     pub fn engine_residency_renewal_interval(&self) -> Result<std::time::Duration, ServiceError> {
         const RENEWALS_PER_LEASE: u64 = 3;
         let local = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?;
         Ok(std::time::Duration::from_millis(
             (local.owner_lease_ms.get() / RENEWALS_PER_LEASE).max(1),
@@ -189,8 +188,7 @@ impl FactoryBackend {
         admission: &EngineLoadAdmission,
     ) -> Result<EngineLoadAdmission, ServiceError> {
         let local = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?;
         let mut transaction = self.store.resource_observation().await.map_err(database)?;
         let (previous, catalog) = resource_state(&mut transaction).await?;

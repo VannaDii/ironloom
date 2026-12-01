@@ -4,6 +4,18 @@ use ironloom_models::devices::native::{NativeDevices, Probe};
 use ironloom_storage::postgres::changes::ChangeScope;
 
 const BOUND: Duration = Duration::from_secs(5);
+struct EnrolledDevices(Arc<NativeDevices>);
+impl ironloom_runtime::backend::LocalDeviceFactory for EnrolledDevices {
+    fn bind(
+        &self,
+        enrollment: ironloom_storage::factory::NodeEnrollment,
+    ) -> BoxFuture<'_, Result<Arc<NativeDevices>, ServiceError>> {
+        Box::pin(async move {
+            assert_eq!(enrollment.host_id, self.0.descriptor().host);
+            Ok(self.0.clone())
+        })
+    }
+}
 
 #[derive(Default)]
 struct MetalMetadata {
@@ -54,6 +66,21 @@ async fn metal_supply_case(unified: bool) {
         Probe::Metal,
         reader.clone(),
     ));
+    assert!(
+        matches!(
+            (*fixture.backend)
+                .clone()
+                .start_local_resources_deferred(
+                    fixture.root.path().join("models"),
+                    vec![],
+                    Arc::new(EnrolledDevices(devices.clone())),
+                )
+                .await,
+            Err(ServiceError::Conflict)
+        ),
+        "explicit fixture resources cannot become a deferred fallback"
+    );
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
     let mut events = fixture
         .store
         .subscribe_current_changes(ChangeScope::ResourceObserver(HostId::new("host").unwrap()))
@@ -74,10 +101,10 @@ async fn metal_supply_case(unified: bool) {
     )
     .await
     .unwrap()
-    .start_local_resources(
+    .start_local_resources_deferred(
         fixture.root.path().join("models"),
         vec![],
-        Some(devices.clone()),
+        Arc::new(EnrolledDevices(devices.clone())),
     )
     .await
     .unwrap();

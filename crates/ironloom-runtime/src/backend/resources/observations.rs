@@ -41,8 +41,7 @@ impl FactoryBackend {
         catalog: &ResourceCatalogData,
     ) -> Result<Arc<LocalResources>, ServiceError> {
         let installed = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?;
         let Some(descriptor) = &installed.registered else {
             return Ok(installed.clone());
@@ -172,7 +171,7 @@ impl FactoryBackend {
             .devices
             .iter()
             .any(|mapping| mapping.evidence.host_id == *host);
-        let local = match self.local_resources.as_ref() {
+        let local = match self.selected_local_resources() {
             Some(_) => Some(self.current_local_resources(tx, catalog).await?),
             None => None,
         };
@@ -460,8 +459,7 @@ impl FactoryBackend {
         }
         let claim = owner.map(|owner| &owner.claim);
         let local = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?;
         let enrollment = self
             .store

@@ -11,6 +11,12 @@ use tokio::{sync::watch, task::JoinHandle};
 const NATIVE_PAGE: i64 = 100;
 // Pinned upstream enrollment refresh margin; this is not an internal status polling interval.
 const CONTROL_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+// Exact transport bounds from the approved upstream e2e7dab websocket loop.
+const RECONNECT_INITIAL: Duration = Duration::from_secs(5);
+const RECONNECT_CAP: Duration = Duration::from_secs(30);
+const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(60);
+const JITTER_SCALE: u64 = 1000;
+const JITTER_MIN: u64 = JITTER_SCALE / 2;
 
 /// Retains the original native coordinator and all of its admitted connection/enrollment work.
 /// Dropping the caller requests stop; it never aborts or proves settlement of an external effect.
@@ -364,6 +370,7 @@ async fn drive_original(
                 .map_err(enrollment_error)?
         }
     };
+    let mut reconnect_attempt = 0_u32;
     loop {
         if *stop.borrow() {
             return Ok(());
@@ -377,6 +384,8 @@ async fn drive_original(
             .checked_sub(CONTROL_REFRESH_MARGIN)
             .filter(|v| !v.is_zero())
             .unwrap_or(remaining);
+        let refresh_deadline = tokio::time::Instant::now().checked_add(refresh_after)
+            .ok_or(ServiceError::Unavailable)?;
         let runtime = Arc::new(crate::native::NativeRuntime::new(
             backend.store.clone(),
             backend.clone(),
@@ -392,7 +401,24 @@ async fn drive_original(
         let connection = socket.connect(enrollment.clone(), receiver);
         tokio::pin!(connection);
         tokio::select! {
-            result=&mut connection=>return result.map_err(relay_error),
+            result=&mut connection=>match result {
+                Err(RelayError::ConnectionLost { connected_for }) => {
+                    if *stop.borrow() { return Ok(()); }
+                    if !backend.native_binding_current(&binding).await? { return Err(ServiceError::Unavailable); }
+                    if connected_for >= RECONNECT_RESET_AFTER { reconnect_attempt = 0; }
+                    let jitter = u64::try_from(uuid::Uuid::new_v4().as_u128() % u128::from(JITTER_MIN + 1))
+                        .map_err(|_| ServiceError::Unavailable)?;
+                    let delay = reconnect_delay(reconnect_attempt, jitter);
+                    #[cfg(test)]
+                    let delay = backend.native_test_reconnect_delay.unwrap_or(delay);
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    if !wait_reconnect(&mut stop, delay, refresh_deadline).await { return Ok(()); }
+                    if tokio::time::Instant::now() >= refresh_deadline {
+                        enrollment = control.refresh(enrollment).await.map_err(enrollment_error)?;
+                    }
+                },
+                other => return other.map_err(relay_error),
+            },
             _=stop.changed()=>{socket_stop.send_replace(true);return connection.await.map_err(relay_error);},
             _=tokio::time::sleep(refresh_after)=>{
                 socket_stop.send_replace(true);connection.await.map_err(relay_error)?;
@@ -409,6 +435,30 @@ async fn drive_original(
     result
 }
 
+fn reconnect_delay(attempt: u32, jitter: u64) -> Duration {
+    let backoff = RECONNECT_INITIAL
+        .saturating_mul(2_u32.saturating_pow(attempt))
+        .min(RECONNECT_CAP);
+    let millis = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+    Duration::from_millis(millis.saturating_mul(JITTER_MIN + jitter.min(JITTER_MIN)) / JITTER_SCALE)
+}
+async fn wait_reconnect(
+    stop: &mut watch::Receiver<bool>,
+    delay: Duration,
+    refresh_deadline: tokio::time::Instant,
+) -> bool {
+    if *stop.borrow() {
+        return false;
+    }
+    let reconnect = tokio::time::Instant::now()
+        .checked_add(delay)
+        .unwrap_or(refresh_deadline);
+    tokio::select! {
+        biased;
+        _ = stop.changed() => false,
+        _ = tokio::time::sleep_until(reconnect.min(refresh_deadline)) => !*stop.borrow(),
+    }
+}
 fn enrollment_error(_: EnrollmentError) -> ServiceError {
     ServiceError::Unavailable
 }

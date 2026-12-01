@@ -21,6 +21,12 @@ pub enum RelayError {
     Protocol,
     /// Service-owned durable state cannot currently be used.
     Unavailable,
+    /// Confirmed socket transport ended; the duration is actual established-connection uptime.
+    /// This permits reconnecting that same confirmed registration, never repeating enrollment.
+    ConnectionLost {
+        /// Monotonic established uptime, excluding handshake and service-storage work.
+        connected_for: Duration,
+    },
     /// Relay rejected its current control token; refresh only the same enrollment generation.
     Authentication,
     /// A current service operation requires explicit approval, independently from authentication.

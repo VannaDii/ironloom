@@ -96,7 +96,17 @@ impl NativeSocket {
         enrollment: NativeEnrollment,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), RelayError> {
-        let result = self.connection(enrollment, &mut stop).await;
+        let mut connected_at = None;
+        let result = self
+            .connection(enrollment, &mut stop, &mut connected_at)
+            .await
+            .map_err(|error| match error {
+                RelayError::ConnectionLost { .. } => RelayError::ConnectionLost {
+                    connected_for: connected_at
+                        .map_or(Duration::ZERO, |started: Instant| started.elapsed()),
+                },
+                other => other,
+            });
         let cleanup = self.dispatcher.disconnected().await;
         result.and(cleanup)
     }
@@ -154,6 +164,7 @@ impl NativeSocket {
         &self,
         enrollment: NativeEnrollment,
         stop: &mut watch::Receiver<bool>,
+        connected_at: &mut Option<Instant>,
     ) -> Result<(), RelayError> {
         if !enrollment.enabled || *stop.borrow() {
             return Ok(());
@@ -201,8 +212,9 @@ impl NativeSocket {
             .max_frame_size(Some(MAX_FRAME));
         let (mut socket, _) = tokio::select! {
             _ = stop.changed() => return Ok(()),
-            result = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(request, Some(config), false)) => result.map_err(|_| RelayError::Unavailable)?.map_err(handshake_error)?,
+            result = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(request, Some(config), false)) => result.map_err(|_| connection_lost())?.map_err(handshake_error)?,
         };
+        *connected_at = Some(Instant::now());
         let mut sent = BTreeMap::new();
         self.flush(&mut socket, &mut sent).await?;
         self.dispatcher.connected().await?;
@@ -240,22 +252,22 @@ impl NativeSocket {
                     return Ok(());
                 }
                 _ = interval.tick() => {
-                    if received.elapsed() > HEARTBEAT_TIMEOUT { return Err(RelayError::Unavailable); }
+                    if received.elapsed() > HEARTBEAT_TIMEOUT { return Err(connection_lost()); }
                     // Also rejects a retired owner/generation while a quiet socket remains open.
                     self.auth.headers(enrollment.clone()).await?;
                     self.flush(&mut socket,&mut sent).await?;
-                    send(&mut socket, Message::Ping(Vec::new().into())).await.map_err(|_| RelayError::Unavailable)?;
+                    send(&mut socket, Message::Ping(Vec::new().into())).await?;
                 }
                 _ = self.wakeup.notified() => { self.flush(&mut socket,&mut sent).await?; }
                 incoming = socket.next() => {
-                    let incoming = incoming.ok_or(RelayError::Unavailable)?.map_err(|_| RelayError::Unavailable)?;
+                    let incoming = incoming.ok_or_else(connection_lost)?.map_err(handshake_error)?;
                     received = Instant::now();
                     let bytes = match incoming {
                         Message::Text(text) => text.as_bytes().to_vec(),
                         Message::Binary(_) => return Err(RelayError::Protocol),
-                        Message::Ping(data) => {send(&mut socket, Message::Pong(data)).await.map_err(|_| RelayError::Unavailable)?;continue;}
+                        Message::Ping(data) => {send(&mut socket, Message::Pong(data)).await?;continue;}
                         Message::Pong(_) => continue,
-                        Message::Close(_) => return Err(RelayError::Unavailable),
+                        Message::Close(_) => return Err(connection_lost()),
                         Message::Frame(_) => continue,
                     };
                     match decoder.accept(&bytes, self.store.as_ref()).await? {
@@ -310,8 +322,23 @@ fn handshake_error(error: tokio_tungstenite::tungstenite::Error) -> RelayError {
             }
             _ => RelayError::Unavailable,
         }
+    } else if matches!(
+        error,
+        tokio_tungstenite::tungstenite::Error::Io(_)
+            | tokio_tungstenite::tungstenite::Error::ConnectionClosed
+            | tokio_tungstenite::tungstenite::Error::AlreadyClosed
+            | tokio_tungstenite::tungstenite::Error::Protocol(
+                tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+            )
+    ) {
+        connection_lost()
     } else {
-        RelayError::Unavailable
+        RelayError::Protocol
+    }
+}
+fn connection_lost() -> RelayError {
+    RelayError::ConnectionLost {
+        connected_for: Duration::ZERO,
     }
 }
 
@@ -320,6 +347,35 @@ type Socket =
 async fn send(socket: &mut Socket, message: Message) -> Result<(), RelayError> {
     tokio::time::timeout(CONNECT_TIMEOUT, socket.send(message))
         .await
-        .map_err(|_| RelayError::Unavailable)?
-        .map_err(|_| RelayError::Unavailable)
+        .map_err(|_| connection_lost())?
+        .map_err(handshake_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    #[test]
+    fn only_socket_loss_allows_same_registration_transport_reconnect() {
+        for error in [
+            Error::ConnectionClosed,
+            Error::AlreadyClosed,
+            Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+        ] {
+            assert!(
+                matches!(handshake_error(error), RelayError::ConnectionLost { connected_for } if connected_for.is_zero())
+            );
+        }
+        assert_eq!(
+            handshake_error(Error::WriteBufferFull(Box::new(Message::Text(
+                "fixture".into()
+            )))),
+            RelayError::Protocol
+        );
+        assert_eq!(
+            handshake_error(Error::Protocol(ProtocolError::NonZeroReservedBits)),
+            RelayError::Protocol
+        );
+    }
 }

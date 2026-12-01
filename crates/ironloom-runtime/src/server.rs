@@ -239,16 +239,27 @@ async fn serve_selected(
         .map_err(|_| StartupError)?,
     ));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let devices = packaged_native_devices(store, &node.node_id, _state_root).await?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let local = backend
-        .start_local_resources(
-            node.roots.models.clone().into(),
-            compiled_local_installations()?,
-            devices,
-        )
-        .await
-        .map_err(|_| StartupError)?;
+    let local = match packaged_device_factory(_state_root) {
+        Some(factory) => {
+            backend
+                .start_local_resources_deferred(
+                    node.roots.models.clone().into(),
+                    compiled_local_installations()?,
+                    factory,
+                )
+                .await
+        }
+        None => {
+            backend
+                .start_local_resources(
+                    node.roots.models.clone().into(),
+                    compiled_local_installations()?,
+                    None,
+                )
+                .await
+        }
+    }
+    .map_err(|_| StartupError)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let backend = local.backend();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -363,35 +374,49 @@ async fn serve_selected(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn packaged_native_devices(
-    store: &Store,
-    node: &ironloom_core::NodeId,
+fn packaged_device_factory(
     state_root: Option<&std::path::Path>,
-) -> Result<Option<Arc<ironloom_models::devices::native::NativeDevices>>, StartupError> {
-    use ironloom_models::devices::native::{NativeDevices, Probe, packaged_metal_helper};
-    // The target-built artifact selects the adapter. Missing support never becomes a utility guess.
-    let Some(bytes) = packaged_metal_helper() else {
-        return Ok(None);
-    };
-    let Some(root) = state_root else {
-        return Ok(None);
-    };
-    let Some(enrollment) = store
-        .node_enrollment(node)
-        .await
-        .map_err(|_| StartupError)?
-    else {
-        return Ok(None);
-    };
-    let root = root.to_path_buf();
-    let runner = tokio::task::spawn_blocking(move || materialized_metal_runner(&root, bytes))
-        .await
-        .map_err(|_| StartupError)??;
-    Ok(Some(Arc::new(NativeDevices::new(
-        enrollment.host_id.clone(),
-        Probe::Metal,
-        Arc::new(runner),
-    ))))
+) -> Option<Arc<dyn crate::backend::LocalDeviceFactory>> {
+    let bytes = ironloom_models::devices::native::packaged_metal_helper()?;
+    Some(Arc::new(PackagedDevices {
+        root: state_root?.to_path_buf(),
+        bytes,
+    }))
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct PackagedDevices {
+    root: std::path::PathBuf,
+    bytes: &'static [u8],
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl crate::backend::LocalDeviceFactory for PackagedDevices {
+    fn bind(
+        &self,
+        enrollment: ironloom_storage::factory::NodeEnrollment,
+    ) -> ironloom_core::BoxFuture<
+        '_,
+        Result<
+            Arc<ironloom_models::devices::native::NativeDevices>,
+            ironloom_service::factory::ServiceError,
+        >,
+    > {
+        Box::pin(async move {
+            use ironloom_models::devices::native::{NativeDevices, Probe};
+            use ironloom_service::factory::ServiceError;
+            let root = self.root.clone();
+            let bytes = self.bytes;
+            let runner =
+                tokio::task::spawn_blocking(move || materialized_metal_runner(&root, bytes))
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)?
+                    .map_err(|_| ServiceError::Unavailable)?;
+            Ok(Arc::new(NativeDevices::new(
+                enrollment.host_id.clone(),
+                Probe::Metal,
+                Arc::new(runner),
+            )))
+        })
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

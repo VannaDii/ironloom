@@ -17,6 +17,7 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 
 const TEST_BOUND: Duration = Duration::from_secs(10);
+const TEST_RECONNECT_DELAY: Duration = Duration::from_millis(10);
 
 #[tokio::test]
 async fn dropping_shutdown_caller_keeps_the_original_coordinator_and_work_owned() {
@@ -90,33 +91,11 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
     .unwrap();
     let (ready, mut readiness) = mpsc::channel(2);
     let (closed, mut closures) = mpsc::channel(2);
+    let (lost_request, lost_receipt) = oneshot::channel();
     let relay_task = tokio::spawn(async move {
         // Exactly one enrollment. Reenable must reconnect the confirmed identity, not enroll again.
         let (mut http, _) = relay.accept().await.unwrap();
-        let mut request = Vec::new();
-        loop {
-            let mut bytes = [0; 4096];
-            let size = http.read(&mut bytes).await.unwrap();
-            assert_ne!(size, 0);
-            request.extend_from_slice(&bytes[..size]);
-            if let Some(end) = request.windows(4).position(|v| v == b"\r\n\r\n") {
-                let headers = std::str::from_utf8(&request[..end]).unwrap();
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(str::to_owned)
-                    })
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                if request.len() >= end + 4 + length {
-                    break;
-                }
-            }
-        }
-        let text = String::from_utf8(request).unwrap();
+        let text = read_control_request(&mut http).await;
         assert!(text.starts_with("POST /enroll HTTP/1.1"));
         assert!(text.contains("Bearer fixture-account-access"));
         assert!(text.contains("external-account"));
@@ -125,7 +104,7 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
         .to_string();
         http.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         http.shutdown().await.unwrap();
-        for round in 0..2 {
+        for round in 0..3 {
             let (tcp, _) = relay.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_hdr_async(tcp, RelayHeaders)
                 .await
@@ -168,6 +147,12 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
                 }
             }
             ready.send(round).await.unwrap();
+            if round == 0 {
+                // Actual remote EOF on the same enabled generation.
+                socket.close(None).await.unwrap();
+                closed.send(round).await.unwrap();
+                continue;
+            }
             while let Some(frame) = socket.next().await {
                 match frame.unwrap() {
                     Message::Close(_) => {
@@ -180,6 +165,13 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
             }
             closed.send(round).await.unwrap();
         }
+        // The request was received, but no response proves whether its external effect applied.
+        let (mut lost, _) = relay.accept().await.unwrap();
+        let request = read_control_request(&mut lost).await;
+        assert!(request.starts_with("POST /enroll HTTP/1.1"));
+        assert!(request.contains("Bearer fixture-account-access"));
+        lost.shutdown().await.unwrap();
+        lost_request.send(()).unwrap();
     });
     let mut backend = FactoryBackend::new(
         store.clone(),
@@ -197,6 +189,7 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
     .await
     .unwrap();
     backend.native_test_target = Some(target);
+    backend.native_test_reconnect_delay = Some(TEST_RECONNECT_DELAY);
     let backend = Arc::new(backend);
     let downloads = Arc::new(
         SourceDownloads::new(
@@ -267,7 +260,7 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
     // Coordinator subscribes first; the following HTTP write is its only start signal.
     let native = backend
         .clone()
-        .start_native_connections(Some(root.path().into()), downloads)
+        .start_native_connections(Some(root.path().into()), downloads.clone())
         .await
         .unwrap();
     let imported = json!({"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{
@@ -283,6 +276,36 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
             .unwrap(),
         Some(0)
     );
+    assert_eq!(
+        tokio::time::timeout(TEST_BOUND, closures.recv())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        tokio::time::timeout(TEST_BOUND, readiness.recv())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let current = client
+        .get(format!("{base}/api/v1/native/connections/native-node"))
+        .header("cookie", &cookies)
+        .send()
+        .await
+        .unwrap()
+        .json::<NativeConnectionState>()
+        .await
+        .unwrap();
+    assert_eq!(
+        current.generation.get(),
+        1,
+        "remote EOF does not require reconfiguration"
+    );
+    assert_eq!(
+        current.enrollment.as_ref().unwrap().server_id.as_str(),
+        "relay-server"
+    );
     assert_eq!(post("/api/v1/native/connections",json!({"command_id":"disable-native","node_id":"native-node",
         "expected_generation":"1","operation":"set_enabled","protected_registration":null,"enabled":false}))
         .send().await.unwrap().status(), reqwest::StatusCode::OK);
@@ -290,7 +313,7 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
         tokio::time::timeout(TEST_BOUND, closures.recv())
             .await
             .unwrap(),
-        Some(0)
+        Some(1)
     );
     assert_eq!(post("/api/v1/native/connections",json!({"command_id":"enable-native","node_id":"native-node",
         "expected_generation":"2","operation":"set_enabled","protected_registration":null,"enabled":true}))
@@ -299,7 +322,7 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
         tokio::time::timeout(TEST_BOUND, readiness.recv())
             .await
             .unwrap(),
-        Some(1)
+        Some(2)
     );
     tokio::time::timeout(TEST_BOUND, native.finish())
         .await
@@ -309,8 +332,65 @@ async fn public_configuration_runs_the_retained_real_relay_and_joins_registratio
         tokio::time::timeout(TEST_BOUND, closures.recv())
             .await
             .unwrap(),
-        Some(1)
+        Some(2)
     );
+    assert_eq!(post("/api/v1/native/connections", json!({"command_id":"delete-confirmed","node_id":"native-node",
+        "expected_generation":"3","operation":"delete","protected_registration":null,"enabled":null}))
+        .send().await.unwrap().status(), reqwest::StatusCode::OK);
+    assert_eq!(post("/api/v1/native/connections", json!({"command_id":"import-lost","node_id":"native-node",
+        "expected_generation":"4","operation":"import","protected_registration":imported,"enabled":null}))
+        .send().await.unwrap().status(), reqwest::StatusCode::OK);
+    // Prepared startup is resumed from the actual committed HTTP import, not a synthetic effect.
+    let lost_owner = backend
+        .clone()
+        .start_native_connections(Some(root.path().into()), downloads)
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_BOUND, lost_receipt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(TEST_BOUND, lost_owner.finish())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let id = ironloom_storage::postgres::native::scope(
+        &backend.native_bindings().await.unwrap()[0].operator_id,
+        &NodeId::new("native-node").unwrap(),
+    )
+    .unwrap();
+    let current = store
+        .get(NATIVE_CONNECTION_KIND, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let reference: CredentialId =
+        serde_json::from_value(current.body["registration_id"].clone()).unwrap();
+    assert!(
+        backend
+            .admit_native_enrollment(reference, Counter::new(5))
+            .await
+            .is_err()
+    );
+    let uncertain: NativeConnectionState = client
+        .get(format!("{base}/api/v1/native/connections/native-node"))
+        .header("cookie", &cookies)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uncertain.status, NativeConnectionStatus::Failed);
+    assert!(uncertain.enrollment.is_none());
+    assert_eq!(post("/api/v1/native/connections",json!({"command_id":"delete-lost","node_id":"native-node",
+        "expected_generation":"5","operation":"delete","protected_registration":null,"enabled":null}))
+        .send().await.unwrap().status(), reqwest::StatusCode::OK);
+    assert_eq!(post("/api/v1/native/connections",json!({"command_id":"reimport-lost","node_id":"native-node",
+        "expected_generation":"6","operation":"import","protected_registration":imported,"enabled":null}))
+        .send().await.unwrap().status(), reqwest::StatusCode::CONFLICT);
     tokio::time::timeout(TEST_BOUND, relay_task)
         .await
         .unwrap()
@@ -338,5 +418,61 @@ impl tokio_tungstenite::tungstenite::handshake::server::Callback for RelayHeader
         );
         assert_eq!(request.headers()["x-codex-server-id"], "relay-server");
         Ok(response)
+    }
+}
+
+#[test]
+fn reconnect_uses_the_pinned_cap_and_nonzero_jitter_bounds() {
+    assert_eq!(reconnect_delay(0, 0), Duration::from_millis(2500));
+    assert_eq!(reconnect_delay(0, JITTER_MIN), RECONNECT_INITIAL);
+    assert_eq!(reconnect_delay(1, JITTER_MIN), Duration::from_secs(10));
+    assert_eq!(reconnect_delay(u32::MAX, 0), RECONNECT_CAP / 2);
+    assert_eq!(reconnect_delay(u32::MAX, u64::MAX), RECONNECT_CAP);
+}
+#[tokio::test]
+async fn shutdown_interrupts_the_original_reconnect_backoff() {
+    let (stop, mut receiver) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        wait_reconnect(
+            &mut receiver,
+            RECONNECT_CAP,
+            tokio::time::Instant::now() + RECONNECT_CAP,
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    stop.send_replace(true);
+    assert!(
+        !tokio::time::timeout(TEST_BOUND, task)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+}
+
+async fn read_control_request(socket: &mut tokio::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    loop {
+        let mut bytes = [0; 4096];
+        let size = socket.read(&mut bytes).await.unwrap();
+        assert_ne!(size, 0);
+        request.extend_from_slice(&bytes[..size]);
+        if let Some(end) = request.windows(4).position(|v| v == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&request[..end]).unwrap();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(str::to_owned)
+                })
+                .unwrap()
+                .parse()
+                .unwrap();
+            if request.len() >= end + 4 + length {
+                return String::from_utf8(request).unwrap();
+            }
+        }
     }
 }

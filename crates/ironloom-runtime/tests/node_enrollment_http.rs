@@ -43,28 +43,48 @@ async fn first_authenticated_setup_enrolls_only_its_configured_node_before_first
     );
     let root = tempfile::tempdir().unwrap();
     let node = NodeId::new("configured-service").unwrap();
-    let backend = Arc::new(
-        FactoryBackend::new(
-            store.clone(),
-            auth.clone(),
-            authority,
-            BackendInfrastructure {
-                node_id: node.clone(),
-                projects_root: root.path().into(),
-                providers: Default::default(),
-                engines: vec![],
-                devices: vec![],
-                sandbox_available: false,
-            },
+    let backend = FactoryBackend::new(
+        store.clone(),
+        auth.clone(),
+        authority,
+        BackendInfrastructure {
+            node_id: node.clone(),
+            projects_root: root.path().into(),
+            providers: Default::default(),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: false,
+        },
+    )
+    .await
+    .unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let reader = Arc::new(EnrollmentMetadata::default());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let composition = backend
+        .start_local_resources_deferred(root.path().into(), vec![], reader.clone())
+        .await
+        .unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let backend = composition.backend();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let backend = Arc::new(backend);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let before_enrollment_clone = backend.clone();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut discovery = store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::ResourceObserver(
+                HostId::new("provisioned-host").unwrap(),
+            ),
         )
         .await
-        .unwrap(),
-    );
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let transport = AuthTransport::new(auth, &base).unwrap();
     let routes = ironloom_runtime::http::auth::router(transport.clone()).merge(
-        ironloom_runtime::http::factory::router(FactoryTransport::new(backend, transport)),
+        ironloom_runtime::http::factory::router(FactoryTransport::new(backend.clone(), transport)),
     );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -133,6 +153,20 @@ async fn first_authenticated_setup_enrolls_only_its_configured_node_before_first
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(store.node_enrollment(&node).await.unwrap().is_none());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(reader.bindings.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(reader.captures.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            backend
+                .configuration(owner.clone(), None)
+                .await
+                .unwrap()
+                .discovered_devices
+                .is_empty()
+        );
+    }
+
     let enrollment = json!({"command_id":"enroll-current","node_id":node,"host_id":"provisioned-host","public_key":"provisioned-public-key","key_access_ref":"wrapped-key-reference","protocol_revision":"1"});
     assert_eq!(
         client
@@ -199,6 +233,35 @@ async fn first_authenticated_setup_enrolls_only_its_configured_node_before_first
     assert_eq!(enrolled.installation_id.as_str(), installation.as_str());
     assert_eq!(enrolled.approved_by, owner.operator_id);
     assert_eq!(enrolled.public_key.as_str(), "provisioned-public-key");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let devices = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                discovery.next().await.unwrap();
+                let current = before_enrollment_clone
+                    .configuration(owner.clone(), None)
+                    .await
+                    .unwrap();
+                if !current.discovered_devices.is_empty() {
+                    break current.discovered_devices.clone();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(reader.bindings.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reader.captures.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            backend
+                .configuration(owner.clone(), None)
+                .await
+                .unwrap()
+                .discovered_devices,
+            devices
+        );
+    }
+
     assert_eq!(
         post("/api/v1/nodes", &enrollment)
             .send()
@@ -267,5 +330,61 @@ async fn first_authenticated_setup_enrolls_only_its_configured_node_before_first
     );
     stop.send(()).unwrap();
     server.await.unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tokio::time::timeout(std::time::Duration::from_secs(5), composition.finish())
+        .await
+        .unwrap()
+        .unwrap();
     store.close().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Default)]
+struct EnrollmentMetadata {
+    bindings: Arc<std::sync::atomic::AtomicUsize>,
+    captures: Arc<std::sync::atomic::AtomicUsize>,
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ironloom_runtime::backend::LocalDeviceFactory for EnrollmentMetadata {
+    fn bind(
+        &self,
+        enrollment: ironloom_storage::factory::NodeEnrollment,
+    ) -> BoxFuture<'_, Result<Arc<ironloom_models::devices::native::NativeDevices>, ServiceError>>
+    {
+        Box::pin(async move {
+            self.bindings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(enrollment.node_id.as_str(), "configured-service");
+            assert_eq!(enrollment.host_id.as_str(), "provisioned-host");
+            Ok(Arc::new(
+                ironloom_models::devices::native::NativeDevices::new(
+                    enrollment.host_id.clone(),
+                    ironloom_models::devices::native::Probe::Metal,
+                    Arc::new(self.clone()),
+                ),
+            ))
+        })
+    }
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ironloom_models::devices::native::ProbeRunner for EnrollmentMetadata {
+    fn configuration_binding(&self, probe: ironloom_models::devices::native::Probe) -> ActorId {
+        assert_eq!(probe, ironloom_models::devices::native::Probe::Metal);
+        ActorId::new("scripted-first-enrollment-metadata").unwrap()
+    }
+    fn read(
+        &self,
+        probe: ironloom_models::devices::native::Probe,
+    ) -> BoxFuture<'_, Result<Vec<u8>, ironloom_models::providers::AdapterError>> {
+        Box::pin(async move {
+            assert_eq!(probe, ironloom_models::devices::native::Probe::Metal);
+            self.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(
+                serde_json::to_vec(&json!({"devices":[{"registry_id":"17","ordinal":"0",
+                "system_default":true,"has_unified_memory":false}],"host_memory":null}))
+                .unwrap(),
+            )
+        })
+    }
 }

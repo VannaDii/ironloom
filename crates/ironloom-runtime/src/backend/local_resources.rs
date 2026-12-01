@@ -5,6 +5,16 @@ use ironloom_models::devices::native::NativeDevices;
 use ironloom_storage::postgres::changes::{ChangeDelivery, LeaseTransition};
 use tokio::{sync::watch, task::JoinHandle};
 
+/// Service-owned packaged adapter selection after the actual configured node is enrolled.
+/// Implementations may materialize verified packaged bytes, but never choose a host or probe here.
+pub trait LocalDeviceFactory: Send + Sync {
+    /// Binds the exact authenticated enrollment; capture remains owned by the shared observer.
+    fn bind(
+        &self,
+        enrollment: ironloom_storage::factory::NodeEnrollment,
+    ) -> BoxFuture<'_, Result<Arc<NativeDevices>, ServiceError>>;
+}
+
 /// Retains the service's actual observer and engine owners until explicit shutdown has joined them.
 /// Drop signals stop only; the already-owned task retains cleanup and makes no async-Drop promise.
 pub struct LocalResourceComposition {
@@ -54,11 +64,37 @@ impl FactoryBackend {
     /// Policy is read inside each existing resource transaction, not cached by this composition.
     /// Linux and macOS retain the same original SDK owners; helper containment remains Linux-only.
     pub async fn start_local_resources(
-        mut self,
+        self,
         models: PathBuf,
         installations: Vec<Arc<dyn LocalEngineInstallation>>,
         devices: Option<Arc<NativeDevices>>,
     ) -> Result<LocalResourceComposition, ServiceError> {
+        self.start_resource_composition(models, installations, devices, None)
+            .await
+    }
+    /// Keeps the existing resource composition subscribed while its configured node is unenrolled.
+    /// The immutable adapter is selected once after authenticated enrollment; no status polling,
+    /// unregistered fallback, new observer owner, hardware capture or SDK initialization is added.
+    pub async fn start_local_resources_deferred(
+        self,
+        models: PathBuf,
+        installations: Vec<Arc<dyn LocalEngineInstallation>>,
+        factory: Arc<dyn LocalDeviceFactory>,
+    ) -> Result<LocalResourceComposition, ServiceError> {
+        self.start_resource_composition(models, installations, None, Some(factory))
+            .await
+    }
+    async fn start_resource_composition(
+        mut self,
+        models: PathBuf,
+        installations: Vec<Arc<dyn LocalEngineInstallation>>,
+        devices: Option<Arc<NativeDevices>>,
+        factory: Option<Arc<dyn LocalDeviceFactory>>,
+    ) -> Result<LocalResourceComposition, ServiceError> {
+        if factory.is_some() && self.local_resources.is_some() {
+            return Err(ServiceError::Conflict);
+        }
+        self.deferred_resource_source = factory.is_some();
         let capabilities = installations
             .iter()
             .map(|installed| installed.capabilities())
@@ -74,8 +110,8 @@ impl FactoryBackend {
         let owners = Arc::new(LocalEngineOwners::new(installations)?.with_registered_observer());
         if let Some(devices) = &devices {
             self = self.with_local_resources(Arc::new(LocalResources::registered(
-                models,
-                capabilities,
+                models.clone(),
+                capabilities.clone(),
                 devices.descriptor().clone(),
                 Counter::new(
                     u64::try_from(super::owner_lease::OWNER_TTL.as_millis())
@@ -88,14 +124,13 @@ impl FactoryBackend {
         let (stop, receiver) = watch::channel(false);
         // Register before initial discovery/policy publication or the first finite snapshot.
         let mut changes = Vec::new();
-        if let Some(devices) = &devices {
+        if devices.is_some() || factory.is_some() {
             for scope in [
                 ChangeScope::Installation(
                     InstallationId::new(backend.installation.as_str())
                         .map_err(|_| ServiceError::Unavailable)?,
                 ),
                 ChangeScope::Node(backend.infrastructure.node_id.clone()),
-                ChangeScope::ResourceObserver(devices.descriptor().host.clone()),
             ] {
                 changes.push(
                     backend
@@ -106,11 +141,34 @@ impl FactoryBackend {
                 );
             }
         }
+        if let Some(devices) = &devices {
+            changes.push(
+                backend
+                    .store
+                    .subscribe_current_changes(ChangeScope::ResourceObserver(
+                        devices.descriptor().host.clone(),
+                    ))
+                    .await
+                    .map_err(database)?,
+            );
+        }
         let service = backend.clone();
         let observation = tokio::spawn(async move {
-            match devices {
-                Some(devices) => observe(service, devices, changes, receiver).await,
-                None => Ok(()),
+            match (devices, factory) {
+                (Some(devices), None) => observe(service, devices, changes, receiver).await,
+                (None, Some(factory)) => {
+                    observe_after_enrollment(
+                        service,
+                        models,
+                        capabilities,
+                        factory,
+                        changes,
+                        receiver,
+                    )
+                    .await
+                }
+                (None, None) => Ok(()),
+                (Some(_), Some(_)) => Err(ServiceError::Conflict),
             }
         });
         Ok(LocalResourceComposition {
@@ -121,6 +179,66 @@ impl FactoryBackend {
         })
     }
 }
+async fn observe_after_enrollment(
+    service: Arc<FactoryBackend>,
+    models: PathBuf,
+    capabilities: Vec<ironloom_models::factory::EngineCapabilities>,
+    factory: Arc<dyn LocalDeviceFactory>,
+    mut changes: Vec<ironloom_storage::postgres::changes::ChangeSubscription>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), ServiceError> {
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let enrollment = service
+            .store
+            .node_enrollment(&service.infrastructure.node_id)
+            .await
+            .map_err(database)?;
+        if let Some(enrollment) = enrollment {
+            if enrollment.node_id != service.infrastructure.node_id
+                || enrollment.installation_id.as_str() != service.installation.as_str()
+            {
+                return Err(ServiceError::Conflict);
+            }
+            let host = enrollment.host_id.clone();
+            let devices = factory.bind(enrollment).await?;
+            if devices.descriptor().host != host {
+                return Err(ServiceError::Conflict);
+            }
+            // Register the resolved host before selecting its immutable descriptor or discovery.
+            changes.push(
+                service
+                    .store
+                    .subscribe_current_changes(ChangeScope::ResourceObserver(host))
+                    .await
+                    .map_err(database)?,
+            );
+            if *stop.borrow() {
+                return Ok(());
+            }
+            let selected = Arc::new(LocalResources::registered(
+                models,
+                capabilities,
+                devices.descriptor().clone(),
+                Counter::new(
+                    u64::try_from(super::owner_lease::OWNER_TTL.as_millis())
+                        .map_err(|_| ServiceError::Unavailable)?,
+                ),
+            )?);
+            service
+                .deferred_local_resources
+                .set(selected)
+                .map_err(|_| ServiceError::Conflict)?;
+            return observe(service, devices, changes, stop).await;
+        }
+        if !wait_change(&mut changes, &mut stop).await? {
+            return Ok(());
+        }
+    }
+}
+
 async fn observe(
     service: Arc<FactoryBackend>,
     devices: Arc<NativeDevices>,

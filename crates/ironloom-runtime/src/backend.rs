@@ -98,7 +98,7 @@ pub use resource_observer::SharedResourceObserver;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_resources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use local_resources::LocalResourceComposition;
+pub use local_resources::{LocalDeviceFactory, LocalResourceComposition};
 mod resources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use resources::EngineReservation;
@@ -164,12 +164,16 @@ pub struct FactoryBackend {
     remote_http: bool,
     #[cfg(test)]
     native_test_target: Option<RelayTarget>,
+    #[cfg(test)]
+    native_test_reconnect_delay: Option<std::time::Duration>,
     project_github: Option<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
     #[cfg(target_os = "linux")]
     publication_writer: Option<Arc<dyn PublicationWriter>>,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
     owner_leases: owner_lease::OwnerLeases,
     local_resources: Option<Arc<LocalResources>>,
+    deferred_local_resources: Arc<std::sync::OnceLock<Arc<LocalResources>>>,
+    deferred_resource_source: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
     #[cfg(target_os = "linux")]
@@ -257,12 +261,16 @@ impl FactoryBackend {
             remote_http: false,
             #[cfg(test)]
             native_test_target: None,
+            #[cfg(test)]
+            native_test_reconnect_delay: None,
             project_github: None,
             #[cfg(target_os = "linux")]
             publication_writer: None,
             reader_shutdown: tokio::sync::watch::channel(false).0,
             owner_leases: owner_lease::OwnerLeases::default(),
             local_resources: None,
+            deferred_local_resources: Arc::new(std::sync::OnceLock::new()),
+            deferred_resource_source: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_engines: std::sync::Weak::new(),
             #[cfg(target_os = "linux")]

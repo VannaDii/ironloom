@@ -167,8 +167,7 @@ impl FactoryBackend {
         let installation =
             ironloom_models::sources::downloads::installation_key(&context.model.source);
         let root = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?
             .root
             .join(installation);
@@ -191,8 +190,7 @@ impl FactoryBackend {
             .await
             .map_err(|_| ServiceError::Unavailable)?;
         let configured = &self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?
             .root;
         if !canonical.starts_with(configured) || !canonical.is_dir() {
@@ -377,8 +375,7 @@ impl FactoryBackend {
         let selected = &context.load.selection.devices[0];
         let expires_at_ms = Counter::new(
             now.checked_add(
-                self.local_resources
-                    .as_ref()
+                self.selected_local_resources()
                     .ok_or(ServiceError::Unavailable)?
                     .owner_lease_ms
                     .get(),

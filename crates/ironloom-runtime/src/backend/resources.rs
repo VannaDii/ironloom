@@ -202,11 +202,18 @@ impl FactoryBackend {
         self.local_resources = Some(resources);
         self
     }
-    /// Distinguishes durable server bindings from the existing explicit fixture constructor.
-    pub(super) fn registered_local_resources(&self) -> bool {
+    /// Borrows the immutable selected binding without introducing an unregistered fallback.
+    pub(super) fn selected_local_resources(&self) -> Option<&Arc<LocalResources>> {
         self.local_resources
             .as_ref()
-            .is_some_and(|local| local.registered.is_some())
+            .or_else(|| self.deferred_local_resources.get())
+    }
+    /// Distinguishes durable server bindings from the existing explicit fixture constructor.
+    pub(super) fn registered_local_resources(&self) -> bool {
+        self.deferred_resource_source
+            || self
+                .selected_local_resources()
+                .is_some_and(|local| local.registered.is_some())
     }
     /// Projects canonical enrolled-host identities only; it never supplies allocation pressure.
     pub(super) fn configuration_catalog_devices(
@@ -214,11 +221,13 @@ impl FactoryBackend {
         catalog: Option<Record>,
         enrollment: Option<ironloom_storage::factory::NodeEnrollment>,
     ) -> Result<Vec<DeviceIdentity>, ServiceError> {
-        let descriptor = self
-            .local_resources
-            .as_ref()
+        let Some(descriptor) = self
+            .selected_local_resources()
             .and_then(|local| local.registered.as_ref())
-            .ok_or(ServiceError::Unavailable)?;
+        else {
+            // Pending packaged selection is not an execution fallback or discovered capacity.
+            return Ok(vec![]);
+        };
         let enrollment = enrollment.ok_or_else(forbidden)?;
         if enrollment.host_id != descriptor.host
             || enrollment.installation_id.as_str() != self.installation.as_str()
@@ -312,8 +321,7 @@ impl FactoryBackend {
         let (previous, catalog) = resource_state(&mut tx).await?;
         let local = self.current_local_resources(&mut tx, &catalog).await?;
         if self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .is_none_or(|installed| installed.registered.is_none())
         {
             return Err(ServiceError::Unavailable);
@@ -368,8 +376,7 @@ impl FactoryBackend {
     ) -> Result<(), ServiceError> {
         self.authenticated(session).await?;
         let local = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?;
         let enrollment = self
             .store

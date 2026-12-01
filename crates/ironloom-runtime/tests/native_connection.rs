@@ -156,10 +156,15 @@ async fn native_import_refresh_commit_and_callbacks_obey_current_identity_genera
             .await
             .is_err()
     );
-    backend
-        .admit_native_enrollment(reference.clone(), Counter::new(1))
-        .await
-        .unwrap();
+    let (first, second) = tokio::join!(
+        backend.admit_native_enrollment(reference.clone(), Counter::new(1)),
+        backend.admit_native_enrollment(reference.clone(), Counter::new(1)),
+    );
+    assert_eq!(
+        usize::from(first.is_ok()) + usize::from(second.is_ok()),
+        1,
+        "concurrent original starters must admit exactly one enrollment"
+    );
     assert!(
         backend
             .admit_native_enrollment(reference.clone(), Counter::new(1))
