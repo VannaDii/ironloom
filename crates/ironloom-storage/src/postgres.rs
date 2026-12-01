@@ -1550,3 +1550,6 @@ fn decode_enrollment(
     })
     .transpose()
 }
+
+/// Exact original branch/PR publication continuation guards.
+pub mod publications;

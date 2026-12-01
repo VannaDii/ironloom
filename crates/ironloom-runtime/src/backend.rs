@@ -114,6 +114,10 @@ pub use resources::{
 mod node_dispatch;
 #[cfg(target_os = "linux")]
 pub use node_dispatch::NodeDispatch;
+#[cfg(target_os = "linux")]
+mod publication;
+#[cfg(target_os = "linux")]
+pub use publication::{AssignmentPublication, PublicationWriter};
 mod plan_sources;
 mod role_frontier;
 mod role_tools;
@@ -153,6 +157,8 @@ pub struct FactoryBackend {
     infrastructure: BackendInfrastructure,
     remote_http: bool,
     project_github: Option<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
+    #[cfg(target_os = "linux")]
+    publication_writer: Option<Arc<dyn PublicationWriter>>,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
     owner_leases: owner_lease::OwnerLeases,
     local_resources: Option<Arc<LocalResources>>,
@@ -242,6 +248,8 @@ impl FactoryBackend {
             infrastructure,
             remote_http: false,
             project_github: None,
+            #[cfg(target_os = "linux")]
+            publication_writer: None,
             reader_shutdown: tokio::sync::watch::channel(false).0,
             owner_leases: owner_lease::OwnerLeases::default(),
             local_resources: None,

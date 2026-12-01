@@ -20,10 +20,54 @@ GitIdentity, GitIdentityData {
 }
 }
 
+/// Validates a selected full branch name for fixed native Git and GitHub publication requests.
+/// This excludes ref expressions/options; it never resolves or selects another branch.
+pub fn publication_branch(branch: &crate::BranchName) -> Result<(), ValidationErrors> {
+    let text = branch.as_str();
+    if text == "HEAD"
+        || text.starts_with('-')
+        || text.ends_with('.')
+        || text.contains("@{")
+        || text.chars().any(|character| {
+            character.is_ascii_control() || [':', '?', '*', '[', '^', '~'].contains(&character)
+        })
+        || text
+            .split('/')
+            .any(|component| component.starts_with('.') || component.ends_with(".lock"))
+    {
+        return Err(ValidationErrors::field(
+            "branch",
+            "invalid_publication_branch",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn publication_branch_rejects_options_and_ref_expressions_but_keeps_selected_paths() {
+        for name in ["delivery/exact", "main", "release-1.0"] {
+            assert!(publication_branch(&crate::BranchName::new(name).unwrap()).is_ok());
+        }
+        for name in [
+            "HEAD",
+            "-delete",
+            "feature:main",
+            "bad~1",
+            ".hidden/path",
+            "nested.lock/branch",
+            "bad@{1}",
+            "end.",
+        ] {
+            assert!(
+                publication_branch(&crate::BranchName::new(name).unwrap()).is_err(),
+                "{name}"
+            );
+        }
+    }
     #[test]
     fn exact_selected_attribution_round_trips_without_dates_or_actor_inference() {
         let identity = GitIdentity::new(GitIdentityData {

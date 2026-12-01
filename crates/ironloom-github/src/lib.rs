@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+/// Exact admitted branch/PR publication transport and reconciliation.
+pub mod publication;
+
 use ironloom_core::{ActorId, BranchName, RepositorySlug};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -31,6 +31,16 @@ impl std::fmt::Debug for ProjectToken {
     }
 }
 impl ProjectToken {
+    pub(super) fn authorize(&self, command: &mut Command, url: &str) {
+        let mut material = b"x-access-token:".to_vec();
+        material.extend_from_slice(&self.0);
+        let header = format!("Authorization: Basic {}", STANDARD.encode(&material));
+        material.fill(0);
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("http.{url}.extraHeader"))
+            .env("GIT_CONFIG_VALUE_0", header);
+    }
     /// Accepts only nonempty single-line token material from the trusted credential resolver.
     pub fn new(bytes: Vec<u8>) -> Result<Self, WorkspaceError> {
         if bytes.is_empty() || bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
@@ -362,14 +372,7 @@ impl ProjectRepository {
         ]);
         command.env("GIT_TERMINAL_PROMPT", "0");
         if let Some(token) = token {
-            let mut material = b"x-access-token:".to_vec();
-            material.extend_from_slice(&token.0);
-            let header = format!("Authorization: Basic {}", STANDARD.encode(&material));
-            material.fill(0);
-            command
-                .env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", format!("http.{url}.extraHeader"))
-                .env("GIT_CONFIG_VALUE_0", header);
+            token.authorize(&mut command, &url);
         }
         if observe_refs {
             command.args(["ls-remote", "--symref", "--", &url]);

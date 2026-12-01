@@ -20,6 +20,9 @@ pub enum AssignmentProgress {
     /// Bounded current-claim validation handoff; renewal stops here and delivery remains separate.
     #[cfg(target_os = "linux")]
     Finalization(Box<AssignmentFinalization>),
+    /// Exact configured branch and PR were positively observed; no base merge or deployment.
+    #[cfg(target_os = "linux")]
+    Delivered(Box<AssignmentPublication>),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

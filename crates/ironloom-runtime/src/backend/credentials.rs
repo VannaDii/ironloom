@@ -193,6 +193,48 @@ impl FactoryBackend {
             credential_material::Material::token_bytes(&secret, state.material_kind)?,
         ))
     }
+    /// Resolves exact current publication material on its owning locked connection, without refresh.
+    pub(super) async fn publication_credential_material(
+        &self,
+        batch: &mut Batch,
+        operator: &OperatorId,
+        credential: &CredentialId,
+    ) -> Result<(Counter, Vec<u8>), ServiceError> {
+        batch
+            .lock_publication_credential(credential)
+            .await
+            .map_err(database)?;
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        let record = batch
+            .get(KIND, &actor(credential.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let state = stored(&record, credential)?;
+        let protected = batch
+            .publication_credential(credential)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        if state.deleted
+            || protected.owner != state.owner
+            || protected.revision != state.revision.get()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let secret = self
+            .authentication
+            .open_credential(&state.owner, credential, &protected.ciphertext)
+            .map_err(ServiceError::Authentication)?;
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        Ok((
+            state.revision,
+            credential_material::Material::token_bytes(&secret, state.material_kind)?,
+        ))
+    }
+
     /// Resolves typed inference material under the existing execution and credential locks.
     pub(super) async fn inference_credential_material(
         &self,

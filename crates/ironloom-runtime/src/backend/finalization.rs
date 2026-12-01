@@ -278,6 +278,21 @@ impl FactoryBackend {
                 }
                 FinalizationStage::Returned(handoff) => {
                     if let AssignmentFinalization::ReadyForIntegration(review) = handoff {
+                        if let Some(delivered) = self
+                            .poll_finalization(
+                                Box::pin(self.publish_finalized_assignment(
+                                    claim,
+                                    root,
+                                    review,
+                                    &record.summary,
+                                    owner,
+                                )),
+                                owner,
+                            )
+                            .await?
+                        {
+                            return Ok(delivered);
+                        }
                         self.poll_finalization(
                             Box::pin(self.require_assignment_review_result(claim, root, review)),
                             owner,

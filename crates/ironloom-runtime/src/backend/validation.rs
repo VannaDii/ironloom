@@ -379,6 +379,23 @@ impl FactoryBackend {
         self.require_content_record(batch, claim, expected).await
     }
 
+    /// Rechecks the original publication journal and unchanged frozen content, without allowing replay.
+    pub(super) async fn require_publication_content(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &SourceValidationContent,
+        id: &ActorId,
+        operation: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        batch
+            .require_publication_source(claim, expected.freeze_revision, id, operation, inputs)
+            .await
+            .map_err(database)?;
+        self.require_content_record(batch, claim, expected).await
+    }
+
     /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
     /// retain their complete source-drain requirement and accept no caller-selected exclusion.
     pub(super) async fn require_integration_commit_content(
