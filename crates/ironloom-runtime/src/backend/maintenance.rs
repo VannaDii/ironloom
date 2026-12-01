@@ -207,30 +207,66 @@ impl FactoryBackend {
         let service = self.clone();
         let mut stop = self.reader_shutdown.subscribe();
         Ok(tokio::spawn(async move {
-            service.replay_grant_events(&stop).await?;
+            let mut catchup = true;
+            let mut wait_for_wake = false;
             loop {
                 if *stop.borrow() {
                     return Ok(());
                 }
+                if catchup {
+                    match service.replay_grant_events(&stop).await {
+                        Ok(()) => {
+                            catchup = false;
+                        }
+                        Err(DatabaseError::Unavailable) => {
+                            wait_for_wake = true;
+                        }
+                        Err(error) => return Err(database(error)),
+                    }
+                }
+                if *stop.borrow() {
+                    return Ok(());
+                }
+                if wait_for_wake {
+                    // The subscription was registered before the failed read. Queued wakes close
+                    // the failure→await race; no query repeats until one actually arrives.
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => return Ok(()),
+                        wake = events.wait_for_wake() => wake.map_err(database)?,
+                    }
+                    wait_for_wake = false;
+                    catchup = true;
+                    continue;
+                }
                 let delivery = tokio::select! {
                     biased;
                     _ = stop.changed() => return Ok(()),
-                    delivery = events.next() => delivery.map_err(database)?,
+                    delivery = events.next() => delivery,
                 };
                 match delivery {
-                    ChangeDelivery::ResyncRequired(_) => service.replay_grant_events(&stop).await?,
-                    ChangeDelivery::Change(event) => {
+                    Err(DatabaseError::Unavailable) => {
+                        wait_for_wake = true;
+                    }
+                    Err(error) => return Err(database(error)),
+                    Ok(ChangeDelivery::ResyncRequired(_)) => {
+                        catchup = true;
+                    }
+                    Ok(ChangeDelivery::Change(event)) => {
                         if let Change::GrantIntentChanged { operation } = event.change {
-                            let body = service
-                                .store
-                                .pending_grant_intent(&operation)
-                                .await
-                                .map_err(database)?;
-                            if *stop.borrow() {
-                                return Ok(());
-                            }
-                            if let Some(body) = body {
-                                service.recover_grant_event(&operation, body).await;
+                            match service.store.pending_grant_intent(&operation).await {
+                                Ok(body) => {
+                                    if *stop.borrow() {
+                                        return Ok(());
+                                    }
+                                    if let Some(body) = body {
+                                        service.recover_grant_event(&operation, body).await;
+                                    }
+                                }
+                                Err(DatabaseError::Unavailable) => {
+                                    wait_for_wake = true;
+                                }
+                                Err(error) => return Err(database(error)),
                             }
                         }
                     }
@@ -242,17 +278,13 @@ impl FactoryBackend {
     async fn replay_grant_events(
         &self,
         stop: &tokio::sync::watch::Receiver<bool>,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<(), DatabaseError> {
         let mut after = None;
         loop {
             if *stop.borrow() {
                 return Ok(());
             }
-            let page = self
-                .store
-                .grant_intents(after.as_ref())
-                .await
-                .map_err(database)?;
+            let page = self.store.grant_intents(after.as_ref()).await?;
             let exhausted = page.len() < GRANT_PAGE;
             for (operation, body) in page {
                 if *stop.borrow() {

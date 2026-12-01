@@ -243,6 +243,31 @@ impl ChangeSubscription {
     pub fn cursor(&self) -> &ChangeCursor {
         &self.cursor
     }
+    /// After a failed owning snapshot/replay, awaits a real matching scope, reconnect or lag wake
+    /// before another finite read. Uses the already-registered receiver, so a wake that arrived
+    /// before this call remains queued. Performs no SQL and preserves pending rows and cursor.
+    /// A terminal pump/pool failure stays unavailable; this never starts another monitor.
+    pub async fn wait_for_wake(&mut self) -> Result<(), DatabaseError> {
+        loop {
+            if self.store.pool.is_closed() || !self._pump.alive.load(Ordering::Acquire) {
+                return Err(DatabaseError::Unavailable);
+            }
+            match self.receiver.recv().await {
+                Ok(Wake::Scope(key)) if key == self.key => {
+                    self.replay = true;
+                    return Ok(());
+                }
+                Ok(Wake::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.replay = true;
+                    return Ok(());
+                }
+                Ok(Wake::Scope(_) | Wake::Conversation(_)) => {}
+                Ok(Wake::Unavailable) | Err(broadcast::error::RecvError::Closed) => {
+                    return Err(DatabaseError::Unavailable);
+                }
+            }
+        }
+    }
     /// Replays committed rows, then awaits pushed hints. No timer or periodic status query exists.
     /// Lag/reconnect is explicit; the following call catches up from the last delivered cursor.
     pub async fn next(&mut self) -> Result<ChangeDelivery, DatabaseError> {
@@ -703,6 +728,72 @@ mod tests {
             "failure before registration is explicitly rejected, not parked on a retained sender"
         );
         pump.listener_pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_wait_retains_queued_wake_cursor_and_pending_rows_without_sql() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused-fixture")
+            .unwrap();
+        let store = Store::from_pool(pool.clone());
+        let (sender, _) = broadcast::channel(FANOUT_CAPACITY);
+        let pump = Arc::new(Pump {
+            sender,
+            task: tokio::spawn(std::future::pending()),
+            alive: Arc::new(AtomicBool::new(true)),
+            listener_pool: pool.clone(),
+        });
+        let scope = ChangeScope::Installation(InstallationId::new("installation").unwrap());
+        let cursor = ChangeCursor {
+            scope: scope.clone(),
+            sequence: 1,
+        };
+        let pending = StateChange {
+            cursor: ChangeCursor { scope, sequence: 2 },
+            change: Change::StateChanged {},
+        };
+        let mut subscription = ChangeSubscription {
+            store,
+            receiver: pump.receiver().unwrap(),
+            _pump: pump.clone(),
+            key: hint(&cursor.scope.key().unwrap()),
+            cursor: cursor.clone(),
+            pending: VecDeque::from([pending]),
+            replay: true,
+        };
+        // Explicitly queue the actual receiver signal before beginning the recovery await.
+        assert!(
+            pump.sender
+                .send(Wake::Scope(subscription.key.clone()))
+                .is_ok()
+        );
+        tokio::time::timeout(Duration::from_secs(1), subscription.wait_for_wake())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(subscription.cursor(), &cursor);
+        assert_eq!(subscription.pending.len(), 1);
+        assert!(
+            matches!(subscription.next().await.unwrap(), ChangeDelivery::Change(event) if event.cursor.sequence == 2)
+        );
+        assert!(pump.sender.send(Wake::Resync).is_ok());
+        subscription.wait_for_wake().await.unwrap();
+        assert_eq!(subscription.cursor().sequence, 2);
+        for _ in 0..=FANOUT_CAPACITY {
+            assert!(pump.sender.send(Wake::Scope("unrelated".into())).is_ok());
+        }
+        subscription.wait_for_wake().await.unwrap();
+        assert_eq!(
+            subscription.cursor().sequence,
+            2,
+            "lag requests catchup without discarding a cursor"
+        );
+        pump.alive.store(false, Ordering::Release);
+        assert!(matches!(
+            subscription.wait_for_wake().await,
+            Err(DatabaseError::Unavailable)
+        ));
+        pool.close().await;
     }
 
     #[tokio::test]

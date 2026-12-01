@@ -185,8 +185,56 @@ pub(super) async fn run(
         )
     };
     assert!(launch("maintenance-startup-worker").await.unwrap().is_err());
+    // Hold the real initial pending-page SELECT, then cancel that actual PG statement. No
+    // application hook or transport timeout substitutes for the failed durable read.
+    let mut blocked_page = admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE ironloom.authorization_outbox IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocked_page)
+        .await
+        .unwrap();
+    let page_blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocked_page)
+        .await
+        .unwrap();
     let maintenance = backend.start_maintenance().await.unwrap();
+    let page_reader = tokio::time::timeout(BOUND, async { loop {
+        let reader: Option<i32> = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT operation_id,body FROM ironloom.authorization_outbox%' LIMIT 1").bind(page_blocker).fetch_optional(&admin).await.unwrap();
+        if let Some(reader) = reader { break reader; }
+        tokio::time::sleep(LOCK_OBSERVATION_INTERVAL).await;
+    }}).await.expect("the actual startup finite read must be blocked before cancellation");
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+            .bind(page_reader)
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(BOUND, async {
+        loop {
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state='active')",
+            )
+            .bind(page_reader)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+            if !active {
+                break;
+            }
+            tokio::time::sleep(LOCK_OBSERVATION_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("PG confirms the canceled statement stopped while its table is still held");
+    blocked_page.rollback().await.unwrap();
+    // Real shared-listener reconnection is the only recovery wake. No outbox row/change is
+    // committed between the failed read and this wake; receipt events come from recovery itself.
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'").execute(&admin).await.unwrap();
     applied(store, "maintenance-startup-worker").await;
+    assert!(
+        !maintenance.is_finished(),
+        "a failed finite read must recover on the shared wake, not terminate or run a timer"
+    );
     // The same actual enqueue after registration is recovered by its event. The original caller
     // cannot perform the FGA write because its distinct pool always fails durable admission.
     let _ = launch("maintenance-event-worker").await.unwrap();
