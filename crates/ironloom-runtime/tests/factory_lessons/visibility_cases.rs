@@ -112,7 +112,12 @@ async fn seed(
         )
         .await
         .unwrap();
-    assert!(store.lesson_publication_current(&lesson, 1).await.unwrap());
+    assert!(
+        store
+            .lesson_publication_current(&[(lesson.clone(), Counter::new(1))])
+            .await
+            .unwrap()
+    );
     lesson
 }
 pub(super) async fn run(
@@ -251,7 +256,7 @@ pub(super) async fn run(
         .unwrap();
     assert!(
         !store
-            .lesson_publication_current(&narrowed, 2)
+            .lesson_publication_current(&[(narrowed.clone(), Counter::new(2))])
             .await
             .unwrap()
     );
@@ -363,6 +368,76 @@ pub(super) async fn run(
             .any(|l| l.lesson_id == stale && l.content == "New private body"),
         "current FGA manager retains settled authorized content access"
     );
+
+    let first = seed(
+        store,
+        projection,
+        origin,
+        &alice.session.operator_id,
+        "z-page-first",
+    )
+    .await;
+    let later = seed(
+        store,
+        projection,
+        origin,
+        &alice.session.operator_id,
+        "z-page-later",
+    )
+    .await;
+    let held = Arc::new(HeldCheck {
+        operator: bob.session.operator_id.clone(),
+        lesson: later,
+        armed: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *projection.held_check.lock().unwrap() = Some(held.clone());
+    let reader = {
+        let backend = backend.clone();
+        let session = bob.session.clone();
+        let query = query(origin);
+        tokio::spawn(async move { backend.lessons(session, query).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), held.entered.notified())
+        .await
+        .unwrap();
+    backend
+        .lesson_command(
+            alice.session.clone(),
+            command(
+                "page-first-narrow",
+                &first,
+                origin,
+                1,
+                "set_scope",
+                Some("assignment"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    backend
+        .lesson_command(
+            alice.session.clone(),
+            command(
+                "page-first-private",
+                &first,
+                origin,
+                2,
+                "edit",
+                None,
+                Some("Page-private body"),
+            ),
+        )
+        .await
+        .unwrap();
+    held.release.notify_one();
+    assert!(
+        matches!(reader.await.unwrap(), Err(ServiceError::Unavailable)),
+        "an earlier allowed row cannot escape final page validation while a later authority check is held"
+    );
+    *projection.held_check.lock().unwrap() = None;
 
     let unknown = seed(
         store,

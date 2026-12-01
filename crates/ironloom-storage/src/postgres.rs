@@ -543,15 +543,20 @@ impl Store {
             })
             .collect()
     }
-    /// Confirms that a loaded lesson revision is still current and has no unsettled visibility
-    /// intent. Call after authority awaits before publishing body content; this grants no access.
+    /// Confirms every loaded lesson revision is current and has no unsettled visibility intent
+    /// in one snapshot. Call after all authority awaits before publishing a bounded body page;
+    /// an empty page is current. This grants no access.
     pub async fn lesson_publication_current(
         &self,
-        id: &ironloom_core::LessonId,
-        revision: u64,
+        expected: &[(ironloom_core::LessonId, ironloom_core::Counter)],
     ) -> Result<bool, DatabaseError> {
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.records WHERE kind='lesson' AND record_id=$1 AND revision=$2::text::numeric) AND NOT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'='lesson' AND body->>'resource_id'=$1)")
-            .bind(id.as_str()).bind(revision.to_string()).fetch_one(&self.pool).await?)
+        let ids: Vec<_> = expected.iter().map(|(id, _)| id.as_str()).collect();
+        let revisions: Vec<_> = expected
+            .iter()
+            .map(|(_, revision)| revision.get().to_string())
+            .collect();
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM unnest($1::text[],$2::text[]) AS expected(id,revision) WHERE NOT EXISTS(SELECT 1 FROM ironloom.records WHERE kind='lesson' AND record_id=expected.id AND revision=expected.revision::numeric) OR EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'='lesson' AND body->>'resource_id'=expected.id))")
+            .bind(ids).bind(revisions).fetch_one(&self.pool).await?)
     }
     /// Lists records in a selected scope, using bounded stable identity pagination.
     pub async fn list(

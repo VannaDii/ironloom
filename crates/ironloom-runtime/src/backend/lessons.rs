@@ -185,6 +185,7 @@ impl FactoryBackend {
                 if found.len() > query.limit.get() as usize {
                     found.pop();
                     let next_after = found.last().map(|lesson| lesson.lesson_id.clone());
+                    self.require_lesson_page(&found).await?;
                     return LessonPage::new(LessonPageData {
                         lessons: found,
                         next_after,
@@ -193,6 +194,7 @@ impl FactoryBackend {
                 }
             }
             if exhausted {
+                self.require_lesson_page(&found).await?;
                 return LessonPage::new(LessonPageData {
                     lessons: found,
                     next_after: None,
@@ -428,7 +430,22 @@ impl FactoryBackend {
     async fn require_lesson_publication(&self, current: &Lesson) -> Result<(), ServiceError> {
         if !self
             .store
-            .lesson_publication_current(&current.lesson_id, current.revision.get())
+            .lesson_publication_current(&[(current.lesson_id.clone(), current.revision)])
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        Ok(())
+    }
+    async fn require_lesson_page(&self, current: &[Lesson]) -> Result<(), ServiceError> {
+        let expected: Vec<_> = current
+            .iter()
+            .map(|lesson| (lesson.lesson_id.clone(), lesson.revision))
+            .collect();
+        if !self
+            .store
+            .lesson_publication_current(&expected)
             .await
             .map_err(database)?
         {
