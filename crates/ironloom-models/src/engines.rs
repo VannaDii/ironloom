@@ -52,6 +52,9 @@ mod gguf;
 
 mod placement;
 
+const CPU_BACKEND: &str = "cpu";
+const METAL_BACKEND: &str = "metal";
+
 /// Metadata-only requirements from exact selected verified inventory files.
 pub mod requirements;
 
@@ -98,6 +101,19 @@ pub fn compiled_mistral_driver(
 /// Returns conservative facts of the existing compiled CPU profile, without SDK initialization.
 /// Unknown architecture/quantization support stays undeclared; these facts cannot qualify a load.
 pub fn compiled_mistral_capabilities() -> Result<Option<EngineCapabilities>, AdapterError> {
+    compiled_mistral_profile(CPU_BACKEND)
+}
+
+/// Returns the distinct conservative Metal profile only for a compiled macOS SDK backend.
+/// This is a build fact, not device discovery, pressure, runtime registration or load qualification.
+pub fn compiled_mistral_metal_capabilities() -> Result<Option<EngineCapabilities>, AdapterError> {
+    if !cfg!(all(target_os = "macos", feature = "embedded-mistral")) {
+        return Ok(None);
+    }
+    compiled_mistral_profile(METAL_BACKEND)
+}
+
+fn compiled_mistral_profile(backend: &str) -> Result<Option<EngineCapabilities>, AdapterError> {
     use crate::factory::{
         CapabilitySupport, EngineCapabilitiesData, EngineIdentity, EngineIdentityData,
     };
@@ -109,12 +125,12 @@ pub fn compiled_mistral_capabilities() -> Result<Option<EngineCapabilities>, Ada
     let id = |text: &str| ActorId::new(text).map_err(|_| AdapterError::Unsupported);
     // Every bit here is fixed by this adapter profile, not environment/model/browser metadata.
     let fingerprint = hex::encode(Sha256::digest(format!(
-        "{revision}:cpu:safetensors:streaming:conservative-v1"
+        "{revision}:{backend}:safetensors:streaming:conservative-v1"
     )));
     let engine = EngineIdentity::new(EngineIdentityData {
         name: id("mistral.rs")?,
         version: id(revision)?,
-        backend: id("cpu")?,
+        backend: id(backend)?,
         configuration_hash: id(&fingerprint)?,
     })
     .map_err(|_| AdapterError::Unsupported)?;
@@ -139,6 +155,39 @@ pub fn compiled_mistral_capabilities() -> Result<Option<EngineCapabilities>, Ada
 #[cfg(test)]
 mod compiled_tests {
     use super::*;
+    #[test]
+    fn metal_profile_requires_the_actual_compiled_target_and_stays_conservative() {
+        let metal = compiled_mistral_metal_capabilities().unwrap();
+        assert_eq!(
+            metal.is_some(),
+            cfg!(all(target_os = "macos", feature = "embedded-mistral"))
+        );
+        if let Some(cpu) = compiled_mistral_capabilities().unwrap() {
+            // Exercise the same pure profile construction even on a CPU-only test host;
+            // the public getter above must still withhold uncompiled Metal availability.
+            let profile = compiled_mistral_profile(METAL_BACKEND).unwrap().unwrap();
+            assert_eq!(profile.engine.backend.as_str(), METAL_BACKEND);
+            assert_ne!(
+                profile.engine.configuration_hash,
+                cpu.engine.configuration_hash
+            );
+            assert!(profile.architectures.is_empty() && profile.quantizations.is_empty());
+            assert!(profile.max_context_tokens.is_none() && profile.accelerators.is_empty());
+            assert_eq!(
+                profile.multi_gpu,
+                crate::factory::CapabilitySupport::Unsupported
+            );
+            if let Some(metal) = metal {
+                assert_eq!(metal, profile);
+                assert_eq!(
+                    compiled_mistral_driver(metal.clone())
+                        .unwrap()
+                        .capabilities(),
+                    metal
+                );
+            }
+        }
+    }
     #[test]
     fn compiled_profile_is_inert_exact_and_does_not_claim_unknown_support() {
         let capabilities = compiled_mistral_capabilities().unwrap();
