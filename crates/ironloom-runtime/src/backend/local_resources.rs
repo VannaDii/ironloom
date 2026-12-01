@@ -120,9 +120,15 @@ async fn observe(
             return Ok(());
         }
         service.prepare_registered_resource_policies().await?;
+        if *stop.borrow() {
+            return Ok(());
+        }
         let (binding, _) = service
             .resource_observer_schedule(&devices, &instance, false)
             .await?;
+        if *stop.borrow() {
+            return Ok(());
+        }
         if completed.as_ref() == Some(&binding) {
             if !wait_change(&mut changes, &mut stop).await? {
                 return Ok(());
@@ -130,7 +136,7 @@ async fn observe(
             continue;
         }
         let observer = service
-            .spawn_shared_resource_observer(devices.clone(), instance.clone())
+            .spawn_shared_resource_observer_until(devices.clone(), instance.clone(), stop.clone())
             .await?;
         let signal = observer.stop_signal();
         let joined = observer.wait();

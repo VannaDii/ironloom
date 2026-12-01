@@ -46,6 +46,26 @@ impl FactoryBackend {
         devices: Arc<NativeDevices>,
         instance: ActorId,
     ) -> Result<SharedResourceObserver, ServiceError> {
+        self.spawn_shared_resource_observer_owned(devices, instance, None)
+            .await
+    }
+    /// Binds this same original observer task to the composition's existing stop signal.
+    /// Registration may await storage; a stop received there prevents a new claim/read from starting.
+    pub(super) async fn spawn_shared_resource_observer_until(
+        self: &Arc<Self>,
+        devices: Arc<NativeDevices>,
+        instance: ActorId,
+        stop: watch::Receiver<bool>,
+    ) -> Result<SharedResourceObserver, ServiceError> {
+        self.spawn_shared_resource_observer_owned(devices, instance, Some(stop))
+            .await
+    }
+    async fn spawn_shared_resource_observer_owned(
+        self: &Arc<Self>,
+        devices: Arc<NativeDevices>,
+        instance: ActorId,
+        parent: Option<watch::Receiver<bool>>,
+    ) -> Result<SharedResourceObserver, ServiceError> {
         let changes = self
             .store
             .subscribe_current_changes(ChangeScope::ResourceObserver(
@@ -93,8 +113,9 @@ impl FactoryBackend {
             .map_err(database)?;
         let (stop, receiver) = watch::channel(false);
         let service = self.clone();
+        let child_stop = stop.clone();
         let task = tokio::spawn(async move {
-            run(
+            let work = run(
                 service,
                 devices,
                 instance,
@@ -102,8 +123,24 @@ impl FactoryBackend {
                 snapshot,
                 started,
                 receiver,
-            )
-            .await
+            );
+            let Some(mut parent) = parent else {
+                return work.await;
+            };
+            if *parent.borrow() {
+                return Ok(());
+            }
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                _=parent.changed()=> {
+                    child_stop.send_replace(true);
+                    // Already-started acquisition/capture/release work settles under its original
+                    // identity; forwarding stop is neither abort nor proof of completion.
+                    work.await
+                },
+                result=&mut work=>result,
+            }
         });
         Ok(SharedResourceObserver {
             stop,

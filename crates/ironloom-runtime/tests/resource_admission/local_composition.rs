@@ -271,3 +271,119 @@ async fn saved_policy_composition_preserves_original_uncertain_residency_and_res
     drop(reader);
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual blocked initial policy transaction and owned stop"]
+async fn initial_policy_wait_shutdown_settles_without_starting_another_observer() {
+    const HEAD_WAIT: Duration = Duration::from_millis(100);
+    let (fixture, database) = fresh_fixture_with_catalog(120_000, 2, 120_000, 0, false).await;
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(NativeDevices::new(
+        HostId::new("host").unwrap(),
+        Probe::Nvidia,
+        reader.clone(),
+    ));
+    let original = fixture
+        .backend
+        .start_resource_observer(&devices, &id("original-discovery"))
+        .await
+        .unwrap();
+    reader.release.add_permits(1);
+    fixture
+        .backend
+        .discover_owned_resource_catalog(&original, &devices)
+        .await
+        .unwrap();
+    original.finish(&fixture.backend).await.unwrap();
+    let prior = fixture
+        .store
+        .resource_observer_snapshot(&HostId::new("host").unwrap())
+        .await
+        .unwrap()
+        .owner
+        .unwrap();
+    assert!(prior.1);
+    let discovered = catalog_state(&fixture.store).await.1;
+    let pool = discovered["ledger"]["devices"][0]["pool_id"]
+        .as_str()
+        .unwrap();
+    fixture.backend.configure(fixture.session.clone(), decode(json!({"command_id":"initial-blocked-policy","project_id":null,"expected_revision":"2","changes":{"pool_policies":[{"pool_id":pool,"headroom_bytes":"0","concurrency":"2","observation_max_age_ms":"120000"}]}}))).await.unwrap();
+    let mut held = database.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+        .bind(
+            serde_json::to_string(&ChangeScope::ResourcePool(DeviceId::new(pool).unwrap()))
+                .unwrap(),
+        )
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let composition = FactoryBackend::new(
+        fixture.store.clone(),
+        database.auth.clone(),
+        fixture.grants.clone(),
+        BackendInfrastructure {
+            node_id: fixture.node.clone(),
+            projects_root: fixture.root.path().join("projects"),
+            providers: BTreeSet::new(),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: false,
+        },
+    )
+    .await
+    .unwrap()
+    .start_local_resources(
+        fixture.root.path().join("models"),
+        vec![],
+        Some(devices.clone()),
+    )
+    .await
+    .unwrap();
+    sqlx::query("SELECT pg_sleep($1)")
+        .bind(HEAD_WAIT.as_secs_f64())
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')")
+        .bind(blocker).fetch_one(&mut *held).await.unwrap();
+    assert!(
+        blocked,
+        "the initial policy write must be waiting at its actual owning scope head"
+    );
+    let finish = composition.finish();
+    tokio::pin!(finish);
+    assert!(
+        futures_util::poll!(&mut finish).is_pending(),
+        "stop retains the already-admitted metadata transaction until it settles"
+    );
+    held.commit().await.unwrap();
+    drop(tokio::time::timeout(BOUND, finish).await.unwrap().unwrap());
+    let after = fixture
+        .store
+        .resource_observer_snapshot(&HostId::new("host").unwrap())
+        .await
+        .unwrap()
+        .owner
+        .unwrap();
+    assert_eq!(
+        after, prior,
+        "shutdown during initial preparation cannot admit another observer fence"
+    );
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        1,
+        "only the original seeded discovery ran"
+    );
+    assert_eq!(
+        catalog_state(&fixture.store).await.1["ledger"]["pools"][0]["concurrency"],
+        "2",
+        "the original policy transaction settled instead of being dropped"
+    );
+    drop(devices);
+    drop(reader);
+    database.cleanup(fixture).await;
+}
