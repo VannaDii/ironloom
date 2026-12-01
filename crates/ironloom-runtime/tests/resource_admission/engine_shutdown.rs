@@ -320,3 +320,76 @@ async fn shutdown_waits_for_original_output_drain_after_viewer_loss() {
     drop(driver);
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+async fn owners_shutdown_retains_an_eviction_stop_after_its_caller_disappears() {
+    use ironloom_runtime::local_engines::LocalEngineOwners;
+    let (mut fixture, database) = fresh_fixture(60_000).await;
+    let binding = fixture.case("shutdown-eviction", "4096").await;
+    let driver = scripted_driver(&binding);
+    let gate = stop_gate(&driver);
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    reader.release.add_permits(1);
+    let observer = Arc::new(ironloom_models::devices::native::NativeDevices::new(
+        binding.load.selection.devices[0].host_id.clone(),
+        ironloom_models::devices::native::Probe::Nvidia,
+        reader,
+    ));
+    let owners = Arc::new(
+        LocalEngineOwners::new(vec![Arc::new(ScriptInstallation {
+            driver: driver.clone(),
+            complete: true,
+        })])
+        .unwrap()
+        .with_observer(observer),
+    );
+    fixture.backend = Arc::new((*fixture.backend).clone().with_local_engines(&owners));
+    driver.release.add_permits(1);
+    owners
+        .prepare_role(
+            fixture.backend.clone(),
+            binding.claim,
+            binding.worker_id,
+            binding.role_id,
+            "Synthetic local role preparation",
+        )
+        .await
+        .unwrap();
+    let original = owners.clone();
+    let backend = fixture.backend.clone();
+    let evicting = tokio::spawn(async move {
+        original
+            .evict_idle(&backend, &[DeviceId::new("gpu").unwrap()])
+            .await
+    });
+    entered(&gate.entered).await;
+    evicting.abort();
+    assert!(evicting.await.unwrap_err().is_cancelled());
+    let original = owners.clone();
+    let shutdown = tokio::spawn(async move { original.shutdown().await });
+    tokio::task::yield_now().await;
+    assert!(!shutdown.is_finished());
+    assert!(driver.kernel.alive.load(Ordering::SeqCst));
+    gate.release.add_permits(1);
+    tokio::time::timeout(BOUND, shutdown)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+    assert_eq!(
+        gate.entered.available_permits(),
+        0,
+        "shutdown joined the original eviction"
+    );
+    assert!(
+        fixture.state().await.1["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    drop(owners);
+    drop(driver);
+    database.cleanup(fixture).await;
+}
