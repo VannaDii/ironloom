@@ -4,8 +4,14 @@ use tempfile::TempDir;
 
 const TEST_DEADLINE: Duration = Duration::from_secs(5);
 
+fn temporary() -> TempDir {
+    // The production watcher rejects symlink ancestors. macOS's default /var temp path
+    // traverses a symlink, so retain a real temporary parent for these native fixtures.
+    tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap()
+}
+
 fn tree() -> TempDir {
-    let temporary = tempfile::tempdir().unwrap();
+    let temporary = temporary();
     std::fs::create_dir(temporary.path().join("source")).unwrap();
     std::fs::write(temporary.path().join("source/file"), b"original").unwrap();
     std::fs::write(temporary.path().join("source/.git"), b"gitdir: original").unwrap();
@@ -122,7 +128,7 @@ async fn unrelated_parent_entry_does_not_claim_source_mutation() {
 
 #[tokio::test]
 async fn ancestor_swap_cannot_redirect_writes_away_from_the_original_observation() {
-    let temporary = tempfile::tempdir().unwrap();
+    let temporary = temporary();
     let outer = temporary.path().join("outer");
     let root = outer.join("inner/source");
     std::fs::create_dir_all(&root).unwrap();

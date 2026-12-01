@@ -58,7 +58,7 @@ impl Observation {
             .kevent(
                 &[event],
                 &mut receipt,
-                Some(TimeSpec::from_duration(std::time::Duration::ZERO)),
+                Some(*TimeSpec::from_duration(std::time::Duration::ZERO).as_ref()),
             )
             .map_err(|_| WorkspaceError)?;
         if count != 1 || !receipt[0].flags().contains(EvFlags::EV_ERROR) || receipt[0].data() != 0 {
@@ -114,7 +114,11 @@ impl Observation {
         )];
         let count = self
             .queue
-            .kevent(&[], &mut events, Some(TimeSpec::from_duration(timeout)))
+            .kevent(
+                &[],
+                &mut events,
+                Some(*TimeSpec::from_duration(timeout).as_ref()),
+            )
             .map_err(|_| WorkspaceError)?;
         if count != 1
             || events[0].udata() == CANCEL
