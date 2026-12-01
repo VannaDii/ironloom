@@ -333,7 +333,7 @@ async fn serve_selected(
     }
     .await;
     #[cfg(target_os = "linux")]
-    let serving = serving.and(local.finish().await.map(|_| ()).map_err(|_| StartupError));
+    let serving = serving.and(local.finish().await.map_err(|_| StartupError));
     authority.close_grant_reader().await;
     serving
 }

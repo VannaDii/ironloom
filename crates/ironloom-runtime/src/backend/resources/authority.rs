@@ -50,6 +50,8 @@ pub struct EngineLoadAdmission {
 /// Internal admission outcome keeps capacity shortage distinct from stale authority or CAS.
 pub(crate) enum EngineReservation {
     Admitted(EngineLoadAdmission),
+    /// Only this successful transaction created the never-launched allocation.
+    Fresh(EngineLoadAdmission),
     Missing,
     Observation(Counter),
     Capacity(AdmissionFailure, Counter),
@@ -229,7 +231,9 @@ impl FactoryBackend {
         requirements: &EngineRequirements,
     ) -> Result<EngineLoadAdmission, ServiceError> {
         match self.reserve_engine_capacity(binding, requirements).await? {
-            EngineReservation::Admitted(admission) => Ok(admission),
+            EngineReservation::Admitted(admission) | EngineReservation::Fresh(admission) => {
+                Ok(admission)
+            }
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
             EngineReservation::Missing | EngineReservation::Observation(_) => {
                 Err(ServiceError::Unavailable)
@@ -251,7 +255,9 @@ impl FactoryBackend {
             EngineReservation::Admitted(admission) => Ok(Some(admission)),
             EngineReservation::Missing => Ok(None),
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
-            EngineReservation::Observation(_) => Err(ServiceError::Unavailable),
+            EngineReservation::Observation(_) | EngineReservation::Fresh(_) => {
+                Err(ServiceError::Unavailable)
+            }
         }
     }
 
@@ -448,7 +454,7 @@ impl FactoryBackend {
             result.owner.expires_at_ms,
         )
         .await?;
-        Ok(EngineReservation::Admitted(result))
+        Ok(EngineReservation::Fresh(result))
     }
     /// Rechecks the exact service-issued reservation set and returns its original resident identity.
     /// This does not allocate, launch, silently reuse an uncertain owner, or extend an expired lease.

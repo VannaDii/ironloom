@@ -4,6 +4,173 @@ use ironloom_models::devices::native::{NativeDevices, Probe};
 use ironloom_storage::postgres::changes::ChangeScope;
 
 const BOUND: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; production lifecycle joins only inert original engine work"]
+async fn composed_finish_retains_original_engine_load_and_stop_after_caller_loss() {
+    for caller_loss in [false, true] {
+        let (fixture, database) = fresh_fixture(120_000).await;
+        let binding = fixture.case("composed-engine-cleanup", "4096").await;
+        let driver = scripted_driver(&binding);
+        let gate = Arc::new(ScriptStop {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        *driver.kernel.stop_gate.lock().unwrap() = Some(gate.clone());
+        let reader = Arc::new(ScriptedRefreshRead::default());
+        let devices = Arc::new(NativeDevices::new(
+            HostId::new("host").unwrap(),
+            Probe::Nvidia,
+            reader.clone(),
+        ));
+        let mut events = fixture
+            .store
+            .subscribe_current_changes(ChangeScope::ResourceObserver(HostId::new("host").unwrap()))
+            .await
+            .unwrap();
+        let composition = (*fixture.backend)
+            .clone()
+            .start_local_resources(
+                fixture.root.path().join("models"),
+                vec![Arc::new(ScriptInstallation {
+                    driver: driver.clone(),
+                    complete: true,
+                })],
+                Some(devices.clone()),
+            )
+            .await
+            .unwrap();
+        let backend = composition.backend();
+        reader.release.add_permits(1);
+        tokio::time::timeout(BOUND, async {
+            loop {
+                events.next().await.unwrap();
+                if backend
+                    .discovered_resource_views(&devices)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut pressure = fixture
+            .store
+            .subscribe_current_changes(ChangeScope::ResourcePool(DeviceId::new("gpu").unwrap()))
+            .await
+            .unwrap();
+        backend.configure(fixture.session.clone(), decode(json!({
+            "command_id":"composed-engine-policy","project_id":null,"expected_revision":"2",
+            "changes":{"pool_policies":[{"pool_id":"gpu","headroom_bytes":"0","concurrency":"2","observation_max_age_ms":"120000"}]}
+        }))).await.unwrap();
+        reader.release.add_permits(1);
+        tokio::time::timeout(BOUND, async {
+            loop {
+                pressure.next().await.unwrap();
+                if catalog_state(&fixture.store).await.1["ledger"]["pools"][0]["total_bytes"]
+                    .as_str()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    == Some(SCRIPTED_REFRESH_TOTAL_BYTES)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let work = backend
+            .clone()
+            .start_configured_assignment(binding.claim.clone());
+        match tokio::time::timeout(BOUND, driver.entered.acquire()).await {
+            Ok(permit) => permit.unwrap().forget(),
+            Err(_) => {
+                assert!(
+                    !work.is_finished(),
+                    "configured scheduler returned before load: {:?}",
+                    work.await.map(|result| result.map(|_| ()))
+                );
+                panic!("configured scheduler did not reach original load");
+            }
+        }
+        let (begun, started) = tokio::sync::oneshot::channel();
+        let finish = tokio::spawn(async move {
+            let mut original = Box::pin(composition.finish());
+            assert!(futures_util::poll!(&mut original).is_pending());
+            begun.send(()).unwrap();
+            original.await
+        });
+        tokio::time::timeout(BOUND, started).await.unwrap().unwrap();
+        assert!(
+            !finish.is_finished(),
+            "finish must retain the original pending load"
+        );
+        if caller_loss {
+            finish.abort();
+        }
+        driver.release.add_permits(1);
+        tokio::time::timeout(BOUND, gate.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(driver.kernel.alive.load(Ordering::SeqCst));
+        assert_eq!(driver.entered.available_permits(), 0, "no replacement load");
+        let held = catalog_state(&fixture.store).await.1;
+        assert_eq!(held["ledger"]["residents"][0]["state"], "unloading");
+        assert!(
+            !held["ledger"]["reservations"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "storage stays open and original allocation protected during stop"
+        );
+        let mut released = fixture
+            .store
+            .subscribe_current_changes(ChangeScope::Node(fixture.node.clone()))
+            .await
+            .unwrap();
+        gate.release.add_permits(1);
+        if caller_loss {
+            assert!(finish.await.unwrap_err().is_cancelled());
+            tokio::time::timeout(BOUND, async {
+                loop {
+                    released.next().await.unwrap();
+                    if catalog_state(&fixture.store).await.1["ledger"]["residents"][0]["state"]
+                        == "stopped"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            tokio::time::timeout(BOUND, finish)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let _ = tokio::time::timeout(BOUND, work).await.unwrap().unwrap();
+        assert!(!driver.kernel.alive.load(Ordering::SeqCst));
+        assert_eq!(gate.entered.available_permits(), 0, "no replacement stop");
+        assert!(
+            catalog_state(&fixture.store).await.1["ledger"]["reservations"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        drop(released);
+        drop(pressure);
+        drop(events);
+        drop(backend);
+        database.cleanup(fixture).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; production composition with existing scripted device port"]
 async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_read() {
@@ -46,7 +213,7 @@ async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_rea
         Ok(permit) => permit.unwrap().forget(),
         Err(_) => panic!(
             "first capture did not start; lifecycle result: {:?}",
-            composition.finish().await.map(|_| ())
+            composition.finish().await
         ),
     }
     reader.release.add_permits(1);
@@ -113,12 +280,11 @@ async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_rea
         "shutdown retains the actual original pending metadata read"
     );
     reader.release.add_permits(1);
-    let owners = tokio::time::timeout(BOUND, finish)
+    tokio::time::timeout(BOUND, finish)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    drop(owners);
     assert!(
         backend
             .discovered_resource_views(&devices)
@@ -251,13 +417,11 @@ async fn saved_policy_composition_preserves_original_uncertain_residency_and_res
     assert_eq!(during["ledger"]["pools"][0]["total_bytes"], Value::Null);
     let finish = tokio::spawn(async move { composition.finish().await });
     reader.release.add_permits(1);
-    drop(
-        tokio::time::timeout(BOUND, finish)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap(),
-    );
+    tokio::time::timeout(BOUND, finish)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let after = catalog_state(&fixture.store).await.1;
     for field in ["fence", "reservations", "residents"] {
         assert_eq!(
@@ -361,7 +525,7 @@ async fn initial_policy_wait_shutdown_settles_without_starting_another_observer(
         "stop retains the already-admitted metadata transaction until it settles"
     );
     held.commit().await.unwrap();
-    drop(tokio::time::timeout(BOUND, finish).await.unwrap().unwrap());
+    tokio::time::timeout(BOUND, finish).await.unwrap().unwrap();
     let after = fixture
         .store
         .resource_observer_snapshot(&HostId::new("host").unwrap())
