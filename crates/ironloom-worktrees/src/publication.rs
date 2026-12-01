@@ -76,7 +76,7 @@ impl Workspace {
         }
         Ok(())
     }
-    async fn require_publication_transport(&self) -> Result<(), WorkspaceError> {
+    async fn require_publication_transport(&self, url: &str) -> Result<(), WorkspaceError> {
         let mut query = configured_command(self.root()).await?;
         query.args([
             "config",
@@ -91,6 +91,20 @@ impl Workspace {
         if observed.status.code() != Some(1) || !observed.stdout.is_empty() {
             return Err(WorkspaceError);
         }
+        // Git also interprets a literal URL as a configured remote NAME. Reject every URL
+        // value of that exact alias; inspecting only its first resolved address is insufficient.
+        let mut query = configured_command(self.root()).await?;
+        query.args([
+            "config",
+            "--no-includes",
+            "--null",
+            "--get-all",
+            &format!("remote.{url}.url"),
+        ]);
+        let observed = output(query).await?;
+        if observed.status.code() != Some(1) || !observed.stdout.is_empty() {
+            return Err(WorkspaceError);
+        }
         Ok(())
     }
     async fn publication_command(
@@ -98,7 +112,8 @@ impl Workspace {
         request: &GitPublication,
         token: &ProjectToken,
     ) -> Result<Command, WorkspaceError> {
-        self.require_publication_transport().await?;
+        let url = format!("https://github.com/{}.git", request.repository.as_str());
+        self.require_publication_transport(&url).await?;
         ironloom_core::git::publication_branch(&request.branch).map_err(|_| WorkspaceError)?;
         if !matches!(request.commit.as_str().len(), 40 | 64)
             || !request
@@ -110,7 +125,6 @@ impl Workspace {
             return Err(WorkspaceError);
         }
         let mut command = configured_command(self.root()).await?;
-        let url = format!("https://github.com/{}.git", request.repository.as_str());
         let target = format!(
             "{}:refs/heads/{}",
             request.commit.as_str(),
@@ -279,6 +293,42 @@ mod tests {
                 "{key}"
             );
             git(workspace.root(), &["config", "--unset-all", key]).await;
+        }
+        let named_url = "remote.https://github.com/owner/repo.git.url";
+        for values in [
+            vec!["https://foreign.invalid/repo.git"],
+            vec![
+                "https://github.com/owner/repo.git",
+                "https://foreign.invalid/repo.git",
+            ],
+        ] {
+            for value in &values {
+                git(workspace.root(), &["config", "--add", named_url, value]).await;
+            }
+            let resolved = git(
+                workspace.root(),
+                &[
+                    "remote",
+                    "get-url",
+                    "--push",
+                    "--all",
+                    "https://github.com/owner/repo.git",
+                ],
+            )
+            .await;
+            assert!(
+                String::from_utf8(resolved)
+                    .unwrap()
+                    .contains("https://foreign.invalid/repo.git")
+            );
+            assert!(
+                workspace
+                    .publication_command(&request, &token)
+                    .await
+                    .is_err(),
+                "literal fixed URL must not select a configured remote alias or multiple destinations"
+            );
+            git(workspace.root(), &["config", "--unset-all", named_url]).await;
         }
         for (key, value) in [
             (
