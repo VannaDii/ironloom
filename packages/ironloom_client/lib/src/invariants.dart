@@ -746,8 +746,9 @@ void _validateModel(WireModel model) {
           _fail(entry.key, 'invalid_publication_branch');
         }
       }
-      if (v.branch == v.baseBranch)
+      if (v.branch == v.baseBranch) {
         _fail('base_branch', 'distinct_publication_branch_required');
+      }
     case ConfigurationChange v:
       if (v.publication == null &&
           v.validation == null &&
