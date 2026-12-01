@@ -263,6 +263,16 @@ async fn competing_node_runners_admit_each_original_assignment_once() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; actual owner and pending mutation, no native execution"]
 async fn stop_fences_original_and_joins_owned_cleanup_without_releasing_pending_mutation() {
+    retained_cleanup_after_stop(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual owned dispatch and pending mutation"]
+async fn failed_maintenance_registration_joins_dispatch_before_dependency_teardown() {
+    retained_cleanup_after_stop(true).await;
+}
+
+async fn retained_cleanup_after_stop(failed_registration: bool) {
     let fixture = Fixture::open().await;
     fixture.enqueue("held").await;
     let listener = fixture.listener().await;
@@ -322,7 +332,26 @@ async fn stop_fences_original_and_joins_owned_cleanup_without_releasing_pending_
         .await
         .unwrap()
         .unwrap();
-    stop.send_replace(true);
+    let task = if failed_registration {
+        tokio::spawn(async move {
+            let result = crate::server::settle_maintenance_registration(
+                Err(ServiceError::Unavailable),
+                NodeDispatch {
+                    stop,
+                    task: Some(task),
+                },
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "original registration error must be retained after cleanup"
+            );
+            Ok(())
+        })
+    } else {
+        stop.send_replace(true);
+        task
+    };
     tokio::time::timeout(TEST_BOUND, drains.recv())
         .await
         .unwrap()

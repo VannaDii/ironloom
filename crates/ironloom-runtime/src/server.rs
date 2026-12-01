@@ -284,10 +284,14 @@ async fn serve_selected(
         .map_err(|_| StartupError)?;
     #[cfg(target_os = "linux")]
     let dispatch_stop = dispatch.stop_signal();
-    let maintenance = backend
-        .start_maintenance()
-        .await
-        .map_err(|_| StartupError)?;
+    let maintenance = backend.start_maintenance().await;
+    if maintenance.is_err() {
+        backend.close_subscriptions();
+    }
+    #[cfg(target_os = "linux")]
+    let (maintenance, dispatch) = settle_maintenance_registration(maintenance, dispatch).await?;
+    #[cfg(not(target_os = "linux"))]
+    let maintenance = maintenance.map_err(|_| StartupError)?;
     let transport_backend = backend.clone();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -313,6 +317,26 @@ async fn serve_selected(
     let result = result.and(dispatch_result);
     result
 }
+#[cfg(target_os = "linux")]
+type MaintenanceTask = tokio::task::JoinHandle<Result<(), ironloom_service::factory::ServiceError>>;
+
+/// Retains and joins original dispatch work before a failed maintenance registration can trigger
+/// dependency teardown. Success returns the same owned handles for the normal shutdown sequence.
+#[cfg(target_os = "linux")]
+pub(crate) async fn settle_maintenance_registration(
+    maintenance: Result<MaintenanceTask, ironloom_service::factory::ServiceError>,
+    dispatch: crate::backend::NodeDispatch,
+) -> Result<(MaintenanceTask, crate::backend::NodeDispatch), StartupError> {
+    match maintenance {
+        Ok(maintenance) => Ok((maintenance, dispatch)),
+        Err(_) => {
+            // Stop admission and join actual fencing/drain work while all owning pools stay open.
+            let _ = dispatch.finish().await;
+            Err(StartupError)
+        }
+    }
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
