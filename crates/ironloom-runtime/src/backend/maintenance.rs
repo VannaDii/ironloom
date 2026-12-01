@@ -59,7 +59,7 @@ impl FactoryBackend {
                         .and_then(Value::as_str)
                         .and_then(|id| ActorId::new(id).ok())
                     {
-                        Some(worker) => self.recover_worker_grants(&worker).await,
+                        Some(worker) => self.recover_worker_grants(&worker, &id).await,
                         None => Err(ServiceError::Unavailable),
                     }
                 } else if body.get("resource_kind").and_then(Value::as_str) == Some("credential") {
