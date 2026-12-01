@@ -694,6 +694,10 @@ impl FactoryBackend {
         if current != request.expected_revision.get() {
             return Err(ServiceError::Conflict);
         }
+        if let Some(policies) = &request.changes.pool_policies {
+            self.validate_configured_pool_policies(&mut batch, policies)
+                .await?;
+        }
         let revision = current.checked_add(1).ok_or(ServiceError::Conflict)?;
         let changes = merge_overrides(
             previous.as_ref().map(|state| &state.changes),

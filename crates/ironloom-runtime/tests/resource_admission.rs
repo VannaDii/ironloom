@@ -5668,3 +5668,6 @@ async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_re
     drop(reader);
     database.cleanup(fixture).await;
 }
+
+#[path = "resource_admission/pool_policy_configuration.rs"]
+mod pool_policy_configuration;

@@ -79,7 +79,17 @@ pub fn effective_snapshot(
         .and_then(|change| change.source_accounts.clone())
         .or_else(|| base.map(|base| base.source_accounts.clone()))
         .unwrap_or_default();
+    let pool_policies = if project.is_some() {
+        base.map(|base| base.pool_policies.clone())
+            .unwrap_or_default()
+    } else {
+        changes
+            .and_then(|change| change.pool_policies.clone())
+            .or_else(|| base.map(|base| base.pool_policies.clone()))
+            .unwrap_or_default()
+    };
     ConfigurationSnapshot::new(ConfigurationSnapshotData {
+        pool_policies,
         publication,
         git_identity_revision: git_identity_revision
             .or_else(|| base.and_then(|base| base.git_identity_revision)),
@@ -105,6 +115,10 @@ pub fn merge_overrides(
 ) -> Result<ConfigurationChange, ValidationErrors> {
     use crate::factory::ConfigurationChangeData;
     ConfigurationChange::new(ConfigurationChangeData {
+        pool_policies: change
+            .pool_policies
+            .clone()
+            .or_else(|| previous.and_then(|value| value.pool_policies.clone())),
         publication: change
             .publication
             .clone()
@@ -159,9 +173,10 @@ mod tests {
             "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
             "roles":[{"role_id":"planner","enabled":true,"model_profile_id":"remote-profile","reasoning_applicable":true,"reasoning_effort":"medium","device_bindings":[],"instructions_id":"planner"}],
             "models":[{"profile_id":"remote-profile","provider":"fixture-provider","model_id":"explicit-model","generation_controls":{"max_output_tokens":"100","max_duration_ms":"1000","repetition_window":"20"},"credential_id":null,"billing":"api_key","engine":null,"device_bindings":[]}],
-            "device_preferences":[],"endpoints":[],"source_accounts":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
+            "device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
         })).unwrap();
         let change = ConfigurationChange::new(ConfigurationChangeData {
+            pool_policies: None,
             publication: None,
             validation: None,
             setup: None,
@@ -185,10 +200,36 @@ mod tests {
             &facts,
         )
         .unwrap();
+        assert!(
+            project.pool_policies.is_empty(),
+            "remote readiness does not invent pool policy"
+        );
         assert!(project.execution_ready);
         assert!(project.discovered_devices.is_empty());
         assert_eq!(project.roles, base.roles);
         assert_eq!(project.models, base.models);
+        let policies = serde_json::json!([{"pool_id":"shared","headroom_bytes":"0","concurrency":"2","observation_max_age_ms":"900"}]);
+        let mut installed_json = serde_json::to_value(&base).unwrap();
+        installed_json["pool_policies"] = policies.clone();
+        let installed: ConfigurationSnapshot = serde_json::from_value(installed_json).unwrap();
+        let inherited = effective_snapshot(
+            project.project_id.clone(),
+            ConfigurationRevision {
+                current: Counter::new(2),
+                git_identity: None,
+            },
+            None,
+            Some(&installed),
+            Some(&change),
+            vec![],
+            &facts,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&inherited.pool_policies).unwrap(),
+            policies
+        );
+        assert!(serde_json::from_value::<crate::factory::ConfigurationCommand>(serde_json::json!({"command_id":"project-policy","project_id":"project","expected_revision":"2","changes":{"pool_policies":policies}})).is_err());
         let merged = merge_overrides(None, &change).unwrap();
         assert!(merged.roles.is_none());
         assert!(merged.models.is_none());
@@ -308,7 +349,7 @@ mod tests {
             "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
             "roles":[{"role_id":"planner","enabled":true,"model_profile_id":"local-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"planner"}],
             "models":[{"profile_id":"local-profile","provider":"local","model_id":"verified-fixture","generation_controls":{"max_output_tokens":"100","max_duration_ms":"1000","repetition_window":"20"},"credential_id":null,"billing":"local_estimate","engine":{"name":"fixture","version":"1","backend":"simulated","configuration_hash":"fixture"},"device_bindings":["device-a"]}],
-            "device_preferences":[],"endpoints":[],"source_accounts":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
+            "device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
         })).unwrap();
         let devices=vec![serde_json::from_value(serde_json::json!({"device_id":"device-a","host_id":"fixture-host","parent_id":null,"hardware_key":"fixture-a","reconciled":true})).unwrap()];
         let available = BTreeSet::from([ModelProfileId::new("local-profile").unwrap()]);

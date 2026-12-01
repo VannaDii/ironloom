@@ -185,6 +185,31 @@ impl FactoryBackend {
         self.local_resources = Some(resources);
         self
     }
+    /// Holds the canonical registry while checking an installation configuration mutation.
+    pub(super) async fn validate_configured_pool_policies(
+        &self,
+        batch: &mut Batch,
+        policies: &[ironloom_config::factory::PoolPolicyConfiguration],
+    ) -> Result<(), ServiceError> {
+        let row = batch.resource_catalog().await.map_err(database)?;
+        let catalog: Option<ResourceCatalog> = row.map(|row| read(row.body)).transpose()?;
+        for policy in policies {
+            let known = catalog.as_ref().is_some_and(|catalog| {
+                catalog.ledger.devices.iter().any(|mapping| {
+                    mapping.pool_id == policy.pool_id
+                        && mapping.evidence.view_id == policy.pool_id
+                        && mapping.evidence.parent_id.is_none()
+                })
+            });
+            if !known {
+                return Err(ServiceError::Validation(ValidationErrors::field(
+                    "changes.pool_policies",
+                    "canonical_root_pool_required",
+                )));
+            }
+        }
+        Ok(())
+    }
     /// Reconciles a trusted discovery snapshot against enrolled physical-host identity and one
     /// durable capacity registry. Ambiguous identity never creates another physical pool.
     pub async fn reconcile_resource_catalog(
