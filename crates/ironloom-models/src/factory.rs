@@ -180,7 +180,8 @@ GenerationControls, GenerationControlsData {
     max_output_tokens: Counter,
     /// Runaway bound.
     max_duration_ms: Counter,
-    /// Incremental monitoring window; unavailable on nonstreaming engines.
+    /// Unicode text characters per window; two equal adjacent windows signal cancellation.
+    /// Incremental monitoring is unavailable on nonstreaming engines.
     repetition_window: Counter,
 } |value| {
     let _ = value;
