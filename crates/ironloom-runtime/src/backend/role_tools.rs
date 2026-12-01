@@ -1442,7 +1442,7 @@ impl FactoryBackend {
         async {
             self.record_tool_context(run, dialog, call).await;
             let measurement = ironloom_observability::telemetry::Operation::start(telemetry::TOOL_PREPARATION);
-            let result = async {
+            let result = Box::pin(async {
         let key = actor(&format!(
             "{}:{}",
             dialog.worker_id.as_str(),
@@ -1775,7 +1775,7 @@ impl FactoryBackend {
                 Ok(intent)
             }
         }
-            }.await;
+            }).await;
             telemetry::finish(measurement, &result);
             result
         }.instrument(span).await
