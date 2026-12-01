@@ -1,4 +1,4 @@
-//! Embedded CPU mistral.rs SDK, with private runner lifetime and no automatic tool execution.
+//! Embedded explicitly placed mistral.rs SDK, with private runner lifetime and no automatic tool execution.
 use super::runtime::{Artifact, Driver, Kernel, KernelState};
 use crate::{
     factory::*,
@@ -28,22 +28,106 @@ const MAX_SUPPORT_BYTES: u64 = 256 * 1024 * 1024;
 const INDEX_FILE: &str = "model.safetensors.index.json";
 /// Official EricLBuehler/mistral.rs SDK revision, package mistralrs 0.10.0.
 pub const REVISION: &str = "21da642fdd2210c30ca4028e1eabdd28e9c602fd";
-/// Inert embedded integration; this compiled profile supports CPU safetensors without Python.
+/// Inert embedded integration for explicit CPU or compiled macOS Metal safetensors placement.
 pub struct MistralDriver {
     capabilities: EngineCapabilities,
 }
 impl MistralDriver {
     /// Requires explicit engine/version/backend; constructing does not initialize the SDK.
     pub fn new(capabilities: EngineCapabilities) -> Result<Self, AdapterError> {
+        let backend = capabilities.engine.backend.as_str();
+        let supported = backend == super::CPU_BACKEND
+            || cfg!(target_os = "macos") && backend == super::METAL_BACKEND;
         if capabilities.engine.name.as_str() != "mistral.rs"
             || capabilities.engine.version.as_str() != REVISION
-            || capabilities.engine.backend.as_str() != "cpu"
+            || !supported
         {
             return Err(AdapterError::Unsupported);
         }
         Ok(Self { capabilities })
     }
 }
+// Pure validation runs before any SDK device or worker is created.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SelectedPlacement {
+    Cpu,
+    Metal { ordinal: usize, registry_id: u64 },
+}
+fn selected_placement(
+    request: &EngineLoadRequest,
+    artifact: &Artifact,
+) -> Result<SelectedPlacement, AdapterError> {
+    let backend = request
+        .selection
+        .engine
+        .as_ref()
+        .ok_or(AdapterError::Unsupported)?
+        .backend
+        .as_str();
+    match (backend, artifact.native_device.as_ref()) {
+        (super::CPU_BACKEND, None) => Ok(SelectedPlacement::Cpu),
+        (super::METAL_BACKEND, Some(placement)) => {
+            super::placement::exact(request, placement)?;
+            let crate::devices::native::NativeAddress::Metal {
+                ordinal,
+                registry_id,
+                ..
+            } = &placement.address
+            else {
+                return Err(AdapterError::Unsupported);
+            };
+            if registry_id.get() == 0
+                || placement.device.parent_id.as_ref().is_some_and(|parent| {
+                    crate::devices::native::host_memory_device_id(&placement.device.host_id)
+                        .as_ref()
+                        != Ok(parent)
+                })
+                || placement.device.hardware_key.as_str()
+                    != format!("metal-registry:{}", registry_id.get())
+            {
+                return Err(AdapterError::Unsupported);
+            }
+            Ok(SelectedPlacement::Metal {
+                ordinal: usize::try_from(ordinal.get()).map_err(|_| AdapterError::Unsupported)?,
+                registry_id: registry_id.get(),
+            })
+        }
+        _ => Err(AdapterError::Unsupported),
+    }
+}
+impl SelectedPlacement {
+    #[cfg(any(target_os = "macos", test))]
+    fn require_registry(expected: u64, actual: u64) -> Result<(), AdapterError> {
+        if actual != expected {
+            return Err(AdapterError::Unsupported);
+        }
+        Ok(())
+    }
+    // Called only inside the actual admitted load. An ordinal is not identity proof.
+    fn open(self) -> Result<mistralrs::Device, AdapterError> {
+        match self {
+            Self::Cpu => Ok(mistralrs::Device::Cpu),
+            #[cfg(target_os = "macos")]
+            Self::Metal {
+                ordinal,
+                registry_id,
+            } => {
+                let device =
+                    mistralrs::Device::new_metal(ordinal).map_err(|_| AdapterError::Unavailable)?;
+                let actual = device
+                    .as_metal_device()
+                    .map_err(|_| AdapterError::Unavailable)?
+                    .metal_device()
+                    .registry_id();
+                Self::require_registry(registry_id, actual)?;
+                Ok(device)
+            }
+            #[cfg(not(target_os = "macos"))]
+            Self::Metal { .. } => Err(AdapterError::Unsupported),
+        }
+    }
+}
+
 struct Facts {
     alive: bool,
     stopping: bool,
@@ -84,10 +168,10 @@ impl Driver for MistralDriver {
             if request.selection.engine.as_ref() != Some(&self.capabilities.engine)
                 || request.options.concurrency.get() != 1
                 || artifact.weights.is_empty()
-                || artifact.native_device.is_some()
             {
                 return Err(AdapterError::Unsupported);
             }
+            let placement = selected_placement(request, &artifact)?;
             if !artifact.root.is_absolute() {
                 return Err(AdapterError::Unsupported);
             }
@@ -97,10 +181,10 @@ impl Driver for MistralDriver {
             let view = verified_view(&root, &artifact.weights).await?;
             // The SDK receives an isolated view whose generated index resolves only the admitted
             // canonical files. Source indexes/extra shards never select another weight set.
+            let device = placement.open()?;
             let mut builder = TextModelBuilder::new(view.path().to_string_lossy())
                 .with_token_source(TokenSource::None)
-                .with_device(mistralrs::Device::Cpu)
-                .with_force_cpu()
+                .with_device(device)
                 .with_device_mapping(mistralrs::DeviceMapMetadata::dummy())
                 .with_max_num_seqs(1)
                 .with_prefix_cache_n(mistralrs::PrefixCacheCapacity::DISABLED)
@@ -108,6 +192,9 @@ impl Driver for MistralDriver {
                     usize::try_from(request.options.context_tokens.get())
                         .map_err(|_| AdapterError::Unsupported)?,
                 );
+            if placement == SelectedPlacement::Cpu {
+                builder = builder.with_force_cpu();
+            }
             let tokenizer = artifact
                 .tokenizer
                 .unwrap_or_else(|| "tokenizer.json".into());
@@ -635,6 +722,161 @@ impl Kernel for MistralKernel {
 mod tests {
     use super::*;
     use mistralrs::RequestLike;
+    fn metal_fixture() -> (EngineLoadRequest, Artifact) {
+        let request: EngineLoadRequest = ironloom_core::validation::decode(&serde_json::to_vec(&json!({
+            "selection":{"profile_id":"profile","provider":"local","billing":"local_estimate","model_id":"model","revision":"pinned","checkpoint_hash":"verified",
+                "engine":{"name":"mistral.rs","version":REVISION,"backend":"metal","configuration_hash":"fixture"},
+                "devices":[{"device_id":"gpu","host_id":"host","hardware_key":"metal-registry:17","reconciled":true}]},
+            "options":{"context_tokens":"512","concurrency":"1","accelerators":[]}
+        })).unwrap()).unwrap();
+        let artifact = Artifact {
+            root: "/unused".into(),
+            weights: vec!["weights.safetensors".into()],
+            selected_files: vec![],
+            tokenizer: None,
+            template: None,
+            native_device: Some(super::super::runtime::NativePlacement {
+                device: request.selection.devices[0].clone(),
+                address: crate::devices::native::NativeAddress::Metal {
+                    registry_id: Counter::new(17),
+                    ordinal: Counter::new(2),
+                    system_default: false,
+                },
+            }),
+            requirements: ironloom_core::validation::decode(
+                br#"{"compatibility":"supported","reason":"fixture"}"#,
+            )
+            .unwrap(),
+            tools: CapabilitySupport::Unknown,
+            reasoning_efforts: None,
+        };
+        (request, artifact)
+    }
+    #[test]
+    fn explicit_metal_selection_is_pure_and_requires_exact_admitted_identity() {
+        let (request, artifact) = metal_fixture();
+        assert_eq!(SelectedPlacement::require_registry(17, 17), Ok(()));
+        assert_eq!(
+            SelectedPlacement::require_registry(17, 18),
+            Err(AdapterError::Unsupported)
+        );
+        assert_eq!(
+            selected_placement(&request, &artifact),
+            Ok(SelectedPlacement::Metal {
+                ordinal: 2,
+                registry_id: 17
+            })
+        );
+        // The system-default hint has no authority: the same exact selected ordinal/ID is required.
+        let mut changed = artifact.clone();
+        changed.native_device.as_mut().unwrap().address =
+            crate::devices::native::NativeAddress::Metal {
+                registry_id: Counter::new(18),
+                ordinal: Counter::new(2),
+                system_default: true,
+            };
+        assert_eq!(
+            selected_placement(&request, &changed),
+            Err(AdapterError::Unsupported)
+        );
+        changed.native_device = None;
+        assert_eq!(
+            selected_placement(&request, &changed),
+            Err(AdapterError::Unsupported)
+        );
+        let mut value = serde_json::to_value(&request).unwrap();
+        let mut other = value["selection"]["devices"][0].clone();
+        other["device_id"] = "other".into();
+        value["selection"]["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        let multiple =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            selected_placement(&multiple, &artifact),
+            Err(AdapterError::Unsupported)
+        );
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["selection"]["devices"][0]["parent_id"] = "physical".into();
+        let partition: EngineLoadRequest =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut changed = artifact.clone();
+        changed.native_device.as_mut().unwrap().device = partition.selection.devices[0].clone();
+        assert_eq!(
+            selected_placement(&partition, &changed),
+            Err(AdapterError::Unsupported)
+        );
+    }
+    #[test]
+    fn unified_host_budget_parent_preserves_exact_metal_execution_leaf() {
+        let (request, mut artifact) = metal_fixture();
+        let mut value = serde_json::to_value(&request).unwrap();
+        let host = &request.selection.devices[0].host_id;
+        value["selection"]["devices"][0]["parent_id"] =
+            serde_json::to_value(crate::devices::native::host_memory_device_id(host).unwrap())
+                .unwrap();
+        let selected: EngineLoadRequest =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        artifact.native_device.as_mut().unwrap().device = selected.selection.devices[0].clone();
+        assert_eq!(
+            selected_placement(&selected, &artifact),
+            Ok(SelectedPlacement::Metal {
+                ordinal: 2,
+                registry_id: 17
+            })
+        );
+        artifact.native_device.as_mut().unwrap().address =
+            crate::devices::native::NativeAddress::HostMemory;
+        assert_eq!(
+            selected_placement(&selected, &artifact),
+            Err(AdapterError::Unsupported)
+        );
+    }
+    #[test]
+    fn explicit_cpu_never_adopts_a_native_device_or_an_unsupported_backend() {
+        let (request, artifact) = metal_fixture();
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["selection"]["engine"]["backend"] = "cpu".into();
+        let cpu = ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            selected_placement(&cpu, &artifact),
+            Err(AdapterError::Unsupported)
+        );
+        let mut changed = artifact.clone();
+        changed.native_device = None;
+        assert_eq!(
+            selected_placement(&cpu, &changed),
+            Ok(SelectedPlacement::Cpu)
+        );
+        value["selection"]["engine"]["backend"] = "cuda".into();
+        let unsupported =
+            ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            selected_placement(&unsupported, &changed),
+            Err(AdapterError::Unsupported)
+        );
+        let capabilities = super::super::compiled_mistral_capabilities()
+            .unwrap()
+            .unwrap();
+        assert!(MistralDriver::new(capabilities).is_ok());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut value = serde_json::to_value(
+                super::super::compiled_mistral_capabilities()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            value["engine"]["backend"] = "metal".into();
+            let capabilities =
+                ironloom_core::validation::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(matches!(
+                MistralDriver::new(capabilities),
+                Err(AdapterError::Unsupported)
+            ));
+        }
+    }
     #[tokio::test]
     async fn owned_shutdown_waits_for_join_and_survives_lost_waiter_without_repeating() {
         let (release, held) = std::sync::mpsc::channel();

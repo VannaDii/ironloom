@@ -352,7 +352,7 @@ impl FactoryBackend {
                 hardware_key: view.identity.hardware_key.clone(),
                 scope: match view.address {
                     NativeAddress::Cuda { .. } => HardwareScope::Global,
-                    NativeAddress::Metal { .. } => HardwareScope::Host,
+                    NativeAddress::Metal { .. } | NativeAddress::HostMemory => HardwareScope::Host,
                 },
                 parent_id: view.identity.parent_id.clone(),
             })
@@ -676,11 +676,49 @@ fn validate_discovery(
                     NativeAddress::Cuda { .. }
                 ) | (
                     ironloom_models::devices::native::Probe::Metal,
-                    NativeAddress::Metal { .. }
+                    NativeAddress::Metal { .. } | NativeAddress::HostMemory
                 )
             )
         {
             return Err(ServiceError::Conflict);
+        }
+    }
+    let roots = views
+        .iter()
+        .filter(|view| matches!(view.address, NativeAddress::HostMemory))
+        .collect::<Vec<_>>();
+    if roots.len() > 1 {
+        return Err(ServiceError::Conflict);
+    }
+    for view in views {
+        if view.identity.hardware_key
+            != view
+                .address
+                .hardware_key()
+                .map_err(|_| ServiceError::Conflict)?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        match &view.address {
+            NativeAddress::HostMemory
+                if view.identity.parent_id.is_some()
+                    || view.identity.device_id
+                        != ironloom_models::devices::native::host_memory_device_id(
+                            &descriptor.host,
+                        )
+                        .map_err(|_| ServiceError::Conflict)? =>
+            {
+                return Err(ServiceError::Conflict);
+            }
+            NativeAddress::Metal { .. }
+                if view.identity.parent_id.is_some()
+                    && roots.first().is_none_or(|root| {
+                        Some(&root.identity.device_id) != view.identity.parent_id.as_ref()
+                    }) =>
+            {
+                return Err(ServiceError::Conflict);
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -696,6 +734,7 @@ fn same_placement(view: &DeviceView, expected: &BoundDevice) -> bool {
 }
 fn same_address(left: &NativeAddress, right: &NativeAddress) -> bool {
     match (left, right) {
+        (NativeAddress::HostMemory, NativeAddress::HostMemory) => true,
         (NativeAddress::Cuda { uuid: left }, NativeAddress::Cuda { uuid: right }) => left == right,
         (
             NativeAddress::Metal {
@@ -741,6 +780,47 @@ mod tests {
             })
             .unwrap(),
         }
+    }
+    #[test]
+    fn host_memory_root_is_same_host_observation_only_and_cannot_forge_leaf_parent() {
+        use ironloom_models::devices::native::{
+            NativeObserverDescriptor, Probe, host_memory_device_id,
+        };
+        let host = HostId::new("physical-host").unwrap();
+        let descriptor = NativeObserverDescriptor {
+            host: host.clone(),
+            probe: Probe::Metal,
+            runner_binding: ActorId::new("scripted").unwrap(),
+        };
+        let mut root = view("unused");
+        let mut identity = (*root.identity).clone();
+        identity.device_id = host_memory_device_id(&host).unwrap();
+        identity.hardware_key = NativeAddress::HostMemory.hardware_key().unwrap();
+        root.identity = DeviceIdentity::new(identity).unwrap();
+        root.address = NativeAddress::HostMemory;
+        let mut pressure = (*root.resources).clone();
+        pressure.device_id = root.identity.device_id.clone();
+        root.resources = DeviceResourceObservation::new(pressure).unwrap();
+        let mut leaf = view("metal-leaf");
+        leaf.address = NativeAddress::Metal {
+            registry_id: Counter::new(17),
+            ordinal: Counter::new(0),
+            system_default: true,
+        };
+        let mut identity = (*leaf.identity).clone();
+        identity.hardware_key = leaf.address.hardware_key().unwrap();
+        identity.parent_id = Some(root.identity.device_id.clone());
+        leaf.identity = DeviceIdentity::new(identity).unwrap();
+        assert!(validate_discovery(&descriptor, &[root.clone(), leaf.clone()]).is_ok());
+        assert!(validate_discovery(&descriptor, &[leaf.clone()]).is_err());
+        let mut wrong = (*leaf.identity).clone();
+        wrong.parent_id = Some(DeviceId::new("foreign-memory").unwrap());
+        leaf.identity = DeviceIdentity::new(wrong).unwrap();
+        assert!(validate_discovery(&descriptor, &[root.clone(), leaf]).is_err());
+        let mut wrong = (*root.identity).clone();
+        wrong.device_id = DeviceId::new("forged-root").unwrap();
+        root.identity = DeviceIdentity::new(wrong).unwrap();
+        assert!(validate_discovery(&descriptor, &[root]).is_err());
     }
     #[test]
     fn pressure_alias_must_match_the_configured_physical_device_and_native_address() {
