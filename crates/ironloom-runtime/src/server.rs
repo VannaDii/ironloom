@@ -288,15 +288,19 @@ async fn serve_selected(
         .start_maintenance()
         .await
         .map_err(|_| StartupError)?;
+    let transport_backend = backend.clone();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;
             #[cfg(target_os = "linux")]
             dispatch_stop.send_replace(true);
-            backend.close_subscriptions();
+            transport_backend.close_subscriptions();
         })
         .await
         .map_err(|_| StartupError);
+    // A serve error can finish before its shutdown future runs. Stop new recovery admission on
+    // both exits, then keep all owning pools alive while the actual current work settles.
+    backend.close_subscriptions();
     #[cfg(target_os = "linux")]
     let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
     let maintenance_result = maintenance
