@@ -176,6 +176,7 @@ CREATE TABLE ironloom.credentials (
     deleted_at timestamptz
 );
 CREATE TABLE ironloom.authorization_outbox (
+    admitted_at timestamptz,
     operation_id text PRIMARY KEY,
     body jsonb NOT NULL,
     completed_at timestamptz

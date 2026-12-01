@@ -734,6 +734,7 @@ impl Store {
         let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2)")
             .bind(kind).bind(id.as_str()).fetch_one(&mut *tx).await?;
         Ok(ResourceGrants {
+            pool: self.pool.clone(),
             pending,
             tx,
             kind: kind.to_owned(),
@@ -788,6 +789,7 @@ pub enum Operation {
 /// Cross-node current-resource guard for an OpenFGA projection; never applies a stale revision
 /// merely because a delayed caller retained an older desired grant set.
 pub struct ResourceGrants {
+    pool: PgPool,
     pending: bool,
     tx: Transaction<'static, Postgres>,
     kind: String,
@@ -813,6 +815,75 @@ impl ResourceGrants {
     pub async fn complete(mut self) -> Result<(), DatabaseError> {
         sqlx::query("UPDATE ironloom.authorization_outbox SET completed_at=clock_timestamp() WHERE completed_at IS NULL AND ((body->>'resource_kind'=$1 AND body->>'resource_id'=$2) OR (operation_id=$2 AND body->>'kind'=$1||'_parent' AND body->>$1=$2))")
             .bind(&self.kind).bind(self.id.as_str()).execute(&mut *self.tx).await?;
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+/// Exact persisted disposition of one original external grant effect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantDisposition {
+    /// No transport admission was committed; this original effect may be admitted once.
+    Prepared,
+    /// Admission committed; no confirmed application receipt exists. Never blindly retry.
+    Admitted,
+    /// The original result was confirmed and its receipt committed; replay performs no write.
+    Applied,
+}
+/// One opaque owning-crate grant intent under its existing exact resource lock.
+pub struct GrantIntent {
+    /// Immutable original outbox identity.
+    pub operation: ActorId,
+    /// Immutable owning-crate payload, never reconstructed from current historical metadata.
+    pub body: Value,
+    /// Persisted original-effect disposition.
+    pub disposition: GrantDisposition,
+}
+fn grant_intent_record(row: sqlx::postgres::PgRow) -> Result<GrantIntent, DatabaseError> {
+    Ok(GrantIntent {
+        operation: ActorId::new(row.get::<String, _>("operation_id"))
+            .map_err(|_| DatabaseError::Corrupt)?,
+        body: row.get("body"),
+        disposition: if row.get::<bool, _>("applied") {
+            GrantDisposition::Applied
+        } else if row.get::<bool, _>("admitted") {
+            GrantDisposition::Admitted
+        } else {
+            GrantDisposition::Prepared
+        },
+    })
+}
+impl ResourceGrants {
+    /// Reads one exact original intent only for this locked resource, including its receipt.
+    pub async fn intent(
+        &mut self,
+        operation: &ActorId,
+    ) -> Result<Option<GrantIntent>, DatabaseError> {
+        sqlx::query("SELECT operation_id,body,admitted_at IS NOT NULL AS admitted,completed_at IS NOT NULL AS applied FROM ironloom.authorization_outbox WHERE operation_id=$1 AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
+            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).fetch_optional(&mut *self.tx).await?.map(grant_intent_record).transpose()
+    }
+    /// Reads only this locked resource's pending originals and their actual dispositions.
+    pub async fn pending_intents(&mut self) -> Result<Vec<GrantIntent>, DatabaseError> {
+        sqlx::query("SELECT operation_id,body,admitted_at IS NOT NULL AS admitted,completed_at IS NOT NULL AS applied FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2 ORDER BY operation_id COLLATE \"C\"")
+            .bind(&self.kind).bind(self.id.as_str()).fetch_all(&mut *self.tx).await?.into_iter().map(grant_intent_record).collect()
+    }
+    /// Commits exact pre-send admission independently while retaining the original resource lock.
+    /// Any error, including a lost commit response, forbids transport; reconcile this exact ID.
+    pub async fn admit_intent(&self, operation: &ActorId) -> Result<(), DatabaseError> {
+        let changed = sqlx::query("UPDATE ironloom.authorization_outbox SET admitted_at=clock_timestamp() WHERE operation_id=$1 AND admitted_at IS NULL AND completed_at IS NULL AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
+            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).execute(&self.pool).await?.rows_affected();
+        if changed != 1 {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
+    }
+    /// Commits only this admitted original intent's confirmed-result receipt. Other intents are
+    /// untouched; caller loss before this commit leaves admitted uncertainty, never safe replay.
+    pub async fn complete_intent(mut self, operation: &ActorId) -> Result<(), DatabaseError> {
+        let changed = sqlx::query("UPDATE ironloom.authorization_outbox SET completed_at=clock_timestamp() WHERE operation_id=$1 AND admitted_at IS NOT NULL AND completed_at IS NULL AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
+            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).execute(&mut *self.tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(DatabaseError::Conflict);
+        }
         self.tx.commit().await?;
         Ok(())
     }
@@ -1154,6 +1225,20 @@ impl Batch {
             .bind(id.as_str()).bind(i64::try_from(expected).map_err(|_| DatabaseError::Conflict)?)
             .execute(&mut *self.tx).await?.rows_affected();
         if affected != 1 {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
+    }
+    /// Rejects a newer conflicting grant effect while any original for this resource is unresolved.
+    /// The caller already holds the resource command scope; metadata-only changes need not call it.
+    pub async fn require_no_pending_grants(
+        &mut self,
+        kind: &str,
+        resource: &ActorId,
+    ) -> Result<(), DatabaseError> {
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2)")
+            .bind(kind).bind(resource.as_str()).fetch_one(&mut *self.tx).await?;
+        if pending {
             return Err(DatabaseError::Conflict);
         }
         Ok(())

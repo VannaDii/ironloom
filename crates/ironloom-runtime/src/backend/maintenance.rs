@@ -68,7 +68,7 @@ impl FactoryBackend {
                         .and_then(Value::as_str)
                         .and_then(|id| CredentialId::new(id).ok())
                     {
-                        Some(id) => self.synchronize_credential(&id).await,
+                        Some(credential) => self.synchronize_credential(&credential, &id).await,
                         None => Err(ServiceError::Unavailable),
                     }
                 } else if body.get("resource_kind").and_then(Value::as_str)
