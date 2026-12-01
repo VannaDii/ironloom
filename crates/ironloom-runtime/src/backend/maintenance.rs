@@ -6,14 +6,6 @@ const GRANT_PAGE: usize = 100;
 const MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LessonIntent {
-    resource_kind: String,
-    resource_id: LessonId,
-    revision: Counter,
-    operator_id: OperatorId,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ConversationIntent {
     kind: String,
     project: ProjectId,
@@ -44,14 +36,13 @@ impl FactoryBackend {
                 after = Some(id.clone());
                 let result = if body.get("resource_kind").and_then(Value::as_str) == Some("lesson")
                 {
-                    match serde_json::from_value::<LessonIntent>(body) {
-                        Ok(intent)
-                            if intent.resource_kind == "lesson" && intent.revision.get() > 0 =>
-                        {
-                            self.synchronize_lesson(&intent.operator_id, &intent.resource_id)
-                                .await
-                        }
-                        _ => Err(ServiceError::Unavailable),
+                    match body
+                        .get("resource_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| LessonId::new(id).ok())
+                    {
+                        Some(lesson) => self.synchronize_lesson(&lesson, &id).await,
+                        None => Err(ServiceError::Unavailable),
                     }
                 } else if body.get("resource_kind").and_then(Value::as_str) == Some("role_worker") {
                     match body
