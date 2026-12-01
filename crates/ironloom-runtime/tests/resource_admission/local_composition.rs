@@ -71,7 +71,9 @@ async fn composed_finish_retains_original_engine_load_and_stop_after_caller_loss
             loop {
                 pressure.next().await.unwrap();
                 if catalog_state(&fixture.store).await.1["ledger"]["pools"][0]["total_bytes"]
-                    == SCRIPTED_REFRESH_TOTAL_BYTES.to_string()
+                    .as_str()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    == Some(SCRIPTED_REFRESH_TOTAL_BYTES)
                 {
                     break;
                 }
