@@ -79,7 +79,7 @@ impl FactoryBackend {
                         .and_then(Value::as_str)
                         .and_then(|id| ProjectId::new(id).ok())
                     {
-                        Some(project) => self.synchronize_project_access(&project).await,
+                        Some(project) => self.synchronize_project_access(&project, &id).await,
                         None => Err(ServiceError::Unavailable),
                     }
                 } else if body.get("kind").and_then(Value::as_str) == Some("conversation_parent") {
