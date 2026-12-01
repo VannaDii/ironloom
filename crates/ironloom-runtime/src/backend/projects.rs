@@ -28,6 +28,26 @@ struct ProjectAccess {
     owner: OperatorId,
     viewers: BTreeSet<OperatorId>,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectGrantIntent {
+    resource_kind: String,
+    resource_id: ProjectId,
+    delta: ProjectGrantDelta,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum ProjectGrantDelta {
+    OwnerInit {
+        installation: ActorId,
+        owner: OperatorId,
+    },
+    SelfGrantViewer {
+        operator: OperatorId,
+        command: CommandId,
+    },
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectCreation {
@@ -312,6 +332,8 @@ impl FactoryBackend {
                     || original.project != project
                     || original.owner != session.operator_id
                     || original.request != request
+                    || receipt.get("grant_intent").and_then(Value::as_str)
+                        != Some(format!("project-owner:{}", project.as_str()).as_str())
                 {
                     return Err(ServiceError::Conflict);
                 }
@@ -442,16 +464,27 @@ impl FactoryBackend {
                     .insert_record(ACCESS_KIND, &key, Some(&project), None, 1, &value(&state)?)
                     .await
                     .map_err(database)?;
-                batch
+                let grant_change = batch
                     .grant_intent(
                         &actor(&format!("project-owner:{}", project.as_str()))?,
-                        &serde_json::json!({"resource_kind":ACCESS_KIND,"resource_id":project}),
+                        &value(&ProjectGrantIntent {
+                            resource_kind: ACCESS_KIND.into(),
+                            resource_id: project.clone(),
+                            delta: ProjectGrantDelta::OwnerInit {
+                                installation: self.installation.clone(),
+                                owner: session.operator_id.clone(),
+                            },
+                        })?,
                     )
                     .await
                     .map_err(database)?;
                 batch.audit(Some(&project), "project.created", &serde_json::json!({"project_id":project,"owner":session.operator_id,"node":self.infrastructure.node_id,"repository":request.repository})).await.map_err(database)?;
                 batch
-                    .append_changes(&[original.change()])
+                    .append_changes(
+                        &std::iter::once(original.change())
+                            .chain(grant_change)
+                            .collect::<Vec<_>>(),
+                    )
                     .await
                     .map_err(database)?;
                 if !batch
@@ -468,13 +501,17 @@ impl FactoryBackend {
                 )
                 .await?;
                 (*batch)
-                    .commit(&serde_json::json!({"project_id":project}))
+                    .commit(&serde_json::json!({"project_id":project,"grant_intent":format!("project-owner:{}",project.as_str())}))
                     .await
                     .map_err(database)?;
                 original
             }
         };
-        self.synchronize_project_access(&original.project).await?;
+        self.synchronize_project_access(
+            &original.project,
+            &actor(&format!("project-owner:{}", original.project.as_str()))?,
+        )
+        .await?;
         self.initialize_original_project(&session, &original)
             .await?;
         self.project_summary(&session, &original.project).await
@@ -710,9 +747,10 @@ impl FactoryBackend {
         command: CommandId,
     ) -> Result<ProjectSummary, ServiceError> {
         self.authenticated(&session).await?;
+        let resource = self.resource(Some(&project)).await?;
         self.require(
             &session.operator_id,
-            self.resource(Some(&project)).await?,
+            resource.clone(),
             Permission::SelfGrant,
         )
         .await?;
@@ -723,6 +761,11 @@ impl FactoryBackend {
             .map_err(database)?
             .ok_or_else(forbidden)?;
         let key = actor(project.as_str())?;
+        let intent = actor(&format!(
+            "project-self-grant:{}:{}",
+            session.operator_id.as_str(),
+            command.as_str()
+        ))?;
         match self
             .store
             .begin(
@@ -734,8 +777,16 @@ impl FactoryBackend {
             .await
             .map_err(database)?
         {
-            Operation::Replay(_) => {}
+            Operation::Replay(receipt) => {
+                if receipt.get("grant_intent").and_then(Value::as_str) != Some(intent.as_str()) {
+                    return Err(ServiceError::Unavailable);
+                }
+            }
             Operation::Write(mut batch) => {
+                batch
+                    .require_no_pending_grants(ACCESS_KIND, &key)
+                    .await
+                    .map_err(database)?;
                 if !batch
                     .session_active(&session.session_id)
                     .await
@@ -745,7 +796,7 @@ impl FactoryBackend {
                 }
                 self.require(
                     &session.operator_id,
-                    self.resource(Some(&project)).await?,
+                    resource.clone(),
                     Permission::SelfGrant,
                 )
                 .await?;
@@ -771,14 +822,17 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
-                batch
+                let grant_change = batch
                     .grant_intent(
-                        &actor(&format!(
-                            "project-self-grant:{}:{}",
-                            session.operator_id.as_str(),
-                            command.as_str()
-                        ))?,
-                        &serde_json::json!({"resource_kind":ACCESS_KIND,"resource_id":project}),
+                        &intent,
+                        &value(&ProjectGrantIntent {
+                            resource_kind: ACCESS_KIND.into(),
+                            resource_id: project.clone(),
+                            delta: ProjectGrantDelta::SelfGrantViewer {
+                                operator: session.operator_id.clone(),
+                                command: command.clone(),
+                            },
+                        })?,
                     )
                     .await
                     .map_err(database)?;
@@ -790,71 +844,125 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
+                batch
+                    .append_changes(&grant_change.into_iter().collect::<Vec<_>>())
+                    .await
+                    .map_err(database)?;
+                self.require(
+                    &session.operator_id,
+                    resource.clone(),
+                    Permission::SelfGrant,
+                )
+                .await?;
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(forbidden());
+                }
                 (*batch)
-                    .commit(&serde_json::json!({"project_id":project}))
+                    .commit(&serde_json::json!({"project_id":project,"grant_intent":intent}))
                     .await
                     .map_err(database)?;
             }
         }
-        self.synchronize_project_access(&project).await?;
+        self.synchronize_project_access(&project, &intent).await?;
         self.project_summary(&session, &project).await
     }
 
     pub(super) async fn synchronize_project_access(
         &self,
         project: &ProjectId,
+        operation: &ActorId,
     ) -> Result<(), ServiceError> {
-        let guard = self
-            .store
-            .resource_grants(ACCESS_KIND, &actor(project.as_str())?)
-            .await
-            .map_err(database)?;
+        use ironloom_storage::postgres::GrantDisposition;
         let metadata = self
             .store
             .project_metadata(project)
             .await
             .map_err(database)?
             .ok_or_else(forbidden)?;
+        let mut guard = self
+            .store
+            .resource_grants(ACCESS_KIND, &actor(project.as_str())?)
+            .await
+            .map_err(database)?;
         let state = access(
             guard.current().cloned().ok_or(ServiceError::Unavailable)?,
             &metadata,
         )?;
-        if !guard.pending() {
-            return Ok(());
+        let saved = guard
+            .intent(operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let intent: ProjectGrantIntent =
+            serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+        if intent.resource_kind != ACCESS_KIND || intent.resource_id != *project {
+            return Err(ServiceError::Unavailable);
         }
         let object = format!("project:{}", project.as_str());
-        let mut writes = vec![
-            Relationship::new(
-                format!("installation:{}", self.installation.as_str()),
-                "installation",
-                object.clone(),
-            )
-            .map_err(|_| ServiceError::Unavailable)?,
-            Relationship::new(
-                format!("operator:{}", state.owner.as_str()),
-                "owner",
-                object.clone(),
-            )
-            .map_err(|_| ServiceError::Unavailable)?,
-        ];
-        for viewer in state.viewers {
-            writes.push(
-                Relationship::new(
-                    format!("operator:{}", viewer.as_str()),
-                    "viewer",
-                    object.clone(),
-                )
-                .map_err(|_| ServiceError::Unavailable)?,
-            );
+        let writes = match intent.delta {
+            ProjectGrantDelta::OwnerInit {
+                installation,
+                owner,
+            } => {
+                if installation != self.installation
+                    || owner != state.owner
+                    || operation.as_str() != format!("project-owner:{}", project.as_str())
+                {
+                    return Err(ServiceError::Unavailable);
+                }
+                vec![
+                    Relationship::new(
+                        format!("installation:{}", installation.as_str()),
+                        "installation",
+                        object.clone(),
+                    )
+                    .map_err(|_| ServiceError::Unavailable)?,
+                    Relationship::new(format!("operator:{}", owner.as_str()), "owner", object)
+                        .map_err(|_| ServiceError::Unavailable)?,
+                ]
+            }
+            ProjectGrantDelta::SelfGrantViewer { operator, command } => {
+                if !state.viewers.contains(&operator)
+                    || operation.as_str()
+                        != format!(
+                            "project-self-grant:{}:{}",
+                            operator.as_str(),
+                            command.as_str()
+                        )
+                {
+                    return Err(ServiceError::Unavailable);
+                }
+                vec![
+                    Relationship::new(format!("operator:{}", operator.as_str()), "viewer", object)
+                        .map_err(|_| ServiceError::Unavailable)?,
+                ]
+            }
+        };
+        match saved.disposition {
+            GrantDisposition::Applied => return Ok(()),
+            GrantDisposition::Admitted => return Err(ServiceError::Unavailable),
+            GrantDisposition::Prepared => {}
         }
-        const GRANT_BATCH: usize = 100;
-        for chunk in writes.chunks(GRANT_BATCH) {
-            self.authority
-                .write(chunk.to_vec(), vec![])
-                .await
-                .map_err(|_| ServiceError::Unavailable)?;
+        guard.prepare_admission(operation).await.map_err(database)?;
+        if *self.reader_shutdown.borrow() {
+            return Err(ServiceError::Unavailable);
         }
-        guard.complete().await.map_err(database)
+        guard.commit_admission().await.map_err(database)?;
+        self.authority
+            .write(writes, vec![])
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+        self.store
+            .resource_grants(ACCESS_KIND, &actor(project.as_str())?)
+            .await
+            .map_err(database)?
+            .complete_intent(operation)
+            .await
+            .map_err(database)
     }
 
     async fn project_summary(
