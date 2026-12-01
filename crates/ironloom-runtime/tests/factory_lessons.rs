@@ -18,14 +18,27 @@ use std::{
 };
 struct Projection {
     inner: Arc<LiveAuthority>,
-    fail: std::sync::atomic::AtomicBool,
+    lose: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+    held_check: std::sync::Mutex<Option<Arc<visibility_cases::HeldCheck>>>,
+    held_write: std::sync::Mutex<Option<Arc<visibility_cases::HeldWrite>>>,
 }
 impl Authority for Projection {
     fn check(
         &self,
         request: ironloom_policy::factory::AuthorityCheck,
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
-        self.inner.check(request)
+        let held = self.held_check.lock().unwrap().clone();
+        Box::pin(async move {
+            let result = self.inner.check(request.clone()).await;
+            if let Some(held) = held
+                && held.matches(&request)
+            {
+                held.entered.notify_one();
+                held.release.notified().await;
+            }
+            result
+        })
     }
     fn write(
         &self,
@@ -33,10 +46,23 @@ impl Authority for Projection {
         deletes: Vec<Relationship>,
     ) -> BoxFuture<'_, Result<(), AuthorizationError>> {
         Box::pin(async move {
-            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let held = self.held_write.lock().unwrap().clone();
+            if let Some(held) = held
+                && writes
+                    .iter()
+                    .chain(&deletes)
+                    .any(|tuple| tuple == &held.tuple)
+                && held.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                held.entered.notify_one();
+                held.release.notified().await;
+            }
+            self.inner.write(writes, deletes).await?;
+            if self.lose.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Err(AuthorizationError::Unavailable);
             }
-            self.inner.write(writes, deletes).await
+            Ok(())
         })
     }
     fn bootstrap(&self, operator: OperatorId) -> BoxFuture<'_, Result<(), AuthorizationError>> {
@@ -118,7 +144,10 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
         .unwrap();
     let projection = Arc::new(Projection {
         inner: authority.clone(),
-        fail: std::sync::atomic::AtomicBool::new(false),
+        lose: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        held_check: std::sync::Mutex::new(None),
+        held_write: std::sync::Mutex::new(None),
     });
     let root = tempfile::tempdir().unwrap();
     let backend = Arc::new(
@@ -255,6 +284,14 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
             .lessons
             .is_empty()
     );
+    let mut lesson_events = store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::Installation(
+                InstallationId::new(installation.as_str()).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
     let promotion = mutate(
         "promote-lesson",
         &origin,
@@ -263,9 +300,7 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
         Some("installation"),
         None,
     );
-    projection
-        .fail
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    visibility_cases::reject_admission(true).await;
     assert!(matches!(
         backend
             .lesson_command(alice.session.clone(), promotion.clone())
@@ -273,9 +308,7 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
         Err(ServiceError::Unavailable)
     ));
     assert!(!store.grant_intents(None).await.unwrap().is_empty());
-    projection
-        .fail
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    visibility_cases::reject_admission(false).await;
     let reopened = Store::connect(&std::env::var("IRONLOOM_LESSONS_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -294,13 +327,39 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
     )
     .await
     .unwrap();
-    assert!(restarted.recover_grants().await.unwrap() > 0);
+    let maintenance = restarted.start_maintenance().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut changes = 0;
+        while changes < 3 {
+            if let ironloom_storage::postgres::changes::ChangeDelivery::Change(event) = lesson_events.next().await.unwrap()
+                && let ironloom_storage::postgres::changes::Change::GrantIntentChanged { operation } = event.change
+                && operation == id("lesson:shared-lesson:2")
+            {
+                changes += 1;
+            }
+        }
+    }).await.expect("actual lesson enqueue/admission/receipt wake the same durable feed");
     assert!(store.grant_intents(None).await.unwrap().is_empty());
+    restarted.close_subscriptions();
+    maintenance.await.unwrap().unwrap();
+    reopened.close().await;
+    let settled_cursor = lesson_events.cursor().clone();
     let receipt = backend
         .lesson_command(alice.session.clone(), promotion.clone())
         .await
         .unwrap();
     assert!(receipt.cursor.is_none());
+    assert!(
+        store
+            .changes(
+                &settled_cursor,
+                ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "applied exact replay must not regenerate permission events"
+    );
     assert_eq!(
         backend
             .lessons(bob.session.clone(), query(&context))
@@ -326,6 +385,17 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
         .await
         .unwrap();
     assert!(receipt.cursor.is_none());
+    assert!(
+        store
+            .changes(
+                &settled_cursor,
+                ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "content edit must not enqueue or publish permission effects"
+    );
     assert_eq!(
         backend
             .lessons(alice.session.clone(), query(&origin))
@@ -427,6 +497,7 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
             .await,
         Err(ServiceError::Authentication(AuthenticationError::Forbidden))
     ));
+    visibility_cases::run(&backend, &projection, &store, &auth, &origin, &alice, &bob).await;
     // The same deployed-path HTTP operation returns an event-free receipt under real cookie/CSRF.
     let app = axum::Router::new().nest(
         "/factory",
@@ -467,3 +538,6 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
     reopened.close().await;
     store.close().await;
 }
+
+#[path = "factory_lessons/visibility_cases.rs"]
+mod visibility_cases;

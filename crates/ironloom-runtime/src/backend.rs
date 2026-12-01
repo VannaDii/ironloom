@@ -286,7 +286,8 @@ impl FactoryBackend {
         self
     }
     /// Closes transport readers during service shutdown so graceful HTTP draining can finish.
-    /// This never cancels or confirms termination of assignment/process execution.
+    /// Stops new permission-recovery admission; the owned maintenance task still settles its
+    /// actual current write/receipt. This never confirms termination of assignment/process work.
     pub fn close_subscriptions(&self) {
         self.reader_shutdown.send_replace(true);
     }
@@ -692,6 +693,10 @@ impl FactoryBackend {
             .unwrap_or(1);
         if current != request.expected_revision.get() {
             return Err(ServiceError::Conflict);
+        }
+        if let Some(policies) = &request.changes.pool_policies {
+            self.validate_configured_pool_policies(&mut batch, policies)
+                .await?;
         }
         let revision = current.checked_add(1).ok_or(ServiceError::Conflict)?;
         let changes = merge_overrides(

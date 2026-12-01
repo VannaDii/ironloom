@@ -1884,6 +1884,60 @@ final class LocalModelBinding implements WireModel {
   };
 }
 
+final class PoolPolicyConfiguration implements WireModel {
+  factory PoolPolicyConfiguration({
+    required DeviceId poolId,
+    required Counter headroomBytes,
+    required Counter concurrency,
+    required Counter observationMaxAgeMs,
+  }) => PoolPolicyConfiguration.fromJson({
+    'pool_id': _json(poolId),
+    'headroom_bytes': _json(headroomBytes),
+    'concurrency': _json(concurrency),
+    'observation_max_age_ms': _json(observationMaxAgeMs),
+  });
+  PoolPolicyConfiguration._(
+    this.poolId,
+    this.headroomBytes,
+    this.concurrency,
+    this.observationMaxAgeMs,
+  );
+  factory PoolPolicyConfiguration.fromJson(Object? json) {
+    final r = _Reader(json, [
+      "pool_id",
+      "headroom_bytes",
+      "concurrency",
+      "observation_max_age_ms",
+    ]);
+    final value = PoolPolicyConfiguration._(
+      r.read('pool_id', DeviceId.fromJson),
+      r.read('headroom_bytes', Counter.fromJson),
+      r.read('concurrency', Counter.fromJson),
+      r.read('observation_max_age_ms', Counter.fromJson),
+    );
+    value.validate();
+    return value;
+  }
+  final DeviceId poolId;
+  final Counter headroomBytes;
+  final Counter concurrency;
+  final Counter observationMaxAgeMs;
+  @override
+  void validate() {
+    _positive('concurrency', concurrency);
+    _positive('observation_max_age_ms', observationMaxAgeMs);
+    _validateModel(this);
+  }
+
+  @override
+  Map<String, Object?> toJson() => {
+    'pool_id': _json(poolId),
+    'headroom_bytes': _json(headroomBytes),
+    'concurrency': _json(concurrency),
+    'observation_max_age_ms': _json(observationMaxAgeMs),
+  };
+}
+
 final class DevicePreference implements WireModel {
   factory DevicePreference({
     required DeviceId deviceId,
@@ -5455,6 +5509,7 @@ final class HistoryPage implements WireModel {
 
 final class ConfigurationChange implements WireModel {
   factory ConfigurationChange({
+    List<PoolPolicyConfiguration>? poolPolicies,
     ProjectPublication? publication,
     ProjectValidation? validation,
     FactorySetup? setup,
@@ -5464,6 +5519,7 @@ final class ConfigurationChange implements WireModel {
     List<ProviderEndpoint>? endpoints,
     List<SourceAccountBinding>? sourceAccounts,
   }) => ConfigurationChange.fromJson({
+    'pool_policies': _json(poolPolicies),
     'publication': _json(publication),
     'validation': _json(validation),
     'setup': _json(setup),
@@ -5474,6 +5530,7 @@ final class ConfigurationChange implements WireModel {
     'source_accounts': _json(sourceAccounts),
   });
   ConfigurationChange._(
+    this.poolPolicies,
     this.publication,
     this.validation,
     this.setup,
@@ -5485,6 +5542,7 @@ final class ConfigurationChange implements WireModel {
   );
   factory ConfigurationChange.fromJson(Object? json) {
     final r = _Reader(json, [
+      "pool_policies",
       "publication",
       "validation",
       "setup",
@@ -5495,6 +5553,10 @@ final class ConfigurationChange implements WireModel {
       "source_accounts",
     ]);
     final value = ConfigurationChange._(
+      r.optional(
+        'pool_policies',
+        (v) => _list(v, PoolPolicyConfiguration.fromJson),
+      ),
       r.optional('publication', ProjectPublication.fromJson),
       r.optional('validation', ProjectValidation.fromJson),
       r.optional('setup', FactorySetup.fromJson),
@@ -5513,6 +5575,7 @@ final class ConfigurationChange implements WireModel {
     value.validate();
     return value;
   }
+  final List<PoolPolicyConfiguration>? poolPolicies;
   final ProjectPublication? publication;
   final ProjectValidation? validation;
   final FactorySetup? setup;
@@ -5528,6 +5591,7 @@ final class ConfigurationChange implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'pool_policies': _json(poolPolicies),
     'publication': _json(publication),
     'validation': _json(validation),
     'setup': _json(setup),
@@ -5594,6 +5658,7 @@ final class ConfigurationCommand implements WireModel {
 
 final class ConfigurationSnapshot implements WireModel {
   factory ConfigurationSnapshot({
+    required List<PoolPolicyConfiguration> poolPolicies,
     ProjectPublication? publication,
     Counter? gitIdentityRevision,
     Counter? validationRevision,
@@ -5610,6 +5675,7 @@ final class ConfigurationSnapshot implements WireModel {
     required bool executionReady,
     required List<ActorId> unmetPrerequisites,
   }) => ConfigurationSnapshot.fromJson({
+    'pool_policies': _json(poolPolicies),
     'publication': _json(publication),
     'git_identity_revision': _json(gitIdentityRevision),
     'validation_revision': _json(validationRevision),
@@ -5627,6 +5693,7 @@ final class ConfigurationSnapshot implements WireModel {
     'unmet_prerequisites': _json(unmetPrerequisites),
   });
   ConfigurationSnapshot._(
+    this.poolPolicies,
     this.publication,
     this.gitIdentityRevision,
     this.validationRevision,
@@ -5645,6 +5712,7 @@ final class ConfigurationSnapshot implements WireModel {
   );
   factory ConfigurationSnapshot.fromJson(Object? json) {
     final r = _Reader(json, [
+      "pool_policies",
       "publication",
       "git_identity_revision",
       "validation_revision",
@@ -5662,6 +5730,10 @@ final class ConfigurationSnapshot implements WireModel {
       "unmet_prerequisites",
     ]);
     final value = ConfigurationSnapshot._(
+      r.read(
+        'pool_policies',
+        (v) => _list(v, PoolPolicyConfiguration.fromJson),
+      ),
       r.optional('publication', ProjectPublication.fromJson),
       r.optional('git_identity_revision', Counter.fromJson),
       r.optional('validation_revision', Counter.fromJson),
@@ -5681,6 +5753,7 @@ final class ConfigurationSnapshot implements WireModel {
     value.validate();
     return value;
   }
+  final List<PoolPolicyConfiguration> poolPolicies;
   final ProjectPublication? publication;
   final Counter? gitIdentityRevision;
   final Counter? validationRevision;
@@ -5704,6 +5777,7 @@ final class ConfigurationSnapshot implements WireModel {
 
   @override
   Map<String, Object?> toJson() => {
+    'pool_policies': _json(poolPolicies),
     'publication': _json(publication),
     'git_identity_revision': _json(gitIdentityRevision),
     'validation_revision': _json(validationRevision),

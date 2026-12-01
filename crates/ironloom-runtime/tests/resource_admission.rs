@@ -414,6 +414,22 @@ async fn fresh_fixture_with_headroom(
     observation_age_ms: u64,
     headroom_bytes: u64,
 ) -> (Fixture, FixtureDatabase) {
+    fresh_fixture_with_catalog(
+        owner_lease_ms,
+        pool_slots,
+        observation_age_ms,
+        headroom_bytes,
+        true,
+    )
+    .await
+}
+async fn fresh_fixture_with_catalog(
+    owner_lease_ms: u64,
+    pool_slots: u64,
+    observation_age_ms: u64,
+    headroom_bytes: u64,
+    initialize_catalog: bool,
+) -> (Fixture, FixtureDatabase) {
     let options = sqlx::postgres::PgConnectOptions::from_str(
         &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
     )
@@ -536,7 +552,9 @@ async fn fresh_fixture_with_headroom(
         .with_local_resources(Arc::new(resources)),
     );
     backend.configure(session.clone(),decode(json!({"command_id":"global-setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false},"source_accounts":[{"host":"huggingface","access":{"type":"anonymous"}}]}}))).await.unwrap();
-    backend.reconcile_resource_catalog(&session).await.unwrap();
+    if initialize_catalog {
+        backend.reconcile_resource_catalog(&session).await.unwrap();
+    }
     let inventory = json!({"inventory_id":"inventory","model":{"repository_id":"huggingface:publisher/model","model_id":"model","source":{"publisher":"publisher","host":"huggingface","repository_url":"https://huggingface.co/publisher/model","revision":"revision","checksum":"manifest","access":"accessible"},"architecture":"fixture","format":"gguf","quantization":"q4","weight_bytes":"40","context_tokens":"4096"},"download_id":"download","transfer_complete":true,"verification":"verified","verified_manifest_hash":"manifest","verified_at_ms":"1","storage_available":true});
     let model: ModelCard = decode(inventory["model"].clone());
     let installation_root = models.join(ironloom_models::sources::downloads::installation_key(
@@ -5439,3 +5457,217 @@ async fn failed_observer_acquisition_recovers_captured_competitor_expiry_without
     drop(publication);
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; scripted initial metadata, no hardware or engine"]
+async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_results() {
+    use ironloom_models::devices::native::{NativeDevices, Probe};
+    use ironloom_storage::postgres::resource_observers::ObserverTarget;
+    const WAIT: Duration = Duration::from_secs(5);
+    let (fixture, database) = fresh_fixture_with_catalog(120_000, 2, 120_000, 0, false).await;
+    let backend = Arc::new(
+        FactoryBackend::new(
+            fixture.store.clone(),
+            database.auth.clone(),
+            fixture.grants.clone(),
+            BackendInfrastructure {
+                node_id: fixture.node.clone(),
+                providers: BTreeSet::new(),
+                engines: vec![],
+                devices: vec![],
+                sandbox_available: false,
+                projects_root: fixture.root.path().join("projects"),
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(NativeDevices::new(
+        HostId::new("host").unwrap(),
+        Probe::Nvidia,
+        reader.clone(),
+    ));
+    assert!(
+        backend
+            .discovered_resource_views(&devices)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let owner = Arc::new(
+        backend
+            .start_resource_observer(&devices, &id("discovery-original"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(owner.claim().binding.target, ObserverTarget::Discovery);
+    assert!(
+        backend
+            .start_resource_observer(&devices, &id("discovery-contender"))
+            .await
+            .is_err()
+    );
+    let capture = {
+        let backend = backend.clone();
+        let owner = owner.clone();
+        let devices = devices.clone();
+        tokio::spawn(async move {
+            backend
+                .discover_owned_resource_catalog(&owner, &devices)
+                .await
+        })
+    };
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    fixture
+        .store
+        .release_resource_observer(owner.claim())
+        .await
+        .unwrap();
+    let current = backend
+        .start_resource_observer(&devices, &id("discovery-current"))
+        .await
+        .unwrap();
+    reader.release.add_permits(1);
+    assert!(
+        capture.await.unwrap().is_err(),
+        "late old capture cannot publish after turnover"
+    );
+    let mut tx = fixture.store.resource_observation().await.unwrap();
+    assert!(
+        tx.state().await.unwrap().is_none(),
+        "rejected capture leaves catalog absent"
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        backend
+            .discovered_resource_views(&devices)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(owner);
+    let current = Arc::new(current);
+    let mut publication = fixture
+        .store
+        .subscribe_current_changes(
+            ironloom_storage::postgres::changes::ChangeScope::ResourceObserver(
+                devices.descriptor().host.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let capture = {
+        let backend = backend.clone();
+        let owner = current.clone();
+        let devices = devices.clone();
+        tokio::spawn(async move {
+            backend
+                .discover_owned_resource_catalog(&owner, &devices)
+                .await
+        })
+    };
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    reader.release.add_permits(1);
+    capture.await.unwrap().unwrap();
+    let event = tokio::time::timeout(WAIT, publication.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event,
+            ironloom_storage::postgres::changes::ChangeDelivery::Change(event)
+                if matches!(event.change, ironloom_storage::postgres::changes::Change::StateChanged {})
+        ),
+        "committed initial metadata wakes the pre-registered host stream even before next is awaited"
+    );
+    let other_adapter = NativeDevices::new(
+        devices.descriptor().host.clone(),
+        Probe::Metal,
+        reader.clone(),
+    );
+    assert!(
+        backend
+            .discovered_resource_views(&other_adapter)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let views = backend
+        .discovered_resource_views(&devices)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0].resources.total_bytes,
+        Some(Counter::new(SCRIPTED_REFRESH_TOTAL_BYTES))
+    );
+    let (_, catalog) = catalog_state(&fixture.store).await;
+    assert_eq!(catalog["ledger"]["devices"].as_array().unwrap().len(), 1);
+    for field in ["pools", "residents", "reservations"] {
+        assert!(
+            catalog["ledger"][field].as_array().unwrap().is_empty(),
+            "discovery fabricates no {field}"
+        );
+    }
+    let mut tx = fixture.store.resource_observation().await.unwrap();
+    let pool = DeviceId::new(catalog["ledger"]["devices"][0]["pool_id"].as_str().unwrap()).unwrap();
+    assert!(
+        tx.resource_observer_current(&HostId::new("host").unwrap(), &pool)
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    Arc::try_unwrap(current)
+        .ok()
+        .unwrap()
+        .finish(&backend)
+        .await
+        .unwrap();
+    let observer = backend
+        .spawn_shared_resource_observer(devices.clone(), id("discovery-once"))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    reader.release.add_permits(1);
+    tokio::time::timeout(WAIT, observer.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reader.calls.load(Ordering::SeqCst),
+        3,
+        "no default repeat cadence without pool policy"
+    );
+    assert!(
+        fixture
+            .store
+            .resource_observer_snapshot(&HostId::new("host").unwrap())
+            .await
+            .unwrap()
+            .owner
+            .unwrap()
+            .1
+    );
+    drop(publication);
+    drop(backend);
+    drop(devices);
+    drop(reader);
+    database.cleanup(fixture).await;
+}
+
+#[path = "resource_admission/pool_policy_configuration.rs"]
+mod pool_policy_configuration;

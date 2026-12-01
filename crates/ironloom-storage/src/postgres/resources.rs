@@ -223,3 +223,14 @@ impl ResourceTransaction {
         Ok(())
     }
 }
+
+impl Batch {
+    /// Reads canonical resource metadata on this configuration command's existing connection.
+    /// Acquire after configuration scope and before event heads; the resource lock is retained
+    /// through final command authority/session checks and commit. This never changes the catalog.
+    pub async fn resource_catalog(&mut self) -> Result<Option<Record>, DatabaseError> {
+        scope_lock(&mut self.tx, RESOURCE_SCOPE).await?;
+        sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=(SELECT installation_id FROM ironloom.installation WHERE singleton)")
+            .bind(RESOURCE_KIND).fetch_optional(&mut *self.tx).await?.map(record).transpose()
+    }
+}

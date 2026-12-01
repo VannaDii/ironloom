@@ -127,7 +127,8 @@ impl ProbeRunner for ProcessRunner {
     }
 }
 /// Backend address from trusted native metadata, separate from canonical identity reconciliation.
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NativeAddress {
     /// CUDA visibility can select this exact vendor UUID without exposing other devices.
     Cuda {
@@ -145,6 +146,8 @@ pub enum NativeAddress {
     },
 }
 /// Unqualified hardware view plus resource observations; central policy reconciles physical identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceView {
     /// Host-scoped UUID/registry identity, always unreconciled until service reconciliation.
     pub identity: DeviceIdentity,

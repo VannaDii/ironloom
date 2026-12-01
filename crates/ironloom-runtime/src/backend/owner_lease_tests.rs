@@ -383,7 +383,9 @@ async fn observer_uses_common_runner_deadline_facts_and_latches_loss_without_dis
         node_id: fixture.claim.node_id.clone(),
         instance: actor("observer-instance").unwrap(),
         configuration: actor("scripted-observer-config").unwrap(),
-        pools: vec![DeviceId::new("pool").unwrap()],
+        target: ironloom_storage::postgres::resource_observers::ObserverTarget::Mapped {
+            pools: vec![DeviceId::new("pool").unwrap()],
+        },
     };
     let original = fixture
         .store

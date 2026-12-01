@@ -39,7 +39,8 @@ impl ironloom_github::GitHubTransport for UnavailableProjectSource {
 }
 struct ProjectGrantFixture {
     inner: Arc<LiveAuthority>,
-    fail_next: std::sync::atomic::AtomicBool,
+    lose_next: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
 }
 impl Authority for ProjectGrantFixture {
     fn check(
@@ -54,13 +55,15 @@ impl Authority for ProjectGrantFixture {
         deletes: Vec<Relationship>,
     ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
         Box::pin(async move {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.write(writes, deletes).await?;
             if self
-                .fail_next
+                .lose_next
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(ironloom_policy::live::AuthorizationError::Unavailable);
             }
-            self.inner.write(writes, deletes).await
+            Ok(())
         })
     }
     fn bootstrap(
@@ -93,7 +96,8 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
             .await
             .unwrap(),
         ),
-        fail_next: std::sync::atomic::AtomicBool::new(false),
+        lose_next: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
     });
     let auth = Arc::new(
         AuthenticationBackend::new(
@@ -368,7 +372,7 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         401
     );
     local_creation_http_cases(
-        (&backend, &authority, &store, &installation, &source),
+        (&backend, &authority, &store, &installation, &source, &auth),
         root.path(),
         (&alice, &bob),
         &endpoint,
@@ -388,10 +392,11 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
 fn local_creation_http_cases<'a>(
     service: (
         &'a FactoryBackend,
-        &'a ProjectGrantFixture,
+        &'a Arc<ProjectGrantFixture>,
         &'a Store,
         &'a ActorId,
         &'a UnavailableProjectSource,
+        &'a Arc<AuthenticationBackend>,
     ),
     root: &'a std::path::Path,
     accounts: (
@@ -402,7 +407,7 @@ fn local_creation_http_cases<'a>(
     client: &'a reqwest::Client,
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
-        let (backend, authority, store, installation, source) = service;
+        let (backend, authority, store, installation, source, authentication) = service;
         let (admin, creator) = accounts;
         let request = json!({"command_id":"actual-create-local","name":"Actual creator-owned HTTP project","repository":null,"source_credential_id":null});
         let post = |path: &str, account: &ironloom_runtime::authentication::SessionGrant| {
@@ -611,17 +616,33 @@ fn local_creation_http_cases<'a>(
                 .iter()
                 .any(|project| project.project_id == created.project_id)
         );
+        grant_delta_cases::revoked_viewer_is_not_replayed(
+            backend,
+            authority,
+            installation,
+            &created.project_id,
+            admin,
+            creator,
+        )
+        .await;
+        grant_delta_cases::single_connection_self_grant(
+            authentication,
+            authority,
+            root,
+            &created.project_id,
+            admin,
+        )
+        .await;
         assert_eq!(
             backend.recover_grants().await.unwrap(),
             0,
             "successful owner and explicit viewer projections consume their durable outbox"
         );
 
-        // Fail actual grant publication after durable metadata, before native initialization.
+        // Reject the admission UPDATE after durable metadata, before any transport or native effect.
         let interrupted = json!({"command_id":"create-grant-failure","name":"Original grant failure project","repository":null,"source_credential_id":null});
-        authority
-            .fail_next
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        grant_delta_cases::reject_admission(true).await;
+        let calls_before = authority.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             post(endpoint, creator)
                 .json(&interrupted)
@@ -630,6 +651,12 @@ fn local_creation_http_cases<'a>(
                 .unwrap()
                 .status(),
             503
+        );
+        grant_delta_cases::reject_admission(false).await;
+        assert_eq!(
+            authority.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before,
+            "rejected admission proves no grant transport was sent"
         );
         let pending = store
             .project_page(None, 101)
@@ -717,9 +744,8 @@ fn local_creation_http_cases<'a>(
         );
         // A positively never-started operation cannot adopt an identity changed A→B→A.
         let turnover = json!({"command_id":"create-identity-turnover","name":"Identity-bound pending project","repository":null,"source_credential_id":null});
-        authority
-            .fail_next
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        grant_delta_cases::reject_admission(true).await;
+        let calls_before = authority.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             post(endpoint, creator)
                 .json(&turnover)
@@ -728,6 +754,12 @@ fn local_creation_http_cases<'a>(
                 .unwrap()
                 .status(),
             503
+        );
+        grant_delta_cases::reject_admission(false).await;
+        assert_eq!(
+            authority.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before,
+            "rejected admission proves no grant transport was sent"
         );
         let pending_identity = store
             .project_page(None, 101)
@@ -819,9 +851,8 @@ fn local_creation_http_cases<'a>(
         );
         // A later admitted attempt encountering retained partial state must never recreate it.
         let partial_request = json!({"command_id":"create-partial-admission","name":"Retained admitted partial project","repository":null,"source_credential_id":null});
-        authority
-            .fail_next
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        grant_delta_cases::reject_admission(true).await;
+        let calls_before = authority.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             post(endpoint, creator)
                 .json(&partial_request)
@@ -830,6 +861,12 @@ fn local_creation_http_cases<'a>(
                 .unwrap()
                 .status(),
             503
+        );
+        grant_delta_cases::reject_admission(false).await;
+        assert_eq!(
+            authority.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before,
+            "rejected admission proves no grant transport was sent"
         );
         let partial = store
             .project_page(None, 101)
@@ -1080,5 +1117,12 @@ fn local_creation_http_cases<'a>(
             ids,
             "a missing configured root is not recreated and creates no metadata"
         );
+        grant_delta_cases::unknown_owner_blocks_new_grants(
+            backend, authority, store, root, creator, admin,
+        )
+        .await;
     })
 }
+
+#[path = "factory_projects/grant_delta_cases.rs"]
+mod grant_delta_cases;

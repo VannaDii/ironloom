@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/PoolPolicyConfigurationData",
+  "$defs": {
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "DeviceId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom DeviceId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "PoolPolicyConfigurationData": {
+      "description": "Unchecked construction draft for `PoolPolicyConfiguration`; validate before use.",
+      "type": "object",
+      "properties": {
+        "concurrency": {
+          "description": "Shared pool request limit, independent from a model request's concurrency.",
+          "$ref": "#/$defs/Counter"
+        },
+        "headroom_bytes": {
+          "description": "Explicit reserved margin; zero is valid and never supplied as a default.",
+          "$ref": "#/$defs/Counter"
+        },
+        "observation_max_age_ms": {
+          "description": "Existing maximum observation age in milliseconds for the shared observer.",
+          "$ref": "#/$defs/Counter"
+        },
+        "pool_id": {
+          "description": "Existing canonical DeviceMapping pool ID, never a view alias or partition.",
+          "$ref": "#/$defs/DeviceId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pool_id",
+        "headroom_bytes",
+        "concurrency",
+        "observation_max_age_ms"
+      ]
+    }
+  }
+}

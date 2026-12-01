@@ -3,7 +3,7 @@ use super::*;
 use ironloom_models::devices::native::NativeDevices;
 use ironloom_storage::postgres::{
     changes::{ChangeDelivery, ChangeSubscription, LeaseTransition},
-    resource_observers::ObserverSnapshot,
+    resource_observers::{ObserverSnapshot, ObserverTarget},
 };
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
@@ -54,7 +54,8 @@ impl FactoryBackend {
             .await?;
         let mut configuration = Vec::new();
         let mut scopes = binding
-            .pools
+            .target
+            .pools()
             .iter()
             .cloned()
             .map(ChangeScope::ResourcePool)
@@ -273,6 +274,15 @@ async fn drive(
         if *stop.borrow() {
             return Ok(());
         }
+        if owner.claim().binding.target == ObserverTarget::Discovery {
+            // No configured pool policy supplies a cadence. One actual discovery is enough;
+            // normal mapped composition registers pool interests before any refresh schedule.
+            return if received {
+                Ok(())
+            } else {
+                Err(ServiceError::Unavailable)
+            };
+        }
         let (binding, delay) = service
             .resource_observer_schedule(devices, instance, received)
             .await?;
@@ -280,7 +290,7 @@ async fn drive(
             return Err(ServiceError::Conflict);
         }
         let due = Instant::now()
-            .checked_add(delay)
+            .checked_add(delay.ok_or(ServiceError::Unavailable)?)
             .ok_or(ServiceError::Unavailable)?;
         loop {
             let events = configuration

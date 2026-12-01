@@ -46,6 +46,7 @@ Map<String, Object?> settings(String project) => {
   'device_preferences': [],
   'endpoints': [],
   'source_accounts': [],
+  'pool_policies': <Object?>[],
   'discovered_devices': [],
   'execution_ready': false,
   'unmet_prerequisites': ['fixture-unavailable'],

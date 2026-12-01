@@ -140,6 +140,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_config::factory::ModelProfileConfiguration>(
             "crates/ironloom-config/schemas/model-profile-configuration.schema.json",
         )?,
+        schema::<ironloom_config::factory::PoolPolicyConfiguration>(
+            "crates/ironloom-config/schemas/pool-policy-configuration.schema.json",
+        )?,
         schema::<ironloom_config::factory::DevicePreference>(
             "crates/ironloom-config/schemas/device-preference.schema.json",
         )?,

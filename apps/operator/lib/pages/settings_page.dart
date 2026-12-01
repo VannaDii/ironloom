@@ -8,6 +8,7 @@ import 'endpoint_editors.dart';
 import 'local_binding_editor.dart';
 import 'validation_settings.dart';
 import 'publication_settings.dart';
+import 'pool_policy_editor.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -420,6 +421,50 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ),
             ],
+          ],
+        ),
+        Section(
+          'Shared physical pool policy',
+          children: [
+            if (widget.project != null)
+              const Text(
+                'Installation-wide settings are read-only in a project.',
+              ),
+            if (settings != null && widget.project != null)
+              for (final policy in settings.poolPolicies)
+                Text(
+                  'Pool ${policy.poolId.value}: headroom ${policy.headroomBytes} bytes; shared concurrency ${policy.concurrency}; observation maximum age ${policy.observationMaxAgeMs} ms',
+                ),
+            if (settings != null && widget.project == null)
+              for (final pool in <String, DeviceId>{
+                for (final device in settings.discoveredDevices.where(
+                  (device) => device.reconciled && device.parentId == null,
+                ))
+                  device.deviceId.value: device.deviceId,
+                for (final policy in settings.poolPolicies)
+                  policy.poolId.value: policy.poolId,
+              }.values)
+                PoolPolicyEditor(
+                  key: ValueKey('pool:${pool.value}:${settings.revision}'),
+                  pool: pool,
+                  value: settings.poolPolicies
+                      .where((policy) => policy.poolId.value == pool.value)
+                      .firstOrNull,
+                  onSave: (policy) => save(
+                    ConfigurationChange(
+                      poolPolicies: [
+                        ...settings.poolPolicies.where(
+                          (current) => current.poolId.value != pool.value,
+                        ),
+                        ?policy,
+                      ],
+                    ),
+                  ),
+                ),
+            if (settings?.poolPolicies.isEmpty ?? true)
+              const Text(
+                'No shared pool policy is saved. No capacity or policy is inferred.',
+              ),
           ],
         ),
         Section(

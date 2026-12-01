@@ -318,7 +318,7 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         self.copy_assignment_instructions(&mut batch, &run).await?;
-        batch.grant_intent(&assignment_key,&serde_json::json!({"kind":"assignment_parent","project":command.project_id,"assignment":assignment})).await.map_err(database)?;
+        let grant_change = batch.grant_intent(&assignment_key,&serde_json::json!({"kind":"assignment_parent","project":command.project_id,"assignment":assignment})).await.map_err(database)?;
         batch.enqueue_dispatch(&assignment,&command.project_id,&owner,&serde_json::json!({"assignment_id":assignment,"conversation_id":request.conversation_id})).await.map_err(database)?;
         let mut next = (*snapshot).clone();
         let mut summary = (*next.session).clone();
@@ -330,11 +330,26 @@ impl FactoryBackend {
         next.plan = None;
         next.approval = None;
         next.pending_questions.clear();
+        let mut changes = batch
+            .dispatch_changes(&assignment)
+            .await
+            .map_err(database)?;
+        changes.extend(grant_change);
         let receipt = self
-            .commit_conversation_command(
+            .commit_conversation_change(
                 batch,
-                &command,
-                &session,
+                commands::ConversationChange {
+                    dispatch: Some(commands::DispatchCommit {
+                        changes,
+                        session: Some(session.clone()),
+                        claim: None,
+                        released: None,
+                    }),
+                    command_id: command.command_id.clone(),
+                    project_id: command.project_id.clone(),
+                    human_interaction: true,
+                    worker_event: None,
+                },
                 &snapshot,
                 next,
                 Some(

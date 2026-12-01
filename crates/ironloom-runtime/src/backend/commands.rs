@@ -268,6 +268,22 @@ impl FactoryBackend {
                 .append_changes(&dispatch.changes)
                 .await
                 .map_err(database)?;
+            // New assignment-parent enqueue adds an Installation head wait. Repeat the original
+            // Input's two current Operate checks after that complete append, before final DB guards.
+            if let Some(session) = &dispatch.session
+                && dispatch.changes.iter().any(|input| matches!(&input.change,
+                    ironloom_storage::postgres::changes::Change::GrantIntentChanged { operation }
+                    if next.active_assignment_id.as_ref().is_some_and(|assignment| assignment.as_str() == operation.as_str())))
+            {
+                for (kind, id) in [
+                    (ResourceKind::Conversation, actor(conversation.as_str())?),
+                    (ResourceKind::Project, actor(change.project_id.as_str())?),
+                ] {
+                    self.require(&session.operator_id, Resource::new(ResourceData {
+                        kind, id, project_id: Some(change.project_id.clone()),
+                    }).map_err(ServiceError::Validation)?, Permission::Operate).await?;
+                }
+            }
             if let Some(session) = &dispatch.session
                 && !batch
                     .session_active_for(&session.session_id, &session.operator_id)

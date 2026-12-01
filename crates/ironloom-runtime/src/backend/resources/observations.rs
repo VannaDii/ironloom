@@ -1,7 +1,9 @@
 //! Fresh observations ordered by the existing catalog revision, never by two machines' clocks.
 use super::*;
 use ironloom_models::devices::native::{DeviceView, NativeDevices};
-use ironloom_storage::postgres::resource_observers::{ObserverBinding, ObserverDeadline};
+use ironloom_storage::postgres::resource_observers::{
+    ObserverBinding, ObserverDeadline, ObserverTarget,
+};
 use sha2::{Digest, Sha256};
 
 /// One service-owned readonly observer participant; viewers never acquire or renew this handle.
@@ -66,6 +68,9 @@ impl FactoryBackend {
         devices: &NativeDevices,
     ) -> Result<(), ServiceError> {
         owner.lease.require_active()?;
+        if owner.claim.binding.target == ObserverTarget::Discovery {
+            return self.discover_owned_resource_catalog(owner, devices).await;
+        }
         self.refresh_resource_capture(None, devices, Some(owner))
             .await
     }
@@ -75,11 +80,24 @@ impl FactoryBackend {
         instance: &ActorId,
         catalog: &ResourceCatalogData,
     ) -> Result<ObserverBinding, ServiceError> {
-        let local = self
+        let host = &devices.descriptor().host;
+        let mapped = catalog
+            .ledger
+            .devices
+            .iter()
+            .any(|mapping| mapping.evidence.host_id == *host);
+        let Some(local) = self
             .local_resources
             .as_ref()
-            .ok_or(ServiceError::Unavailable)?;
-        let host = &devices.descriptor().host;
+            .filter(|local| mapped && !local.policies.is_empty())
+        else {
+            return Ok(ObserverBinding {
+                node_id: self.infrastructure.node_id.clone(),
+                instance: instance.clone(),
+                configuration: discovery_configuration(devices)?,
+                target: ObserverTarget::Discovery,
+            });
+        };
         let mut pools = BTreeSet::new();
         let mut views = Vec::new();
         for view in &local.devices {
@@ -139,7 +157,9 @@ impl FactoryBackend {
             node_id: self.infrastructure.node_id.clone(),
             instance: instance.clone(),
             configuration,
-            pools: pools.into_iter().collect(),
+            target: ObserverTarget::Mapped {
+                pools: pools.into_iter().collect(),
+            },
         })
     }
     /// Reads only the immutable selected mapping/policy at an actual composition/capture boundary.
@@ -149,13 +169,13 @@ impl FactoryBackend {
         devices: &NativeDevices,
         instance: &ActorId,
         received: bool,
-    ) -> Result<(ObserverBinding, std::time::Duration), ServiceError> {
+    ) -> Result<(ObserverBinding, Option<std::time::Duration>), ServiceError> {
         let mut tx = self.store.resource_observation().await.map_err(database)?;
         let (_, catalog) = resource_state(&mut tx).await?;
         let binding = self.resource_observer_binding(devices, instance, &catalog)?;
         let now = tx.database_time_ms().await.map_err(database)?;
         let mut delay = None;
-        for id in &binding.pools {
+        for id in binding.target.pools() {
             let pool = catalog
                 .ledger
                 .pools
@@ -177,9 +197,129 @@ impl FactoryBackend {
             };
             delay = Some(delay.map_or(millis, |previous: u64| previous.min(millis)));
         }
-        let delay = std::time::Duration::from_millis(delay.ok_or(ServiceError::Unavailable)?);
+        let delay = delay.map(std::time::Duration::from_millis);
         tx.commit().await.map_err(database)?;
         Ok((binding, delay))
+    }
+    /// Captures initial metadata under the existing exact host owner without capacity defaults.
+    /// Only canonical identities and a retained typed observation are published. No PoolRecord,
+    /// reservation, new model operation or allocation pressure authority is created.
+    pub async fn discover_owned_resource_catalog(
+        &self,
+        owner: &ResourceObserverOwner,
+        devices: &NativeDevices,
+    ) -> Result<(), ServiceError> {
+        owner.lease.require_active()?;
+        if owner.claim.binding.target != ObserverTarget::Discovery
+            || owner.claim.binding.configuration != discovery_configuration(devices)?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let (revision, catalog) = resource_state(&mut tx).await?;
+        if self.resource_observer_binding(devices, &owner.claim.binding.instance, &catalog)?
+            != owner.claim.binding
+        {
+            return Err(ServiceError::Conflict);
+        }
+        tx.require_resource_capture(&devices.descriptor().host, Some(&owner.claim))
+            .await
+            .map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        let views = devices
+            .observe()
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+        validate_discovery(devices.descriptor(), &views)?;
+        owner.lease.require_active()?;
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let (current, catalog) = resource_state(&mut tx).await?;
+        if current != revision
+            || self.resource_observer_binding(devices, &owner.claim.binding.instance, &catalog)?
+                != owner.claim.binding
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let evidence = views
+            .iter()
+            .map(|view| DeviceEvidence {
+                view_id: view.identity.device_id.clone(),
+                host_id: view.identity.host_id.clone(),
+                hardware_key: view.identity.hardware_key.clone(),
+                scope: match view.address {
+                    NativeAddress::Cuda { .. } => HardwareScope::Global,
+                    NativeAddress::Metal { .. } => HardwareScope::Host,
+                },
+                parent_id: view.identity.parent_id.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut ledger = (*catalog.ledger).clone();
+        ledger.devices = reconcile(&ledger.devices, &devices.descriptor().host, &evidence)
+            .map_err(|_| ServiceError::Conflict)?;
+        let next = ResourceCatalog::new(ResourceCatalogData {
+            ledger: ResourceLedger::new(ledger).map_err(ServiceError::Validation)?,
+            loads: catalog.loads.clone(),
+        })
+        .map_err(ServiceError::Validation)?;
+        let received_at_ms = Counter::new(tx.database_time_ms().await.map_err(database)?);
+        let snapshot = DiscoverySnapshot {
+            descriptor: devices.descriptor().clone(),
+            views,
+            received_at_ms,
+        };
+        self.append_resource_catalog_discovery(
+            &mut tx,
+            revision,
+            &next,
+            Some(&devices.descriptor().host),
+        )
+        .await?;
+        tx.require_resource_capture(&devices.descriptor().host, Some(&owner.claim))
+            .await
+            .map_err(database)?;
+        tx.publish_resource_discovery(
+            &owner.claim,
+            revision
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(ServiceError::Conflict)?,
+            &value(&snapshot)?,
+        )
+        .await
+        .map_err(database)?;
+        owner.lease.require_active()?;
+        tx.commit().await.map_err(database)
+    }
+    /// Reads retained real discovery metadata for this exact adapter configuration.
+    /// The snapshot is historical metadata, never current capacity or permission to load.
+    pub async fn discovered_resource_views(
+        &self,
+        devices: &NativeDevices,
+    ) -> Result<Option<Vec<DeviceView>>, ServiceError> {
+        let mut tx = self.store.resource_observation().await.map_err(database)?;
+        let snapshot = tx
+            .resource_discovery(
+                &devices.descriptor().host,
+                &discovery_configuration(devices)?,
+            )
+            .await
+            .map_err(database)?;
+        let views = match snapshot {
+            None => None,
+            Some((_, payload)) => {
+                let snapshot: DiscoverySnapshot =
+                    serde_json::from_value(payload).map_err(|_| ServiceError::Unavailable)?;
+                if snapshot.descriptor != *devices.descriptor()
+                    || snapshot.received_at_ms.get() == 0
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                validate_discovery(devices.descriptor(), &snapshot.views)?;
+                Some(snapshot.views)
+            }
+        };
+        tx.commit().await.map_err(database)?;
+        Ok(views)
     }
     /// Captures fresh pressure through the explicitly selected native metadata adapter outside
     /// database locks. Rechecks current management authority and the exact pre-capture catalog
@@ -384,6 +524,43 @@ impl FactoryBackend {
             None => self.store.resource_observation().await.map_err(database),
         }
     }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoverySnapshot {
+    descriptor: ironloom_models::devices::native::NativeObserverDescriptor,
+    views: Vec<DeviceView>,
+    received_at_ms: Counter,
+}
+fn discovery_configuration(devices: &NativeDevices) -> Result<ActorId, ServiceError> {
+    actor(&hex::encode(Sha256::digest(
+        serde_json::to_vec(devices.descriptor()).map_err(|_| ServiceError::Unavailable)?,
+    )))
+}
+fn validate_discovery(
+    descriptor: &ironloom_models::devices::native::NativeObserverDescriptor,
+    views: &[DeviceView],
+) -> Result<(), ServiceError> {
+    let mut ids = BTreeSet::new();
+    for view in views {
+        if view.identity.host_id != descriptor.host
+            || view.identity.device_id != view.resources.device_id
+            || !ids.insert(&view.identity.device_id)
+            || !matches!(
+                (descriptor.probe, &view.address),
+                (
+                    ironloom_models::devices::native::Probe::Nvidia,
+                    NativeAddress::Cuda { .. }
+                ) | (
+                    ironloom_models::devices::native::Probe::Metal,
+                    NativeAddress::Metal { .. }
+                )
+            )
+        {
+            return Err(ServiceError::Conflict);
+        }
+    }
+    Ok(())
 }
 fn same_placement(view: &DeviceView, expected: &BoundDevice) -> bool {
     // Discovery IDs can be aliases. The configured physical host/hardware/parent and exact
