@@ -14,6 +14,55 @@ struct RemovedLesson {
     scope: RecordScope,
     revision: Counter,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LessonVisibilityIntent {
+    resource_kind: String,
+    resource_id: LessonId,
+    revision: Counter,
+    operator_id: OperatorId,
+    origin_project: ProjectId,
+    origin_assignment: AssignmentId,
+    previous_scope: RecordScope,
+    next_scope: Option<RecordScope>,
+}
+fn visibility(
+    project: &ProjectId,
+    assignment: &AssignmentId,
+    scope: Option<&RecordScope>,
+    id: &LessonId,
+) -> Result<Vec<Relationship>, ServiceError> {
+    let mut tuples = Vec::new();
+    let object = format!("lesson:{}", id.as_str());
+    for (enabled, user, relation) in [
+        (
+            matches!(
+                scope,
+                Some(RecordScope::Project | RecordScope::Installation)
+            ),
+            format!("project:{}", project.as_str()),
+            "project",
+        ),
+        (
+            scope == Some(&RecordScope::Assignment),
+            format!("assignment:{}", assignment.as_str()),
+            "assignment",
+        ),
+        (
+            scope == Some(&RecordScope::Installation),
+            "operator:*".into(),
+            "viewer",
+        ),
+    ] {
+        if enabled {
+            tuples.push(
+                Relationship::new(user, relation, object.clone())
+                    .map_err(|_| ServiceError::Unavailable)?,
+            );
+        }
+    }
+    Ok(tuples)
+}
 fn lesson(record: Record, id: &LessonId) -> Result<Lesson, ServiceError> {
     let body: Lesson = read(record.body)?;
     if &body.lesson_id != id
@@ -117,6 +166,7 @@ impl FactoryBackend {
                 let id = LessonId::new(id.as_str()).map_err(|_| ServiceError::Unavailable)?;
                 after = Some(id.clone());
                 let current = lesson(record, &id)?;
+                self.require_lesson_publication(&current).await?;
                 match self
                     .require(
                         operator,
@@ -125,7 +175,10 @@ impl FactoryBackend {
                     )
                     .await
                 {
-                    Ok(()) => found.push(current),
+                    Ok(()) => {
+                        self.require_lesson_publication(&current).await?;
+                        found.push(current);
+                    }
                     Err(ServiceError::Authentication(AuthenticationError::Forbidden)) => {}
                     Err(error) => return Err(error),
                 }
@@ -191,6 +244,10 @@ impl FactoryBackend {
                 CommandReceipt::new(data).map_err(ServiceError::Validation)?
             }
             Operation::Write(mut batch) => {
+                batch
+                    .require_no_pending_grants(KIND, &key)
+                    .await
+                    .map_err(database)?;
                 let record = batch
                     .get(KIND, &key)
                     .await
@@ -288,7 +345,24 @@ impl FactoryBackend {
                     .context_change(KIND, &key, next)
                     .await
                     .map_err(database)?;
-                batch.grant_intent(&actor(&format!("lesson:{}:{next}",key.as_str()))?,&serde_json::json!({"resource_kind":KIND,"resource_id":key,"revision":next.to_string(),"operator_id":session.operator_id})).await.map_err(database)?;
+                if request.operation != LessonOperation::Edit {
+                    batch
+                        .grant_intent(
+                            &actor(&format!("lesson:{}:{next}", key.as_str()))?,
+                            &value(&LessonVisibilityIntent {
+                                resource_kind: KIND.into(),
+                                resource_id: current.lesson_id.clone(),
+                                revision: Counter::new(next),
+                                operator_id: session.operator_id.clone(),
+                                origin_project: current.origin_project.clone(),
+                                origin_assignment: current.origin_assignment.clone(),
+                                previous_scope: current.scope.clone(),
+                                next_scope: request.scope.clone(),
+                            })?,
+                        )
+                        .await
+                        .map_err(database)?;
+                }
                 batch.audit(Some(&command.project_id),"lesson_mutation",&serde_json::json!({"lesson_id":key,"revision":next.to_string(),"operation":request.operation})).await.map_err(database)?;
                 let receipt = CommandReceipt::new(CommandReceiptData {
                     command_id: command.command_id.clone(),
@@ -300,8 +374,21 @@ impl FactoryBackend {
                 receipt
             }
         };
-        self.synchronize_lesson(&session.operator_id, &request.lesson_id)
+        if request.operation != LessonOperation::Edit {
+            self.synchronize_lesson(
+                &request.lesson_id,
+                &actor(&format!(
+                    "lesson:{}:{}",
+                    request.lesson_id.as_str(),
+                    request
+                        .expected_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(ServiceError::Conflict)?
+                ))?,
+            )
             .await?;
+        }
         Ok(receipt)
     }
     async fn authorize_lesson(
@@ -338,13 +425,25 @@ impl FactoryBackend {
         )
         .await
     }
-    /// Projects only the latest locked desired visibility; retries never restore an older scope.
+    async fn require_lesson_publication(&self, current: &Lesson) -> Result<(), ServiceError> {
+        if !self
+            .store
+            .lesson_publication_current(&current.lesson_id, current.revision.get())
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        Ok(())
+    }
+    /// Applies only one exact original visibility delta; admitted uncertainty never authorizes replay.
     pub(super) async fn synchronize_lesson(
         &self,
-        operator: &OperatorId,
         id: &LessonId,
+        operation: &ActorId,
     ) -> Result<(), ServiceError> {
-        let guard = self
+        use ironloom_storage::postgres::GrantDisposition;
+        let mut guard = self
             .store
             .resource_grants(KIND, &actor(id.as_str())?)
             .await
@@ -352,69 +451,79 @@ impl FactoryBackend {
         if guard.current().is_some() && guard.deleted().is_some() {
             return Err(ServiceError::Unavailable);
         }
-        let (project, assignment, scope) = if let Some(record) = guard.current() {
+        let (project, assignment, revision, current_scope) = if let Some(record) = guard.current() {
             let current = lesson(record.clone(), id)?;
             (
                 current.origin_project.clone(),
                 current.origin_assignment.clone(),
+                current.revision,
                 Some(current.scope.clone()),
             )
         } else {
-            let removed = removed(guard.deleted().ok_or_else(forbidden)?, id)?;
-            (removed.origin_project, removed.origin_assignment, None)
+            let current = removed(guard.deleted().ok_or_else(forbidden)?, id)?;
+            (
+                current.origin_project,
+                current.origin_assignment,
+                current.revision,
+                None,
+            )
         };
-        let object = format!("lesson:{}", id.as_str());
-        let mut writes = vec![];
-        let mut deletes = vec![];
-        for (enabled, user, relation) in [
-            (
-                matches!(
-                    scope,
-                    Some(RecordScope::Project | RecordScope::Installation)
-                ),
-                format!("project:{}", project.as_str()),
-                "project",
-            ),
-            (
-                scope == Some(RecordScope::Assignment),
-                format!("assignment:{}", assignment.as_str()),
-                "assignment",
-            ),
-            (
-                scope == Some(RecordScope::Installation),
-                "operator:*".into(),
-                "viewer",
-            ),
-        ] {
-            let tuple = Relationship::new(user, relation, object.clone())
-                .map_err(|_| ServiceError::Unavailable)?;
-            if enabled {
-                writes.push(tuple);
-            } else {
-                deletes.push(tuple);
-            }
+        let saved = guard
+            .intent(operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let intent: LessonVisibilityIntent =
+            serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+        if intent.resource_kind != KIND
+            || intent.resource_id != *id
+            || intent.origin_project != project
+            || intent.origin_assignment != assignment
+            || intent.revision.get() == 0
+            || intent.revision > revision
+            || operation.as_str() != format!("lesson:{}:{}", id.as_str(), intent.revision.get())
+        {
+            return Err(ServiceError::Unavailable);
         }
-        // Recheck after taking the same resource lock as mutations. Current desired scope is used,
-        // never the old request's scope, so a delayed retry cannot restore a later restriction.
+        match saved.disposition {
+            GrantDisposition::Applied => return Ok(()),
+            GrantDisposition::Admitted => return Err(ServiceError::Unavailable),
+            GrantDisposition::Prepared => {}
+        }
+        if revision != intent.revision || current_scope != intent.next_scope {
+            return Err(ServiceError::Unavailable);
+        }
         self.require(
-            operator,
-            Resource::new(ResourceData {
-                kind: ResourceKind::Lesson,
-                id: actor(id.as_str())?,
-                project_id: if scope == Some(RecordScope::Installation) {
-                    None
-                } else {
-                    Some(project)
-                },
-            })
-            .map_err(ServiceError::Validation)?,
+            &intent.operator_id,
+            resource(id, &project, &intent.previous_scope)?,
             Permission::Manage,
         )
         .await?;
-        self.authority
-            .write(writes, deletes)
+        let before = visibility(&project, &assignment, Some(&intent.previous_scope), id)?;
+        let after = visibility(&project, &assignment, intent.next_scope.as_ref(), id)?;
+        let writes: Vec<_> = after
+            .iter()
+            .filter(|tuple| !before.contains(tuple))
+            .cloned()
+            .collect();
+        let deletes: Vec<_> = before
+            .iter()
+            .filter(|tuple| !after.contains(tuple))
+            .cloned()
+            .collect();
+        guard.admit_intent(operation).await.map_err(database)?;
+        if !writes.is_empty() || !deletes.is_empty() {
+            self.authority
+                .write(writes, deletes)
+                .await
+                .map_err(|_| ServiceError::Unavailable)?;
+        }
+        self.store
+            .resource_grants(KIND, &actor(id.as_str())?)
             .await
-            .map_err(|_| ServiceError::Unavailable)?;
-        guard.complete().await.map_err(database)
+            .map_err(database)?
+            .complete_intent(operation)
+            .await
+            .map_err(database)
     }
 }

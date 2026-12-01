@@ -543,6 +543,16 @@ impl Store {
             })
             .collect()
     }
+    /// Confirms that a loaded lesson revision is still current and has no unsettled visibility
+    /// intent. Call after authority awaits before publishing body content; this grants no access.
+    pub async fn lesson_publication_current(
+        &self,
+        id: &ironloom_core::LessonId,
+        revision: u64,
+    ) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.records WHERE kind='lesson' AND record_id=$1 AND revision=$2::text::numeric) AND NOT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'='lesson' AND body->>'resource_id'=$1)")
+            .bind(id.as_str()).bind(revision.to_string()).fetch_one(&self.pool).await?)
+    }
     /// Lists records in a selected scope, using bounded stable identity pagination.
     pub async fn list(
         &self,
