@@ -238,4 +238,4 @@ Linux 和 macOS 使用相同的保留 SDK 引擎所有者、原始准入与驻�
 
 ## 服务遥测
 
-`serve` 持有 OpenTelemetry 跟踪、指标及关联 JSON 日志，直到原始任务和依赖清理完成。OTLP 使用 HTTP/protobuf；`OTEL_EXPORTER_OTLP_ENDPOINT`（上游默认 `http://localhost:4318`）、各信号端点、请求头及超时控制导出。`OTEL_SERVICE_NAME`、`OTEL_RESOURCE_ATTRIBUTES` 和 `OTEL_TRACES_SAMPLER` 配置资源身份与采样。服务资源约定版本为 1.45.0，产品字段使用 `ironloom.*`。不导出凭据、请求正文、模型输出或传输 URL。标识及显示名保留在跟踪和日志中，操作指标仅使用有界的操作与结果标签。终态用量仅在持久化后导出；未知计数仍为未知，收集器故障或采样不会替代记账。原始工作完成后使用 SDK 的有界关闭等待；导出失败时不保证送达。
+`serve` 持有 OpenTelemetry 跟踪、指标及关联日志，直到原始任务和依赖清理完成。OTLP 使用 HTTP/protobuf；`OTEL_EXPORTER_OTLP_ENDPOINT`（上游默认 `http://localhost:4318`）、各信号端点、请求头及超时控制导出。`OTEL_SERVICE_NAME`、`OTEL_RESOURCE_ATTRIBUTES` 和 `OTEL_TRACES_SAMPLER` 配置资源身份与采样。服务资源约定版本为 1.45.0，产品字段使用 `ironloom.*`。不导出凭据、请求正文、模型输出或传输 URL。标识及显示名保留在跟踪和日志中，操作指标仅使用有界的操作与结果标签。终态用量仅在持久化后导出；未知计数仍为未知，收集器故障或采样不会替代记账。原始工作完成后使用 SDK 的有界关闭等待；导出失败时不保证送达。

@@ -4,7 +4,7 @@
 //! Only the explicit `ironloom.telemetry` target is exported: dependency diagnostics, request
 //! bodies, provider output, transport URLs and credentials never enter this pipeline.
 use opentelemetry::{KeyValue, trace::TracerProvider};
-use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+use opentelemetry_appender_tracing::layer::{OpenTelemetryTracingBridge, TracingSpanAttributes};
 use opentelemetry_sdk::{
     Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
 };
@@ -17,6 +17,36 @@ const INSTRUMENTATION: &str = "ironloom";
 /// Versioned service-resource semantic conventions; product dimensions use the ironloom namespace.
 pub const SEMANTIC_SCHEMA: &str = "https://opentelemetry.io/schemas/1.45.0";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+// Explicitly copied onto logs even if traces are not sampled. Never include arbitrary arguments,
+// transport data, prompts, outputs or credential references in this list.
+const LOG_CONTEXT_FIELDS: &[&str] = &[
+    "ironloom.project.id",
+    "ironloom.project.name",
+    "ironloom.assignment.id",
+    "ironloom.node.id",
+    "ironloom.attempt.instance",
+    "ironloom.attempt.fence",
+    "ironloom.worker.id",
+    "ironloom.worker.role",
+    "ironloom.worker.name",
+    "ironloom.inference.id",
+    "ironloom.turn.id",
+    "ironloom.item.id",
+    "ironloom.task.id",
+    "ironloom.model.mode",
+    "ironloom.model.id",
+    "ironloom.model.profile",
+    "ironloom.model.provider",
+    "ironloom.model.revision",
+    "ironloom.model.quantization",
+    "ironloom.model.checkpoint_hash",
+    "ironloom.model.reasoning",
+    "ironloom.model.devices",
+    "ironloom.engine.name",
+    "ironloom.engine.version",
+    "ironloom.engine.backend",
+    "ironloom.engine.configuration",
+];
 
 /// Initialization failed without exposing exporter endpoints, headers or credentials.
 #[derive(Clone, Copy, Debug)]
@@ -101,11 +131,13 @@ impl Telemetry {
                     .with_tracer(self.traces.tracer(INSTRUMENTATION))
                     .with_filter(accepted.clone()),
             )
-            .with(OpenTelemetryTracingBridge::new(&self.logs).with_filter(accepted.clone()))
             .with(
-                tracing_subscriber::fmt::layer()
-                    .json()
-                    .with_filter(accepted),
+                OpenTelemetryTracingBridge::builder(&self.logs)
+                    .with_tracing_span_attributes(TracingSpanAttributes::allowlist(
+                        LOG_CONTEXT_FIELDS.iter().copied(),
+                    ))
+                    .build()
+                    .with_filter(accepted.clone()),
             );
         tracing::Dispatch::new(subscriber)
     }
@@ -286,7 +318,15 @@ mod tests {
             metrics: SdkMeterProvider::builder().build(),
         };
         tracing::dispatcher::with_default(&telemetry.dispatch(), || {
-            let span = tracing::info_span!(target: TARGET, "inference");
+            let span = tracing::info_span!(target: TARGET, "inference",
+                "ironloom.project.id" = "project-original", "ironloom.project.name" = tracing::field::Empty,
+                "ironloom.assignment.id" = "assignment-original", "ironloom.attempt.instance" = "instance-original",
+                "ironloom.attempt.fence" = 9_u64, "ironloom.worker.id" = "worker-original",
+                "ironloom.worker.role" = "reviewer", "ironloom.worker.name" = "Release reviewer",
+                "ironloom.model.mode" = "remote", "ironloom.model.id" = "selected-model",
+                "ironloom.model.provider" = "configured-provider", raw_arguments = "private argument payload",
+                authorization = "Bearer hidden-token");
+            span.record("ironloom.project.name", "Current display name");
             let _entered = span.enter();
             Operation::start("inference").finish(false);
         });
@@ -295,6 +335,36 @@ mod tests {
         let logs = logs.get_emitted_logs().unwrap();
         assert_eq!(logs.len(), 1);
         assert!(logs[0].record.trace_context().is_some());
+        let attributes = logs[0]
+            .record
+            .attributes_iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (key, expected) in [
+            ("ironloom.project.id", "project-original"),
+            ("ironloom.project.name", "Current display name"),
+            ("ironloom.assignment.id", "assignment-original"),
+            ("ironloom.attempt.instance", "instance-original"),
+            ("ironloom.worker.id", "worker-original"),
+            ("ironloom.worker.role", "reviewer"),
+            ("ironloom.worker.name", "Release reviewer"),
+            ("ironloom.model.mode", "remote"),
+            ("ironloom.model.id", "selected-model"),
+            ("ironloom.model.provider", "configured-provider"),
+        ] {
+            assert_eq!(
+                attributes.get(key).copied(),
+                Some(&opentelemetry::logs::AnyValue::from(expected)),
+                "missing actual log context {key}"
+            );
+        }
+        assert_eq!(
+            attributes.get("ironloom.attempt.fence").copied(),
+            Some(&opentelemetry::logs::AnyValue::Int(9))
+        );
+        let exported = format!("{logs:?}");
+        assert!(!exported.contains("private argument payload"));
+        assert!(!exported.contains("hidden-token"));
         telemetry.shutdown();
     }
     #[test]

@@ -312,7 +312,7 @@ impl Fixture {
         let mut profile = self.profile.clone();
         profile["local_binding"]["options"]["context_tokens"] = json!(context);
         let configured=self.backend.configure(self.session.clone(),decode(json!({"command_id":format!("configure-{name}"),"project_id":project,"expected_revision":"1","changes":{
-            "models":[profile],"roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"local","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":["gpu"],"instructions_id":"product-manager"}]
+            "models":[profile],"roles":[{"name":"Fixture worker","role_id":"product-manager","enabled":true,"model_profile_id":"local","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":["gpu"],"instructions_id":"product-manager"}]
         }}))).await.unwrap();
         assert!(
             configured.execution_ready,

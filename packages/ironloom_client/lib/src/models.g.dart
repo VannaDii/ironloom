@@ -1668,6 +1668,7 @@ final class StorageRoots implements WireModel {
 final class RoleConfiguration implements WireModel {
   factory RoleConfiguration({
     required ActorId roleId,
+    required String name,
     required bool enabled,
     ModelProfileId? modelProfileId,
     required bool reasoningApplicable,
@@ -1676,6 +1677,7 @@ final class RoleConfiguration implements WireModel {
     required InstructionId instructionsId,
   }) => RoleConfiguration.fromJson({
     'role_id': _json(roleId),
+    'name': _json(name),
     'enabled': _json(enabled),
     'model_profile_id': _json(modelProfileId),
     'reasoning_applicable': _json(reasoningApplicable),
@@ -1685,6 +1687,7 @@ final class RoleConfiguration implements WireModel {
   });
   RoleConfiguration._(
     this.roleId,
+    this.name,
     this.enabled,
     this.modelProfileId,
     this.reasoningApplicable,
@@ -1695,6 +1698,7 @@ final class RoleConfiguration implements WireModel {
   factory RoleConfiguration.fromJson(Object? json) {
     final r = _Reader(json, [
       "role_id",
+      "name",
       "enabled",
       "model_profile_id",
       "reasoning_applicable",
@@ -1704,6 +1708,7 @@ final class RoleConfiguration implements WireModel {
     ]);
     final value = RoleConfiguration._(
       r.read('role_id', ActorId.fromJson),
+      r.read('name', _string),
       r.read('enabled', _boolean),
       r.optional('model_profile_id', ModelProfileId.fromJson),
       r.read('reasoning_applicable', _boolean),
@@ -1715,6 +1720,7 @@ final class RoleConfiguration implements WireModel {
     return value;
   }
   final ActorId roleId;
+  final String name;
   final bool enabled;
   final ModelProfileId? modelProfileId;
   final bool reasoningApplicable;
@@ -1723,12 +1729,14 @@ final class RoleConfiguration implements WireModel {
   final InstructionId instructionsId;
   @override
   void validate() {
+    _required('name', name);
     _validateModel(this);
   }
 
   @override
   Map<String, Object?> toJson() => {
     'role_id': _json(roleId),
+    'name': _json(name),
     'enabled': _json(enabled),
     'model_profile_id': _json(modelProfileId),
     'reasoning_applicable': _json(reasoningApplicable),

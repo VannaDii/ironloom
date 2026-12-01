@@ -528,7 +528,7 @@ impl Fixture {
             "command_id":format!("configure-{name}"),"project_id":project,"expected_revision":"1","changes":{
                 "endpoints":[{"provider":"fixture","base":base,"dialect":"responses","billing":billing,"streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
                 "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":if name=="opening-timeout" {"1000"} else {"60000"},"repetition_window":if name=="repetition-wide" {"64"} else {"16"}},"credential_id":credential,"billing":billing,"engine":null,"device_bindings":[]}],
-                "roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
+                "roles":[{"name":"Fixture worker","role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
             }
         })).unwrap()).await.unwrap();
         assert!(
@@ -1750,13 +1750,17 @@ async fn configured_repetition_cancels_only_the_matching_stream_and_retains_outp
 }
 
 #[derive(Debug)]
-struct UnavailableTraceExporter(Arc<AtomicUsize>);
+struct UnavailableTraceExporter {
+    attempts: Arc<AtomicUsize>,
+    observed: Arc<Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>,
+}
 impl opentelemetry_sdk::trace::SpanExporter for UnavailableTraceExporter {
     async fn export(
         &self,
-        _: Vec<opentelemetry_sdk::trace::SpanData>,
+        batch: Vec<opentelemetry_sdk::trace::SpanData>,
     ) -> opentelemetry_sdk::error::OTelSdkResult {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.observed.lock().unwrap().extend(batch);
         Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
             "collector unavailable".into(),
         ))
@@ -1778,8 +1782,12 @@ async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
     uri.set_path(&name);
     let store = Store::connect(uri.as_str()).await.unwrap();
     let exports = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Vec::new()));
     let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .with_simple_exporter(UnavailableTraceExporter(exports.clone()))
+        .with_simple_exporter(UnavailableTraceExporter {
+            attempts: exports.clone(),
+            observed: observed.clone(),
+        })
         .build();
     let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
     let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
@@ -1806,14 +1814,47 @@ async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
         assert_eq!(store.inference_record(&case.request.inference_id).await.unwrap().unwrap().state, ironloom_storage::postgres::requests::InferenceState::Completed);
         let events = store.events(&case.conversation, 0, 1000).await.unwrap();
         assert!(events.iter().any(|row| row["event"]["usage"]["output_tokens"] == "4"));
+        let mut stale = case.claim.clone();
+        stale.fence = Counter::new(stale.fence.get() + 1);
+        let response = fixture.backend.clone().start_response(stale.clone(), id("product-manager"), case.request.clone(), BTreeMap::new());
+        assert!(tokio::time::timeout(Duration::from_secs(5), response).await.unwrap().unwrap().is_err());
+        let scheduler = fixture.backend.clone().start_assignment(stale, BTreeMap::new());
+        assert!(tokio::time::timeout(Duration::from_secs(5), scheduler).await.unwrap().unwrap().is_err());
+        assert!(fixture.requests.try_recv().is_err(), "failed ownership cannot open another provider request");
         fixture.provider.streams.lock().unwrap().remove(&case.request.inference_id);
         drop(fixture);
     }.with_subscriber(telemetry.dispatch()).await;
     let _ = traces.force_flush();
     logger.force_flush().unwrap();
     assert!(exports.load(Ordering::SeqCst) > 0);
+    assert!(observed.lock().unwrap().iter().any(|span| {
+        span.attributes.iter().any(|attribute| {
+            attribute.key.as_str() == "ironloom.worker.name"
+                && attribute.value.as_str() == "Fixture worker"
+        })
+    }));
     let logs = logs.get_emitted_logs().unwrap();
     assert!(logs.iter().any(|log| log.record.trace_context().is_some()));
+    for operation in ["assignment", "inference"] {
+        let failed = logs
+            .iter()
+            .filter(|log| {
+                let attrs = log
+                    .record
+                    .attributes_iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect::<BTreeMap<_, _>>();
+                attrs.get("operation").copied()
+                    == Some(&opentelemetry::logs::AnyValue::from(operation))
+                    && attrs.get("outcome").copied()
+                        == Some(&opentelemetry::logs::AnyValue::from("error"))
+            })
+            .count();
+        assert_eq!(
+            failed, 1,
+            "each rejected original owner emits exactly one error operation for {operation}"
+        );
+    }
     assert!(!format!("{logs:?}").contains("private provider output"));
     telemetry.shutdown();
     store.close().await;

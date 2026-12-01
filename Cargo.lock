@@ -3282,6 +3282,7 @@ dependencies = [
  "jsonwebtoken",
  "libproc",
  "nix 0.32.0",
+ "opentelemetry",
  "opentelemetry_sdk",
  "reqwest 0.12.28",
  "schemars 1.2.1",

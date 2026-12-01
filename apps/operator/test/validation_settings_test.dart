@@ -19,6 +19,7 @@ Map<String, Object?> settings(String project) => {
   'roles': [
     {
       'role_id': 'custom-review',
+      'name': 'Fixture reviewer',
       'enabled': true,
       'model_profile_id': 'profile',
       'reasoning_applicable': false,

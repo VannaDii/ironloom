@@ -528,7 +528,7 @@ class RoleEditor extends StatefulWidget {
 class _RoleEditorState extends State<RoleEditor> {
   late bool enabled;
   bool? reasoningApplicable;
-  late TextEditingController roleId;
+  late TextEditingController roleId, name;
   ModelProfileId? model;
   late TextEditingController effort, devices, instructions;
   @override
@@ -537,6 +537,7 @@ class _RoleEditorState extends State<RoleEditor> {
     enabled = widget.role?.enabled ?? false;
     reasoningApplicable = widget.role?.reasoningApplicable;
     roleId = TextEditingController(text: widget.role?.roleId.value);
+    name = TextEditingController(text: widget.role?.name);
     model = widget.role?.modelProfileId;
     instructions = TextEditingController(
       text: widget.role?.instructionsId.value,
@@ -550,6 +551,7 @@ class _RoleEditorState extends State<RoleEditor> {
   @override
   void dispose() {
     roleId.dispose();
+    name.dispose();
     instructions.dispose();
     effort.dispose();
     devices.dispose();
@@ -568,6 +570,11 @@ class _RoleEditorState extends State<RoleEditor> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            TextField(
+              controller: name,
+              decoration: const InputDecoration(labelText: 'Worker name'),
+            ),
+            const SizedBox(height: 12),
             if (widget.role == null)
               TextField(
                 controller: roleId,
@@ -647,6 +654,7 @@ class _RoleEditorState extends State<RoleEditor> {
               action: () => widget.onSave(
                 RoleConfiguration(
                   roleId: widget.role?.roleId ?? ActorId(roleId.text.trim()),
+                  name: name.text.trim(),
                   enabled: enabled,
                   modelProfileId: model,
                   reasoningApplicable:

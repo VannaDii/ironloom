@@ -9,6 +9,9 @@ pub(super) fn assignment(claim: &DispatchLease) -> tracing::Span {
         "ironloom.project.id" = claim.project_id.as_str(),
         "ironloom.assignment.id" = claim.assignment_id.as_str(),
         "ironloom.node.id" = claim.node_id.as_str(),
+        "ironloom.worker.id" = tracing::field::Empty,
+        "ironloom.worker.role" = tracing::field::Empty,
+        "ironloom.worker.name" = tracing::field::Empty,
         "ironloom.attempt.instance" = claim.instance.as_str(),
         "ironloom.attempt.fence" = claim.fence.get(),
         "ironloom.project.name" = tracing::field::Empty)
@@ -44,6 +47,18 @@ pub(super) fn response(
         "ironloom.engine.configuration" = engine.map(|v| v.configuration_hash.as_str()),
         "ironloom.project.name" = tracing::field::Empty,
         "ironloom.worker.name" = tracing::field::Empty)
+}
+pub(super) fn record_worker(run: &AssignmentRun, role: &ActorId, worker: &WorkerId) {
+    let span = tracing::Span::current();
+    span.record("ironloom.worker.id", worker.as_str());
+    span.record("ironloom.worker.role", role.as_str());
+    if let Some(configured) = run
+        .roles
+        .iter()
+        .find(|configured| configured.role_id == *role)
+    {
+        span.record("ironloom.worker.name", configured.name.as_str());
+    }
 }
 impl FactoryBackend {
     pub(super) async fn record_project_name(&self, run: &AssignmentRun) {

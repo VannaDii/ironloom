@@ -929,7 +929,8 @@
         "reasoning_applicable": true,
         "reasoning_effort": "medium",
         "instructions_id": "instructions-1",
-        "device_bindings": []
+        "device_bindings": [],
+        "name": "Fixture worker"
       },
       "expected_errors": []
     },
@@ -943,7 +944,8 @@
         "reasoning_applicable": true,
         "reasoning_effort": "medium",
         "instructions_id": "instructions-1",
-        "device_bindings": []
+        "device_bindings": [],
+        "name": "Fixture worker"
       },
       "expected_errors": [
         {
@@ -962,7 +964,8 @@
         "reasoning_applicable": true,
         "reasoning_effort": null,
         "instructions_id": "instructions-1",
-        "device_bindings": []
+        "device_bindings": [],
+        "name": "Fixture worker"
       },
       "expected_errors": [
         {
@@ -4591,7 +4594,8 @@
             "reasoning_applicable": false,
             "reasoning_effort": null,
             "device_bindings": [],
-            "instructions_id": "instructions"
+            "instructions_id": "instructions",
+            "name": "Fixture worker"
           },
           {
             "role_id": "same-role",
@@ -4600,7 +4604,8 @@
             "reasoning_applicable": false,
             "reasoning_effort": null,
             "device_bindings": [],
-            "instructions_id": "instructions"
+            "instructions_id": "instructions",
+            "name": "Fixture worker"
           }
         ],
         "models": [],
@@ -8085,6 +8090,45 @@
         {
           "field": "host",
           "code": "complete_pinned_source_required"
+        }
+      ]
+    },
+    {
+      "contract": "role_configuration",
+      "name": "worker-name-is-required",
+      "input": {
+        "role_id": "orchestrator",
+        "enabled": true,
+        "model_profile_id": "chosen-model-1",
+        "reasoning_applicable": true,
+        "reasoning_effort": "medium",
+        "instructions_id": "instructions-1",
+        "device_bindings": []
+      },
+      "expected_errors": [
+        {
+          "field": "$",
+          "code": "invalid_structure"
+        }
+      ]
+    },
+    {
+      "contract": "role_configuration",
+      "name": "worker-name-cannot-be-blank",
+      "input": {
+        "role_id": "orchestrator",
+        "enabled": true,
+        "model_profile_id": "chosen-model-1",
+        "reasoning_applicable": true,
+        "reasoning_effort": "medium",
+        "instructions_id": "instructions-1",
+        "device_bindings": [],
+        "name": "  "
+      },
+      "expected_errors": [
+        {
+          "field": "name",
+          "code": "required"
         }
       ]
     }

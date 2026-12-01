@@ -99,7 +99,13 @@ impl FactoryBackend {
         tokio::spawn(
             async move {
                 let measurement = ironloom_observability::telemetry::Operation::start("assignment");
-                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let owner = match self.owner_leases.acquire(&self.store, &claim).await {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        measurement.finish(false);
+                        return Err(error);
+                    }
+                };
                 let result = async {
                     owner.require_active()?;
                     let (providers, run, root) = {
@@ -120,6 +126,7 @@ impl FactoryBackend {
                         }
                     }?;
                     self.record_project_name(&run).await;
+                    telemetry::record_worker(&run, &root.role, &root.worker);
                     let dispatch = roles::RoleProviders {
                         adapters: providers,
                         configured,
