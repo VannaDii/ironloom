@@ -347,6 +347,10 @@ final class IronloomClient {
     (json) => json == null ? null : CredentialSummary.fromJson(json),
     body: request,
   );
+
+  /// Enrolls only the receiving service's configured node using administrator-approved provisioned references.
+  Future<NodeEnrollment> enrollNode(EnrollNode request) =>
+      _model('POST', 'api/v1/nodes', NodeEnrollment.fromJson, body: request);
   Future<NativeConnectionState> nativeConnection(NodeId node) => _model(
     'GET',
     'api/v1/native/connections/${Uri.encodeComponent(node.value)}',

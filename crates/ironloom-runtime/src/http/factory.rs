@@ -55,6 +55,7 @@ impl FactoryTransport {
 pub fn router(state: FactoryTransport) -> Router {
     Router::new()
         .route("/api/v1/projects", get(projects).post(create_project))
+        .route("/api/v1/nodes", post(enroll_node))
         .route(
             "/api/v1/projects/{project}/self-grant",
             axum::routing::post(self_grant_project),
@@ -67,6 +68,8 @@ pub fn router(state: FactoryTransport) -> Router {
         .route("/api/v1/models/downloads/{id}", get(download_status))
         .route("/api/v1/models/downloads/{id}/events", get(download_events))
         .route("/api/v1/credentials", get(credentials).post(credential))
+        .route("/api/v1/native/connections/{node}", get(native_connection))
+        .route("/api/v1/native/connections", post(configure_native))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
         .route(
@@ -156,6 +159,62 @@ async fn download_status(
     state
         .backend
         .download_status(session, id)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn enroll_node(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<ironloom_storage::factory::NodeEnrollment>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .enroll_node(session, body(&headers, &bytes)?)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn native_connection(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(node): Path<NodeId>,
+) -> Result<Json<NativeConnectionState>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let current = state
+        .backend
+        .native_connection(session)
+        .await
+        .map_err(HttpError)?;
+    if current.node_id != node {
+        return Err(HttpError(ServiceError::Authentication(
+            AuthenticationError::Forbidden,
+        )));
+    }
+    Ok(Json(current))
+}
+async fn configure_native(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<NativeConnectionState>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .configure_native(session, body(&headers, &bytes)?)
         .await
         .map(Json)
         .map_err(HttpError)

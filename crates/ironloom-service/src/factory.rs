@@ -470,6 +470,25 @@ pub trait Authentication: Send + Sync {
         session: AuthenticatedSession,
     ) -> BoxFuture<'_, Result<(), AuthenticationError>>;
 }
+ironloom_core::contract! {
+/// Explicit administrator enrollment of the service's configured node using provisioned identities.
+EnrollNode, EnrollNodeData {
+    /// Actor-scoped immutable enrollment command identity.
+    command_id: CommandId,
+    /// Must equal the receiving service's configured stable identity.
+    node_id: NodeId,
+    /// Provisioned physical host shared by all views of this machine.
+    host_id: HostId,
+    /// Provisioned public node authentication key; never a generated browser secret.
+    public_key: ActorId,
+    /// Infrastructure-provisioned wrapped-key access reference, not plaintext key material.
+    key_access_ref: CredentialId,
+    /// Explicit coordinated installation protocol revision.
+    protocol_revision: Counter,
+} |value| {
+    positive("protocol_revision", value.protocol_revision)
+}
+}
 /// Web/native service operations. Caller identity must be resolved by trusted authentication.
 pub trait FactoryService: Send + Sync {
     /// Lists only currently viewable project metadata, ordered by authenticated human interaction.
@@ -2063,5 +2082,28 @@ mod projection_tests {
         assert!(empty.copies.is_empty());
         assert_eq!(empty.watermark.get(), 0);
         assert!(serde_json::from_value::<InstructionCopiesProjection>(json!({"assignment_id":"A","copies":[{"assignment_id":"B","instruction_id":"role","revision":"1","acknowledged_revision":"0","content":"foreign"}],"watermark":"1"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    #[test]
+    fn enrollment_requires_explicit_provisioned_references_and_rejects_identity_overrides() {
+        let input = serde_json::json!({"command_id":"enroll","node_id":"configured-node","host_id":"host","public_key":"public-key","key_access_ref":"key-ref","protocol_revision":"1"});
+        let decode = |value: &serde_json::Value| {
+            ironloom_core::validation::decode::<EnrollNode>(&serde_json::to_vec(value).unwrap())
+        };
+        assert_eq!(decode(&input).unwrap().node_id.as_str(), "configured-node");
+        for (field, value) in [
+            ("protocol_revision", serde_json::json!("0")),
+            ("public_key", serde_json::json!("")),
+            ("approved_by", serde_json::json!("forged-admin")),
+            ("installation_id", serde_json::json!("foreign-installation")),
+        ] {
+            let mut changed = input.clone();
+            changed[field] = value;
+            assert!(decode(&changed).is_err(), "{field}");
+        }
     }
 }
