@@ -9,6 +9,7 @@ use ironloom_workers::factory::{StreamKind, WorkerEvent};
 use std::time::Duration;
 
 const RESPONSE_OBSERVATION_BUFFER: usize = 64;
+const REPETITION_STOP_REASON: &str = "repetition_window_exceeded";
 
 #[derive(Clone)]
 struct ResponseExecution {
@@ -138,6 +139,7 @@ impl FactoryBackend {
         let mut writer_result = None;
         let result=async {
         let mut response = ResponseAccumulator::new(request);
+        let mut repetition = false;
         let deadline = tokio::time::sleep(Duration::from_millis(
             request.controls.max_duration_ms.get(),
         ));
@@ -227,6 +229,11 @@ impl FactoryBackend {
                     return Err(ServiceError::Validation(error));
                 }
             };
+            let detected = !terminal && !repetition && response.repetition_detected();
+            if detected {
+                repetition = true;
+                if stop.is_none() {stop=Some(self.begin_response_cancel(claim,run,request,provider));}
+            }
             let state = match event.kind {
                 StreamKind::Completed => InferenceState::Completed,
                 StreamKind::TerminationConfirmed => InferenceState::TerminationConfirmed,
@@ -242,7 +249,25 @@ impl FactoryBackend {
                 },
             ).await.map_err(|_|ServiceError::Unavailable)?;
             index = index.checked_add(1).ok_or(ServiceError::Conflict)?;
+            if detected {
+                let event = WorkerEvent::new(ironloom_workers::factory::WorkerEventData {
+                    worker_id: request.worker_id.clone(), turn_id: request.turn_id.clone(),
+                    item_id: request.item_id.clone(), assignment_id: request.assignment_id.clone(),
+                    inference_id: Some(request.inference_id.clone()), tool_call_id: None,
+                    kind: StreamKind::Progress, text: REPETITION_STOP_REASON.into(),
+                    usage: None, state: None,
+                }).map_err(ServiceError::Validation)?;
+                observations.send(ResponseObservation {
+                    index, state: InferenceState::Running, event: Some(event),
+                    message: response.message().map_err(ServiceError::Validation)?,
+                    usage: response.usage().cloned(),
+                }).await.map_err(|_|ServiceError::Unavailable)?;
+                index = index.checked_add(1).ok_or(ServiceError::Conflict)?;
+            }
             if terminal {
+                if repetition {
+                    return Err(ServiceError::Validation(validation::ValidationErrors::field("repetition_window", REPETITION_STOP_REASON)));
+                }
                 return response.finish().map_err(ServiceError::Validation);
             }
         }

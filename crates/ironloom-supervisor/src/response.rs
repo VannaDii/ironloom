@@ -30,6 +30,21 @@ pub struct ResponseAccumulator {
     calls: Vec<ToolInvocation>,
     usage: Option<Usage>,
     terminal: Option<StreamKind>,
+    repetition_window: u64,
+    repetition: bool,
+}
+fn repeated_suffix(text: &str, window: u64) -> bool {
+    let Ok(window) = usize::try_from(window) else {
+        return false;
+    };
+    let Some(required) = window.checked_mul(2) else {
+        return false;
+    };
+    if window == 0 || text.len() < required {
+        return false;
+    }
+    let tail: Vec<_> = text.chars().rev().take(required).collect();
+    tail.len() == required && tail[..window] == tail[window..]
 }
 fn invalid(field: &str) -> ValidationErrors {
     ValidationErrors::field(field, "invalid_normalized_response")
@@ -49,6 +64,8 @@ impl ResponseAccumulator {
             calls: vec![],
             usage: None,
             terminal: None,
+            repetition_window: request.controls.repetition_window.get(),
+            repetition: false,
         }
     }
     /// Checks fixed identities and complete-call shape before accumulating any generated content.
@@ -64,7 +81,14 @@ impl ResponseAccumulator {
             return Err(invalid("identity"));
         }
         match event.kind {
-            StreamKind::TextDelta => self.text.push_str(&event.text),
+            StreamKind::TextDelta => {
+                for character in event.text.chars() {
+                    self.text.push(character);
+                    if !self.repetition {
+                        self.repetition = repeated_suffix(&self.text, self.repetition_window);
+                    }
+                }
+            }
             StreamKind::ToolReady => {
                 let call: ToolInvocation = decode(event.text.as_bytes())?;
                 if event.tool_call_id.as_ref() != Some(&call.tool_call_id)
@@ -95,6 +119,11 @@ impl ResponseAccumulator {
             _ => return Err(invalid("kind")),
         }
         Ok(self.terminal.is_some())
+    }
+    /// Reports two adjacent identical configured windows of Unicode text characters.
+    /// This is a cancellation signal, never proof that repetitive content is invalid or stopped.
+    pub fn repetition_detected(&self) -> bool {
+        self.repetition
     }
     /// Returns the current assistant content for immutable history versions, without asserting finality.
     pub fn message(
@@ -175,6 +204,32 @@ mod tests {
         output.kind = StreamKind::Usage;
         output.usage = Some(usage);
         WorkerEvent::new(output).unwrap()
+    }
+    #[test]
+    fn configured_repetition_window_changes_signal_independently_of_chunking_and_usage() {
+        for (window, detected) in [(3, true), (4, false)] {
+            let mut input = serde_json::to_value(request()).unwrap();
+            input["controls"]["repetition_window"] = serde_json::json!(window.to_string());
+            let request: InferenceRequest = decode(&serde_json::to_vec(&input).unwrap()).unwrap();
+            for chunks in [vec!["aλ🙂aλ🙂"], vec!["aλ", "🙂a", "λ🙂"]] {
+                let mut response = ResponseAccumulator::new(&request);
+                response.observe(&usage(&request, 6)).unwrap();
+                for chunk in chunks {
+                    response
+                        .observe(&event(&request, "text_delta", chunk))
+                        .unwrap();
+                }
+                assert_eq!(response.repetition_detected(), detected);
+                assert_eq!(
+                    response.message().unwrap().unwrap().text.as_deref(),
+                    Some("aλ🙂aλ🙂")
+                );
+                assert_eq!(response.usage().unwrap().output_tokens.unwrap().get(), 6);
+                assert!(!response.termination_confirmed());
+            }
+        }
+        assert!(!repeated_suffix("ordinary nonrepeating output", 3));
+        assert!(!repeated_suffix("xx", u64::MAX));
     }
     #[test]
     fn only_complete_correlated_calls_survive_successful_response_and_usage_is_latest_cumulative() {

@@ -527,7 +527,7 @@ impl Fixture {
         let configured=self.backend.configure(self.session.clone(),serde_json::from_value(json!({
             "command_id":format!("configure-{name}"),"project_id":project,"expected_revision":"1","changes":{
                 "endpoints":[{"provider":"fixture","base":base,"dialect":"responses","billing":billing,"streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
-                "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":if name=="opening-timeout" {"1000"} else {"60000"},"repetition_window":"16"},"credential_id":credential,"billing":billing,"engine":null,"device_bindings":[]}],
+                "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":if name=="opening-timeout" {"1000"} else {"60000"},"repetition_window":if name=="repetition-wide" {"64"} else {"16"}},"credential_id":credential,"billing":billing,"engine":null,"device_bindings":[]}],
                 "roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
             }
         })).unwrap()).await.unwrap();
@@ -1629,6 +1629,119 @@ async fn lost_owner_after_preparation_never_opens_provider() {
     pool.close().await;
     drop(fixture);
     store.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; deterministic provider only"]
+async fn configured_repetition_cancels_only_the_matching_stream_and_retains_output() {
+    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("ironloom_repetition_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut uri = url::Url::parse(&base).unwrap();
+    uri.set_path(&name);
+    let store = Store::connect(uri.as_str()).await.unwrap();
+    let mut fixture = Box::pin(Fixture::open(store.clone())).await;
+    fixture
+        .provider
+        .terminal_on_cancel
+        .store(true, Ordering::SeqCst);
+    let text = "abcdefghijklmnop".repeat(2);
+    for (label, cancelled) in [("repetition-narrow", true), ("repetition-wide", false)] {
+        let mut case = Box::pin(fixture.case(label)).await;
+        let sender = fixture
+            .provider
+            .streams
+            .lock()
+            .unwrap()
+            .get(&case.request.inference_id)
+            .unwrap()
+            .sender
+            .clone();
+        sender
+            .send(response_event(&case.request, "started", ""))
+            .await
+            .unwrap();
+        // Build the normalized usage event directly: unknown values remain unknown.
+        let counters = json!({"inference_id":case.request.inference_id,"input_tokens":"10","output_tokens":"32","cached_tokens":null,"basis":"reported","billing":case.request.selection.billing,"cost_micros":null,"currency":null,"calculation_basis":null});
+        let mut event =
+            serde_json::to_value(response_event(&case.request, "progress", "")).unwrap();
+        event["kind"] = json!("usage");
+        event["usage"] = counters;
+        sender
+            .send(serde_json::from_value(event).unwrap())
+            .await
+            .unwrap();
+        for chunk in ["abcdefghijklmnop", "abcdefghijklmnop"] {
+            sender
+                .send(response_event(&case.request, "text_delta", chunk))
+                .await
+                .unwrap();
+        }
+        if !cancelled {
+            sender
+                .send(response_event(&case.request, "completed", ""))
+                .await
+                .unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut case.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_err(), cancelled);
+        if let Ok(response) = result {
+            assert_eq!(response.text.as_deref(), Some(text.as_str()));
+            assert_eq!(response.usage.unwrap().output_tokens.unwrap().get(), 32);
+        }
+        let record = store
+            .inference_record(&case.request.inference_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.state,
+            if cancelled {
+                ironloom_storage::postgres::requests::InferenceState::TerminationConfirmed
+            } else {
+                ironloom_storage::postgres::requests::InferenceState::Completed
+            }
+        );
+        let events = store.events(&case.conversation, 0, 1000).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row["event"]["text"] == "repetition_window_exceeded")
+                .count(),
+            usize::from(cancelled)
+        );
+        let output: String = events
+            .iter()
+            .filter(|row| row["event"]["kind"] == "text_delta")
+            .map(|row| row["event"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(output, text);
+        assert!(
+            events
+                .iter()
+                .any(|row| row["event"]["usage"]["output_tokens"] == "32")
+        );
+        fixture
+            .provider
+            .streams
+            .lock()
+            .unwrap()
+            .remove(&case.request.inference_id);
+    }
+    store.close().await;
+    drop(fixture);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
         .execute(&admin)
         .await

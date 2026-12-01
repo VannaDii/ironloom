@@ -242,7 +242,7 @@
           "$ref": "#/$defs/Counter"
         },
         "repetition_window": {
-          "description": "Incremental monitoring window; unavailable on nonstreaming engines.",
+          "description": "Unicode text characters per window; two equal adjacent windows signal cancellation.\nIncremental monitoring is unavailable on nonstreaming engines.",
           "$ref": "#/$defs/Counter"
         }
       },
