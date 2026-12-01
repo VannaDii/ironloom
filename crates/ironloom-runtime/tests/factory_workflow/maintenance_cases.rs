@@ -1,10 +1,13 @@
 //! Real producer commits, independent pool admission rejection and owned recovery settlement.
 use super::*;
 use ironloom_storage::postgres::GrantDisposition;
-use ironloom_storage::postgres::changes::{Change, ChangeDelivery, ChangeScope};
+use ironloom_storage::postgres::changes::{
+    CHANGE_PAGE_LIMIT, Change, ChangeCursor, ChangeDelivery, ChangeScope,
+};
 use sqlx::ConnectOptions;
 
 const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 async fn applied(store: &Store, worker: &str) {
     let mut events = store
@@ -87,7 +90,77 @@ pub(super) async fn run(
         )
         .await
         .unwrap();
-    backend.command(session.clone(),serde_json::from_value(json!({"command_id":"maintenance-input","project_id":project,"expected_revision":conversation.revision,"action":{"type":"input","data":{"conversation_id":conversation.session.conversation_id,"text":"Observe committed permission effects"}}})).unwrap()).await.unwrap();
+    let input: Command = serde_json::from_value(json!({"command_id":"maintenance-input","project_id":project,"expected_revision":conversation.revision,"action":{"type":"input","data":{"conversation_id":conversation.session.conversation_id,"text":"Observe committed permission effects"}}})).unwrap();
+    let installation_scope = ChangeScope::Installation(
+        InstallationId::new(store.installation().await.unwrap().0.as_str()).unwrap(),
+    );
+    let before = store
+        .get_with_change_cursor(
+            "conversation",
+            &id(conversation.session.conversation_id.as_str()),
+            &installation_scope,
+        )
+        .await
+        .unwrap();
+    let mut blocker = admin.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+        .bind(serde_json::to_string(&installation_scope).unwrap())
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let blocked = tokio::spawn({
+        let backend = backend.clone();
+        let session = session.clone();
+        let input = input.clone();
+        async move { backend.command(session, input).await }
+    });
+    tokio::time::timeout(BOUND, async { loop {
+        let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')").bind(blocker_pid).fetch_one(&admin).await.unwrap();
+        if waiting { break; }
+        tokio::time::sleep(LOCK_OBSERVATION_INTERVAL).await;
+    }}).await.expect("actual Input enqueue waits on its new Installation head");
+    let owner = Relationship::new(
+        format!("operator:{}", session.operator_id.as_str()),
+        "owner",
+        format!("project:{}", project.as_str()),
+    )
+    .unwrap();
+    authority
+        .authority
+        .write(vec![], vec![owner.clone()])
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    assert!(
+        matches!(
+            tokio::time::timeout(BOUND, blocked).await.unwrap().unwrap(),
+            Err(ServiceError::Authentication(AuthenticationError::Forbidden))
+        ),
+        "current Operate revoked during event-head wait must roll back Input and its outbox event"
+    );
+    let after = store
+        .get_with_change_cursor(
+            "conversation",
+            &id(conversation.session.conversation_id.as_str()),
+            &installation_scope,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.0.unwrap().body, before.0.unwrap().body);
+    assert_eq!(
+        after.1, before.1,
+        "denied Input rolls back the complete feed scope set"
+    );
+    authority
+        .authority
+        .write(vec![owner], vec![])
+        .await
+        .unwrap();
+    backend.command(session.clone(), input).await.unwrap();
     let claim = store
         .claim_next(
             &infrastructure.node_id,
@@ -159,6 +232,53 @@ pub(super) async fn run(
         "actual original receipt settles even after stop admission"
     );
     drop(guard);
+    let cursor = ChangeCursor {
+        scope: ChangeScope::Installation(
+            InstallationId::new(store.installation().await.unwrap().0.as_str()).unwrap(),
+        ),
+        sequence: 0,
+    };
+    let committed = store.changes(&cursor, CHANGE_PAGE_LIMIT).await.unwrap();
+    let count = |operation: &str| {
+        committed.iter().filter(|event| matches!(&event.change, Change::GrantIntentChanged { operation: actual } if actual.as_str() == operation)).count()
+    };
+    assert_eq!(
+        count(conversation.session.conversation_id.as_str()),
+        2,
+        "actual conversation parent enqueue and completion, no receipt replay writes"
+    );
+    assert_eq!(
+        count(claim.assignment_id.as_str()),
+        2,
+        "actual assignment parent enqueue and completion"
+    );
+    for worker in [
+        "maintenance-startup-worker",
+        "maintenance-event-worker",
+        "maintenance-reconnect-worker",
+        "maintenance-held-worker",
+    ] {
+        assert_eq!(
+            count(worker),
+            3,
+            "one actual worker enqueue, admission and confirmed receipt"
+        );
+    }
+    assert_eq!(committed.iter().filter(|event| matches!(&event.change, Change::GrantIntentChanged {operation} if operation.as_str().starts_with("credential:"))).count(), 3, "fixture public credential creation commits its exact enqueue/admission/receipt events");
+    assert_eq!(
+        backend.recover_grants().await.unwrap(),
+        0,
+        "completed originals are not admitted again"
+    );
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        committed.len(),
+        "completed replay emits no phantom change"
+    );
     sqlx::query(
         "DROP TRIGGER reject_direct_maintenance_admission ON ironloom.authorization_outbox",
     )
