@@ -1205,6 +1205,7 @@ struct ScriptStop {
 struct ScriptKernel {
     stop_gate: std::sync::Mutex<Option<Arc<ScriptStop>>>,
     alive: AtomicBool,
+    fail_stop: AtomicBool,
     active: std::sync::Mutex<Option<InferenceId>>,
     requests: std::sync::Mutex<Vec<InferenceRequest>>,
     outputs: std::sync::Mutex<
@@ -1266,6 +1267,9 @@ impl ironloom_models::engines::runtime::Kernel for ScriptKernel {
             if let Some(gate) = gate {
                 gate.entered.add_permits(1);
                 gate.release.acquire().await.unwrap().forget();
+            }
+            if self.fail_stop.load(Ordering::SeqCst) {
+                return Err(ironloom_models::providers::AdapterError::Unavailable);
             }
             self.alive.store(false, Ordering::SeqCst);
             Ok(())
@@ -1501,6 +1505,7 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
         .unwrap()
         .clone();
     sender.send(decode(json!({"worker_id":request.worker_id,"turn_id":request.turn_id,"item_id":request.item_id,"assignment_id":request.assignment_id,"inference_id":request.inference_id,"tool_call_id":"physical-complete","kind":"tool_ready","text":call.to_string(),"usage":null,"state":null}))).await.unwrap();
+    drop(sender); // Release the fixture's extra producer so the original drain receives EOF.
     driver
         .kernel
         .finish(Some(ironloom_workers::factory::StreamKind::Completed))
@@ -5671,3 +5676,7 @@ async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_re
 
 #[path = "resource_admission/pool_policy_configuration.rs"]
 mod pool_policy_configuration;
+
+#[cfg(target_os = "linux")]
+#[path = "resource_admission/engine_shutdown.rs"]
+mod engine_shutdown;
