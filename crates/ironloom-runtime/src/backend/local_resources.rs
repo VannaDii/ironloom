@@ -18,16 +18,29 @@ impl LocalResourceComposition {
     pub fn backend(&self) -> Arc<FactoryBackend> {
         self.backend.clone()
     }
-    /// Stops metadata admission and joins the original observer before handing back retained engines.
-    /// The caller must finish those original engines before closing storage/dependencies.
-    pub async fn finish(mut self) -> Result<Arc<LocalEngineOwners>, ServiceError> {
+    /// Stops metadata admission and joins the original observer and engine cleanup before teardown.
+    /// Once called, cleanup remains owned even if its caller disappears. Original errors are retained.
+    pub async fn finish(mut self) -> Result<(), ServiceError> {
         self.stop.send_replace(true);
-        self.observation
-            .take()
-            .ok_or(ServiceError::Unavailable)?
-            .await
-            .map_err(|_| ServiceError::Unavailable)??;
-        Ok(self.owners.clone())
+        let observation = self.observation.take();
+        let owners = self.owners.clone();
+        tokio::spawn(async move {
+            let observer = async move {
+                match observation {
+                    Some(original) => original
+                        .await
+                        .map_err(|_| ServiceError::Unavailable)
+                        .and_then(|result| result),
+                    None => Err(ServiceError::Unavailable),
+                }
+            };
+            // Close engine admission while an existing observer read settles. Neither original
+            // cleanup is skipped on error, and their storage stays alive through both joins.
+            let (observed, stopped) = tokio::join!(observer, owners.shutdown());
+            observed.and(stopped)
+        })
+        .await
+        .map_err(|_| ServiceError::Unavailable)?
     }
 }
 impl Drop for LocalResourceComposition {

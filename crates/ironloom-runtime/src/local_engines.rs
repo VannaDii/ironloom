@@ -1,12 +1,13 @@
 //! Physical engine composition over existing central reservations and original owned lifetimes.
 use crate::{
     backend::{
-        EngineCallbacks, EngineHelperPolicy, EngineReservation, FactoryBackend,
-        ResourceWaitCapacity,
+        EngineCallbacks, EngineHelperPolicy, EngineLoadAdmission, EngineReservation,
+        FactoryBackend, ResourceWaitCapacity,
     },
     engine_lifetimes::{OwnedEngine, OwnedEngineProvider},
 };
-use ironloom_core::{ActorId, DeviceId, ResidentModelId, WorkerId};
+use futures_util::{FutureExt, future::Shared};
+use ironloom_core::{ActorId, BoxFuture, DeviceId, ResidentModelId, WorkerId};
 use ironloom_models::{
     engines::runtime::{Artifact, Driver, EngineAuthority, LocalEngine},
     factory::{EngineCapabilities, EngineRequirements},
@@ -15,8 +16,15 @@ use ironloom_models::{
 use ironloom_policy::resources::AdmissionFailure;
 use ironloom_service::factory::ServiceError;
 use ironloom_storage::postgres::dispatch::DispatchLease;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as ResidentMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::RwLock;
 
 /// The only resource shortages eligible for a durable unadmitted-role wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -146,11 +154,22 @@ enum PressureSource {
     Unregistered(Arc<ironloom_models::devices::native::NativeDevices>),
     Registered,
 }
+// Both entries retain only this service's exact original work, never historical adoption.
+#[derive(Clone)]
+enum ResidentHandle {
+    Unstarted(Arc<FactoryBackend>, EngineLoadAdmission),
+    Engine(Arc<OwnedEngine>),
+}
+type Shutdown = Shared<BoxFuture<'static, Result<(), ServiceError>>>;
+
 /// Service-owned original engine handles with an explicitly selected pressure source mode.
 pub struct LocalEngineOwners {
     installations: Vec<Arc<dyn LocalEngineInstallation>>,
     observer: PressureSource,
-    residents: Mutex<BTreeMap<ResidentModelId, Arc<OwnedEngine>>>,
+    residents: Arc<ResidentMutex<BTreeMap<ResidentModelId, ResidentHandle>>>,
+    closing: AtomicBool,
+    preparations: Arc<RwLock<()>>,
+    shutdown: ResidentMutex<Option<Shutdown>>,
 }
 impl LocalEngineOwners {
     /// Captures explicitly installed drivers without discovery, reservation or model execution.
@@ -166,7 +185,10 @@ impl LocalEngineOwners {
         Ok(Self {
             installations,
             observer: PressureSource::Unconfigured,
-            residents: Mutex::new(BTreeMap::new()),
+            residents: Arc::new(ResidentMutex::new(BTreeMap::new())),
+            closing: AtomicBool::new(false),
+            preparations: Arc::new(RwLock::new(())),
+            shutdown: ResidentMutex::new(None),
         })
     }
 
@@ -198,6 +220,7 @@ impl LocalEngineOwners {
         binding: &crate::backend::EngineRequestBinding,
         requirements: &EngineRequirements,
     ) -> Result<EngineReservation, ServiceError> {
+        self.require_open()?;
         match &self.observer {
             PressureSource::Registered => {
                 backend
@@ -216,16 +239,25 @@ impl LocalEngineOwners {
         backend: &FactoryBackend,
         constrained: &[DeviceId],
     ) -> Result<bool, ServiceError> {
+        self.require_open()?;
+        let _preparation = self.preparations.read().await;
+        self.require_open()?;
         for candidate in backend.engine_eviction_order(constrained).await? {
+            self.require_open()?;
             let owner = self
                 .residents
                 .lock()
-                .await
+                .map_err(|_| ServiceError::Unavailable)?
                 .get(&candidate.resident_id)
                 .cloned();
-            let Some(owner) = owner else { continue };
+            let Some(ResidentHandle::Engine(owner)) = owner else {
+                continue;
+            };
             owner.evict().await.map_err(|_| ServiceError::Unavailable)?;
-            self.residents.lock().await.remove(&candidate.resident_id);
+            self.residents
+                .lock()
+                .map_err(|_| ServiceError::Unavailable)?
+                .remove(&candidate.resident_id);
             return Ok(true);
         }
         Ok(false)
@@ -241,7 +273,13 @@ impl LocalEngineOwners {
         let Some(resident) = backend.resource_wait_ready_resident(load, binding).await? else {
             return Ok(false);
         };
-        Ok(self.residents.lock().await.contains_key(&resident))
+        Ok(matches!(
+            self.residents
+                .lock()
+                .map_err(|_| ServiceError::Unavailable)?
+                .get(&resident),
+            Some(ResidentHandle::Engine(_))
+        ))
     }
 
     /// Refreshes invalidated wait pressure through this service's existing selected observer.
@@ -268,7 +306,7 @@ impl LocalEngineOwners {
             if self
                 .residents
                 .lock()
-                .await
+                .map_err(|_| ServiceError::Unavailable)?
                 .contains_key(&candidate.resident_id)
             {
                 return Ok(true);
@@ -306,6 +344,9 @@ impl LocalEngineOwners {
         role: ActorId,
         brief: &str,
     ) -> Result<LocalPreparation, ServiceError> {
+        self.require_open()?;
+        let _preparation = self.preparations.read().await;
+        self.require_open()?;
         let binding = backend
             .prepare_role_engine(claim, worker, role, brief)
             .await?;
@@ -319,6 +360,7 @@ impl LocalEngineOwners {
         let requirements = installed
             .requirements(&artifact)
             .map_err(|_| ServiceError::Unavailable)?;
+        self.require_open()?;
         let admission = match backend.reuse_ready_engine(&binding, &requirements).await? {
             Some(admission) => admission,
             None => {
@@ -350,14 +392,19 @@ impl LocalEngineOwners {
                         let owner = self
                             .residents
                             .lock()
-                            .await
+                            .map_err(|_| ServiceError::Unavailable)?
                             .get(&candidate.resident_id)
                             .cloned();
-                        let Some(owner) = owner else { continue };
+                        let Some(ResidentHandle::Engine(owner)) = owner else {
+                            continue;
+                        };
                         if owner.evict().await.is_err() {
                             continue;
                         }
-                        self.residents.lock().await.remove(&candidate.resident_id);
+                        self.residents
+                            .lock()
+                            .map_err(|_| ServiceError::Unavailable)?
+                            .remove(&candidate.resident_id);
                         self.refresh_wait_pressure(&backend).await?;
                         attempt = self
                             .reserve_capacity(&backend, &binding, &requirements)
@@ -372,6 +419,17 @@ impl LocalEngineOwners {
                 }
                 match attempt {
                     EngineReservation::Admitted(admission) => admission,
+                    EngineReservation::Fresh(admission) => {
+                        // No await between the committing result and retaining its no-start proof.
+                        self.residents
+                            .lock()
+                            .map_err(|_| ServiceError::Unavailable)?
+                            .insert(
+                                admission.resident_id.clone(),
+                                ResidentHandle::Unstarted(backend.clone(), admission.clone()),
+                            );
+                        admission
+                    }
                     EngineReservation::Capacity(AdmissionFailure::Memory, revision) => {
                         return Ok(LocalPreparation::Waiting(
                             ResourceWaitReason::Memory,
@@ -398,41 +456,145 @@ impl LocalEngineOwners {
                 }
             }
         };
-        let owner = {
-            let mut residents = self.residents.lock().await;
-            match residents.get(&admission.resident_id) {
-                Some(owner) => owner.clone(),
-                None => {
-                    // A durable Ready allocation alone cannot manufacture a replacement handle.
-                    backend
-                        .engine_original_loading(&binding, &admission)
-                        .await?;
-                    let callbacks =
-                        EngineCallbacks::new(backend.clone(), binding.clone(), admission.clone());
-                    let callbacks = match installed.helper() {
-                        Some(helper) => callbacks.with_helper(helper),
-                        None => callbacks,
-                    };
-                    let callbacks = Arc::new(callbacks);
-                    let driver = installed
-                        .driver(callbacks.clone())
-                        .map_err(|_| ServiceError::Unavailable)?;
-                    if driver.capabilities() != capabilities {
-                        return Err(ServiceError::Conflict);
-                    }
-                    let engine = Arc::new(LocalEngine::new(driver, callbacks));
-                    let owner =
-                        OwnedEngine::new(backend, binding.clone(), admission.clone(), engine);
-                    residents.insert(admission.resident_id, owner.clone());
+        let retained = self
+            .residents
+            .lock()
+            .map_err(|_| ServiceError::Unavailable)?
+            .get(&admission.resident_id)
+            .cloned();
+        let owner = match retained {
+            Some(ResidentHandle::Engine(owner)) => owner,
+            None => return Err(ServiceError::Unavailable),
+            Some(ResidentHandle::Unstarted(_, _)) => {
+                // A missing historical handle cannot be turned into no-start proof.
+                // Keep a freshly committed entry even if closing/authority/constructor fails.
+                self.require_open()?;
+                backend
+                    .engine_original_loading(&binding, &admission)
+                    .await?;
+                self.require_open()?;
+                let callbacks =
+                    EngineCallbacks::new(backend.clone(), binding.clone(), admission.clone());
+                let callbacks = match installed.helper() {
+                    Some(helper) => callbacks.with_helper(helper),
+                    None => callbacks,
+                };
+                let callbacks = Arc::new(callbacks);
+                let driver = installed
+                    .driver(callbacks.clone())
+                    .map_err(|_| ServiceError::Unavailable)?;
+                if driver.capabilities() != capabilities {
+                    return Err(ServiceError::Conflict);
+                }
+                let engine = Arc::new(LocalEngine::new(driver, callbacks));
+                let owner = OwnedEngine::new(backend, binding.clone(), admission.clone(), engine);
+                let mut residents = self
+                    .residents
+                    .lock()
+                    .map_err(|_| ServiceError::Unavailable)?;
+                // Existing Ready reuse is handled above; a missing historical Loading handle
+                // still requires the existing original-loading check, never a guessed release.
+                if let Some(ResidentHandle::Engine(existing)) =
+                    residents.get(&admission.resident_id)
+                {
+                    existing.clone()
+                } else {
+                    residents.insert(admission.resident_id, ResidentHandle::Engine(owner.clone()));
                     owner
                 }
             }
         };
+        if self.closing.load(Ordering::Acquire) {
+            owner.close().map_err(|_| ServiceError::Unavailable)?;
+            return Err(ServiceError::Unavailable);
+        }
         owner
             .provider(binding)
             .await
             .map(LocalPreparation::Ready)
             .map_err(|_| ServiceError::Unavailable)
+    }
+
+    fn require_open(&self) -> Result<(), ServiceError> {
+        if self.closing.load(Ordering::Acquire) {
+            Err(ServiceError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Prevents new preparations/openings and joins every retained original load, output drain,
+    /// physical stop and residency renewal before service storage may close. The original cleanup
+    /// starts before awaiting preparations; caller cancellation cannot discard that continuation.
+    /// Later callers join its same result. Failure retains uncertainty; it is not release proof.
+    pub async fn shutdown(&self) -> Result<(), ServiceError> {
+        let cleanup = {
+            let mut retained = self
+                .shutdown
+                .lock()
+                .map_err(|_| ServiceError::Unavailable)?;
+            match &*retained {
+                Some(cleanup) => cleanup.clone(),
+                None => {
+                    self.closing.store(true, Ordering::Release);
+                    {
+                        let residents = self
+                            .residents
+                            .lock()
+                            .map_err(|_| ServiceError::Unavailable)?;
+                        for handle in residents.values() {
+                            if let ResidentHandle::Engine(owner) = handle {
+                                owner.close().map_err(|_| ServiceError::Unavailable)?;
+                            }
+                        }
+                    }
+                    let residents = self.residents.clone();
+                    let preparations = self.preparations.clone();
+                    // Start the same original cleanup before its caller can disappear at an await.
+                    let original = tokio::spawn(async move {
+                        let _preparations = preparations.write_owned().await;
+                        let originals: Vec<_> = residents
+                            .lock()
+                            .map_err(|_| ServiceError::Unavailable)?
+                            .values()
+                            .cloned()
+                            .collect();
+                        let outcomes = futures_util::future::join_all(originals.into_iter().map(
+                            |handle| async move {
+                                match handle {
+                                    ResidentHandle::Engine(owner) => owner
+                                        .shutdown()
+                                        .await
+                                        .map_err(|_| ServiceError::Unavailable),
+                                    // Only our exact newly committed reservation can reach this entry. The closed
+                                    // admission gate and joined preparation prove no load can still begin.
+                                    ResidentHandle::Unstarted(backend, admission) => {
+                                        backend.engine_unloaded(&admission).await
+                                    }
+                                }
+                            },
+                        ))
+                        .await;
+                        if outcomes.iter().any(Result::is_err) {
+                            Err(ServiceError::Unavailable)
+                        } else {
+                            residents
+                                .lock()
+                                .map_err(|_| ServiceError::Unavailable)?
+                                .clear();
+                            Ok(())
+                        }
+                    });
+                    let cleanup =
+                        async move { original.await.map_err(|_| ServiceError::Unavailable)? }
+                            .boxed()
+                            .shared();
+                    *retained = Some(cleanup.clone());
+                    cleanup
+                }
+            }
+        };
+        cleanup.await
     }
 }
 
