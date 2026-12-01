@@ -244,7 +244,6 @@ async fn serve_selected(
     let local = backend
         .start_local_resources(
             node.roots.models.clone().into(),
-            #[cfg(target_os = "linux")]
             compiled_local_installations()?,
             devices,
         )
@@ -395,18 +394,23 @@ fn materialized_metal_runner(
     .map_err(|_| StartupError)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn compiled_local_installations()
 -> Result<Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>>, StartupError> {
-    let Some(capabilities) =
-        ironloom_models::engines::compiled_mistral_capabilities().map_err(|_| StartupError)?
-    else {
-        return Ok(vec![]);
-    };
-    Ok(vec![Arc::new(
-        crate::local_engines::PinnedMistralInstallation::new(capabilities)
-            .map_err(|_| StartupError)?,
-    )])
+    let profiles = [
+        ironloom_models::engines::compiled_mistral_capabilities(),
+        ironloom_models::engines::compiled_mistral_metal_capabilities(),
+    ];
+    let mut installations: Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>> = Vec::new();
+    for profile in profiles {
+        if let Some(capabilities) = profile.map_err(|_| StartupError)? {
+            installations.push(Arc::new(
+                crate::local_engines::PinnedMistralInstallation::new(capabilities)
+                    .map_err(|_| StartupError)?,
+            ));
+        }
+    }
+    Ok(installations)
 }
 #[cfg(target_os = "linux")]
 type MaintenanceTask = tokio::task::JoinHandle<Result<(), ironloom_service::factory::ServiceError>>;

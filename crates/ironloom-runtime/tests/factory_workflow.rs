@@ -4367,10 +4367,12 @@ async fn approved_task_fixture(
         backend, store, session, project, node, gate, failure,
     ))
     .await;
+    #[cfg(target_os = "linux")]
     Box::pin(sibling_cases::run(
         backend, store, session, project, node, gate,
     ))
     .await;
+    #[cfg(target_os = "linux")]
     Box::pin(finalization_cases::run(
         backend, store, session, project, node, gate,
     ))

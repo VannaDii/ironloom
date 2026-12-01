@@ -97,13 +97,13 @@ mod local_resources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local_resources::LocalResourceComposition;
 mod resources;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use resources::EngineReservation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod resource_wait;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use resource_wait::ResourceWaitCapacity;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use resource_wait::{ResourceWaitWaker, ResourceWakeProgress};
 pub(crate) use resources::InferenceAdmission;
 mod role_authority;
@@ -159,7 +159,7 @@ pub struct FactoryBackend {
     reader_shutdown: tokio::sync::watch::Sender<bool>,
     owner_leases: owner_lease::OwnerLeases,
     local_resources: Option<Arc<LocalResources>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
     #[cfg(target_os = "linux")]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
@@ -248,7 +248,7 @@ impl FactoryBackend {
             reader_shutdown: tokio::sync::watch::channel(false).0,
             owner_leases: owner_lease::OwnerLeases::default(),
             local_resources: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_engines: std::sync::Weak::new(),
             #[cfg(target_os = "linux")]
             command_runner: None,
@@ -274,7 +274,7 @@ impl FactoryBackend {
 
     /// Installs the service's retained physical handle owner without creating a reference cycle.
     /// The composition root must retain the strong owner; a missing owner never triggers fallback.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_local_engines(
         mut self,
         owners: &Arc<crate::local_engines::LocalEngineOwners>,
