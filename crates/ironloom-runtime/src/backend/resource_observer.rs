@@ -13,6 +13,7 @@ pub struct SharedResourceObserver {
     task: Option<JoinHandle<Result<(), ServiceError>>>,
 }
 impl SharedResourceObserver {
+    /// Lets the owning composition signal the same original task without dropping its join.
     pub(super) fn stop_signal(&self) -> watch::Sender<bool> {
         self.stop.clone()
     }

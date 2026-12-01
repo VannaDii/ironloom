@@ -154,3 +154,120 @@ async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_rea
     drop(reader);
     database.cleanup(fixture).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; metadata composition preserves an original uncertain reservation"]
+async fn saved_policy_composition_preserves_original_uncertain_residency_and_reservations() {
+    let (fixture, database) = fresh_fixture(120_000).await;
+    let binding = fixture.case("composition-original", "4096").await;
+    let admission = fixture
+        .backend
+        .reserve_engine(&binding, &requirements())
+        .await
+        .unwrap();
+    fixture.backend.engine_uncertain(&admission).await.unwrap();
+    let before = catalog_state(&fixture.store).await.1;
+    assert!(
+        !before["ledger"]["reservations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(before["ledger"]["residents"][0]["state"], "uncertain");
+    let reader = Arc::new(ScriptedRefreshRead::default());
+    let devices = Arc::new(NativeDevices::new(
+        HostId::new("host").unwrap(),
+        Probe::Nvidia,
+        reader.clone(),
+    ));
+    let mut events = fixture
+        .store
+        .subscribe_current_changes(ChangeScope::ResourceObserver(HostId::new("host").unwrap()))
+        .await
+        .unwrap();
+    let composition = FactoryBackend::new(
+        fixture.store.clone(),
+        database.auth.clone(),
+        fixture.grants.clone(),
+        BackendInfrastructure {
+            node_id: fixture.node.clone(),
+            projects_root: fixture.root.path().join("projects"),
+            providers: BTreeSet::new(),
+            engines: vec![],
+            devices: vec![],
+            sandbox_available: false,
+        },
+    )
+    .await
+    .unwrap()
+    .start_local_resources(
+        fixture.root.path().join("models"),
+        vec![],
+        Some(devices.clone()),
+    )
+    .await
+    .unwrap();
+    let backend = composition.backend();
+    tokio::time::timeout(BOUND, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    reader.release.add_permits(1);
+    tokio::time::timeout(BOUND, async {
+        loop {
+            events.next().await.unwrap();
+            if backend
+                .discovered_resource_views(&devices)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let settings = backend
+        .configuration(fixture.session.clone(), None)
+        .await
+        .unwrap();
+    backend.configure(fixture.session.clone(), decode(json!({"command_id":"composition-change-policy","project_id":null,"expected_revision":settings.revision,"changes":{"pool_policies":[{"pool_id":"gpu","headroom_bytes":"5","concurrency":"3","observation_max_age_ms":"120000"}]}}))).await.unwrap();
+    tokio::time::timeout(BOUND, reader.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let during = catalog_state(&fixture.store).await.1;
+    for field in ["fence", "reservations", "residents"] {
+        assert_eq!(
+            during["ledger"][field], before["ledger"][field],
+            "policy preserves original {field}"
+        );
+    }
+    assert_eq!(during["loads"], before["loads"]);
+    assert_eq!(during["ledger"]["pools"][0]["headroom_bytes"], "5");
+    assert_eq!(during["ledger"]["pools"][0]["total_bytes"], Value::Null);
+    let finish = tokio::spawn(async move { composition.finish().await });
+    reader.release.add_permits(1);
+    drop(
+        tokio::time::timeout(BOUND, finish)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    );
+    let after = catalog_state(&fixture.store).await.1;
+    for field in ["fence", "reservations", "residents"] {
+        assert_eq!(
+            after["ledger"][field], before["ledger"][field],
+            "capture/release cannot erase uncertain {field}"
+        );
+    }
+    drop(events);
+    drop(backend);
+    drop(devices);
+    drop(reader);
+    database.cleanup(fixture).await;
+}

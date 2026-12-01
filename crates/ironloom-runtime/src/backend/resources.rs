@@ -200,11 +200,13 @@ impl FactoryBackend {
         self.local_resources = Some(resources);
         self
     }
+    /// Distinguishes durable server bindings from the existing explicit fixture constructor.
     pub(super) fn registered_local_resources(&self) -> bool {
         self.local_resources
             .as_ref()
             .is_some_and(|local| local.registered.is_some())
     }
+    /// Projects canonical enrolled-host identities only; it never supplies allocation pressure.
     pub(super) fn configuration_catalog_devices(
         &self,
         catalog: Option<Record>,
@@ -259,6 +261,7 @@ impl FactoryBackend {
         }
         Ok(devices.into_values().collect())
     }
+    /// Reads device identity on the same already-authorized configuration command connection.
     pub(super) async fn configuration_batch_devices(
         &self,
         batch: &mut Batch,

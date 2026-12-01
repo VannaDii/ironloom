@@ -145,10 +145,23 @@ async fn observe(
                         Err(error)=>{signal.send_replace(true);let _=joined.await;return Err(error);},
                         Ok(true)=>{}
                     }
-                    let current = async {
+                    let update = async {
                         service.prepare_registered_resource_policies().await?;
                         service.resource_observer_schedule(&devices,&instance,false).await.map(|(binding,_)| binding)
-                    }.await;
+                    };
+                    tokio::pin!(update);
+                    let current = tokio::select! {
+                        biased;
+                        _=stop.changed()=> {
+                            signal.send_replace(true);
+                            // Preserve the already-started metadata transaction as well as the
+                            // physical read; stop propagation cannot wait behind a scope lock.
+                            let _=update.await;
+                            return joined.await;
+                        },
+                        result=&mut joined=> { let _=update.await; result?; completed=Some(binding.clone()); break; },
+                        result=&mut update=>result,
+                    };
                     let current = match current {
                         Ok(current) => current,
                         Err(error) => { signal.send_replace(true); let _=joined.await; return Err(error); }

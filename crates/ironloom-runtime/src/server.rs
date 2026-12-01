@@ -327,7 +327,6 @@ async fn serve_selected(
             .map_err(|_| StartupError)?
             .map_err(|_| StartupError);
         let result = result.and(maintenance_result);
-        authority.close_grant_reader().await;
         #[cfg(target_os = "linux")]
         let result = result.and(dispatch_result);
         result
@@ -335,6 +334,7 @@ async fn serve_selected(
     .await;
     #[cfg(target_os = "linux")]
     let serving = serving.and(local.finish().await.map(|_| ()).map_err(|_| StartupError));
+    authority.close_grant_reader().await;
     serving
 }
 #[cfg(target_os = "linux")]

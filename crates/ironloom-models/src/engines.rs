@@ -135,3 +135,38 @@ pub fn compiled_mistral_capabilities() -> Result<Option<EngineCapabilities>, Ada
     .map(Some)
     .map_err(|_| AdapterError::Unsupported)
 }
+
+#[cfg(test)]
+mod compiled_tests {
+    use super::*;
+    #[test]
+    fn compiled_profile_is_inert_exact_and_does_not_claim_unknown_support() {
+        let capabilities = compiled_mistral_capabilities().unwrap();
+        assert_eq!(capabilities.is_some(), cfg!(feature = "embedded-mistral"));
+        if let Some(capabilities) = capabilities {
+            assert_eq!(
+                capabilities.engine.version.as_str(),
+                compiled_mistral_revision().unwrap()
+            );
+            assert_eq!(capabilities.engine.backend.as_str(), "cpu");
+            assert_eq!(
+                capabilities
+                    .formats
+                    .iter()
+                    .map(|value| value.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["safetensors"]
+            );
+            assert!(capabilities.architectures.is_empty());
+            assert!(capabilities.quantizations.is_empty());
+            assert!(capabilities.max_context_tokens.is_none());
+            assert!(!capabilities.tools);
+            assert_eq!(
+                capabilities,
+                compiled_mistral_capabilities().unwrap().unwrap()
+            );
+            let driver = compiled_mistral_driver(capabilities.clone()).unwrap();
+            assert_eq!(driver.capabilities(), capabilities);
+        }
+    }
+}
