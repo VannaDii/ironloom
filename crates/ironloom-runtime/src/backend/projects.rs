@@ -947,10 +947,11 @@ impl FactoryBackend {
             GrantDisposition::Admitted => return Err(ServiceError::Unavailable),
             GrantDisposition::Prepared => {}
         }
+        guard.prepare_admission(operation).await.map_err(database)?;
         if *self.reader_shutdown.borrow() {
             return Err(ServiceError::Unavailable);
         }
-        guard.admit_intent(operation).await.map_err(database)?;
+        guard.commit_admission().await.map_err(database)?;
         self.authority
             .write(writes, vec![])
             .await

@@ -901,9 +901,11 @@ impl ResourceGrants {
         sqlx::query("SELECT operation_id,body,admitted_at IS NOT NULL AS admitted,completed_at IS NOT NULL AS applied FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2 ORDER BY operation_id COLLATE \"C\"")
             .bind(&self.kind).bind(self.id.as_str()).fetch_all(&mut *self.tx).await?.into_iter().map(grant_intent_record).collect()
     }
-    /// Commits exact pre-send admission on its owning connection, releasing the resource lock.
-    /// Any error, including a lost commit response, forbids transport; reconcile this exact ID.
-    pub async fn admit_intent(mut self, operation: &ActorId) -> Result<(), DatabaseError> {
+    /// Prepares this exact original admission and its event in the same uncommitted transaction.
+    /// This may wait on the event head. After it returns, the owner must perform its final current
+    /// authorization and stop checks before `commit_admission`; dropping this guard rolls back both.
+    /// No external transport is permitted before the admission commit succeeds.
+    pub async fn prepare_admission(&mut self, operation: &ActorId) -> Result<(), DatabaseError> {
         let changed = sqlx::query("UPDATE ironloom.authorization_outbox SET admitted_at=clock_timestamp() WHERE operation_id=$1 AND admitted_at IS NULL AND completed_at IS NULL AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
             .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).execute(&mut *self.tx).await?.rows_affected();
         if changed != 1 {
@@ -911,6 +913,12 @@ impl ResourceGrants {
         }
         let change = grant_change(&mut self.tx, operation).await?;
         changes::append(&mut self.tx, &[change]).await?;
+        Ok(())
+    }
+    /// Commits the prepared admission after the owner's final checks, with no event-head wait.
+    /// Only success permits transport. Any error, including a lost commit response, forbids send;
+    /// retain and reconcile the exact original operation rather than retrying unknown effects.
+    pub async fn commit_admission(self) -> Result<(), DatabaseError> {
         self.tx.commit().await?;
         Ok(())
     }

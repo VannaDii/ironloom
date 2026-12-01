@@ -578,10 +578,17 @@ impl FactoryBackend {
             .filter(|tuple| !after.contains(tuple))
             .cloned()
             .collect();
+        guard.prepare_admission(operation).await.map_err(database)?;
+        self.require(
+            &intent.operator_id,
+            resource(id, &project, &intent.previous_scope)?,
+            Permission::Manage,
+        )
+        .await?;
         if *self.reader_shutdown.borrow() {
             return Err(ServiceError::Unavailable);
         }
-        guard.admit_intent(operation).await.map_err(database)?;
+        guard.commit_admission().await.map_err(database)?;
         if !writes.is_empty() || !deletes.is_empty() {
             self.authority
                 .write(writes, deletes)

@@ -228,10 +228,22 @@ impl FactoryBackend {
         )
         .map_err(|_| ServiceError::Unavailable)?;
         // Commit original admission before transport; an unknown response must never regrant.
+        guard.prepare_admission(operation).await.map_err(database)?;
+        self.require(
+            &run.operator_id,
+            Resource::new(ResourceData {
+                kind: ResourceKind::Assignment,
+                id: actor(run.assignment_id.as_str())?,
+                project_id: Some(run.project_id.clone()),
+            })
+            .map_err(ServiceError::Validation)?,
+            Permission::Operate,
+        )
+        .await?;
         if *self.reader_shutdown.borrow() {
             return Err(ServiceError::Unavailable);
         }
-        guard.admit_intent(operation).await.map_err(database)?;
+        guard.commit_admission().await.map_err(database)?;
         self.authority
             .write(vec![delegation], vec![])
             .await

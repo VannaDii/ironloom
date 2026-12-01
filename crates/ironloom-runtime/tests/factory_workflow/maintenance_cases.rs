@@ -327,6 +327,130 @@ pub(super) async fn run(
         committed.len(),
         "completed replay emits no phantom change"
     );
+    // A new original is positively never admitted by the direct caller. Hold the actual event
+    // head during recovery admission, then stop/revoke before releasing that same SQL wait.
+    let blocked_worker = "maintenance-admission-guard-worker";
+    assert!(launch(blocked_worker).await.unwrap().is_err());
+    let mut original = store
+        .resource_grants("role_worker", &id(blocked_worker))
+        .await
+        .unwrap();
+    assert_eq!(
+        original
+            .intent(&id(blocked_worker))
+            .await
+            .unwrap()
+            .unwrap()
+            .disposition,
+        GrantDisposition::Prepared,
+        "the actual original enqueue must exist before admission is blocked"
+    );
+    drop(original);
+    for stop_during_wait in [false, true] {
+        let recovering = FactoryBackend::new(
+            store.clone(),
+            auth.clone(),
+            authority.clone(),
+            infrastructure.clone(),
+        )
+        .await
+        .unwrap();
+        let mut head = admin.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *head)
+            .await
+            .unwrap();
+        sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
+            .bind(serde_json::to_string(&installation_scope).unwrap())
+            .fetch_one(&mut *head)
+            .await
+            .unwrap();
+        let recovery = tokio::spawn({
+            let recovering = recovering.clone();
+            async move { recovering.recover_grants().await }
+        });
+        tokio::time::timeout(BOUND, async { loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')")
+                .bind(pid).fetch_one(&admin).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(LOCK_OBSERVATION_INTERVAL).await;
+        }}).await.expect("actual original admission must reach the blocked event head");
+        let owner = Relationship::new(
+            format!("operator:{}", session.operator_id.as_str()),
+            "owner",
+            format!("project:{}", project.as_str()),
+        )
+        .unwrap();
+        if stop_during_wait {
+            recovering.close_subscriptions();
+        } else {
+            authority
+                .authority
+                .write(vec![], vec![owner.clone()])
+                .await
+                .unwrap();
+        }
+        head.commit().await.unwrap();
+        let recovery_result = tokio::time::timeout(BOUND, recovery)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut original = store
+            .resource_grants("role_worker", &id(blocked_worker))
+            .await
+            .unwrap();
+        let disposition = original
+            .intent(&id(blocked_worker))
+            .await
+            .unwrap()
+            .unwrap()
+            .disposition;
+        drop(original);
+        let tuple = Relationship::new(
+            format!("worker:{blocked_worker}"),
+            "delegated",
+            format!("assignment:{}", claim.assignment_id.as_str()),
+        )
+        .unwrap();
+        let fga = reqwest::Client::new()
+            .post(format!(
+                "{}/stores/{}/read",
+                std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(),
+                store
+                    .get("authorization", &id("binding"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .body["store"]
+                    .as_str()
+                    .unwrap()
+            ))
+            .json(&json!({"tuple_key":serde_json::to_value(tuple).unwrap()}))
+            .send()
+            .await
+            .unwrap();
+        let body: serde_json::Value = fga.error_for_status().unwrap().json().await.unwrap();
+        assert!(
+            body["tuples"].as_array().unwrap().is_empty(),
+            "no transport grant may follow the denied admission"
+        );
+        assert!(recovery_result.is_err());
+        assert_eq!(
+            disposition,
+            GrantDisposition::Prepared,
+            "post-head stop or revoked authority must roll back tentative admission"
+        );
+        let events = store.changes(&cursor, CHANGE_PAGE_LIMIT).await.unwrap();
+        assert_eq!(events.iter().filter(|event| matches!(&event.change, Change::GrantIntentChanged {operation} if operation.as_str()==blocked_worker)).count(), 1,
+            "denied admission rolls back its event; only original enqueue remains");
+        if !stop_during_wait {
+            authority
+                .authority
+                .write(vec![owner], vec![])
+                .await
+                .unwrap();
+        }
+    }
     sqlx::query(
         "DROP TRIGGER reject_direct_maintenance_admission ON ironloom.authorization_outbox",
     )

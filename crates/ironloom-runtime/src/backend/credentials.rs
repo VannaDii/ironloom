@@ -876,10 +876,11 @@ impl FactoryBackend {
         // Admission commits on the owning connection before transport; pending original intent
         // excludes conflicting mutations even after this resource lock is released.
         // Its uncertainty can never be interpreted as permission to send the same effect again.
+        guard.prepare_admission(operation).await.map_err(database)?;
         if *self.reader_shutdown.borrow() {
             return Err(ServiceError::Unavailable);
         }
-        guard.admit_intent(operation).await.map_err(database)?;
+        guard.commit_admission().await.map_err(database)?;
         const GRANT_BATCH: usize = 100;
         for chunk in deletes.chunks(GRANT_BATCH) {
             self.authority

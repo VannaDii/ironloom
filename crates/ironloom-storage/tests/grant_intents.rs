@@ -98,8 +98,9 @@ async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_ex
         ),
         "no receipt before admission"
     );
-    let guard = store.resource_grants("credential", &id("a")).await.unwrap();
-    assert!(guard.admit_intent(&id("foreign")).await.is_err());
+    let mut guard = store.resource_grants("credential", &id("a")).await.unwrap();
+    assert!(guard.prepare_admission(&id("foreign")).await.is_err());
+    drop(guard);
     let mut prepared = store.resource_grants("credential", &id("a")).await.unwrap();
     assert_eq!(
         prepared
@@ -111,8 +112,30 @@ async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_ex
         GrantDisposition::Prepared,
         "scope loss before admission remains safe to resume"
     );
+    prepared.prepare_admission(&id("first")).await.unwrap();
     drop(prepared);
-    let guard = store.resource_grants("credential", &id("a")).await.unwrap();
+    let mut guard = store.resource_grants("credential", &id("a")).await.unwrap();
+    assert_eq!(
+        guard
+            .intent(&id("first"))
+            .await
+            .unwrap()
+            .unwrap()
+            .disposition,
+        GrantDisposition::Prepared,
+        "denied post-head checks roll back tentative admission"
+    );
+    drop(guard);
+    assert_eq!(
+        store
+            .changes(&cursor, CHANGE_PAGE_LIMIT)
+            .await
+            .unwrap()
+            .len(),
+        3,
+        "dropping a prepared admission also rolls back its event"
+    );
+    let mut guard = store.resource_grants("credential", &id("a")).await.unwrap();
     let waiter_store = store.clone();
     let waiter = tokio::spawn(async move {
         let mut guard = waiter_store
@@ -127,10 +150,10 @@ async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_ex
             .disposition
     });
     tokio::task::yield_now().await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        guard.admit_intent(&id("first")),
-    )
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        guard.prepare_admission(&id("first")).await?;
+        guard.commit_admission().await
+    })
     .await
     .unwrap()
     .unwrap();
@@ -154,9 +177,10 @@ async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_ex
         "pre-send commit survives caller loss; this does not inject a lost COMMIT acknowledgement"
     );
     assert!(
-        guard.admit_intent(&id("first")).await.is_err(),
+        guard.prepare_admission(&id("first")).await.is_err(),
         "admitted is not permission to retry"
     );
+    drop(guard);
     let guard = store.resource_grants("credential", &id("a")).await.unwrap();
     guard.complete_intent(&id("first")).await.unwrap();
     let mut guard = store.resource_grants("credential", &id("a")).await.unwrap();
