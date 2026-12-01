@@ -9,6 +9,8 @@ use ironloom_queue::factory::ExecutionState;
 pub(super) struct AssignmentRun {
     /// Stable assignment/worktree ownership scope.
     pub assignment_id: AssignmentId,
+    /// One logical run, created with Input and retained across continuation and claim attempts.
+    pub run_id: RunId,
     /// Immutable actual project.
     pub project_id: ProjectId,
     /// Immutable conversation.
@@ -265,6 +267,8 @@ impl FactoryBackend {
             ItemId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| ServiceError::Unavailable)?;
         let run = AssignmentRun {
             assignment_id: assignment.clone(),
+            run_id: RunId::new(uuid::Uuid::new_v4().to_string())
+                .map_err(|_| ServiceError::Unavailable)?,
             project_id: command.project_id.clone(),
             conversation_id: request.conversation_id.clone(),
             turn_id: turn.clone(),

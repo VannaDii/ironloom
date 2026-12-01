@@ -7,6 +7,7 @@ use ironloom_native::{
 use native_support::{NATIVE_CONNECTION_KIND, NativeConnectionRecord};
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const NATIVE_PAGE: i64 = 100;
 // Pinned upstream enrollment refresh margin; this is not an internal status polling interval.
@@ -59,7 +60,11 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         let (stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(run(self, home, downloads, feed, receiver));
+        let task = tokio::spawn(
+            run(self, home, downloads, feed, receiver)
+                .in_current_span()
+                .with_current_subscriber(),
+        );
         Ok(NativeConnections {
             stop,
             task: Some(task),
@@ -217,9 +222,14 @@ async fn run(
                 let selected_home = home.clone();
                 let downloads = downloads.clone();
                 let original = binding.clone();
-                let task = tokio::spawn(async move {
-                    drive(service, original, selected_home, downloads, receiver).await
-                });
+                let task =
+                    tokio::spawn(
+                        async move {
+                            drive(service, original, selected_home, downloads, receiver).await
+                        }
+                        .in_current_span()
+                        .with_current_subscriber(),
+                    );
                 active.insert(
                     binding.operator_id,
                     Active {

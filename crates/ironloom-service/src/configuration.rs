@@ -171,7 +171,7 @@ mod tests {
         };
         let base:ConfigurationSnapshot=serde_json::from_value(serde_json::json!({
             "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
-            "roles":[{"role_id":"planner","enabled":true,"model_profile_id":"remote-profile","reasoning_applicable":true,"reasoning_effort":"medium","device_bindings":[],"instructions_id":"planner"}],
+            "roles":[{"name":"Fixture worker","role_id":"planner","enabled":true,"model_profile_id":"remote-profile","reasoning_applicable":true,"reasoning_effort":"medium","device_bindings":[],"instructions_id":"planner"}],
             "models":[{"profile_id":"remote-profile","provider":"fixture-provider","model_id":"explicit-model","generation_controls":{"max_output_tokens":"100","max_duration_ms":"1000","repetition_window":"20"},"credential_id":null,"billing":"api_key","engine":null,"device_bindings":[]}],
             "device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
         })).unwrap();
@@ -347,7 +347,7 @@ mod tests {
     fn local_readiness_obeys_effective_profile_role_and_device_restrictions() {
         let base:ConfigurationSnapshot=serde_json::from_value(serde_json::json!({
             "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
-            "roles":[{"role_id":"planner","enabled":true,"model_profile_id":"local-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"planner"}],
+            "roles":[{"name":"Fixture worker","role_id":"planner","enabled":true,"model_profile_id":"local-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"planner"}],
             "models":[{"profile_id":"local-profile","provider":"local","model_id":"verified-fixture","generation_controls":{"max_output_tokens":"100","max_duration_ms":"1000","repetition_window":"20"},"credential_id":null,"billing":"local_estimate","engine":{"name":"fixture","version":"1","backend":"simulated","configuration_hash":"fixture"},"device_bindings":["device-a"]}],
             "device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
         })).unwrap();

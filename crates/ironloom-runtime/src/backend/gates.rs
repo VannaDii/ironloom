@@ -13,6 +13,7 @@ use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::sync::watch;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const GATE_KIND: &str = "gate_execution";
 const NO_EXIT_CODE: i32 = -1;
@@ -132,14 +133,18 @@ impl FactoryBackend {
         worker: WorkerId,
         content: SourceValidationContent,
     ) -> Result<AssignmentGateResults, ServiceError> {
-        tokio::spawn(async move {
-            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
-            let result = self
-                .run_required_gates(claim, worker, content, owner.watch())
-                .await;
-            owner.finish().await;
-            result
-        })
+        tokio::spawn(
+            async move {
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let result = self
+                    .run_required_gates(claim, worker, content, owner.watch())
+                    .await;
+                owner.finish().await;
+                result
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
         .await
         .map_err(|_| ServiceError::Unavailable)?
     }
@@ -533,6 +538,11 @@ impl FactoryBackend {
         spec: &GateSpec,
         owner: &owner_lease::LeaseWatch,
     ) -> Result<GateResult, ServiceError> {
+        let span = telemetry::assignment(claim);
+        async {
+
+            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::GATE);
+            let result = async {
         let run = stored_run(
             self.store
                 .get("assignment", &actor(claim.assignment_id.as_str())?)
@@ -541,6 +551,8 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &claim.assignment_id,
         )?;
+        self.record_project_name(&run).await;
+        self.record_existing_worker(&run, &binding.worker).await;
         let control = owner_control::OwnedControl::register(&self, claim, &run).await?;
         let workspace = self.assignment_workspace(claim, &binding.worker).await?;
         // Register native observation before the initial consuming digest check. Its action
@@ -784,6 +796,10 @@ impl FactoryBackend {
         self.require_gate_binding(claim, &binding.worker, binding)
             .await?;
         Ok(result)
+            }.await;
+            match &result { Ok(gate) if gate.status != GateStatus::Passed => measurement.failed("gate_failed"), _ => telemetry::finish(measurement, &result) }
+            result
+        }.instrument(span).await
     }
     async fn observe_gate(
         &self,

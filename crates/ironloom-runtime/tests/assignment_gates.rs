@@ -479,7 +479,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
         let configured=backend.configure(session.clone(),decode(json!({"command_id":"configure","project_id":project,"expected_revision":"1","changes":{
         "endpoints":[{"provider":"fixture","base":"https://provider.invalid/v1/","dialect":"responses","billing":"api_key","streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
         "models":[{"profile_id":"fixture","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":"60000","repetition_window":"16"},"credential_id":credential,"billing":"api_key","engine":null,"device_bindings":[]}],
-        "roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
+        "roles":[{"name":"Fixture worker","role_id":"product-manager","enabled":true,"model_profile_id":"fixture","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
     }}))).await.unwrap();
         assert!(
             configured.execution_ready,
@@ -1556,6 +1556,19 @@ fn workflow_provider(
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; scripted review decisions only"]
 async fn configured_independent_review_uses_real_role_decisions_and_exact_frozen_target() {
+    use tracing::instrument::WithSubscriber;
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+            .build(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    async {
     let fixture = Box::pin(Fixture::open()).await;
     let (case, root, gates, target) =
         Box::pin(prepared_review_case(&fixture, "independent-review")).await;
@@ -1778,6 +1791,45 @@ async fn configured_independent_review_uses_real_role_decisions_and_exact_frozen
             .is_err()
     );
     fixture.close().await;
+    }.with_subscriber(telemetry.dispatch()).await;
+    logger.force_flush().unwrap();
+    let logs = logs.get_emitted_logs().unwrap();
+    for operation in ["gate", "review"] {
+        let records: Vec<_> = logs
+            .iter()
+            .filter(|log| {
+                log.record.attributes_iter().any(|(key, value)| {
+                    key.as_str() == "operation"
+                        && value == &opentelemetry::logs::AnyValue::from(operation)
+                })
+            })
+            .collect();
+        assert!(
+            !records.is_empty(),
+            "actual configured {operation} must emit an outcome even without sampled traces"
+        );
+        for record in records {
+            for field in [
+                "ironloom.project.id",
+                "ironloom.project.name",
+                "ironloom.assignment.id",
+                "ironloom.run.id",
+                "ironloom.worker.id",
+                "ironloom.worker.role",
+                "ironloom.worker.name",
+            ] {
+                assert!(
+                    record
+                        .record
+                        .attributes_iter()
+                        .any(|(key, _)| key.as_str() == field),
+                    "{operation} omits {field}"
+                );
+            }
+        }
+    }
+    assert!(!format!("{logs:?}").contains("Independently inspect this exact frozen source"));
+    telemetry.shutdown();
 }
 
 #[cfg(target_os = "linux")]

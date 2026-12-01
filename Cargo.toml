@@ -11,6 +11,13 @@ homepage = "https://ironloom.dev"
 publish = false
 
 [workspace.dependencies]
+opentelemetry = "=0.33.1"
+opentelemetry_sdk = "=0.33.1"
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+tracing = "=0.1.44"
+tracing-subscriber = "=0.3.23"
+tracing-opentelemetry = "=0.34.0"
+opentelemetry-appender-tracing = { version = "=0.33.1", features = ["experimental_span_attributes"] }
 http = "=1.5.0"
 hyper-util = { version = "=0.1.20", features = ["client-legacy"] }
 tower-layer = "=0.3.3"
@@ -29,7 +36,7 @@ jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rus
 nix = { version = "=0.32.0", features = ["fs", "signal", "process", "dir", "inotify", "event", "poll"] }
 rustix = { version = "=1.1.6", features = ["process", "event"] }
 
-axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "signal", "io-util", "process", "time", "net", "fs"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "json"] }
 serde_path_to_error = "=0.1.20"

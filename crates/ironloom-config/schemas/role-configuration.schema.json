@@ -62,6 +62,10 @@
             }
           ]
         },
+        "name": {
+          "description": "Human-configured worker display name, copied into each assignment role.",
+          "type": "string"
+        },
         "reasoning_applicable": {
           "description": "Selected model supports reasoning effort.",
           "type": "boolean"
@@ -85,6 +89,7 @@
       "additionalProperties": false,
       "required": [
         "role_id",
+        "name",
         "enabled",
         "reasoning_applicable",
         "device_bindings",

@@ -12,6 +12,7 @@ use ironloom_workers::{output, process, sandbox::Launch};
 use roles::RoleDialog;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const COMMAND_OUTCOME: &str = "command_outcome";
 
@@ -41,48 +42,52 @@ impl FactoryBackend {
         mut dialog: RoleDialog,
         call: ToolInvocation,
     ) -> tokio::task::JoinHandle<Result<(), ServiceError>> {
-        tokio::spawn(async move {
-            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
-            let lease = owner.watch();
-            let result = async {
-                lease.require_active()?;
-                let mut result = self
-                    .clone()
-                    .role_command(&claim, &run, &dialog, &call, &lease)
-                    .await?;
-                // Saved output is an observation, never a permanent permission to deliver it.
-                let mut batch = self.file_batch(&run, &call).await?;
-                if let Err(error) = self
-                    .command_authority(&mut batch, &claim, &run, &dialog, &call)
-                    .await
-                {
-                    if matches!(error, ServiceError::Conflict) {
-                        return Err(error);
+        tokio::spawn(
+            async move {
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let lease = owner.watch();
+                let result = async {
+                    lease.require_active()?;
+                    let mut result = self
+                        .clone()
+                        .role_command(&claim, &run, &dialog, &call, &lease)
+                        .await?;
+                    // Saved output is an observation, never a permanent permission to deliver it.
+                    let mut batch = self.file_batch(&run, &call).await?;
+                    if let Err(error) = self
+                        .command_authority(&mut batch, &claim, &run, &dialog, &call)
+                        .await
+                    {
+                        if matches!(error, ServiceError::Conflict) {
+                            return Err(error);
+                        }
+                        result =
+                            command_failure(&run, &dialog, &call, file_tools::failure_kind(&error));
                     }
-                    result =
-                        command_failure(&run, &dialog, &call, file_tools::failure_kind(&error));
+                    drop(batch);
+                    self.require_worker(
+                        &run.operator_id,
+                        &dialog.worker_id,
+                        &run.assignment_id,
+                        &run.project_id,
+                    )
+                    .await?;
+                    let result = ToolResult::new(ToolResultData {
+                        tool_call_id: call.tool_call_id.clone(),
+                        status: result.status,
+                        content: result.content,
+                    })
+                    .map_err(ServiceError::Validation)?;
+                    self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
+                        .await
                 }
-                drop(batch);
-                self.require_worker(
-                    &run.operator_id,
-                    &dialog.worker_id,
-                    &run.assignment_id,
-                    &run.project_id,
-                )
-                .await?;
-                let result = ToolResult::new(ToolResultData {
-                    tool_call_id: call.tool_call_id.clone(),
-                    status: result.status,
-                    content: result.content,
-                })
-                .map_err(ServiceError::Validation)?;
-                self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
-                    .await
+                .await;
+                owner.finish().await;
+                result
             }
-            .await;
-            owner.finish().await;
-            result
-        })
+            .in_current_span()
+            .with_current_subscriber(),
+        )
     }
     async fn command_authority(
         &self,
@@ -326,6 +331,16 @@ impl FactoryBackend {
         call: &ToolInvocation,
         owner: &owner_lease::LeaseWatch,
     ) -> Result<CommandOutcome, ServiceError> {
+        let span = telemetry::worker_span(
+            telemetry::COMMAND,
+            claim,
+            &dialog.worker_id,
+            &dialog.role_id,
+        );
+        async {
+            self.record_tool_context(run, dialog, call).await;
+            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::COMMAND);
+            let result = async {
         let key = actor(&format!(
             "command-{}-{}",
             dialog.worker_id.as_str(),
@@ -524,6 +539,10 @@ impl FactoryBackend {
             control,
         )
         .await
+            }.await;
+            match &result { Ok(outcome) if outcome.status != ToolResultStatus::Succeeded => measurement.failed("command_failed"), _ => telemetry::finish(measurement, &result) }
+            result
+        }.instrument(span).await
     }
     async fn finish_command(
         &self,

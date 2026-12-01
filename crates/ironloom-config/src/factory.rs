@@ -207,6 +207,8 @@ ironloom_core::contract! {
 RoleConfiguration, RoleConfigurationData {
     /// Editable standard or custom role identity.
     role_id: ActorId,
+    /// Human-configured worker display name, copied into each assignment role.
+    name: String,
     /// Disabled roles do not dispatch.
     enabled: bool,
     /// Explicit human-selected model; no implicit default.
@@ -220,7 +222,7 @@ RoleConfiguration, RoleConfigurationData {
     /// Template copied into assignments.
     instructions_id: InstructionId,
 } |value| {
-    let _ = value;
+    required("name", &value.name)?;
     if value.enabled && value.model_profile_id.is_none() {
         return Err(ValidationErrors::field(
             "model_profile_id",

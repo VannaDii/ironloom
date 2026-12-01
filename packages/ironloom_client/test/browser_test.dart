@@ -111,6 +111,7 @@ void main() {
     expect(
       () => RoleConfiguration(
         roleId: ActorId('planner'),
+        name: 'Fixture planner',
         enabled: true,
         reasoningApplicable: true,
         instructionsId: InstructionId('i'),

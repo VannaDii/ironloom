@@ -14,6 +14,7 @@ use ironloom_worktrees::{
 };
 use sha2::{Digest, Sha256};
 use tasks::ApprovedTaskContext;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const INTEGRATION_KIND: &str = "assignment_integration";
 
@@ -859,21 +860,25 @@ impl FactoryBackend {
         message: String,
         call: Option<ToolCallId>,
     ) -> Result<AssignmentIntegrationMaterialization, ServiceError> {
-        tokio::spawn(async move {
-            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
-            let result = self
-                .materialize_integration_owned(
-                    &claim,
-                    &worker,
-                    &target,
-                    message,
-                    call.as_ref(),
-                    &owner.watch(),
-                )
-                .await;
-            owner.finish().await;
-            result
-        })
+        tokio::spawn(
+            async move {
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let result = self
+                    .materialize_integration_owned(
+                        &claim,
+                        &worker,
+                        &target,
+                        message,
+                        call.as_ref(),
+                        &owner.watch(),
+                    )
+                    .await;
+                owner.finish().await;
+                result
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
         .await
         .map_err(|_| ServiceError::Unavailable)?
     }
@@ -1517,25 +1522,29 @@ impl FactoryBackend {
         call: Option<ToolCallId>,
     ) -> Result<AssignmentIntegrationResult, ServiceError> {
         let (paths, message) = content;
-        tokio::spawn(async move {
-            let owner = self.owner_leases.acquire(&self.store, &claim).await?;
-            let result = self
-                .finalize_integration_owned(
-                    &claim,
-                    &worker,
-                    &materialized,
-                    FinalizationRequest {
-                        review,
-                        paths,
-                        message,
-                    },
-                    call.as_ref(),
-                    &owner.watch(),
-                )
-                .await;
-            owner.finish().await;
-            result
-        })
+        tokio::spawn(
+            async move {
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let result = self
+                    .finalize_integration_owned(
+                        &claim,
+                        &worker,
+                        &materialized,
+                        FinalizationRequest {
+                            review,
+                            paths,
+                            message,
+                        },
+                        call.as_ref(),
+                        &owner.watch(),
+                    )
+                    .await;
+                owner.finish().await;
+                result
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
         .await
         .map_err(|_| ServiceError::Unavailable)?
     }

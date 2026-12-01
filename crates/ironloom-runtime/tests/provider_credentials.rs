@@ -528,7 +528,7 @@ impl Fixture {
             "command_id":format!("configure-{name}"),"project_id":project,"expected_revision":"1","changes":{
                 "endpoints":[{"provider":"fixture","base":base,"dialect":"responses","billing":billing,"streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
                 "models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":if name=="opening-timeout" {"1000"} else {"60000"},"repetition_window":if name=="repetition-wide" {"64"} else {"16"}},"credential_id":credential,"billing":billing,"engine":null,"device_bindings":[]}],
-                "roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
+                "roles":[{"name":"Fixture worker","role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
             }
         })).unwrap()).await.unwrap();
         assert!(
@@ -1235,6 +1235,20 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; deterministic quiet provider only, no model I/O"]
 async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
+    use tracing::instrument::WithSubscriber;
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+            .build(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    let mut expected_inferences = Vec::new();
+    async {
     let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
     let admin = sqlx::PgPool::connect(&base).await.unwrap();
     let name = format!(
@@ -1253,6 +1267,7 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
     let mut checks = vec![];
     for action in ["grant", "pause", "cancel", "configuration", "logout"] {
         let mut case = Box::pin(fixture.case(&format!("pushed-{action}"))).await;
+        expected_inferences.push(case.request.inference_id.clone());
         let mut updates = store
             .subscribe_conversation(&case.conversation)
             .await
@@ -1414,6 +1429,60 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
             "{action}: actual pushed control must stop the quiet original response promptly; EOF stays uncertain ({detail})"
         );
     }
+    }.with_subscriber(telemetry.dispatch()).await;
+    logger.force_flush().unwrap();
+    let logs = logs.get_emitted_logs().unwrap();
+    let records: Vec<_> = logs
+        .iter()
+        .filter(|log| {
+            log.record.attributes_iter().any(|(key, value)| {
+                key.as_str() == "operation"
+                    && value == &opentelemetry::logs::AnyValue::from("inference.cancel")
+            })
+        })
+        .collect();
+    // Existing monitor and collector can independently request the same idempotent cancellation.
+    // These are attempt records, not a fabricated count of uniquely canceled requests or stop proof.
+    assert_eq!(expected_inferences.len(), 5);
+    for inference in &expected_inferences {
+        assert!(
+            records.iter().any(|record| record
+                .record
+                .attributes_iter()
+                .any(|(key, value)| key.as_str() == "ironloom.inference.id"
+                    && value
+                        == &opentelemetry::logs::AnyValue::from(inference.as_str().to_owned()))),
+            "actual control lacks its original cancellation context"
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .all(|record| expected_inferences.iter().any(|inference| record
+                .record
+                .attributes_iter()
+                .any(|(key, value)| key.as_str() == "ironloom.inference.id"
+                    && value
+                        == &opentelemetry::logs::AnyValue::from(inference.as_str().to_owned()))))
+    );
+    for record in records {
+        for field in [
+            "ironloom.assignment.id",
+            "ironloom.run.id",
+            "ironloom.worker.id",
+            "ironloom.worker.role",
+            "ironloom.worker.name",
+        ] {
+            assert!(
+                record
+                    .record
+                    .attributes_iter()
+                    .any(|(key, _)| key.as_str() == field),
+                "operation omits {field}"
+            );
+        }
+    }
+    telemetry.shutdown();
 }
 
 #[tokio::test]
@@ -1742,6 +1811,134 @@ async fn configured_repetition_cancels_only_the_matching_stream_and_retains_outp
     }
     store.close().await;
     drop(fixture);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[derive(Debug)]
+struct UnavailableTraceExporter {
+    attempts: Arc<AtomicUsize>,
+    observed: Arc<Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>,
+}
+impl opentelemetry_sdk::trace::SpanExporter for UnavailableTraceExporter {
+    async fn export(
+        &self,
+        batch: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.observed.lock().unwrap().extend(batch);
+        Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+            "collector unavailable".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; deterministic provider and exporter only"]
+async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
+    use tracing::instrument::WithSubscriber;
+    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("ironloom_telemetry_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut uri = url::Url::parse(&base).unwrap();
+    uri.set_path(&name);
+    let store = Store::connect(uri.as_str()).await.unwrap();
+    let exports = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(UnavailableTraceExporter {
+            attempts: exports.clone(),
+            observed: observed.clone(),
+        })
+        .build();
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        traces.clone(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    async {
+        let mut fixture = Box::pin(Fixture::open(store.clone())).await;
+        let mut case = Box::pin(fixture.case("telemetry-response")).await;
+        let sender = fixture.provider.streams.lock().unwrap().get(&case.request.inference_id).unwrap().sender.clone();
+        sender.send(response_event(&case.request, "started", "")).await.unwrap();
+        sender.send(response_event(&case.request, "text_delta", "private provider output")).await.unwrap();
+        let mut event = serde_json::to_value(response_event(&case.request, "progress", "")).unwrap();
+        event["kind"] = json!("usage");
+        event["usage"] = json!({"inference_id":case.request.inference_id,"input_tokens":"10","output_tokens":"4","cached_tokens":null,"basis":"reported","billing":case.request.selection.billing,"cost_micros":null,"currency":null,"calculation_basis":null});
+        sender.send(serde_json::from_value(event).unwrap()).await.unwrap();
+        sender.send(response_event(&case.request, "completed", "")).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut case.task).await.unwrap().unwrap().unwrap();
+        assert_eq!(result.usage.unwrap().output_tokens.unwrap().get(), 4);
+        assert_eq!(store.inference_record(&case.request.inference_id).await.unwrap().unwrap().state, ironloom_storage::postgres::requests::InferenceState::Completed);
+        let events = store.events(&case.conversation, 0, 1000).await.unwrap();
+        assert!(events.iter().any(|row| row["event"]["usage"]["output_tokens"] == "4"));
+        let original_run = store.get("assignment", &id(case.claim.assignment_id.as_str())).await.unwrap().unwrap();
+        assert!(original_run.body["run_id"].as_str().is_some());
+        fixture.backend.command(fixture.session.clone(), serde_json::from_value(json!({"command_id":"input-telemetry-response","project_id":case.project,"expected_revision":"1","action":{"type":"input","data":{"conversation_id":case.conversation,"text":"Inert credential-admission fixture"}}})).unwrap()).await.unwrap();
+        assert_eq!(store.get("assignment", &id(case.claim.assignment_id.as_str())).await.unwrap().unwrap().body["run_id"], original_run.body["run_id"], "exact Input replay keeps its original run");
+        let next = fixture.case("telemetry-second-run").await;
+        let next_run = store.get("assignment", &id(next.claim.assignment_id.as_str())).await.unwrap().unwrap();
+        assert_ne!(original_run.body["run_id"], next_run.body["run_id"], "a genuine new Input gets a distinct logical run");
+        // Stop this second real request through its original fixture provider; no dropped live work.
+        let next_sender = fixture.provider.streams.lock().unwrap().get(&next.request.inference_id).unwrap().sender.clone();
+        next_sender.send(response_event(&next.request, "text_delta", "second original response")).await.unwrap();
+        next_sender.send(response_event(&next.request, "completed", "")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), next.task).await.unwrap().unwrap().unwrap();
+        let mut stale = case.claim.clone();
+        stale.fence = Counter::new(stale.fence.get() + 1);
+        let response = fixture.backend.clone().start_response(stale.clone(), id("product-manager"), case.request.clone(), BTreeMap::new());
+        assert!(tokio::time::timeout(Duration::from_secs(5), response).await.unwrap().unwrap().is_err());
+        let scheduler = fixture.backend.clone().start_assignment(stale, BTreeMap::new());
+        assert!(tokio::time::timeout(Duration::from_secs(5), scheduler).await.unwrap().unwrap().is_err());
+        assert!(fixture.requests.try_recv().is_err(), "failed ownership cannot open another provider request");
+        fixture.provider.streams.lock().unwrap().remove(&case.request.inference_id);
+        drop(fixture);
+    }.with_subscriber(telemetry.dispatch()).await;
+    let _ = traces.force_flush();
+    logger.force_flush().unwrap();
+    assert!(exports.load(Ordering::SeqCst) > 0);
+    assert!(observed.lock().unwrap().iter().any(|span| {
+        span.attributes.iter().any(|attribute| {
+            attribute.key.as_str() == "ironloom.worker.name"
+                && attribute.value.as_str() == "Fixture worker"
+        })
+    }));
+    let logs = logs.get_emitted_logs().unwrap();
+    assert!(logs.iter().any(|log| log.record.trace_context().is_some()));
+    for operation in ["assignment", "inference"] {
+        let failed = logs
+            .iter()
+            .filter(|log| {
+                let attrs = log
+                    .record
+                    .attributes_iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect::<BTreeMap<_, _>>();
+                attrs.get("operation").copied()
+                    == Some(&opentelemetry::logs::AnyValue::from(operation))
+                    && attrs.get("outcome").copied()
+                        == Some(&opentelemetry::logs::AnyValue::from("error"))
+            })
+            .count();
+        assert_eq!(
+            failed, 1,
+            "each rejected original owner emits exactly one error operation for {operation}"
+        );
+    }
+    assert!(!format!("{logs:?}").contains("private provider output"));
+    telemetry.shutdown();
+    store.close().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
         .execute(&admin)
         .await

@@ -13,6 +13,7 @@ name = "ironloom"
 path = "src/main.rs"
 
 [dependencies]
+tracing.workspace = true
 time.workspace = true
 ironloom-native = { path = "../ironloom-native", version = "0.1.0" }
 uuid.workspace = true
@@ -57,6 +58,9 @@ sysctl = "=0.6.0"
 
 [dev-dependencies]
 tokio-tungstenite.workspace = true
+tower-service.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 ed25519-dalek.workspace = true
 sqlx.workspace = true
 ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }

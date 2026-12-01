@@ -12,6 +12,7 @@ use ironloom_supervisor::workspace_tools::FileProposal;
 #[cfg(target_os = "linux")]
 use ironloom_supervisor::workspace_tools::FileProposalData;
 use roles::RoleDialog;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const FILE_OUTCOME: &str = "file_outcome";
 const FILE_OPERATION: &str = "workspace.file";
@@ -33,69 +34,76 @@ impl FactoryBackend {
         mut dialog: RoleDialog,
         call: ToolInvocation,
     ) -> tokio::task::JoinHandle<Result<(), ServiceError>> {
-        tokio::spawn(async move {
-            let key = file_key(&dialog, &call)?;
-            // Saved outcomes are delivery/reconciliation facts, not fresh native work.
-            let owner = if self
-                .store
-                .get(FILE_OUTCOME, &key)
-                .await
-                .map_err(database)?
-                .is_none()
-            {
-                Some(self.owner_leases.acquire(&self.store, &claim).await?)
-            } else {
-                None
-            };
-            let watch = owner.as_ref().map(owner_lease::OwnerLease::watch);
-            let result = async {
-                if let Some(owner) = &owner {
-                    owner.require_active()?;
-                }
-                let mut outcome = self
-                    .role_file(&claim, &run, &dialog, &call, watch.as_ref())
-                    .await?;
-                // A read observation is durable, but its content still requires current delivery authority.
-                // Recheck without reopening the file or repeating any original filesystem operation.
-                if outcome.status == ToolResultStatus::Succeeded
-                    && let Ok(proposal) = ironloom_supervisor::workspace_tools::action(&call)
-                    && !proposal.writes()
+        tokio::spawn(
+            async move {
+                let key = file_key(&dialog, &call)?;
+                // Saved outcomes are delivery/reconciliation facts, not fresh native work.
+                let owner = if self
+                    .store
+                    .get(FILE_OUTCOME, &key)
+                    .await
+                    .map_err(database)?
+                    .is_none()
                 {
-                    let mut batch = self.file_batch(&run, &call).await?;
-                    if let Err(error) = self
-                        .file_authority(&mut batch, &claim, &run, &dialog, &call, &proposal)
-                        .await
+                    Some(self.owner_leases.acquire(&self.store, &claim).await?)
+                } else {
+                    None
+                };
+                let watch = owner.as_ref().map(owner_lease::OwnerLease::watch);
+                let result = async {
+                    if let Some(owner) = &owner {
+                        owner.require_active()?;
+                    }
+                    let mut outcome = self
+                        .role_file(&claim, &run, &dialog, &call, watch.as_ref())
+                        .await?;
+                    // A read observation is durable, but its content still requires current delivery authority.
+                    // Recheck without reopening the file or repeating any original filesystem operation.
+                    if outcome.status == ToolResultStatus::Succeeded
+                        && let Ok(proposal) = ironloom_supervisor::workspace_tools::action(&call)
+                        && !proposal.writes()
                     {
-                        match error {
-                            ServiceError::Conflict => return Err(error),
-                            _ => outcome = file_failure(&run, &dialog, &call, failure_kind(&error)),
+                        let mut batch = self.file_batch(&run, &call).await?;
+                        if let Err(error) = self
+                            .file_authority(&mut batch, &claim, &run, &dialog, &call, &proposal)
+                            .await
+                        {
+                            match error {
+                                ServiceError::Conflict => return Err(error),
+                                _ => {
+                                    outcome =
+                                        file_failure(&run, &dialog, &call, failure_kind(&error))
+                                }
+                            }
                         }
                     }
+                    self.require_worker(
+                        &run.operator_id,
+                        &dialog.worker_id,
+                        &run.assignment_id,
+                        &run.project_id,
+                    )
+                    .await?;
+                    let result = ironloom_models::factory::ToolResult::new(
+                        ironloom_models::factory::ToolResultData {
+                            tool_call_id: call.tool_call_id.clone(),
+                            status: outcome.status,
+                            content: outcome.content,
+                        },
+                    )
+                    .map_err(ServiceError::Validation)?;
+                    self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
+                        .await
                 }
-                self.require_worker(
-                    &run.operator_id,
-                    &dialog.worker_id,
-                    &run.assignment_id,
-                    &run.project_id,
-                )
-                .await?;
-                let result = ironloom_models::factory::ToolResult::new(
-                    ironloom_models::factory::ToolResultData {
-                        tool_call_id: call.tool_call_id.clone(),
-                        status: outcome.status,
-                        content: outcome.content,
-                    },
-                )
-                .map_err(ServiceError::Validation)?;
-                self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
-                    .await
+                .await;
+                if let Some(owner) = owner {
+                    owner.finish().await;
+                }
+                result
             }
-            .await;
-            if let Some(owner) = owner {
-                owner.finish().await;
-            }
-            result
-        })
+            .in_current_span()
+            .with_current_subscriber(),
+        )
     }
     async fn role_file(
         &self,
@@ -105,6 +113,12 @@ impl FactoryBackend {
         call: &ToolInvocation,
         owner: Option<&owner_lease::LeaseWatch>,
     ) -> Result<FileOutcome, ServiceError> {
+        let span =
+            telemetry::worker_span(telemetry::FILE, claim, &dialog.worker_id, &dialog.role_id);
+        async {
+            self.record_tool_context(original, dialog, call).await;
+            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::FILE);
+            let result = async {
         let key = file_key(dialog, call)?;
         // A saved observation is a fact, never permission to execute a previous mutation again.
         if let Some(record) = self.store.get(FILE_OUTCOME, &key).await.map_err(database)? {
@@ -284,6 +298,10 @@ impl FactoryBackend {
         }
         (*batch).commit(&value(&outcome)?).await.map_err(database)?;
         Ok(outcome)
+            }.await;
+            match &result { Ok(outcome) if outcome.status != ToolResultStatus::Succeeded => measurement.failed("tool_failed"), _ => telemetry::finish(measurement, &result) }
+            result
+        }.instrument(span).await
     }
     pub(super) async fn file_batch(
         &self,

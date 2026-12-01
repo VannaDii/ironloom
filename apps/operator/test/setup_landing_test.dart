@@ -26,6 +26,7 @@ Map<String, Object?> configured({
       ? [
           {
             'role_id': 'orchestrator',
+            'name': 'Configured orchestrator',
             'enabled': true,
             'model_profile_id': 'chosen',
             'reasoning_applicable': false,
