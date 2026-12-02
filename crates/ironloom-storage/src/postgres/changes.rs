@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn observer_fact_decode_keeps_exact_host_and_rejects_invalid_owner_metadata() {
-        let value = json!({"kind":"resource_observer_lease","claim":{"installation_id":"installation","host_id":"host","binding":{"node_id":"node","instance":"instance","configuration":"selected","pools":["pool-a","pool-b"]},"fence":"1","expires_at_ms":"1000"},"transition":"renewed"});
+        let value = json!({"kind":"resource_observer_lease","claim":{"installation_id":"installation","host_id":"host","binding":{"node_id":"node","instance":"instance","configuration":"selected","target":{"kind":"mapped","pools":["pool-a","pool-b"]}},"fence":"1","expires_at_ms":"1000"},"transition":"renewed"});
         let change: Change = serde_json::from_value(value.clone()).unwrap();
         let scope = ChangeScope::ResourceObserver(HostId::new("host").unwrap());
         ChangeInput {
@@ -687,9 +687,9 @@ mod tests {
             match field {
                 "fence" => invalid["claim"]["fence"] = json!("0"),
                 "expiry" => invalid["claim"]["expires_at_ms"] = json!("0"),
-                "empty" => invalid["claim"]["binding"]["pools"] = json!([]),
-                "duplicate" => invalid["claim"]["binding"]["pools"] = json!(["pool-a", "pool-a"]),
-                "unsorted" => invalid["claim"]["binding"]["pools"] = json!(["pool-b", "pool-a"]),
+                "empty" => invalid["claim"]["binding"]["target"]["pools"] = json!([]),
+                "duplicate" => invalid["claim"]["binding"]["target"]["pools"] = json!(["pool-a", "pool-a"]),
+                "unsorted" => invalid["claim"]["binding"]["target"]["pools"] = json!(["pool-b", "pool-a"]),
                 "unknown" => invalid["claim"]["private"] = json!("not accepted"),
                 _ => unreachable!(),
             }
