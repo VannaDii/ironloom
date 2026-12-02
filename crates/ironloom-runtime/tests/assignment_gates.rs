@@ -4827,12 +4827,11 @@ async fn settled_original_command_reconstructs_result_after_cache_write_failure_
     sqlx::raw_sql("DROP TRIGGER reject_command_cache_fixture ON ironloom.records; DROP FUNCTION ironloom.reject_command_cache_fixture()")
         .execute(&pool).await.unwrap();
     assert!(matches!(
-        Box::pin(
-            fixture
-                .backend
-                .clone()
-                .advance_role(case.claim.clone(), worker, BTreeMap::new())
-        )
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            worker.clone(),
+            BTreeMap::new()
+        ))
         .await
         .unwrap(),
         ironloom_runtime::backend::RoleStep::Progress
@@ -4841,14 +4840,16 @@ async fn settled_original_command_reconstructs_result_after_cache_write_failure_
     assert_eq!(retained.identity, original.identity);
     assert_eq!(retained.stage, original.stage);
     assert_eq!(retained.facts, original.facts);
-    let saved = fixture
-        .store
-        .get("command_outcome", &key)
-        .await
-        .unwrap()
-        .unwrap();
-    let content: Value = serde_json::from_str(saved.body["content"].as_str().unwrap()).unwrap();
-    assert_eq!(saved.body["status"], "succeeded");
+    // The optional cache may remain absent: the exact result must reach actual durable dialog history.
+    let delivered = last_task_result(&fixture, &worker).await;
+    let content: Value = serde_json::from_str(delivered["content"].as_str().unwrap()).unwrap();
+    assert_eq!(delivered["status"], "succeeded");
+    assert_eq!(
+        delivered["tool_call_id"],
+        key.as_str()
+            .strip_prefix(&format!("command-{}-", worker.as_str()))
+            .unwrap()
+    );
     assert_eq!(content["exit_code"], 0);
     assert_eq!(content["stdout"]["text"], "cached-result");
     assert_eq!(
