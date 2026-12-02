@@ -328,7 +328,45 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                 drained.send(()).unwrap();
                 released.await.unwrap();
                 owner.finish().await;
-                Err(ServiceError::Conflict.into())
+                if failed_registration {
+                    // Controlled final facts stand in for the already-joined physical owner.
+                    // The actual dispatch task and service failure path must carry them intact.
+                    let mut facts = ironloom_core::CommandExecutionFacts::empty();
+                    facts.stdout.captured = b"private retained output".to_vec();
+                    facts.stdout.total_bytes = Counter::new(facts.stdout.captured.len() as u64);
+                    facts.stdout.state = ironloom_core::CommandStreamState::Complete;
+                    facts.stderr.state = ironloom_core::CommandStreamState::Failed {
+                        error: ironloom_core::CommandStreamError::Read,
+                    };
+                    let root = ironloom_core::CommandProcessIdentity::Linux {
+                        boot: actor("original-boot").unwrap(),
+                        pid: 41,
+                        start: Counter::new(7),
+                    };
+                    let stage = ironloom_core::CommandProcessIdentity::Linux {
+                        boot: actor("original-boot").unwrap(),
+                        pid: 42,
+                        start: Counter::new(8),
+                    };
+                    facts.closure =
+                        Some(ironloom_core::CommandCleanupReceipt::LinuxNamespaceGone {
+                            namespace: stage.clone(),
+                        });
+                    Err(OwnedTaskFailure::pending(
+                        ServiceError::Unavailable,
+                        PendingCommandReport {
+                            operation: actor("uncommitted-original").unwrap(),
+                            claim,
+                            not_started: false,
+                            root: Some(root),
+                            stage: Some(stage),
+                            release_acknowledged: true,
+                            facts,
+                        },
+                    ))
+                } else {
+                    Err(ServiceError::Conflict.into())
+                }
             })
         },
     ));
@@ -337,6 +375,7 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
         .unwrap()
         .unwrap();
     let task = if failed_registration {
+        let expected_claim = claim.clone();
         tokio::spawn(async move {
             let result = crate::server::settle_maintenance_registration(
                 Err(ServiceError::Unavailable),
@@ -350,7 +389,67 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                 result.is_err(),
                 "original registration error must be retained after cleanup"
             );
-            assert!(result.err().unwrap().pending_reports().is_empty());
+            let error = result.err().unwrap();
+            assert_eq!(error.pending_reports().len(), 1);
+            let redacted = format!("{error:?} {error}");
+            assert!(!redacted.contains("private retained output"));
+            assert!(!redacted.contains("uncommitted-original"));
+            let mut reports = error.into_pending_reports();
+            let report = reports.pop().unwrap();
+            assert!(
+                reports.is_empty(),
+                "the actual drained assignment transfers its report once"
+            );
+            assert_eq!(report.operation, actor("uncommitted-original").unwrap());
+            assert_eq!(report.claim.assignment_id, expected_claim.assignment_id);
+            assert_eq!(report.claim.project_id, expected_claim.project_id);
+            assert_eq!(report.claim.node_id, expected_claim.node_id);
+            assert_eq!(report.claim.instance, expected_claim.instance);
+            assert_eq!(report.claim.fence, expected_claim.fence);
+            assert_eq!(report.claim.expires_at_ms, expected_claim.expires_at_ms);
+            assert!(!report.not_started);
+            assert!(report.release_acknowledged);
+            assert_eq!(
+                report.root,
+                Some(ironloom_core::CommandProcessIdentity::Linux {
+                    boot: actor("original-boot").unwrap(),
+                    pid: 41,
+                    start: Counter::new(7),
+                })
+            );
+            assert_eq!(
+                report.stage,
+                Some(ironloom_core::CommandProcessIdentity::Linux {
+                    boot: actor("original-boot").unwrap(),
+                    pid: 42,
+                    start: Counter::new(8),
+                })
+            );
+            assert_eq!(
+                report.facts.closure,
+                Some(ironloom_core::CommandCleanupReceipt::LinuxNamespaceGone {
+                    namespace: report.stage.clone().unwrap(),
+                })
+            );
+            assert!(
+                report.facts.payload.is_none(),
+                "closure must not invent an exit"
+            );
+            assert_eq!(report.facts.stdout.captured, b"private retained output");
+            assert_eq!(
+                report.facts.stdout.total_bytes.get(),
+                report.facts.stdout.captured.len() as u64
+            );
+            assert_eq!(
+                report.facts.stdout.state,
+                ironloom_core::CommandStreamState::Complete
+            );
+            assert_eq!(
+                report.facts.stderr.state,
+                ironloom_core::CommandStreamState::Failed {
+                    error: ironloom_core::CommandStreamError::Read,
+                }
+            );
             DispatchTeardown {
                 result: Ok(()),
                 pending: Vec::new(),

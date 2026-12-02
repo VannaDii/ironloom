@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[path = "factory_workflow/command_cases.rs"]
 mod command_cases;
 #[path = "factory_workflow/dispatch_cases.rs"]
@@ -635,8 +635,8 @@ async fn node_dispatch_runs_public_question_answer_under_new_fence() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL and stock OpenFGA; real native command helper with deterministic providers"]
-async fn native_commands_preserve_public_approval_output_cancel_and_receipts() {
+#[ignore = "requires fresh PostgreSQL and stock OpenFGA; unsupported native execution admission only"]
+async fn native_unavailable_keeps_configuration_usable_and_rejects_execution() {
     Box::pin(workflow_fixture(WorkflowCases::NativeCommands)).await;
 }
 
@@ -734,7 +734,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
             providers: BTreeSet::from([id("fixture")]),
             engines: vec![],
             devices: vec![],
-            sandbox_available: true,
+            sandbox_available: cfg!(target_os = "linux"),
             projects_root: root.path().into(),
         },
     )
@@ -817,26 +817,80 @@ async fn workflow_fixture(cases: WorkflowCases) {
         .configure(alice.session.clone(), configuration)
         .await
         .unwrap();
-    assert!(config.execution_ready, "{:?}", config.unmet_prerequisites);
     #[cfg(target_os = "macos")]
     if matches!(cases, WorkflowCases::NativeCommands) {
-        command_cases::CommandFixture {
-            backend: backend.clone(),
-            store: store.clone(),
-            session: alice.session.clone(),
-            project: project.clone(),
-            node: node.clone(),
-            authentication: auth.clone(),
-            authority: authority.clone(),
-            projects_root: root.path().into(),
-            failure: file_failure.clone(),
-            completed_effect: completed_effect.clone(),
-        }
-        .exercise()
-        .await;
+        // No conforming native command scope is available. Keep real readiness false;
+        // configuration remains usable, but public Input must not create executable work.
+        assert!(!config.execution_ready);
+        assert!(
+            config
+                .unmet_prerequisites
+                .iter()
+                .any(|reason| reason.as_str() == "sandbox_unavailable")
+        );
+        let current = backend
+            .configuration(alice.session.clone(), Some(project.clone()))
+            .await
+            .unwrap();
+        let configured = backend.configure(alice.session.clone(), policy_command(
+            "native-unavailable-validation", &project, current.revision,
+            json!({"required_gates":[{"gate_id":"fixture-required","argv":["check","--exact"],"timeout_ms":"1000"}],"reviewer_role_id":"product-manager"}),
+        )).await.unwrap();
+        assert!(configured.validation.is_some());
+        assert!(!configured.execution_ready);
+        let conversation = backend
+            .create_conversation(
+                alice.session.clone(),
+                CreateConversation::new(CreateConversationData {
+                    command_id: CommandId::new("native-unavailable-conversation").unwrap(),
+                    project_id: project.clone(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .session
+            .conversation_id
+            .clone();
+        let before = backend
+            .snapshot(alice.session.clone(), conversation.clone())
+            .await
+            .unwrap();
+        let rejected = backend.command(alice.session.clone(), serde_json::from_value(json!({
+            "command_id":"native-unavailable-input", "project_id":project,
+            "expected_revision":before.revision,
+            "action":{"type":"input","data":{"conversation_id":conversation,"text":"Native admission remains held"}}
+        })).unwrap()).await;
+        assert!(matches!(rejected, Err(ServiceError::Unavailable)));
+        let after = backend
+            .snapshot(alice.session.clone(), conversation)
+            .await
+            .unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.execution_state, before.execution_state);
+        assert!(
+            store
+                .claim_next(
+                    &node,
+                    &id("must-not-admit-native"),
+                    std::time::Duration::from_secs(30)
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .configuration(alice.session.clone(), Some(project.clone()))
+                .await
+                .unwrap()
+                .validation
+                .is_some()
+        );
         store.close().await;
         return;
     }
+    assert!(config.execution_ready, "{:?}", config.unmet_prerequisites);
     #[cfg(target_os = "linux")]
     if !matches!(cases, WorkflowCases::All) {
         let restart =
