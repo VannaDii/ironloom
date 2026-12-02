@@ -18,7 +18,10 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub(crate) mod command;
+
 use crate::launch::MAX_REQUEST_BYTES;
+use std::time::Duration;
 const MAX_STATUS_BYTES: usize = 4096;
 const WORKSPACE: &str = "/workspace";
 const ARTIFACTS: &str = "/artifacts";
@@ -33,6 +36,7 @@ struct Request {
     parent_pid: u32,
     bwrap: PathBuf,
     launch: Launch,
+    stop_grace: Duration,
 }
 /// Infrastructure-selected helper and bubblewrap binaries; construction executes nothing.
 pub struct Runner {
@@ -49,42 +53,53 @@ impl Runner {
     }
     /// Starts only a blocked containment helper. The owning runtime must persist its kernel
     /// identity and recheck its live dispatch fence before releasing the launch request.
-    pub async fn prepare(&self, launch: Launch) -> Result<PendingLaunch, SandboxError> {
+    pub async fn prepare(
+        &self,
+        launch: Launch,
+        stop_grace: Duration,
+    ) -> Result<PendingLaunch, SandboxError> {
         launch.validate()?;
-        let bytes = serde_json::to_vec(&Request {
+        let mut bytes = serde_json::to_vec(&Request {
             parent_pid: std::process::id(),
             bwrap: self.bwrap.clone(),
             launch,
+            stop_grace,
         })
         .map_err(|_| SandboxError)?;
         if bytes.len() > MAX_REQUEST_BYTES {
             return Err(SandboxError);
         }
+        bytes.push(b'\n');
+        u64::try_from(stop_grace.as_nanos()).map_err(|_| SandboxError)?;
+        let (control, child_control) =
+            std::os::unix::net::UnixStream::pair().map_err(|_| SandboxError)?;
+        control.set_nonblocking(true).map_err(|_| SandboxError)?;
+        let control = tokio::net::UnixStream::from_std(control).map_err(|_| SandboxError)?;
         let mut command = tokio::process::Command::new(&self.helper);
         command
             .arg("sandbox-child")
             .env_clear()
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(child_control)))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         command.process_group(0);
         let child = command.spawn().map_err(|_| SandboxError)?;
+        let original = child
+            .id()
+            .and_then(|pid| crate::process::identity(pid).ok());
         Ok(PendingLaunch {
             child,
             bytes,
             staged: false,
             namespace_exit: None,
+            control: Some(control),
+            stop_grace,
+            request_started: false,
+            request_offset: 0,
+            stage_status: Vec::new(),
+            original,
         })
-    }
-    /// Starts containment immediately for a caller already owning its launch boundary.
-    /// Durable command gateways use prepare/release so PID identity precedes command execution.
-    pub async fn spawn(&self, launch: Launch) -> Result<tokio::process::Child, SandboxError> {
-        let mut pending = self.prepare(launch).await?;
-        let original = crate::process::identity(pending.child().id().ok_or(SandboxError)?)?;
-        pending.stage(&original).await?;
-        pending.release().await?;
-        Ok(pending.child)
     }
 }
 /// Newly created helper blocked on its bounded input, before any command can execute.
@@ -94,8 +109,38 @@ pub struct PendingLaunch {
     bytes: Vec<u8>,
     staged: bool,
     namespace_exit: Option<crate::process::ExitObservation>,
+    control: Option<tokio::net::UnixStream>,
+    stop_grace: Duration,
+    request_started: bool,
+    request_offset: usize,
+    stage_status: Vec<u8>,
+    original: Option<crate::process::Identity>,
 }
 impl PendingLaunch {
+    /// Retains the original helper/setup after failure; it never substitutes a replacement.
+    /// Only a never-attempted scope request and exact helper reap permit no-scope settlement.
+    pub fn abort(
+        self,
+        original: Option<crate::process::Identity>,
+        cause: ironloom_core::CommandStopCause,
+    ) -> crate::output::Execution {
+        crate::output::linux::abort(self, original, cause)
+    }
+
+    pub(crate) fn original(&self) -> Option<&crate::process::Identity> {
+        self.original.as_ref()
+    }
+    pub(crate) fn request_complete(&self) -> bool {
+        self.request_offset == self.bytes.len()
+    }
+
+    pub(crate) fn request_started(&self) -> bool {
+        self.request_started
+    }
+    pub(crate) fn stop_grace(&self) -> Duration {
+        self.stop_grace
+    }
+
     /// Original newly spawned child handle, used for PID identity and confirmed-stop monitoring.
     pub fn child(&mut self) -> &mut tokio::process::Child {
         &mut self.child
@@ -106,23 +151,44 @@ impl PendingLaunch {
         &mut self,
         original: &crate::process::Identity,
     ) -> Result<crate::process::Identity, SandboxError> {
-        if self.bytes.is_empty() || self.staged {
-            return Err(SandboxError);
+        if let Some(saved) = &self.original {
+            if saved != original {
+                return Err(SandboxError);
+            }
+        } else {
+            if self.child.id() != Some(original.pid)
+                || crate::process::identity(original.pid)? != *original
+            {
+                return Err(SandboxError);
+            }
+            self.original = Some(original.clone());
         }
-        let input = self.child.stdin.as_mut().ok_or(SandboxError)?;
-        input
-            .write_all(&self.bytes)
-            .await
-            .map_err(|_| SandboxError)?;
-        input.write_all(b"\n").await.map_err(|_| SandboxError)?;
-        self.bytes.clear();
+        if self.staged {
+            return self
+                .namespace_exit
+                .as_ref()
+                .map(|scope| scope.identity().clone())
+                .ok_or(SandboxError);
+        }
+        let input = self.control.as_mut().ok_or(SandboxError)?;
+        // Irreversible BEFORE the first write poll: loss of its response is never "unsent".
+        self.request_started = true;
+        while self.request_offset < self.bytes.len() {
+            let count = input
+                .write(&self.bytes[self.request_offset..])
+                .await
+                .map_err(|_| SandboxError)?;
+            if count == 0 {
+                return Err(SandboxError);
+            }
+            self.request_offset += count;
+        }
         let output = self.child.stdout.as_mut().ok_or(SandboxError)?;
-        let mut status = Vec::new();
-        for _ in 0..MAX_STATUS_BYTES {
+        while self.stage_status.len() < MAX_STATUS_BYTES {
             let byte = output.read_u8().await.map_err(|_| SandboxError)?;
-            status.push(byte);
+            self.stage_status.push(byte);
             if byte == b'\n'
-                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&status)
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.stage_status)
             {
                 let pid = value
                     .get("child-pid")
@@ -146,7 +212,7 @@ impl PendingLaunch {
     pub fn take_namespace_exit(
         &mut self,
         namespace: &crate::process::Identity,
-    ) -> Result<crate::process::ExitObservation, SandboxError> {
+    ) -> Result<CommandObservation, SandboxError> {
         if self
             .namespace_exit
             .as_ref()
@@ -155,23 +221,62 @@ impl PendingLaunch {
         {
             return Err(SandboxError);
         }
-        self.namespace_exit.take().ok_or(SandboxError)
-    }
-    /// Releases the blocked payload only after its namespace identity and live authority are durable.
-    pub async fn release(&mut self) -> Result<(), SandboxError> {
-        if !self.staged {
-            return Err(SandboxError);
-        }
-        let mut input = self.child.stdin.take().ok_or(SandboxError)?;
-        input.write_all(b"r").await.map_err(|_| SandboxError)?;
-        input.shutdown().await.map_err(|_| SandboxError)?;
-        Ok(())
+        Ok(CommandObservation {
+            namespace: self.namespace_exit.take().ok_or(SandboxError)?,
+            control: self.control.take().ok_or(SandboxError)?,
+            stop_grace: self.stop_grace,
+            completion: Vec::new(),
+        })
     }
     /// Transfers the original handle to its owned continuous output/cancellation monitor.
     pub fn into_child(self) -> tokio::process::Child {
         self.child
     }
 }
+/// Private original control and exact namespace handle, transferred together to its retained owner.
+pub struct CommandObservation {
+    pub(crate) namespace: crate::process::ExitObservation,
+    pub(crate) control: tokio::net::UnixStream,
+    pub(crate) stop_grace: Duration,
+    pub(crate) completion: Vec<u8>,
+}
+impl CommandObservation {
+    /// Identity of the actual namespace init captured before payload release.
+    pub fn identity(&self) -> &crate::process::Identity {
+        self.namespace.identity()
+    }
+    pub(crate) async fn frame(
+        control: &mut tokio::net::UnixStream,
+        completion: &mut Vec<u8>,
+    ) -> Result<Option<command::Frame>, SandboxError> {
+        loop {
+            if completion.len() >= command::MAX_COMPLETION_BYTES {
+                return Err(SandboxError);
+            }
+            let byte = match control.read_u8().await {
+                Ok(byte) => byte,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                        && completion.is_empty() =>
+                {
+                    return Ok(None);
+                }
+                Err(_) => return Err(SandboxError),
+            };
+            completion.push(byte);
+            if byte == b'\n' {
+                let frame: command::Frame =
+                    serde_json::from_slice(completion).map_err(|_| SandboxError)?;
+                completion.clear();
+                return match &frame {
+                    command::Frame::Payload { status } if !status.is_valid() => Err(SandboxError),
+                    _ => Ok(Some(frame)),
+                };
+            }
+        }
+    }
+}
+
 fn root(path: &Path) -> Result<OwnedFd, SandboxError> {
     open(
         path,
@@ -364,7 +469,11 @@ pub fn child_main() -> Result<(), SandboxError> {
             "--",
             TRUSTED_HELPER,
             ironloom_core::SANDBOX_RELEASE_EXEC,
+            command::SUPERVISOR_MODE,
             NAMESPACE_INIT_PID,
+            &u64::try_from(request.stop_grace.as_nanos())
+                .map_err(|_| SandboxError)?
+                .to_string(),
         ])
         .args(&request.launch.command);
     let _error = command.exec();
@@ -375,6 +484,21 @@ pub fn child_main() -> Result<(), SandboxError> {
 /// init; owned engine helpers expect their original service process. Parent loss, EOF or invalid
 /// input never admits a payload. The actual executable remains bound by the owning launcher.
 pub fn release_main(argv: Vec<String>) -> Result<(), SandboxError> {
+    if argv
+        .first()
+        .is_some_and(|mode| mode == command::SUPERVISOR_MODE)
+    {
+        return command::run(&argv[1..]);
+    }
+    let argv = if argv
+        .first()
+        .is_some_and(|mode| mode == command::PAYLOAD_MODE)
+    {
+        command::unblock_payload_signals()?;
+        &argv[1..]
+    } else {
+        &argv[..]
+    };
     let (parent, argv) = argv.split_first().ok_or(SandboxError)?;
     let parent: i32 = parent.parse().map_err(|_| SandboxError)?;
     if parent <= 0 || argv.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
@@ -481,5 +605,221 @@ fn filter() -> Result<Vec<u8>, SandboxError> {
                 bytes
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    const PARTIAL_FRAME_WINDOW: Duration = Duration::from_millis(10);
+
+    fn pair() -> (tokio::net::UnixStream, tokio::net::UnixStream) {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        writer.set_nonblocking(true).unwrap();
+        (
+            tokio::net::UnixStream::from_std(reader).unwrap(),
+            tokio::net::UnixStream::from_std(writer).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn private_frames_distinguish_release_exit_code_and_signal() {
+        let (mut reader, mut writer) = pair();
+        let mut bytes = Vec::new();
+        for frame in [
+            command::Frame::Released {},
+            command::Frame::Payload {
+                status: ironloom_core::CommandPayloadExit::Code { code: 143 },
+            },
+            command::Frame::Payload {
+                status: ironloom_core::CommandPayloadExit::Signal { signal: 15 },
+            },
+        ] {
+            bytes.extend(serde_json::to_vec(&frame).unwrap());
+            bytes.push(b'\n');
+        }
+        writer.write_all(&bytes).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let mut buffered = Vec::new();
+        assert!(matches!(
+            CommandObservation::frame(&mut reader, &mut buffered)
+                .await
+                .unwrap(),
+            Some(command::Frame::Released {})
+        ));
+        assert!(matches!(
+            CommandObservation::frame(&mut reader, &mut buffered)
+                .await
+                .unwrap(),
+            Some(command::Frame::Payload {
+                status: ironloom_core::CommandPayloadExit::Code { code: 143 }
+            })
+        ));
+        assert!(matches!(
+            CommandObservation::frame(&mut reader, &mut buffered)
+                .await
+                .unwrap(),
+            Some(command::Frame::Payload {
+                status: ironloom_core::CommandPayloadExit::Signal { signal: 15 }
+            })
+        ));
+        assert!(
+            CommandObservation::frame(&mut reader, &mut buffered)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn canceled_private_read_retains_partial_original_frame() {
+        let (mut reader, mut writer) = pair();
+        let prefix = b"{\"type\":\"pay";
+        writer.write_all(prefix).await.unwrap();
+        let mut buffered = Vec::new();
+        assert!(
+            tokio::time::timeout(
+                PARTIAL_FRAME_WINDOW,
+                CommandObservation::frame(&mut reader, &mut buffered)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(buffered, prefix);
+        writer
+            .write_all(b"load\",\"status\":{\"type\":\"signal\",\"signal\":15}}\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            CommandObservation::frame(&mut reader, &mut buffered)
+                .await
+                .unwrap(),
+            Some(command::Frame::Payload {
+                status: ironloom_core::CommandPayloadExit::Signal { signal: 15 }
+            })
+        ));
+        assert!(buffered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_truncated_and_unbounded_private_frames_are_not_results() {
+        for bytes in [
+            b"{\"type\":\"released\",\"unexpected\":1}\n".to_vec(),
+            b"{\"type\":\"payload\",\"status\":{\"type\":\"signal\",\"signal\":0}}\n".to_vec(),
+            b"{\"type\":".to_vec(),
+            vec![b'x'; command::MAX_COMPLETION_BYTES + 1],
+        ] {
+            let (mut reader, mut writer) = pair();
+            writer.write_all(&bytes).await.unwrap();
+            writer.shutdown().await.unwrap();
+            assert!(
+                CommandObservation::frame(&mut reader, &mut Vec::new())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    const OWNED_ABORT_DEADLINE: Duration = Duration::from_secs(2);
+    const SETUP_GRACE: Duration = Duration::from_millis(20);
+
+    fn blocked_fixture(root: &Path) -> Launch {
+        let worktree = root.join("workspace");
+        let artifacts = root.join("artifacts");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(artifacts.join("role")).unwrap();
+        let paths = ironloom_worktrees::factory::WorkerPaths::new(
+            ironloom_worktrees::factory::WorkerPathsData {
+                assignment_id: ironloom_core::AssignmentId::new("abort-assignment").unwrap(),
+                worker_id: ironloom_core::WorkerId::new("abort-worker").unwrap(),
+                write_files: vec![],
+                write_directories: vec!["src".into()],
+                artifact_area: "role".into(),
+            },
+        )
+        .unwrap();
+        Launch::new(worktree, artifacts, paths, vec!["/bin/true".into()]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn never_requested_setup_settles_only_after_original_helper_reap() {
+        let root = tempfile::tempdir().unwrap();
+        // A real blocked utility tests ownership/latch behavior, not namespace enforcement.
+        let runner = Runner::new("/bin/cat".into(), "/usr/bin/bwrap".into()).unwrap();
+        let pending = runner
+            .prepare(blocked_fixture(root.path()), SETUP_GRACE)
+            .await
+            .unwrap();
+        let original = pending.original().unwrap().clone();
+        let pinned = crate::process::observe_exit(&original).unwrap();
+        assert!(!pending.request_started());
+        let execution = pending.abort(
+            Some(original.clone()),
+            ironloom_core::CommandStopCause::Cancellation,
+        );
+        let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(OWNED_ABORT_DEADLINE, pinned.wait_closed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            facts.closure,
+            Some(ironloom_core::CommandCleanupReceipt::ScopeNotCreated {
+                helper: ironloom_core::CommandProcessIdentity::Linux {
+                    boot: original.boot,
+                    pid: original.pid,
+                    start: original.start
+                },
+            })
+        );
+        assert!(
+            facts.payload.is_none(),
+            "helper status is not a payload exit"
+        );
+        assert!(matches!(
+            facts.stdout.state,
+            ironloom_core::CommandStreamState::Complete
+        ));
+        assert!(matches!(
+            facts.stderr.state,
+            ironloom_core::CommandStreamState::Complete
+        ));
+    }
+
+    #[tokio::test]
+    async fn begun_request_without_namespace_ack_never_becomes_no_scope_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = Runner::new("/bin/cat".into(), "/usr/bin/bwrap".into()).unwrap();
+        let mut pending = runner
+            .prepare(blocked_fixture(root.path()), SETUP_GRACE)
+            .await
+            .unwrap();
+        let original = pending.original().unwrap().clone();
+        let pinned = crate::process::observe_exit(&original).unwrap();
+        // Cat echoes the actual request, which is not an authenticated namespace ACK.
+        assert!(pending.stage(&original).await.is_err());
+        assert!(pending.request_started());
+        let mut execution = pending.abort(
+            Some(original),
+            ironloom_core::CommandStopCause::Cancellation,
+        );
+        tokio::time::timeout(OWNED_ABORT_DEADLINE, pinned.wait_closed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(execution.facts.borrow().closure.is_none());
+        assert!(execution.facts.borrow().payload.is_none());
+        assert!(
+            tokio::time::timeout(PARTIAL_FRAME_WINDOW, &mut execution.finished)
+                .await
+                .is_err()
+        );
+        assert!(
+            execution.facts.borrow().closure.is_none(),
+            "first-write attempt is irreversible even when the ACK is missing"
+        );
     }
 }
