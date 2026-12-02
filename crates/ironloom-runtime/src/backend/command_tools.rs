@@ -1,14 +1,14 @@
 //! Owned contained commands: durable original process identity, continuously drained output and live control.
 use super::*;
 use assignments::AssignmentRun;
-use ironloom_core::CommandCleanupReceipt;
+use ironloom_core::{CommandExecutionFacts, CommandPayloadExit, CommandStopCause};
 use ironloom_models::factory::{ToolInvocation, ToolResult, ToolResultData, ToolResultStatus};
+use ironloom_storage::postgres::changes::{ChangeScope, ChangeSubscription};
 use ironloom_storage::postgres::{
     dispatch::DispatchLease,
     paths::{PathAccess, PathArea, PathOperation},
-    processes::ProcessState,
 };
-use ironloom_supervisor::commands::{COMMAND_EXECUTE_PERMISSION, CommandProposal};
+use ironloom_supervisor::commands::COMMAND_EXECUTE_PERMISSION;
 use ironloom_workers::{output, process, sandbox::Launch};
 use roles::RoleDialog;
 use std::time::Duration;
@@ -16,12 +16,6 @@ use tokio::sync::{mpsc, watch};
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const COMMAND_OUTCOME: &str = "command_outcome";
-
-// Result and physical cleanup belong to the same original process observation.
-struct CommandObservation<'a> {
-    outcome: Option<&'a CommandOutcome>,
-    cleanup: Option<(CommandCleanupReceipt, &'a owner_lease::LeaseWatch)>,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -347,285 +341,216 @@ impl FactoryBackend {
         );
         async {
             self.record_tool_context(run, dialog, call).await;
-            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::COMMAND);
-            let result = async {
-        let key = actor(&format!(
-            "command-{}-{}",
-            dialog.worker_id.as_str(),
-            call.tool_call_id.as_str()
-        ))?;
-        if let Some(record) = self
-            .store
-            .get(COMMAND_OUTCOME, &key)
-            .await
-            .map_err(database)?
-        {
-            let saved: CommandOutcome =
-                serde_json::from_value(record.body).map_err(|_| ServiceError::Unavailable)?;
-            if saved.assignment != run.assignment_id
-                || saved.worker != dialog.worker_id
-                || saved.invocation != *call
-                || record.project.as_ref() != Some(&run.project_id)
-                || record.assignment.as_ref() != Some(&run.assignment_id)
-            {
-                return Err(ServiceError::Unavailable);
-            }
-            return Ok(saved);
-        }
-        let proposal = match ironloom_supervisor::commands::action(call) {
-            Ok(proposal) => proposal,
-            Err(_) => return Ok(command_failure(run, dialog, call, "invalid_arguments")),
-        };
-        let control = owner_control::OwnedControl::register(&self, claim, run).await?;
-        let mut batch = self.file_batch(run, call).await?;
-        if let Err(error) = self
-            .command_authority(&mut batch, claim, run, dialog, call)
-            .await
-        {
-            return match error {
-                ServiceError::Conflict => Err(error),
-                _ => Ok(command_failure(
-                    run,
-                    dialog,
-                    call,
-                    file_tools::failure_kind(&error),
-                )),
-            };
-        }
-        drop(batch);
-        let Some(runner) = self.command_runner.as_ref() else {
-            return Ok(command_failure(run, dialog, call, "unavailable"));
-        };
-        let workspace = self.assignment_workspace(claim, &dialog.worker_id).await?;
-        let mut batch = self.file_batch(run, call).await?;
-        let paths = self
-            .command_authority(&mut batch, claim, run, dialog, call)
-            .await?;
-        let artifacts = ironloom_storage::command_artifacts::CommandArtifacts::open(
-            &self.infrastructure.projects_root,
-            &run.project_id,
-            &run.assignment_id,
-            &paths,
-        )
-        .map_err(|_| ServiceError::Unavailable)?;
-        let launch = Launch::new(
-            workspace.root().into(),
-            artifacts.root().into(),
-            paths.clone(),
-            proposal.argv.clone(),
-        )
-        .map_err(|_| ServiceError::Unavailable)?;
-        let body = value(&launch)?;
-        let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
-        if !batch
-            .prepare_process(claim, &key, &dialog.worker_id, &boot, &body)
-            .await
-            .map_err(database)?
-        {
-            // Prepared/running/uncertain replay observes the original process; it never launches again.
-            return Err(ServiceError::Conflict);
-        }
-        let accesses = command_paths(&paths)?;
-        batch
-            .acquire_paths(
-                claim,
-                &dialog.worker_id,
-                &PathOperation::Process(key.clone()),
-                &accesses,
-            )
-            .await
-            .map_err(database)?;
-        (*batch).commit(&body).await.map_err(database)?;
-        if let Err(error) = owner.require_active() {
-            self.finish_command(claim,
-run,
-call,
-&key,
-ProcessState::NotStarted,
-CommandObservation { outcome: None, cleanup: None })
-                .await?;
-            return Err(error);
-        }
-        let mut pending = match runner.prepare(launch).await {
-            Ok(pending) => pending,
-            Err(_) => {
-                let failed = command_failure(run, dialog, call, "unavailable");
-                self.finish_command(claim,
-run,
-call,
-&key,
-ProcessState::NotStarted,
-CommandObservation { outcome: Some(&failed), cleanup: None })
-                .await?;
-                return Ok(failed);
-            }
-        };
-        let identity = match owned_process::original_identity(&mut pending, &boot) {
-            Ok(identity) => identity,
-            _ => {
-                // A created child with unconfirmed identity is never reported as not started.
-                self.finish_command(claim,
-run,
-call,
-&key,
-ProcessState::Uncertain,
-CommandObservation { outcome: None, cleanup: None })
+            let measurement =
+                ironloom_observability::telemetry::Operation::start(telemetry::COMMAND);
+            let result: OwnedTaskResult<CommandOutcome> = async {
+                let key = actor(&format!(
+                    "command-{}-{}",
+                    dialog.worker_id.as_str(),
+                    call.tool_call_id.as_str()
+                ))?;
+                if let Some(record) = self
+                    .store
+                    .get(COMMAND_OUTCOME, &key)
+                    .await
+                    .map_err(database)?
+                {
+                    let saved: CommandOutcome = serde_json::from_value(record.body)
+                        .map_err(|_| ServiceError::Unavailable)?;
+                    if saved.assignment != run.assignment_id
+                        || saved.worker != dialog.worker_id
+                        || saved.invocation != *call
+                        || record.project.as_ref() != Some(&run.project_id)
+                        || record.assignment.as_ref() != Some(&run.assignment_id)
+                    {
+                        return Err(ServiceError::Unavailable.into());
+                    }
+                    return Ok(saved);
+                }
+                let proposal = match ironloom_supervisor::commands::action(call) {
+                    Ok(proposal) => proposal,
+                    Err(_) => return Ok(command_failure(run, dialog, call, "invalid_arguments")),
+                };
+                let control = owner_control::OwnedControl::register(&self, claim, run).await?;
+                let events = self
+                    .store
+                    .subscribe_current_changes(ChangeScope::Assignment(run.assignment_id.clone()))
+                    .await
+                    .map_err(database)?;
+                let mut batch = self.file_batch(run, call).await?;
+                if let Err(error) = self
+                    .command_authority(&mut batch, claim, run, dialog, call)
+                    .await
+                {
+                    return match error {
+                        ServiceError::Conflict => Err(error.into()),
+                        _ => Ok(command_failure(
+                            run,
+                            dialog,
+                            call,
+                            file_tools::failure_kind(&error),
+                        )),
+                    };
+                }
+                drop(batch);
+                let Some(runner) = self.command_runner.as_ref() else {
+                    return Ok(command_failure(run, dialog, call, "unavailable"));
+                };
+                let workspace = self.assignment_workspace(claim, &dialog.worker_id).await?;
+                let mut batch = self.file_batch(run, call).await?;
+                let paths = self
+                    .command_authority(&mut batch, claim, run, dialog, call)
                     .await?;
-                return Err(ServiceError::Unavailable);
-            }
-        };
-        let mut batch = self.file_batch(run, call).await?;
-        batch
-            .process_started(claim, &key, &owned_process::durable_identity(&identity))
-            .await
-            .map_err(database)?;
-        (*batch).commit(&body).await.map_err(database)?;
-        let stage = match owned_process::stage_command(&mut pending, &identity).await {
-            Ok(stage) => stage,
-            _ => {
-                // Namespace setup may already exist. Outer reap alone cannot prove it stopped.
-                let _ = process::stop(pending.child(), &identity).await;
-                self.finish_command(claim,
-run,
-call,
-&key,
-ProcessState::Uncertain,
-CommandObservation { outcome: None, cleanup: None })
-                    .await?;
-                let _ = self.store.uncertain_claim(claim).await;
-                return Err(ServiceError::Unavailable);
-            }
-        };
-        let mut batch = self.file_batch(run, call).await?;
-        batch
-            .process_stage(claim, &key, &owned_process::durable_identity(&stage))
-            .await
-            .map_err(database)?;
-        // Both original helper and platform-stage identities are durable while the payload is blocked.
-        (*batch).commit(&body).await.map_err(database)?;
-        let released = {
-            let mut batch = self.file_batch(run, call).await?;
-            let authority = tokio::select! {
-                biased;
-                _=owner.lost()=>Err(ServiceError::Conflict),
-                result=self.command_authority(&mut batch,claim,run,dialog,call)=>result.and_then(|paths| {owner.require_active()?;Ok(paths)}),
-            };
-            let released = match authority {
-                Ok(_) => owned_process::release_payload(&mut pending).await,
-                Err(error) => Err(error),
-            };
-            drop(batch);
-            released
-        };
-        if let Err(error) = released {
-            let quiescent =
-                owned_process::stop_staged(pending, &identity, &stage).await;
-            let state = if quiescent.is_some() {
-                ProcessState::Stopped
-            } else {
-                ProcessState::Uncertain
-            };
-            let failed = command_failure(run, dialog, call, file_tools::failure_kind(&error));
-            let recorded = self.finish_command(claim,
-run,
-call,
-&key,
-state,
-CommandObservation { outcome: state.terminal().then_some(&failed), cleanup: quiescent.map(|receipt| (receipt, owner)) })
-            .await;
-            if recorded.is_err() && quiescent == Some(CommandCleanupReceipt::MacBestEffortObserved) {
-                let _ = self.finish_command(claim, run, call, &key, ProcessState::Uncertain,
-                    CommandObservation { outcome: None, cleanup: None }).await;
-                let _ = self.store.uncertain_claim(claim).await;
-            }
-            recorded?;
-            return if state.terminal() {
-                Ok(failed)
-            } else {
-                Err(ServiceError::Unavailable)
-            };
-        }
-        let process_observation = owned_process::take_observation(&mut pending, &stage)?;
-        self.monitor_role_command(
-            CommandExecution {
-                claim: claim.clone(),
-                run: run.clone(),
-                dialog: dialog.clone(),
-                call: call.clone(),
-                key,
-                owner: owner.clone(),
-            },
-            pending.into_child(),
-            identity,
-            process_observation,
-            proposal,
-            control,
-        )
-        .await
-            }.await;
-            match &result { Ok(outcome) if outcome.status != ToolResultStatus::Succeeded => measurement.failed("command_failed"), _ => telemetry::finish_owned(measurement, &result) }
-            result
-        }.instrument(span).await
-    }
-    async fn finish_command(
-        &self,
-        claim: &DispatchLease,
-        run: &AssignmentRun,
-        call: &ToolInvocation,
-        key: &ActorId,
-        state: ProcessState,
-        observation: CommandObservation<'_>,
-    ) -> Result<(), ServiceError> {
-        let CommandObservation { outcome, cleanup } = observation;
-        let mut batch = self.file_batch(run, call).await?;
-        let mut changed = match (state, cleanup) {
-            (ProcessState::Stopped, Some((receipt, _))) => {
-                batch.process_cleanup(claim, key, receipt).await
-            }
-            (ProcessState::Stopped, None) | (_, Some(_)) => return Err(ServiceError::Conflict),
-            (_, None) => batch.observe_process(claim, key, state).await,
-        }
-        .map_err(database)?;
-        if state.terminal() {
-            changed |= batch
-                .release_paths(claim, &PathOperation::Process(key.clone()))
+                let artifacts = ironloom_storage::command_artifacts::CommandArtifacts::open(
+                    &self.infrastructure.projects_root,
+                    &run.project_id,
+                    &run.assignment_id,
+                    &paths,
+                )
+                .map_err(|_| ServiceError::Unavailable)?;
+                let launch = Launch::new(
+                    workspace.root().into(),
+                    artifacts.root().into(),
+                    paths.clone(),
+                    proposal.argv.clone(),
+                )
+                .map_err(|_| ServiceError::Unavailable)?;
+                let body = value(&launch)?;
+                let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
+                if !batch
+                    .prepare_process(claim, &key, &dialog.worker_id, &boot, &body)
+                    .await
+                    .map_err(database)?
+                {
+                    // Existing operations observe the original owner; they never launch again.
+                    return Err(ServiceError::Conflict.into());
+                }
+                let accesses = command_paths(&paths)?;
+                batch
+                    .acquire_paths(
+                        claim,
+                        &dialog.worker_id,
+                        &PathOperation::Process(key.clone()),
+                        &accesses,
+                    )
+                    .await
+                    .map_err(database)?;
+                (*batch).commit(&body).await.map_err(database)?;
+                let execution = CommandExecution {
+                    claim: claim.clone(),
+                    run: run.clone(),
+                    dialog: dialog.clone(),
+                    call: call.clone(),
+                    key,
+                    owner: owner.clone(),
+                };
+                if let Err(error) = owner.require_active() {
+                    self.finish_not_started(&execution, None, events).await?;
+                    return Err(error.into());
+                }
+                let mut pending = match runner
+                    .prepare(launch, owned_process::COMMAND_STOP_GRACE)
+                    .await
+                {
+                    Ok(pending) => pending,
+                    Err(_) => {
+                        let failed = command_failure(run, dialog, call, "unavailable");
+                        self.finish_not_started(&execution, Some(&failed), events)
+                            .await?;
+                        return Ok(failed);
+                    }
+                };
+                let original = pending
+                    .original_identity()
+                    .cloned()
+                    .filter(|identity| identity.boot == boot);
+                let (sink, chunks) = output::channel();
+                let mut stage = None;
+                let physical = match original.as_ref() {
+                    Some(original) => {
+                        match owned_process::stage_command(&mut pending, original).await {
+                            Ok(observed) => {
+                                stage = Some(observed.clone());
+                                match owned_process::take_observation(&mut pending, &observed) {
+                                    Ok(observation) => output::monitor(
+                                        pending.into_child(),
+                                        original.clone(),
+                                        observation,
+                                        Duration::from_millis(proposal.timeout_ms.get()),
+                                        sink,
+                                    ),
+                                    Err(_) => pending.abort(
+                                        Some(original.clone()),
+                                        CommandStopCause::ControlFailure,
+                                    ),
+                                }
+                            }
+                            Err(_) => pending
+                                .abort(Some(original.clone()), CommandStopCause::ControlFailure),
+                        }
+                    }
+                    None => pending.abort(None, CommandStopCause::ControlFailure),
+                };
+                self.monitor_role_command(
+                    execution,
+                    physical,
+                    (original, stage),
+                    chunks,
+                    control,
+                    events,
+                )
                 .await
-                .map_err(database)?;
+            }
+            .await;
+            match &result {
+                Ok(outcome) if outcome.status != ToolResultStatus::Succeeded => {
+                    measurement.failed("command_failed")
+                }
+                _ => telemetry::finish_owned(measurement, &result),
+            }
+            result
         }
+        .instrument(span)
+        .await
+    }
+    // This path is reachable only before Runner::prepare created any actual child.
+    async fn finish_not_started(
+        &self,
+        execution: &CommandExecution,
+        outcome: Option<&CommandOutcome>,
+        events: ChangeSubscription,
+    ) -> OwnedTaskResult<()> {
+        self.retain_command_observations(
+            &execution.claim,
+            &execution.run,
+            &execution.key,
+            (None, None, false),
+            None,
+            events,
+        )
+        .await?;
+        let mut batch = self.file_batch(&execution.run, &execution.call).await?;
         if let Some(outcome) = outcome {
             batch
                 .put(
                     COMMAND_OUTCOME,
-                    key,
-                    Some(&run.project_id),
-                    Some(&actor(run.assignment_id.as_str())?),
+                    &execution.key,
+                    Some(&execution.run.project_id),
+                    Some(&actor(execution.run.assignment_id.as_str())?),
                     None,
                     &value(outcome)?,
                 )
                 .await
                 .map_err(database)?;
-            changed = true;
-        }
-        if changed {
-            let changes = batch
-                .dispatch_changes(&claim.assignment_id)
-                .await
-                .map_err(database)?;
-            batch.append_changes(&changes).await.map_err(database)?;
-        }
-        // Mac settlement is an uninterrupted original-owner observation, not a historical
-        // namespace fact. Recheck after every awaited write/head lock before committing it.
-        if let Some((CommandCleanupReceipt::MacBestEffortObserved, owner)) = cleanup {
-            batch.require_claim(claim).await.map_err(database)?;
-            owner.require_active()?;
         }
         (*batch)
-            .commit(&serde_json::json!({"process":key,"state":state.name()}))
+            .commit(&serde_json::json!({"process":execution.key,"state":"not_started"}))
             .await
             .map_err(database)?;
         Ok(())
     }
 }
+
 fn command_paths(
     paths: &ironloom_worktrees::factory::WorkerPaths,
 ) -> Result<Vec<PathAccess>, ServiceError> {
@@ -665,116 +590,157 @@ impl FactoryBackend {
     async fn monitor_role_command(
         self: Arc<Self>,
         execution: CommandExecution,
-        child: tokio::process::Child,
-        identity: process::Identity,
-        observation: owned_process::Observation,
-        proposal: CommandProposal,
+        mut physical: output::Execution,
+        identities: (Option<process::Identity>, Option<process::Identity>),
+        chunks: mpsc::Receiver<output::Chunk>,
         control: owner_control::OwnedControl,
+        events: ChangeSubscription,
     ) -> OwnedTaskResult<CommandOutcome> {
-        let (sink, chunks) = output::channel();
-        let (cancel, cancelled) = watch::channel(false);
         let (done, completed) = watch::channel(false);
-        // The monitor always polls the original child and drains both pipes, even if
-        // authorization, storage, event delivery or the awaiting caller stalls.
-        let monitor = tokio::spawn(output::monitor(
-            child,
-            identity,
-            observation,
-            Duration::from_millis(proposal.timeout_ms.get()),
-            cancelled,
-            sink,
-        ));
-        let maintenance = tokio::spawn(self.clone().maintain_command(
-            execution.clone(),
-            control,
-            cancel.clone(),
-            completed.clone(),
-        ));
-        let events =
-            tokio::spawn(
-                self.clone()
-                    .command_events(execution.clone(), chunks, cancel, completed),
-            );
-        let observed = monitor.await.map_err(|_| ServiceError::Unavailable);
-        done.send_replace(true);
-        // Drop awaited authorization/transaction guards before recording final process facts.
-        let _ = maintenance.await;
-        let _ = events.await;
-        let CommandExecution {
-            claim,
-            run,
-            dialog,
-            call,
-            key,
-            owner,
-        } = execution;
-        let outcome = match observed {
-            Ok(Ok(outcome)) => outcome,
-            _ => {
-                self.finish_command(
-                    &claim,
-                    &run,
-                    &call,
-                    &key,
-                    ProcessState::Uncertain,
-                    CommandObservation {
-                        outcome: None,
-                        cleanup: None,
-                    },
+        let maintenance = tokio::spawn(
+            self.clone()
+                .maintain_command(
+                    execution.clone(),
+                    control,
+                    physical.stop.clone(),
+                    completed.clone(),
                 )
-                .await?;
-                let _ = self.store.uncertain_claim(&claim).await;
-                return Err(ServiceError::Unavailable);
+                .in_current_span()
+                .with_current_subscriber(),
+        );
+        let display = tokio::spawn(
+            self.clone()
+                .command_events(execution.clone(), chunks, physical.stop.clone(), completed)
+                .in_current_span()
+                .with_current_subscriber(),
+        );
+        // Missing setup identity never becomes a caller-invented cleanup receipt. The same
+        // retained producer/persistence owner keeps it and accepts only its actual final facts.
+        let (original, stage) = identities;
+        let mut release_acknowledged = false;
+        if let (Some(original), Some(stage)) = (&original, &stage)
+            && physical.facts.borrow().physical_stop.is_none()
+        {
+            let admitted = self
+                .admit_command_release(&execution, original, stage, &mut physical.release)
+                .await;
+            if let Err(error) = &admitted {
+                owned_process::request_stop(
+                    &physical.stop,
+                    if *error == ServiceError::Unavailable {
+                        CommandStopCause::PersistenceFailure
+                    } else {
+                        CommandStopCause::AuthorityLoss
+                    },
+                );
             }
-        };
-        let cleanup = outcome.cleanup;
-        let result = CommandOutcome {
-            assignment: run.assignment_id.clone(), worker: dialog.worker_id.clone(), invocation: call.clone(),
-            status: if outcome.status.success() && !outcome.cancelled && !outcome.timed_out { ToolResultStatus::Succeeded } else { ToolResultStatus::Failed },
-            content: serde_json::json!({
-                "outcome":"exited", "exit_code":outcome.status.code(), "cancelled":outcome.cancelled, "timed_out":outcome.timed_out,
-                "stdout":{"text":outcome.stdout.text,"bytes":Counter::new(outcome.stdout.bytes),"truncated":outcome.stdout.truncated},
-                "stderr":{"text":outcome.stderr.text,"bytes":Counter::new(outcome.stderr.bytes),"truncated":outcome.stderr.truncated},
-            }).to_string(),
-        };
-        let recorded = self
-            .finish_command(
-                &claim,
-                &run,
-                &call,
-                &key,
-                ProcessState::Stopped,
-                CommandObservation {
-                    outcome: Some(&result),
-                    cleanup: Some((cleanup, &owner)),
-                },
+            if let Ok(acknowledged) = admitted {
+                release_acknowledged = acknowledged;
+            }
+        }
+        let facts = self
+            .retain_command_observations(
+                &execution.claim,
+                &execution.run,
+                &execution.key,
+                (original.as_ref(), stage.as_ref(), release_acknowledged),
+                Some(physical),
+                events,
             )
             .await;
-        if recorded.is_err() && cleanup == CommandCleanupReceipt::MacBestEffortObserved {
-            // A successful physical monitor cannot restore a lost original execution owner.
-            let _ = self
-                .finish_command(
-                    &claim,
-                    &run,
-                    &call,
-                    &key,
-                    ProcessState::Uncertain,
-                    CommandObservation {
-                        outcome: None,
-                        cleanup: None,
-                    },
-                )
-                .await;
-            let _ = self.store.uncertain_claim(&claim).await;
-        }
-        recorded?;
+        done.send_replace(true);
+        let _ = maintenance.await;
+        let _ = display.await;
+        let facts = facts?;
+        // Final collection is already durable; accepted stops cannot change after settlement.
+        let record = self
+            .store
+            .process(&execution.key)
+            .await
+            .map_err(database)?
+            .filter(|record| record.settled())
+            .ok_or(ServiceError::Unavailable)?;
+        let result = command_result(&execution, &facts, &record.accepted_stops);
+        let mut batch = self.file_batch(&execution.run, &execution.call).await?;
+        batch
+            .put(
+                COMMAND_OUTCOME,
+                &execution.key,
+                Some(&execution.run.project_id),
+                Some(&actor(execution.run.assignment_id.as_str())?),
+                None,
+                &value(&result)?,
+            )
+            .await
+            .map_err(database)?;
+        (*batch)
+            .commit(&serde_json::json!({"process":execution.key,"outcome":result.status}))
+            .await
+            .map_err(database)?;
         Ok(result)
+    }
+    async fn admit_command_release(
+        &self,
+        execution: &CommandExecution,
+        original: &process::Identity,
+        stage: &process::Identity,
+        release: &mut output::ReleaseHandle,
+    ) -> Result<bool, ServiceError> {
+        let mut batch = self.file_batch(&execution.run, &execution.call).await?;
+        batch
+            .process_started(
+                &execution.claim,
+                &execution.key,
+                &owned_process::durable_identity(original),
+            )
+            .await
+            .map_err(database)?;
+        batch
+            .process_stage(
+                &execution.claim,
+                &execution.key,
+                &owned_process::durable_identity(stage),
+            )
+            .await
+            .map_err(database)?;
+        self.command_authority(
+            &mut batch,
+            &execution.claim,
+            &execution.run,
+            &execution.dialog,
+            &execution.call,
+        )
+        .await?;
+        execution.owner.require_active()?;
+        if !batch
+            .request_process_release(&execution.claim, &execution.key)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch
+            .require_dispatch(&execution.claim)
+            .await
+            .map_err(database)?;
+        execution.owner.require_active()?;
+        (*batch)
+            .commit(&serde_json::json!({"process":execution.key,"release":"requested"}))
+            .await
+            .map_err(database)?;
+        execution.owner.require_active()?;
+        if !owned_process::release_payload(release).await? {
+            return Err(ServiceError::Conflict);
+        }
+        // The same original observation transaction persists this known acknowledgement.
+        // No SQL await can erase it and no failure permits another release request.
+        Ok(true)
     }
     async fn maintain_command(
         self: Arc<Self>,
         execution: CommandExecution,
         mut control: owner_control::OwnedControl,
-        cancel: watch::Sender<bool>,
+        cancel: watch::Sender<Option<CommandStopCause>>,
         mut done: watch::Receiver<bool>,
     ) {
         use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -798,7 +764,7 @@ impl FactoryBackend {
                     Some(async move { service.observe_command_control(&execution).await }.boxed());
             }
             let stop = tokio::select! {
-                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}break;},
+                changed=done.changed()=>{if changed.is_err(){owned_process::request_stop(&cancel, CommandStopCause::AuthorityLoss);}break;},
                 _=execution.owner.lost(), if !stopping=>true,
                 wake = control.next() => match wake {
                     OwnerWake::Recheck => { dirty=true; false },
@@ -817,23 +783,13 @@ impl FactoryBackend {
             if stop && !stopping {
                 stopping = true;
                 drop(guard.take());
-                cancel.send_replace(true);
+                owned_process::request_stop(&cancel, CommandStopCause::AuthorityLoss);
                 let service = self.clone();
                 let execution = execution.clone();
                 work.push(
                     async move {
                         let _ = service
-                            .finish_command(
-                                &execution.claim,
-                                &execution.run,
-                                &execution.call,
-                                &execution.key,
-                                ProcessState::CancellationRequested,
-                                CommandObservation {
-                                    outcome: None,
-                                    cleanup: None,
-                                },
-                            )
+                            .accept_command_stop(&execution, CommandStopCause::AuthorityLoss)
                             .await;
                         Work::Recorded
                     }
@@ -846,11 +802,27 @@ impl FactoryBackend {
         drop(guard);
         while work.next().await.is_some() {}
     }
+    async fn accept_command_stop(
+        &self,
+        execution: &CommandExecution,
+        cause: CommandStopCause,
+    ) -> Result<(), ServiceError> {
+        let mut batch = self.file_batch(&execution.run, &execution.call).await?;
+        batch
+            .request_process_stop(&execution.claim, &execution.key, cause)
+            .await
+            .map_err(database)?;
+        (*batch)
+            .commit(&serde_json::json!({"process":execution.key,"stop":cause}))
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
     async fn command_events(
         self: Arc<Self>,
         execution: CommandExecution,
         mut chunks: mpsc::Receiver<output::Chunk>,
-        cancel: watch::Sender<bool>,
+        cancel: watch::Sender<Option<CommandStopCause>>,
         mut done: watch::Receiver<bool>,
     ) {
         loop {
@@ -863,7 +835,7 @@ impl FactoryBackend {
                 result = self.command_chunk(&execution, chunk) => result,
             };
             if published.is_err() {
-                cancel.send_replace(true);
+                owned_process::request_stop(&cancel, CommandStopCause::OutputFailure);
                 return;
             }
         }
@@ -939,5 +911,69 @@ impl FactoryBackend {
         )
         .await?;
         Ok(())
+    }
+}
+
+fn command_result(
+    execution: &CommandExecution,
+    facts: &CommandExecutionFacts,
+    accepted_stops: &[CommandStopCause],
+) -> CommandOutcome {
+    CommandOutcome {
+        assignment: execution.run.assignment_id.clone(),
+        worker: execution.dialog.worker_id.clone(),
+        invocation: execution.call.clone(),
+        status: if owned_process::command_succeeded(facts, accepted_stops) {
+            ToolResultStatus::Succeeded
+        } else {
+            ToolResultStatus::Failed
+        },
+        content: command_content(facts).to_string(),
+    }
+}
+
+fn command_content(facts: &CommandExecutionFacts) -> Value {
+    serde_json::json!({"outcome":if facts.payload.is_some() {"exited"} else {"unobserved"},"payload":facts.payload,
+            "cancelled":facts.physical_stop.as_ref().is_some_and(|stop| stop.cause != CommandStopCause::Timeout),
+            "timed_out":facts.physical_stop.as_ref().is_some_and(|stop| stop.cause == CommandStopCause::Timeout),
+            "exit_code":match facts.payload {Some(CommandPayloadExit::Code {code})=>Some(code),_=>None},
+            "physical_stop":facts.physical_stop,"scope_errors":facts.scope_errors,
+            "stdout":{"text":String::from_utf8_lossy(&facts.stdout.captured),"bytes":facts.stdout.total_bytes,"truncated":facts.stdout.truncated(),"state":facts.stdout.state},
+            "stderr":{"text":String::from_utf8_lossy(&facts.stderr.captured),"bytes":facts.stderr.total_bytes,"truncated":facts.stderr.truncated(),"state":facts.stderr.state}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironloom_core::{CommandScopeError, CommandStreamError, CommandStreamState};
+
+    #[test]
+    fn observed_failure_preserves_known_exit_partial_output_and_independent_errors() {
+        let mut facts = CommandExecutionFacts::empty();
+        facts.payload = Some(CommandPayloadExit::Code { code: 143 });
+        facts.stdout.captured = b"known prefix".to_vec();
+        facts.stdout.total_bytes = Counter::new(12);
+        facts.stdout.state = CommandStreamState::Failed {
+            error: CommandStreamError::Read,
+        };
+        facts.stderr.state = CommandStreamState::Complete;
+        facts.scope_errors.push(CommandScopeError::Control);
+        let content = command_content(&facts);
+        assert_eq!(content["exit_code"], 143);
+        assert_eq!(content["stdout"]["text"], "known prefix");
+        assert_eq!(content["stdout"]["bytes"], "12");
+        assert_eq!(content["stdout"]["state"]["type"], "failed");
+        assert_eq!(content["stdout"]["state"]["error"], "read");
+        assert_eq!(content["scope_errors"], serde_json::json!(["control"]));
+        assert!(!owned_process::command_succeeded(&facts, &[]));
+        facts.payload = Some(CommandPayloadExit::Signal { signal: 15 });
+        let signalled = command_content(&facts);
+        assert!(signalled["exit_code"].is_null());
+        assert_eq!(
+            signalled["payload"],
+            serde_json::to_value(facts.payload).unwrap()
+        );
+        facts.payload = None;
+        assert!(command_content(&facts)["payload"].is_null());
     }
 }

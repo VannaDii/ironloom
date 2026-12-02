@@ -69,7 +69,6 @@ struct PendingControlCheck {
 struct PendingCommandChunk {
     store: Store,
     key: ActorId,
-    released: std::path::PathBuf,
     armed: AtomicBool,
     held: AtomicBool,
     observed: tokio::sync::Notify,
@@ -146,7 +145,6 @@ impl Authority for Grants {
             let chunk = self.6.lock().unwrap().clone();
             if let Some(chunk) = chunk
                 && request.resource.kind == ironloom_policy::factory::ResourceKind::File
-                && chunk.released.exists()
                 && chunk
                     .store
                     .process(&chunk.key)
@@ -154,6 +152,7 @@ impl Authority for Grants {
                     .unwrap()
                     .is_some_and(|record| {
                         record.state == ironloom_storage::postgres::processes::ProcessState::Running
+                            && record.release == ironloom_storage::postgres::processes::ProcessRelease::Acknowledged
                     })
             {
                 if chunk.armed.load(Ordering::SeqCst) {
@@ -4237,18 +4236,12 @@ async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
             .unwrap()
             .success()
     );
-    // The existing scripted helper still stages the actual owned child; only this scenario has
-    // writable task paths instead of the gate fixture's deliberately empty writable scope.
-    let helper = std::fs::read_to_string(&fixture.helper)
-        .unwrap()
-        .replace(
-            "assert r['paths']['write_files']==[] and r['paths']['write_directories']==[]\n",
-            "",
-        )
-        .replace(
-            "assert r['paths']['artifact_area'].startswith('validation/gate-')\n",
-            "",
-        );
+    // Preserve the exact launch counter while delegating all request/control/status behavior
+    // to the existing production binary. Exec retains this actual original Child identity.
+    let helper = format!(
+        "#!/usr/bin/python3\nimport os,sys\nwith open(sys.argv[0]+'.launches','a') as f: f.write('launch\\n')\nhelper={}\nos.execv(helper,[helper]+sys.argv[1:])\n",
+        serde_json::to_string(env!("CARGO_BIN_EXE_ironloom")).unwrap(),
+    );
     std::fs::write(&fixture.helper, helper).unwrap();
     let providers = BTreeMap::from([(
         id("fixture"),
@@ -4287,7 +4280,6 @@ async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
     let pending = Arc::new(PendingCommandChunk {
         store: fixture.store.clone(),
         key: key.clone(),
-        released: fixture.helper.with_extension("released"),
         armed: AtomicBool::new(false),
         held: AtomicBool::new(false),
         observed: tokio::sync::Notify::new(),
