@@ -168,7 +168,7 @@ pub(super) async fn run(
     let teardown = tokio::time::timeout(BOUND, dispatch.finish())
         .await
         .unwrap();
-    assert!(teardown.pending_reports.is_empty());
+    assert!(teardown.pending.is_empty());
     teardown.result.unwrap();
     let final_snapshot = backend
         .snapshot(session.clone(), conversation_id)

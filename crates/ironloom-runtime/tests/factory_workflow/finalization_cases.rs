@@ -341,7 +341,7 @@ pub(super) async fn run(
 ) {
     let temporary = tempfile::tempdir().unwrap();
     let helper = temporary.path().join("finalization-scripted-child");
-    command_cases::prepare_scripted_helper(&helper).await;
+    command_cases::prepare_command_helper(&helper).await;
     let backend = backend.clone().with_command_runner(Arc::new(
         ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
     ));

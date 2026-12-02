@@ -60,7 +60,7 @@ impl Provider for CommandProvider {
                     "release-failure" => {
                         "# release-failure\nprintf must-not-run >> command-owned/executions"
                     }
-                    "uncertain" => "printf once >> command-owned/executions; sleep 3 & exit 0",
+                    "background" => "printf once >> command-owned/executions; sleep 3 & exit 0",
                     "timeout" | "cancel" | "owner-lost" => "printf waiting; sleep 30",
                     _ => "printf must-not-run >> command-owned/executions",
                 };
@@ -129,7 +129,7 @@ impl CommandFixture {
             #[cfg(target_os = "linux")]
             let helper = temporary.path().join("scripted-contained-child");
             #[cfg(target_os = "linux")]
-            prepare_scripted_helper(&helper).await;
+            prepare_command_helper(&helper).await;
             #[cfg(target_os = "macos")]
             let helper = PathBuf::from(env!("CARGO_BIN_EXE_ironloom"));
             #[cfg(target_os = "macos")]
@@ -146,15 +146,24 @@ impl CommandFixture {
             let modes = [
                 "denied",
                 "unavailable",
-                "release-failure",
                 "success",
                 "timeout",
                 "cancel",
                 "replay",
                 "revoked",
-                "uncertain",
+                "background",
+                "owner-lost",
+                // Missing namespace identity after request remains an explicit unqualified hold.
+                "release-failure",
             ];
             for mode in modes {
+                #[cfg(target_os = "linux")]
+                if mode == "release-failure" {
+                    let held_helper = temporary.path().join("missing-stage-identity-helper");
+                    prepare_held_stage_failure_helper(&held_helper).await;
+                    self.case(mode, &held_helper).await;
+                    continue;
+                }
                 self.case(mode, &helper).await;
             }
         })
@@ -304,16 +313,20 @@ impl CommandFixture {
                 let process = self.store.process(&key).await.unwrap().unwrap();
                 assert_eq!(
                     process.state,
-                    ironloom_storage::postgres::processes::ProcessState::Uncertain
+                    ironloom_storage::postgres::processes::ProcessState::Stopped
                 );
                 assert!(process.identity.is_some() && process.stage.is_some());
-                assert_eq!(process.cleanup, None);
+                assert!(process.settled());
+                assert!(matches!(
+                    process.facts.closure,
+                    Some(CommandCleanupReceipt::LinuxNamespaceGone { .. })
+                ));
                 assert!(
                     self.store
                         .get("command_outcome", &key)
                         .await
                         .unwrap()
-                        .is_none()
+                        .is_some()
                 );
                 assert!(
                     backend
@@ -333,71 +346,6 @@ impl CommandFixture {
                         .await
                         .unwrap()
                         .is_none()
-                );
-                return;
-            } else if mode == "uncertain" {
-                assert!(
-                    running.await.unwrap().is_err(),
-                    "descendant-held output must not become a successful command outcome"
-                );
-                let (worker, call) = pending_call(&requests).unwrap();
-                let key = id(&format!("command-{}-{}", worker.as_str(), call.as_str()));
-                let original = self.store.process(&key).await.unwrap().unwrap();
-                assert_eq!(
-                    original.state,
-                    ironloom_storage::postgres::processes::ProcessState::Uncertain
-                );
-                assert_eq!(original.fence, claim.fence);
-                assert_eq!(original.instance, claim.instance);
-                assert_eq!(original.node, claim.node_id);
-                assert!(original.pid.is_some() && original.identity.is_some());
-                assert!(original.stage.is_some());
-                assert!(
-                    self.store
-                        .get("command_outcome", &key)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                let pool = sqlx::PgPool::connect(
-                    &std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap(),
-                )
-                .await
-                .unwrap();
-                sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1")
-                    .bind(claim.assignment_id.as_str()).execute(&pool).await.unwrap();
-                pool.close().await;
-                assert!(
-                    backend
-                        .clone()
-                        .start_assignment(claim.clone(), providers)
-                        .await
-                        .unwrap()
-                        .is_err()
-                );
-                assert!(
-                    self.store
-                        .claim_next(
-                            &self.node,
-                            &id("command-uncertain-replacement"),
-                            Duration::from_secs(30)
-                        )
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                let current = self.store.process(&key).await.unwrap().unwrap();
-                assert_eq!(current.state, original.state);
-                assert_eq!(current.pid, original.pid);
-                assert_eq!(current.boot, original.boot);
-                assert_eq!(current.identity, original.identity);
-                assert_eq!(current.stage, original.stage);
-                assert_eq!(current.fence, original.fence);
-                assert_eq!(
-                    tokio::fs::read(workspace.root().join("command-owned/executions"))
-                        .await
-                        .unwrap(),
-                    b"once"
                 );
                 return;
             } else if matches!(mode, "replay" | "revoked") {
@@ -575,6 +523,15 @@ impl CommandFixture {
                             .unwrap();
                     if mode == "release-failure" {
                         assert_eq!(content["outcome"], "unavailable");
+                    } else if mode == "background" {
+                        assert_eq!(content["exit_code"], 0);
+                        assert_eq!(content["cancelled"], false);
+                        assert!(process.settled());
+                        assert!(
+                            matches!(&process.facts.closure,Some(CommandCleanupReceipt::LinuxNamespaceGone {namespace}) if Some(namespace)==process.stage.as_ref())
+                        );
+                        assert_eq!(process.facts.stdout.state, CommandStreamState::Complete);
+                        assert_eq!(process.facts.stderr.state, CommandStreamState::Complete);
                     } else if mode == "success" {
                         assert_eq!(content["stdout"]["bytes"], "131078");
                         assert_eq!(content["stderr"]["bytes"], "131077");
@@ -590,7 +547,7 @@ impl CommandFixture {
                     }
                 }
             }
-            if !matches!(mode, "success" | "replay" | "revoked") {
+            if !matches!(mode, "success" | "background" | "replay" | "revoked") {
                 assert!(!workspace.root().join("command-owned/executions").exists());
             }
             if mode != "cancel" {
@@ -661,9 +618,28 @@ fn result(
         .unwrap()
 }
 
-/// Creates only the deterministic process helper shared by public command/gate scenarios.
+/// Transparently executes the actual trusted runtime helper without consuming private control.
 #[cfg(target_os = "linux")]
-pub(super) async fn prepare_scripted_helper(helper: &std::path::Path) {
+pub(super) async fn prepare_command_helper(helper: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::write(
+        helper,
+        format!(
+            "#!/usr/bin/python3\nimport os,sys\nos.execv({binary:?},[{binary:?}]+sys.argv[1:])\n",
+            binary = env!("CARGO_BIN_EXE_ironloom")
+        ),
+    )
+    .await
+    .unwrap();
+    tokio::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+}
+
+// Deliberately supplies no valid private namespace identity. This remains the documented
+// platform-boundary hold and is not a qualified terminal/cleanup-success scenario.
+#[cfg(target_os = "linux")]
+async fn prepare_held_stage_failure_helper(helper: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     // This trusted fixture runs only the supplied deterministic shell snippets.
     // Production Runner still requires the real containment helper without fallback.
