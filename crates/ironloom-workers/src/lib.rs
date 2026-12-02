@@ -7,7 +7,8 @@ mod launch;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 
-/// Native macOS custom-Seatbelt command containment.
+/// Native macOS Seatbelt profiles and trusted helper entrypoints.
+/// Command admission requires a conforming lifetime scope and is not provided here.
 #[cfg(target_os = "macos")]
 #[path = "sandbox/macos.rs"]
 pub mod sandbox;
@@ -16,7 +17,8 @@ pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod process;
 
-/// Native Mac original process ownership and finite best-effort cleanup observations.
+/// Exact native Mac process identities and individual exit observations.
+/// These observations do not establish command-scope closure.
 #[cfg(target_os = "macos")]
 #[path = "process/macos.rs"]
 pub mod process;

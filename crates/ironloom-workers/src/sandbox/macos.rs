@@ -4,7 +4,7 @@ pub use crate::launch::{Launch, SandboxError};
 mod profile;
 pub use profile::Profile;
 
-use crate::process::{self, ExitObservation, Identity, Snapshot};
+use crate::process::{self, ExitObservation, Identity};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
@@ -18,7 +18,6 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_STATUS_BYTES: usize = 4096;
 const RELEASE: u8 = b'r';
@@ -66,189 +65,6 @@ fn send(output: &mut impl Write, value: &impl Serialize) -> Result<(), SandboxEr
         .and_then(|()| output.flush())
         .map_err(|_| SandboxError)
 }
-async fn message<T: DeserializeOwned>(
-    control: &mut tokio::net::UnixStream,
-) -> Result<T, SandboxError> {
-    let mut bytes = Vec::new();
-    for _ in 0..MAX_STATUS_BYTES {
-        let byte = control.read_u8().await.map_err(|_| SandboxError)?;
-        if byte == b'\n' {
-            return serde_json::from_slice(&bytes).map_err(|_| SandboxError);
-        }
-        bytes.push(byte);
-    }
-    Err(SandboxError)
-}
-
-/// Infrastructure-selected existing service executable and system Seatbelt launcher.
-/// Construction performs no command execution and accepts no worker-authored policy.
-pub struct Runner {
-    helper: PathBuf,
-    sandbox_exec: PathBuf,
-}
-impl Runner {
-    /// Requires explicit absolute trusted binaries; no PATH search or unconstrained fallback.
-    pub fn new(helper: PathBuf, sandbox_exec: PathBuf) -> Result<Self, SandboxError> {
-        if !helper.is_absolute() || !sandbox_exec.is_absolute() {
-            return Err(SandboxError);
-        }
-        Ok(Self {
-            helper,
-            sandbox_exec,
-        })
-    }
-    /// Starts the trusted original anchor blocked on its private bounded request stream.
-    /// The original kernel identity must be durable before staging or releasing a payload.
-    pub async fn prepare(&self, launch: Launch) -> Result<PendingLaunch, SandboxError> {
-        launch.validate()?;
-        let request = serde_json::to_vec(&Request {
-            parent_pid: std::process::id(),
-            sandbox_exec: self.sandbox_exec.clone(),
-            launch,
-        })
-        .map_err(|_| SandboxError)?;
-        if request.len() >= crate::launch::MAX_REQUEST_BYTES {
-            return Err(SandboxError);
-        }
-        let (parent, child) = ControlStream::pair().map_err(|_| SandboxError)?;
-        parent.set_nonblocking(true).map_err(|_| SandboxError)?;
-        let mut command = tokio::process::Command::new(&self.helper);
-        command
-            .arg("sandbox-child")
-            .env_clear()
-            .stdin(Stdio::from(OwnedFd::from(child)))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let child = command.spawn().map_err(|_| SandboxError)?;
-        Ok(PendingLaunch {
-            child,
-            control: Some(tokio::net::UnixStream::from_std(parent).map_err(|_| SandboxError)?),
-            request,
-            observation: None,
-            released: false,
-        })
-    }
-}
-/// Original trusted helper and private control stream while its command remains blocked.
-pub struct PendingLaunch {
-    child: tokio::process::Child,
-    control: Option<tokio::net::UnixStream>,
-    request: Vec<u8>,
-    observation: Option<MacObservation>,
-    released: bool,
-}
-impl PendingLaunch {
-    /// Exact original helper handle, never a caller-selected process.
-    pub fn child(&mut self) -> &mut tokio::process::Child {
-        &mut self.child
-    }
-    /// Installs actual containment and captures the distinct blocked payload before release.
-    /// The caller must durably record both helper and payload identities and current authority.
-    pub async fn stage(&mut self, original: &Identity) -> Result<Identity, SandboxError> {
-        if self.child.id() != Some(original.pid)
-            || self.request.is_empty()
-            || self.observation.is_some()
-        {
-            return Err(SandboxError);
-        }
-        let root_exit = ExitObservation::new(original)?;
-        let baseline = Snapshot::capture()?;
-        let control = self.control.as_mut().ok_or(SandboxError)?;
-        control
-            .write_all(&self.request)
-            .await
-            .map_err(|_| SandboxError)?;
-        control.write_all(b"\n").await.map_err(|_| SandboxError)?;
-        self.request.clear();
-        let stage: Stage = message(control).await?;
-        if process::child_identity(stage.payload.pid, original)? != stage.payload {
-            return Err(SandboxError);
-        }
-        let payload_exit = ExitObservation::new(&stage.payload)?;
-        self.observation = Some(MacObservation {
-            root: original.clone(),
-            payload: stage.payload.clone(),
-            root_exit,
-            payload_exit,
-            baseline,
-            control: None,
-            released: false,
-            status_bytes: Vec::new(),
-        });
-        Ok(stage.payload)
-    }
-    /// Releases only the existing blocked payload after the caller's final durable authority check.
-    pub async fn release(&mut self) -> Result<(), SandboxError> {
-        if self.observation.is_none() || self.released {
-            return Err(SandboxError);
-        }
-        self.control
-            .as_mut()
-            .ok_or(SandboxError)?
-            .write_all(&[RELEASE])
-            .await
-            .map_err(|_| SandboxError)?;
-        self.released = true;
-        Ok(())
-    }
-    /// Transfers the same original observers/control stream, never a new post-launch observation.
-    pub fn take_observation(&mut self, payload: &Identity) -> Result<MacObservation, SandboxError> {
-        if self.observation.as_ref().map(|value| &value.payload) != Some(payload) {
-            return Err(SandboxError);
-        }
-        let mut value = self.observation.take().ok_or(SandboxError)?;
-        value.control = self.control.take();
-        value.released = self.released;
-        Ok(value)
-    }
-    /// Transfers the same original helper handle to its retained output/cleanup monitor.
-    pub fn into_child(self) -> tokio::process::Child {
-        self.child
-    }
-}
-/// Retained original Mac observers and private launch control, distinct from a Linux namespace.
-pub struct MacObservation {
-    pub(crate) root: Identity,
-    pub(crate) payload: Identity,
-    pub(crate) root_exit: ExitObservation,
-    pub(crate) payload_exit: ExitObservation,
-    pub(crate) baseline: Snapshot,
-    control: Option<tokio::net::UnixStream>,
-    pub(crate) released: bool,
-    status_bytes: Vec<u8>,
-}
-impl MacObservation {
-    pub(crate) async fn request_stop(&mut self) -> Result<(), SandboxError> {
-        self.control
-            .as_mut()
-            .ok_or(SandboxError)?
-            .write_all(&[STOP])
-            .await
-            .map_err(|_| SandboxError)
-    }
-    pub(crate) async fn completion(&mut self) -> Result<Completion, SandboxError> {
-        while self.status_bytes.len() < MAX_STATUS_BYTES {
-            let mut byte = [0];
-            let count = self
-                .control
-                .as_mut()
-                .ok_or(SandboxError)?
-                .read(&mut byte)
-                .await
-                .map_err(|_| SandboxError)?;
-            if count != 1 {
-                return Err(SandboxError);
-            }
-            if byte[0] == b'\n' {
-                return serde_json::from_slice(&self.status_bytes).map_err(|_| SandboxError);
-            }
-            self.status_bytes.push(byte[0]);
-        }
-        Err(SandboxError)
-    }
-}
-
 fn private_stdin() -> Result<std::fs::File, SandboxError> {
     let fd = nix::unistd::dup(std::io::stdin()).map_err(|_| SandboxError)?;
     nix::fcntl::fcntl(
