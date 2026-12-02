@@ -4,6 +4,8 @@ Status: agreed product direction recorded on 2026-11-27; implementation remains 
 
 This plan supersedes the product direction in [the Rust migration plan](ironloom-rust-platform-migration.md). [PLATFORM.md](../../PLATFORM.md) remains the authoritative foundation-scope document. Keep this specification in the repository so GitHub remains the source of truth when published.
 
+The [Execution Corrective Plan](ironloom-execution-corrective-plan.md) records the normative ownership, termination, settlement and validation requirements refined on 2026-12-01. Execution correction remains paused pending its contract and platform-boundary decisions; publishing that plan does not authorize implementation.
+
 ## Purpose and current baseline
 
 Ironloom is unreleased. Use fresh-schema initialization only. Do not add backward compatibility shims, legacy wire/artifact formats or runtime adapters, data conversion/backfills, schema upgrades, migration history, or migration frameworks. Obsolete foundation code may remain only until its replacement lands during initial build-out; it must not become supported old-version behavior.
