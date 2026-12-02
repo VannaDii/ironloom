@@ -119,6 +119,10 @@ async fn rejected(bwrap: &str, launch: Launch) {
         !output.status.success(),
         "invalid grants/enforcement must reject before execution"
     );
+    assert!(
+        output.stdout.is_empty(),
+        "preflight rejection must not emit trusted namespace stage metadata"
+    );
 }
 fn roots(root: &Path) {
     std::fs::create_dir_all(root.join("workspace/src")).unwrap();
