@@ -828,7 +828,11 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         .await
         .unwrap();
     pending
-        .observe_process(&pending_claim, &uncertain_process, ProcessState::Uncertain)
+        .observe_process(
+            &pending_claim,
+            &uncertain_process,
+            ProcessState::CancellationRequested,
+        )
         .await
         .unwrap();
     let held = pending.freeze_source(&pending_claim).await.unwrap();
@@ -882,7 +886,7 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
             .unwrap()
             .unwrap()
             .state,
-        ProcessState::Uncertain
+        ProcessState::CancellationRequested
     );
     drop(completions);
     store.close().await;

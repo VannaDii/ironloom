@@ -170,12 +170,23 @@ impl Batch {
         claim: &DispatchLease,
         operation: &PathOperation,
     ) -> Result<bool, DatabaseError> {
-        let owned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.dispatch WHERE assignment_id=$1 AND project_id=$2 AND owner_node_id=$3 AND claim_instance=$4 AND fence=$5 AND state='claimed' FOR UPDATE)")
-            .bind(claim.assignment_id.as_str()).bind(claim.project_id.as_str()).bind(claim.node_id.as_str()).bind(claim.instance.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).fetch_one(&mut *self.tx).await?;
-        if !owned {
-            return Err(DatabaseError::Conflict);
+        match operation {
+            PathOperation::Process(id) => {
+                // Historical closure authenticates only this original operation, not a new effect.
+                let original = self.process_owned(claim, id).await?;
+                if !original.state.terminal() {
+                    return Err(DatabaseError::Conflict);
+                }
+            }
+            PathOperation::Mutation(_) => {
+                let owned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.dispatch WHERE assignment_id=$1 AND project_id=$2 AND owner_node_id=$3 AND claim_instance=$4 AND fence=$5 AND state='claimed' FOR UPDATE)")
+                    .bind(claim.assignment_id.as_str()).bind(claim.project_id.as_str()).bind(claim.node_id.as_str()).bind(claim.instance.as_str()).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).fetch_one(&mut *self.tx).await?;
+                if !owned {
+                    return Err(DatabaseError::Conflict);
+                }
+                self.path_activity(claim, operation, true).await?;
+            }
         }
-        self.path_activity(claim, operation, true).await?;
         let (kind, id) = operation.parts();
         let changed = sqlx::query("DELETE FROM ironloom.file_owners WHERE assignment_id=$1 AND operation_kind=$2 AND operation_id=$3 AND fence=$4")
             .bind(claim.assignment_id.as_str()).bind(kind).bind(id).bind(i64::try_from(claim.fence.get()).map_err(|_|DatabaseError::Conflict)?).execute(&mut *self.tx).await?.rows_affected();
