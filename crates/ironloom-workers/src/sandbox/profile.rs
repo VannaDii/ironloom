@@ -68,18 +68,46 @@ fn developer_root_from(selector: &Path, fallback: &Path) -> Result<Option<PathBu
         }
         Err(_) => return Err(SandboxError),
     };
-    let selected = directory(path)?;
-    // Only the existing OS developer-tree capability is added, never a worker path,
-    // home root or entire system root. No installation or global selection is changed.
-    if !selected.join("usr/bin").is_dir()
-        || !(selected.join("SDKs").is_dir()
-            || selected
-                .join("Platforms/MacOSX.platform/Developer/SDKs")
-                .is_dir())
+    installed_developer_root(path)
+}
+fn installed_developer_root(path: &Path) -> Result<Option<PathBuf>, SandboxError> {
+    // Removed/dangling installations add no read capability. They are not a
+    // prerequisite for commands using only the normal system executables.
+    let selected = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(SandboxError),
+    };
+    // Only an actual existing developer tree is added, never a worker path or an
+    // entire system/home root. Incomplete installations likewise add no grant.
+    if !existing_directory(&selected.join("usr/bin"))?
+        || !(existing_directory(&selected.join("SDKs"))?
+            || existing_directory(&selected.join("Platforms/MacOSX.platform/Developer/SDKs"))?)
     {
-        return Err(SandboxError);
+        return Ok(None);
     }
     Ok(Some(selected))
+}
+fn existing_directory(path: &Path) -> Result<bool, SandboxError> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(SandboxError),
+    }
 }
 
 fn beneath(root: &Path, relative: &str) -> Result<PathBuf, SandboxError> {
@@ -158,13 +186,18 @@ impl Profile {
 }
 
 fn compile(launch: &Launch) -> Result<String, SandboxError> {
+    compile_with_developer(launch, developer_root()?)
+}
+fn compile_with_developer(
+    launch: &Launch,
+    developer: Option<PathBuf>,
+) -> Result<String, SandboxError> {
     launch.validate()?;
     let workspace = directory(&launch.worktree)?;
     let artifacts = directory(&launch.artifact_root)?;
     if workspace.starts_with(&artifacts) || artifacts.starts_with(&workspace) {
         return Err(SandboxError);
     }
-    let developer = developer_root()?;
     if developer.as_ref().is_some_and(|root| {
         [&workspace, &artifacts]
             .iter()
@@ -294,6 +327,60 @@ mod tests {
         );
         fs::write(&selector, "not an OS-owned selection link").unwrap();
         assert!(developer_root_from(&selector, &fallback).is_err());
+    }
+
+    #[test]
+    fn removed_and_incomplete_developer_trees_leave_ordinary_shell_available() {
+        let (root, launch) = launch();
+        let selector = root.path().join("absent-selector");
+        let tools = root.path().join("removed-tools");
+        let dangling = root.path().join("dangling-selector");
+        std::os::unix::fs::symlink(&tools, &dangling).unwrap();
+        // This target resolver is called only after the OS selector trust check.
+        assert_eq!(installed_developer_root(&dangling).unwrap(), None);
+        for incomplete in [false, true] {
+            if incomplete {
+                fs::create_dir_all(tools.join("usr/bin")).unwrap();
+            }
+            let selected = developer_root_from(&selector, &tools).unwrap();
+            assert_eq!(selected, None);
+            let profile = compile_with_developer(&launch, selected).unwrap();
+            assert!(!profile.contains(tools.to_str().unwrap()));
+            let output = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &profile,
+                    "/bin/sh",
+                    "-c",
+                    "printf ordinary > source/optional-tools",
+                ])
+                .current_dir(fs::canonicalize(&launch.worktree).unwrap())
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(launch.worktree.join("source/optional-tools")).unwrap(),
+                "ordinary"
+            );
+        }
+        assert!(
+            compile_with_developer(&launch, Some(fs::canonicalize(&launch.worktree).unwrap()))
+                .is_err()
+        );
+        assert!(
+            compile_with_developer(
+                &launch,
+                Some(fs::canonicalize(&launch.artifact_root).unwrap())
+            )
+            .is_err()
+        );
+        fs::write(&selector, "malformed selector").unwrap();
+        assert!(developer_root_from(&selector, &tools).is_err());
     }
 
     #[test]
