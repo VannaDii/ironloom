@@ -116,6 +116,55 @@ impl ExitObservation {
         &self.identity
     }
 
+    pub(crate) fn graceful(&self) -> Result<(), super::sandbox::SandboxError> {
+        match rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::TERM) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(_) => Err(super::sandbox::SandboxError),
+        }
+    }
+
+    /// Requests forced termination through the retained original namespace handle.
+    /// Sending a signal is never itself a closure observation.
+    pub fn force(&self) -> Result<(), super::sandbox::SandboxError> {
+        match rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(_) => Err(super::sandbox::SandboxError),
+        }
+    }
+
+    /// Awaits actual original reaping without a termination deadline or PID-name lookup.
+    /// The owner retains this exact descriptor even when an observation attempt fails.
+    pub async fn wait_closed(&self) -> Result<(), super::sandbox::SandboxError> {
+        let fd = self
+            .fd
+            .try_clone()
+            .map_err(|_| super::sandbox::SandboxError)?;
+        tokio::task::spawn_blocking(move || {
+            let mut descriptors = [rustix::event::PollFd::new(
+                &fd,
+                rustix::event::PollFlags::HUP,
+            )];
+            loop {
+                match rustix::event::poll(&mut descriptors, None) {
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Ok(1)
+                        if descriptors[0]
+                            .revents()
+                            .contains(rustix::event::PollFlags::HUP)
+                            && !descriptors[0].revents().intersects(
+                                rustix::event::PollFlags::ERR | rustix::event::PollFlags::NVAL,
+                            ) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => return Err(super::sandbox::SandboxError),
+                }
+            }
+        })
+        .await
+        .map_err(|_| super::sandbox::SandboxError)?
+    }
+
     /// Waits once for actual reaping, then verifies original boot and process absence once.
     /// The blocking wait owns its descriptor and deadline even if its async caller disappears.
     /// Timeout, interruption, kernel error or missing final proof returns uncertainty without retry.
