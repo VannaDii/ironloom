@@ -44,7 +44,7 @@ enum Observation {
 }
 enum Event {
     Observed(Result<Observation, ServiceError>),
-    Step(Work, Result<RoleStep, ServiceError>),
+    Step(Work, OwnedTaskResult<RoleStep>),
     Owner,
     Wake(OwnerWake),
     Expired,
@@ -65,6 +65,29 @@ impl FactoryBackend {
         providers: &RoleProviders,
         owner: &owner_lease::OwnerLease,
         original: &AssignmentRun,
+    ) -> OwnedTaskResult<FrontierResult> {
+        let mut reports = Vec::new();
+        let result = self
+            .run_role_frontier_observations(claim, root, providers, owner, original, &mut reports)
+            .await;
+        match result {
+            Ok(progress) if reports.is_empty() => Ok(progress),
+            Ok(_) => Err(OwnedTaskFailure::from_parts(
+                ServiceError::Unavailable,
+                reports,
+            )),
+            Err(error) => Err(OwnedTaskFailure::from_parts(error, reports)),
+        }
+    }
+
+    async fn run_role_frontier_observations(
+        self: &Arc<Self>,
+        claim: &DispatchLease,
+        root: &WorkerId,
+        providers: &RoleProviders,
+        owner: &owner_lease::OwnerLease,
+        original: &AssignmentRun,
+        reports: &mut Vec<PendingCommandReport>,
     ) -> Result<FrontierResult, ServiceError> {
         let mut control = OwnedControl::register(self, claim, original).await?;
         let mut nodes = BTreeMap::from([(root.clone(), Node::default())]);
@@ -270,6 +293,8 @@ impl FactoryBackend {
                 }
                 Ok(RoleStep::Waiting) => stop = Some(Stop::Human),
                 Err(error) => {
+                    let (error, pending) = error.into_parts();
+                    reports.extend(pending);
                     let waiting = if let Some(Stop::WaitIntent { worker, .. }) = &stop {
                         if worker == &work.worker && matches!(error, ServiceError::Conflict) {
                             work.wait_intent
@@ -327,7 +352,7 @@ impl FactoryBackend {
                         .map(|failed| {
                             work.failed = failed;
                         }),
-                    Err(ServiceError::Conflict) => backend
+                    Err(error) if matches!(error.source_error(), ServiceError::Conflict) => backend
                         .role_has_wait_intent(&claim, &work.worker, call)
                         .await
                         .map(|waiting| {
@@ -336,7 +361,12 @@ impl FactoryBackend {
                     _ => Ok(()),
                 };
                 if let Err(error) = observed {
-                    result = Err(error);
+                    // A later observation failure cannot erase a command's pending report.
+                    let pending = match result {
+                        Err(original) => original.into_parts().1,
+                        Ok(_) => Vec::new(),
+                    };
+                    result = Err(OwnedTaskFailure::from_parts(error, pending));
                 }
             }
             Event::Step(work, result)

@@ -454,7 +454,7 @@ impl FactoryBackend {
         claim: DispatchLease,
         worker: WorkerId,
         providers: BTreeMap<ActorId, Arc<dyn ironloom_models::providers::Provider>>,
-    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+    ) -> BoxFuture<'static, OwnedTaskResult<RoleStep>> {
         self.advance_role_with(
             claim,
             worker,
@@ -471,7 +471,7 @@ impl FactoryBackend {
         claim: DispatchLease,
         worker: WorkerId,
         providers: roles::RoleProviders,
-    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+    ) -> BoxFuture<'static, OwnedTaskResult<RoleStep>> {
         self.advance_selected_role_call(claim, worker, providers, None)
     }
     /// Selects only an actual saved delegation call behind no nondelegation barrier.
@@ -482,7 +482,7 @@ impl FactoryBackend {
         worker: WorkerId,
         providers: roles::RoleProviders,
         selected: Option<ToolCallId>,
-    ) -> BoxFuture<'static, Result<RoleStep, ServiceError>> {
+    ) -> BoxFuture<'static, OwnedTaskResult<RoleStep>> {
         Box::pin(async move {
             let record = self
                 .store
@@ -511,7 +511,7 @@ impl FactoryBackend {
                 if record.project.as_ref() != Some(&run.project_id)
                     || record.assignment.as_ref() != Some(&run.assignment_id)
                 {
-                    return Err(ServiceError::Unavailable);
+                    return Err(ServiceError::Unavailable.into());
                 }
                 let summary = record
                     .body
@@ -551,7 +551,7 @@ impl FactoryBackend {
                     .iter()
                     .any(|call| !delegation_call(call))
                 {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
                 Some(pending[position].clone())
             } else {
@@ -569,7 +569,8 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(|_| ServiceError::Unavailable)?
-                    .map(RoleStep::Response);
+                    .map(RoleStep::Response)
+                    .map_err(Into::into);
             };
             self.require_worker(
                 &run.operator_id,
@@ -651,16 +652,19 @@ impl FactoryBackend {
             ) {
                 return self
                     .apply_integration_effect(claim, run, dialog, call, intent)
-                    .await;
+                    .await
+                    .map_err(Into::into);
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if matches!(&intent.effect, Effect::Review { .. }) {
                 return self
                     .apply_review_effect(claim, run, dialog, call, intent)
-                    .await;
+                    .await
+                    .map_err(Into::into);
             }
             self.apply_workflow_effect(claim, run, dialog, call, intent, remaining)
                 .await
+                .map_err(Into::into)
         })
     }
     // Prepared workflow effects do not inflate the preceding request/intent poll frame.

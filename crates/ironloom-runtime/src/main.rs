@@ -30,12 +30,12 @@ fn main() {
             let result = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "runtime startup failed".to_owned())
-                .and_then(|runtime| {
-                    runtime
-                        .block_on(ironloom_runtime::server::serve(&bind_addr))
-                        .map_err(|error| error.to_string())
-                });
+                .map_err(|_| {
+                    ironloom_runtime::server::ServiceTeardown::from(
+                        ironloom_runtime::server::StartupError,
+                    )
+                })
+                .and_then(|runtime| runtime.block_on(ironloom_runtime::server::serve(&bind_addr)));
             if let Err(error) = result {
                 eprintln!("failed to start ironloom runtime: {error}");
                 std::process::exit(1);

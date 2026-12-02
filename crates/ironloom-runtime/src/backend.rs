@@ -60,12 +60,14 @@ mod remote_providers;
 mod source_access;
 mod source_queries;
 pub use source_access::SourceAccessBinding;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod command_readiness;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod command_tools;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod finalization;
+mod task_outcome;
+pub use task_outcome::{OwnedTaskFailure, OwnedTaskResult, PendingCommandReport};
 mod owner_control;
 mod owner_lease;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -122,7 +124,7 @@ pub use resources::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod node_dispatch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use node_dispatch::NodeDispatch;
+pub use node_dispatch::{DispatchTeardown, NodeDispatch};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod publication;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -179,7 +181,7 @@ pub struct FactoryBackend {
     deferred_resource_source: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -276,7 +278,7 @@ impl FactoryBackend {
             deferred_resource_source: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_engines: std::sync::Weak::new(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             command_runner: None,
         })
     }
@@ -309,10 +311,21 @@ impl FactoryBackend {
         self
     }
     /// Binds trusted containment executables; construction performs no capability probe or launch.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     pub fn with_command_runner(mut self, runner: Arc<ironloom_workers::sandbox::Runner>) -> Self {
         self.command_runner = Some(runner);
         self
+    }
+    #[cfg(target_os = "macos")]
+    fn start_role_command(
+        self: Arc<Self>,
+        _claim: ironloom_storage::postgres::dispatch::DispatchLease,
+        _run: assignments::AssignmentRun,
+        _dialog: roles::RoleDialog,
+        _call: ironloom_models::factory::ToolInvocation,
+    ) -> tokio::task::JoinHandle<OwnedTaskResult<()>> {
+        // Filesystem confinement alone cannot supply authoritative command-scope closure.
+        tokio::spawn(async { Err(ServiceError::Unavailable.into()) })
     }
     /// Closes transport readers during service shutdown so graceful HTTP draining can finish.
     /// Stops new permission-recovery admission; the owned maintenance task still settles its

@@ -142,7 +142,7 @@ impl FactoryBackend {
         summary: &str,
         providers: roles::RoleProviders,
         owner: &owner_lease::OwnerLease,
-    ) -> Result<AssignmentProgress, ServiceError> {
+    ) -> OwnedTaskResult<AssignmentProgress> {
         let Some((mut key, mut record)) = self
             .poll_finalization(
                 Box::pin(self.open_finalization(claim, root, summary)),
@@ -176,7 +176,7 @@ impl FactoryBackend {
                         )
                         .await?;
                     if frozen.revision != *revision {
-                        return Err(ServiceError::Conflict);
+                        return Err(ServiceError::Conflict.into());
                     }
                     if !frozen.drained {
                         return Ok(AssignmentProgress::Finalization(Box::new(
@@ -380,7 +380,7 @@ impl FactoryBackend {
         root: &WorkerId,
         providers: &roles::RoleProviders,
         owner: &owner_lease::OwnerLease,
-    ) -> Result<AssignmentProgress, ServiceError> {
+    ) -> OwnedTaskResult<AssignmentProgress> {
         let mut stack = vec![root.clone()];
         loop {
             if self.reconcile_control_boundary(claim).await?.is_some() {
@@ -402,7 +402,10 @@ impl FactoryBackend {
                 .await;
             let step = match step {
                 Ok(step) => step,
-                Err(ServiceError::ApprovalRequired) => {
+                Err(error)
+                    if matches!(error.source_error(), ServiceError::ApprovalRequired)
+                        && !error.has_pending_reports() =>
+                {
                     return Ok(AssignmentProgress::Finalization(Box::new(
                         AssignmentFinalization::NeedsRoleDecision(
                             FinalizationFeedback::ObsoleteCompletion,
@@ -414,12 +417,12 @@ impl FactoryBackend {
             match step {
                 RoleStep::Waiting => return Ok(AssignmentProgress::WaitingForHuman),
                 RoleStep::Response(response) if response.calls.is_empty() => {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
                 RoleStep::Response(_) | RoleStep::Progress => {}
                 RoleStep::Delegated(child) => {
                     if stack.contains(&child) {
-                        return Err(ServiceError::Conflict);
+                        return Err(ServiceError::Conflict.into());
                     }
                     stack.push(child);
                 }
@@ -432,11 +435,11 @@ impl FactoryBackend {
             }
         }
     }
-    async fn poll_finalization<T>(
+    async fn poll_finalization<T, E: Into<OwnedTaskFailure>>(
         &self,
-        operation: BoxFuture<'_, Result<T, ServiceError>>,
+        operation: BoxFuture<'_, Result<T, E>>,
         owner: &owner_lease::OwnerLease,
-    ) -> Result<T, ServiceError> {
+    ) -> OwnedTaskResult<T> {
         let maintenance = async {
             owner.lost().await;
             Err::<(), ServiceError>(ServiceError::Conflict)
@@ -444,11 +447,11 @@ impl FactoryBackend {
         tokio::pin!(operation, maintenance);
         tokio::select! {
             biased;
-            result=&mut operation=>result,
+            result=&mut operation=>result.map_err(Into::into),
             owner=&mut maintenance=>{
                 // Do not abandon an already admitted physical operation on owner loss. Its own
                 // boundary observes completion/uncertainty; no next stage is admitted afterward.
-                match operation.await {Ok(_)=>owner.and(Err(ServiceError::Unavailable)),Err(error)=>Err(error)}
+                match operation.await {Ok(_)=>owner.and(Err(ServiceError::Unavailable)).map_err(Into::into),Err(error)=>Err(error.into())}
             }
         }
     }
@@ -458,7 +461,7 @@ impl FactoryBackend {
         target: &AssignmentReview,
         providers: &roles::RoleProviders,
         owner: &owner_lease::OwnerLease,
-    ) -> Result<ReviewProgress, ServiceError> {
+    ) -> OwnedTaskResult<ReviewProgress> {
         let mut stack = vec![target.worker().clone()];
         loop {
             if self.reconcile_control_boundary(claim).await?.is_some() {
@@ -495,6 +498,9 @@ impl FactoryBackend {
             let step = match step {
                 Ok(step) => step,
                 Err(error) => {
+                    if error.has_pending_reports() {
+                        return Err(error);
+                    }
                     if self.assignment_waited_for_resources(claim).await? {
                         return Ok(ReviewProgress::Resources);
                     }
@@ -512,7 +518,7 @@ impl FactoryBackend {
                 RoleStep::Response(_) | RoleStep::Progress => {}
                 RoleStep::Delegated(child) => {
                     if stack.contains(&child) {
-                        return Err(ServiceError::Conflict);
+                        return Err(ServiceError::Conflict.into());
                     }
                     stack.push(child);
                 }

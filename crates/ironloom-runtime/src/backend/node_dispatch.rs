@@ -19,12 +19,38 @@ fn claim_key(claim: &DispatchLease) -> ClaimKey {
     )
 }
 
-type AssignmentTask = JoinHandle<Result<AssignmentProgress, ServiceError>>;
+type AssignmentTask = JoinHandle<OwnedTaskResult<AssignmentProgress>>;
+
+/// Joined dispatch result with original reports that storage could not commit.
+/// Owning service teardown must preserve these through every remaining component join.
+pub struct DispatchTeardown {
+    /// Existing redacted execution or infrastructure result.
+    pub result: Result<(), ServiceError>,
+    /// All original observations transferred from the drained assignment tasks.
+    pub pending: Vec<PendingCommandReport>,
+}
+impl DispatchTeardown {
+    fn failed(source: ServiceError) -> Self {
+        Self {
+            result: Err(source),
+            pending: Vec::new(),
+        }
+    }
+}
+impl std::fmt::Debug for DispatchTeardown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DispatchTeardown")
+            .field("failed", &self.result.is_err())
+            .field("pending_reports", &self.pending.len())
+            .finish()
+    }
+}
 
 /// Runtime-owned admission and drain handle. Drop signals stop; only `finish` awaits cleanup.
 pub struct NodeDispatch {
     stop: watch::Sender<bool>,
-    task: Option<JoinHandle<Result<(), ServiceError>>>,
+    task: Option<JoinHandle<DispatchTeardown>>,
 }
 impl NodeDispatch {
     /// Requests stop without detaching or claiming completion of owned cleanup.
@@ -38,13 +64,13 @@ impl NodeDispatch {
     }
 
     /// Stops admission and joins all original assignment and fencing work without a timeout proof.
-    pub async fn finish(mut self) -> Result<(), ServiceError> {
+    pub async fn finish(mut self) -> DispatchTeardown {
         self.request_stop();
-        self.task
-            .take()
-            .ok_or(ServiceError::Unavailable)?
-            .await
-            .map_err(|_| ServiceError::Unavailable)?
+        let Some(task) = self.task.take() else {
+            return DispatchTeardown::failed(ServiceError::Unavailable);
+        };
+        task.await
+            .unwrap_or_else(|_| DispatchTeardown::failed(ServiceError::Unavailable))
     }
 }
 
@@ -65,12 +91,13 @@ impl FactoryBackend {
             .map_err(database)?;
         let (stop, stopping) = watch::channel(false);
         let service = self.clone();
+        let instance = actor(&uuid::Uuid::new_v4().to_string())?;
         let task = tokio::spawn(async move {
             let launcher = service.clone();
             run(
                 service.store.clone(),
                 service.infrastructure.node_id.clone(),
-                actor(&uuid::Uuid::new_v4().to_string())?,
+                instance,
                 changes,
                 stopping,
                 move |claim| {
@@ -92,7 +119,7 @@ enum Work {
     Claimed(Result<Option<DispatchLease>, DatabaseError>),
     Finished(
         DispatchLease,
-        Result<Result<AssignmentProgress, ServiceError>, tokio::task::JoinError>,
+        Result<OwnedTaskResult<AssignmentProgress>, tokio::task::JoinError>,
     ),
     Fenced(Result<(), DatabaseError>),
 }
@@ -113,7 +140,7 @@ async fn run(
     mut changes: ChangeSubscription,
     mut stop: watch::Receiver<bool>,
     launch: impl Fn(DispatchLease) -> AssignmentTask,
-) -> Result<(), ServiceError> {
+) -> DispatchTeardown {
     let mut work = FuturesUnordered::new();
     let mut active = BTreeMap::<ClaimKey, DispatchLease>::new();
     let mut scanning = true;
@@ -121,6 +148,7 @@ async fn run(
     let mut changed_while_claiming = false;
     let mut stopping = false;
     let mut failure = None;
+    let mut pending = Vec::new();
     loop {
         if !stopping && (*stop.borrow() || stop.has_changed().is_err()) {
             stopping = true;
@@ -129,7 +157,10 @@ async fn run(
             }
         }
         if stopping && work.is_empty() {
-            return failure.map_or(Ok(()), Err);
+            return DispatchTeardown {
+                result: failure.map_or(Ok(()), Err),
+                pending,
+            };
         }
         if !stopping && scanning && !claiming {
             let store = store.clone();
@@ -194,13 +225,26 @@ async fn run(
                 }
                 Work::Finished(claim, result) => {
                     active.remove(&claim_key(&claim));
-                    let boundary = matches!(result, Ok(Ok(
+                    let boundary = matches!(&result, Ok(Ok(
                         AssignmentProgress::WaitingForHuman
                         | AssignmentProgress::WaitingForResources
                         | AssignmentProgress::Controlled
                         | AssignmentProgress::Finalization(_)
                         | AssignmentProgress::Delivered(_)
                     )));
+                    if let Ok(Err(error)) = result {
+                        let (source, reports) = error.into_parts();
+                        if !reports.is_empty() {
+                            pending.extend(reports);
+                            failure.get_or_insert(source);
+                            if !stopping {
+                                stopping = true;
+                                for active in active.values() {
+                                    fence(&mut work, &store, active.clone());
+                                }
+                            }
+                        }
+                    }
                     // Stop already scheduled exactly one fence for every active original claim.
                     if !stopping && !boundary {
                         fence(&mut work, &store, claim);

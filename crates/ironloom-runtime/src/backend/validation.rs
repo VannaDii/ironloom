@@ -290,7 +290,7 @@ impl FactoryBackend {
 
     /// Invalidates only the exact original frozen content after a native source notification.
     /// Restoring bytes cannot turn an already observed mutation into a valid historical token.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     pub(super) async fn invalidate_observed_source(
         &self,
         claim: &DispatchLease,

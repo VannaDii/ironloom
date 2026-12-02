@@ -1,6 +1,6 @@
 //! One owned neutral launch qualifies the selected command adapter without admitting user work.
 use super::{FactoryBackend, owned_process};
-use ironloom_core::{AssignmentId, WorkerId};
+use ironloom_core::{AssignmentId, CommandCleanupReceipt, CommandStopCause, WorkerId};
 use ironloom_workers::{
     output, process,
     sandbox::{Launch, PendingLaunch, Runner},
@@ -36,6 +36,13 @@ impl FactoryBackend {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn qualify(_: Arc<Runner>) -> bool {
+    // A native command adapter cannot be selected without conforming inherited scope closure.
+    false
+}
+
+#[cfg(target_os = "linux")]
 async fn qualify(runner: Arc<Runner>) -> bool {
     let Ok(scratch) = tempfile::Builder::new()
         .prefix("ironloom-command-readiness-")
@@ -87,15 +94,15 @@ async fn qualify(runner: Arc<Runner>) -> bool {
     ) else {
         return false;
     };
-    let Ok(mut pending) = runner.prepare(launch).await else {
+    let Ok(mut pending) = runner
+        .prepare(launch, owned_process::COMMAND_STOP_GRACE)
+        .await
+    else {
         return false;
     };
-    let Some(original) = pending
-        .child()
-        .id()
-        .and_then(|pid| process::identity(pid).ok())
-    else {
-        let _ = pending.child().kill().await;
+    let Some(original) = pending.original_identity().cloned() else {
+        let execution = pending.abort(None, CommandStopCause::ControlFailure);
+        let _ = execution.finished.await;
         return false;
     };
     let stage = match owned_process::stage_command(&mut pending, &original).await {
@@ -105,38 +112,39 @@ async fn qualify(runner: Arc<Runner>) -> bool {
             return false;
         }
     };
-    // Stage has already registered the exact original exit/control observers. Release must
-    // precede their transfer because PendingLaunch retains the one-shot release authority.
-    if owned_process::release_payload(&mut pending).await.is_err() {
-        let _ = owned_process::stop_staged(pending, &original, &stage).await;
-        return false;
-    }
-    let observation = match owned_process::take_observation(&mut pending, &stage) {
+    let observation = match pending.take_namespace_exit(&stage) {
         Ok(observation) => observation,
         Err(_) => {
             stop_unreleased(pending, &original).await;
             return false;
         }
     };
-    let (cancel, cancelled) = tokio::sync::watch::channel(false);
     let (sink, chunks) = output::channel();
     drop(chunks);
-    let outcome = output::monitor(
+    // Transfer control and physical observation before asking the same owner to release once.
+    let mut execution = output::monitor(
         pending.into_child(),
         original.clone(),
         observation,
         QUALIFICATION_TIMEOUT,
-        cancelled,
         sink,
-    )
-    .await;
-    drop(cancel);
-    let Ok(outcome) = outcome else { return false };
-    outcome.status.success()
-        && !outcome.cancelled
-        && !outcome.timed_out
-        && owned_process::durable_identity(&original).accepts(outcome.cleanup)
-        && outcome.stdout.text == QUALIFIED_OUTPUT
+    );
+    let released = matches!(execution.release.release().await, Ok(true));
+    if !released {
+        execution
+            .stop
+            .send_replace(Some(CommandStopCause::ControlFailure));
+    }
+    let Ok(facts) = execution.finished.await else {
+        return false;
+    };
+    released
+        && owned_process::command_succeeded(&facts, &[])
+        && facts.closure
+            == Some(CommandCleanupReceipt::LinuxNamespaceGone {
+                namespace: owned_process::durable_identity(&stage),
+            })
+        && facts.stdout.captured == QUALIFIED_OUTPUT.as_bytes()
         && exact_content(
             &workspace.join(ALLOWED_DIRECTORY).join("inside"),
             ALLOWED_CONTENT,
@@ -150,8 +158,8 @@ fn exact_content(path: &Path, expected: &str) -> bool {
 
 // No payload is intentionally released on this path. Still join the original helper cleanup;
 // neither failure nor helper reap can produce a qualified receipt/readiness fact.
-async fn stop_unreleased(mut pending: PendingLaunch, original: &process::Identity) {
-    if process::stop(pending.child(), original).await.is_err() {
-        let _ = pending.child().kill().await;
-    }
+#[cfg(target_os = "linux")]
+async fn stop_unreleased(pending: PendingLaunch, original: &process::Identity) {
+    let execution = pending.abort(Some(original.clone()), CommandStopCause::ControlFailure);
+    let _ = execution.finished.await;
 }

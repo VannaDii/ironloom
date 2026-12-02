@@ -112,7 +112,7 @@ impl FactoryBackend {
         operation: &ActorId,
         providers: &roles::RoleProviders,
         owner: &owner_lease::OwnerLease,
-    ) -> Result<Option<AssignmentProgress>, ServiceError> {
+    ) -> OwnedTaskResult<Option<AssignmentProgress>> {
         loop {
             owner.require_active()?;
             if let Some(saved) = self
@@ -123,7 +123,7 @@ impl FactoryBackend {
             {
                 let saved = integration_record(saved, claim)?;
                 if saved.target.worker() != worker {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
                 if saved.materialized.is_some() {
                     return Ok(None);
@@ -147,12 +147,12 @@ impl FactoryBackend {
                 .await?
             {
                 RoleStep::Response(response) if response.calls.is_empty() => {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
                 RoleStep::Response(_) | RoleStep::Progress => {}
                 RoleStep::Waiting => return Ok(Some(AssignmentProgress::WaitingForHuman)),
                 RoleStep::Completed(_) | RoleStep::Delegated(_) => {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
             }
         }
@@ -164,7 +164,7 @@ impl FactoryBackend {
         review: &AssignmentReviewResult,
         providers: &roles::RoleProviders,
         owner: &owner_lease::OwnerLease,
-    ) -> Result<DeliveryIntegration, ServiceError> {
+    ) -> OwnedTaskResult<DeliveryIntegration> {
         let plan = review.target().plan();
         for (index, selection) in plan.integration_order.iter().enumerate() {
             owner.require_active()?;
@@ -190,7 +190,7 @@ impl FactoryBackend {
                     || saved.target.source.selection != *selection
                     || saved.target.position != position
                 {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
                 if let Some(result) = &saved.result {
                     let mut batch = self.commit_batch(claim, &task.worker).await?;
@@ -216,7 +216,7 @@ impl FactoryBackend {
                 ))
                 .await?;
                 if target.position() != position {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
                 Box::pin(self.prepare_assignment_integration_round(claim, &task.worker, &target))
                     .await?;
@@ -243,7 +243,7 @@ impl FactoryBackend {
             let record = record.ok_or(ServiceError::Conflict)?;
             let materialized = record.materialized.as_ref().ok_or(ServiceError::Conflict)?;
             if materialized.target != record.target {
-                return Err(ServiceError::Conflict);
+                return Err(ServiceError::Conflict.into());
             }
             if !materialized.conflicts().is_empty() {
                 let current = self
@@ -318,7 +318,7 @@ impl FactoryBackend {
                 Err(ServiceError::Conflict | ServiceError::ApprovalRequired) => {
                     return Ok(DeliveryIntegration::Revalidate);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(DeliveryIntegration::Complete)

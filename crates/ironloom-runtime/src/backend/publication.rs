@@ -277,7 +277,7 @@ impl FactoryBackend {
         review: &AssignmentReviewResult,
         providers: &roles::RoleProviders,
         owner: &owner_lease::OwnerLease,
-    ) -> Result<Option<AssignmentProgress>, ServiceError> {
+    ) -> OwnedTaskResult<Option<AssignmentProgress>> {
         let mut after = None;
         loop {
             let rows = self
@@ -324,7 +324,7 @@ impl FactoryBackend {
                     .source_commit_round_completed(claim, &task.worker, review)
                     .await?
                 {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
             }
             if exhausted {
@@ -340,7 +340,7 @@ impl FactoryBackend {
         summary: &str,
         owner: &owner_lease::OwnerLease,
         providers: &roles::RoleProviders,
-    ) -> Result<Option<AssignmentProgress>, ServiceError> {
+    ) -> OwnedTaskResult<Option<AssignmentProgress>> {
         if !review
             .target()
             .plan()
@@ -358,12 +358,12 @@ impl FactoryBackend {
             if saved.project.as_ref() != Some(&claim.project_id)
                 || saved.assignment.as_ref() != Some(&claim.assignment_id)
             {
-                return Err(ServiceError::Conflict);
+                return Err(ServiceError::Conflict.into());
             }
             let record: PublicationRecord = read(saved.body)?;
             if record.worker != *root || record.review != *review || record.request.operation != id
             {
-                return Err(ServiceError::Conflict);
+                return Err(ServiceError::Conflict.into());
             }
             (record, false)
         } else {
@@ -394,10 +394,10 @@ impl FactoryBackend {
             let mut batch = self.commit_batch(claim, root).await?;
             let run = publication_run(&mut batch, claim).await?;
             let Some((current, _)) = self.publication_binding(&mut batch, &run).await? else {
-                return Err(ServiceError::ApprovalRequired);
+                return Err(ServiceError::ApprovalRequired.into());
             };
             if current != binding {
-                return Err(ServiceError::ApprovalRequired);
+                return Err(ServiceError::ApprovalRequired.into());
             }
             let workspace = self
                 .attach_recorded_workspace(&mut batch, &run, &claim.node_id)
@@ -459,7 +459,7 @@ impl FactoryBackend {
                     .ok_or(ServiceError::Conflict)?;
                 let previous: PublicationRecord = read(saved.body)?;
                 if previous.result.is_none() || !previous.branch_applied {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
                 batch
                     .put(
@@ -499,7 +499,7 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?
             {
-                return Err(ServiceError::Conflict);
+                return Err(ServiceError::Conflict.into());
             }
             batch
                 .put(
@@ -565,7 +565,7 @@ impl FactoryBackend {
                     None,
                 )
                 .await?;
-                return Err(ServiceError::Conflict);
+                return Err(ServiceError::Conflict.into());
             }
             record.native_finished = true;
             self.save_publication_observation(claim, &record).await?;
@@ -574,7 +574,7 @@ impl FactoryBackend {
             // Without the original native return there is no proof the Git child finished. A
             // matching remote ref alone must not release its retained workspace ownership.
             if !record.native_finished {
-                return Err(ServiceError::Conflict);
+                return Err(ServiceError::Conflict.into());
             }
             let (batch, _, secret) = self
                 .publication_continuation(claim, &record, BRANCH_PUBLICATION_OPERATION, owner)
@@ -592,7 +592,7 @@ impl FactoryBackend {
             .map_err(|_| ServiceError::Unavailable)?;
             drop(batch);
             if observed.as_ref() != Some(&record.request.commit) {
-                return Err(ServiceError::Conflict);
+                return Err(ServiceError::Conflict.into());
             }
             record.branch_applied = true;
             self.observe_publication_mutation(
@@ -673,7 +673,7 @@ impl FactoryBackend {
                             None,
                         )
                         .await?;
-                        return Err(ServiceError::Conflict);
+                        return Err(ServiceError::Conflict.into());
                     }
                 }
             } else {
@@ -706,7 +706,7 @@ impl FactoryBackend {
                 .map_err(|_| ServiceError::Unavailable)?;
                 drop(batch);
                 if record.result.is_none() {
-                    return Err(ServiceError::Conflict);
+                    return Err(ServiceError::Conflict.into());
                 }
             }
             self.observe_publication_mutation(
@@ -724,7 +724,7 @@ impl FactoryBackend {
             pull_request: record.result.clone().ok_or(ServiceError::Conflict)?,
         };
         if !result.pull_request.open {
-            return Err(ServiceError::Conflict);
+            return Err(ServiceError::Conflict.into());
         }
         self.complete_publication(claim, &record, &result, owner)
             .await?;

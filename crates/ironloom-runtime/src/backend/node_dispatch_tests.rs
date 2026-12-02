@@ -136,12 +136,16 @@ fn boundary() -> AssignmentProgress {
         FinalizationFeedback::ObsoleteCompletion,
     )))
 }
-async fn joined(task: JoinHandle<Result<(), ServiceError>>) {
-    tokio::time::timeout(TEST_BOUND, task)
+async fn joined(task: JoinHandle<DispatchTeardown>) {
+    let result = tokio::time::timeout(TEST_BOUND, task)
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
+    result.result.unwrap();
+    assert!(
+        result.pending.is_empty(),
+        "this fixture has no unpersisted command observations"
+    );
 }
 
 #[tokio::test]
@@ -324,7 +328,7 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                 drained.send(()).unwrap();
                 released.await.unwrap();
                 owner.finish().await;
-                Err(ServiceError::Conflict)
+                Err(ServiceError::Conflict.into())
             })
         },
     ));
@@ -346,7 +350,11 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                 result.is_err(),
                 "original registration error must be retained after cleanup"
             );
-            Ok(())
+            assert!(result.err().unwrap().pending_reports().is_empty());
+            DispatchTeardown {
+                result: Ok(()),
+                pending: Vec::new(),
+            }
         })
     } else {
         stop.send_replace(true);
@@ -461,7 +469,7 @@ async fn prior_released_task_finish_cannot_remove_fresh_fence_from_shutdown() {
                     }
                     seen.send(("fenced", claim)).unwrap();
                     new.await.unwrap();
-                    Err(ServiceError::Conflict)
+                    Err(ServiceError::Conflict.into())
                 } else {
                     seen.send(("marker", claim)).unwrap();
                     Ok(boundary())
@@ -559,7 +567,7 @@ async fn scheduler_error_fences_pending_original_without_requeue_or_effect_repla
                     .unwrap();
                 batch.commit(&serde_json::json!({})).await.unwrap();
                 seen.send(claim).unwrap();
-                Err(ServiceError::Unavailable)
+                Err(ServiceError::Unavailable.into())
             })
         },
     ));

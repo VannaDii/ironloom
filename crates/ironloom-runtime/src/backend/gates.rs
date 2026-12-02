@@ -1,22 +1,29 @@
 //! Required gates on exact frozen source, with durable original process ownership and bounded drains.
 use super::*;
 use assignments::{AssignmentRun, stored_run};
+#[cfg(target_os = "linux")]
 use ironloom_core::CommandCleanupReceipt;
 use ironloom_gates::{GateResult, GateStatus, factory::GateSpec};
 use ironloom_process_graph::factory::{PlanApproval, PlanRevision};
+use ironloom_storage::postgres::dispatch::DispatchLease;
+#[cfg(target_os = "linux")]
 use ironloom_storage::postgres::{
-    dispatch::DispatchLease,
     paths::{PathAccess, PathArea, PathOperation},
     processes::ProcessState,
 };
+#[cfg(target_os = "linux")]
 use ironloom_workers::{output, process, sandbox::Launch};
+#[cfg(target_os = "linux")]
 use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
+#[cfg(target_os = "linux")]
 use tokio::sync::watch;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const GATE_KIND: &str = "gate_execution";
+#[cfg(target_os = "linux")]
 const NO_EXIT_CODE: i32 = -1;
 
 /// One exact configured required check and its confirmed, bounded observed result.
@@ -89,6 +96,7 @@ struct GateBinding {
     plan: PlanRevision,
     approval: PlanApproval,
 }
+#[cfg(target_os = "linux")]
 struct GateExecution {
     claim: DispatchLease,
     binding: GateBinding,
@@ -133,7 +141,7 @@ impl FactoryBackend {
         claim: DispatchLease,
         worker: WorkerId,
         content: SourceValidationContent,
-    ) -> Result<AssignmentGateResults, ServiceError> {
+    ) -> OwnedTaskResult<AssignmentGateResults> {
         tokio::spawn(
             async move {
                 let owner = self.owner_leases.acquire(&self.store, &claim).await?;
@@ -202,14 +210,14 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?
                 .ok_or(ServiceError::Conflict)?;
-            if !process.state.terminal()
+            if !process.settled()
                 || process.assignment != expected.binding.assignment
                 || process.worker != expected.binding.worker
                 || process.node != expected.binding.node
                 || process.instance != expected.binding.instance
                 || process.fence != expected.binding.fence
                 || gate.result.status == GateStatus::Passed
-                    && process.state != ProcessState::Stopped
+                    && !owned_process::command_succeeded(&process.facts, &process.accepted_stops)
             {
                 return Err(ServiceError::Conflict);
             }
@@ -234,7 +242,7 @@ impl FactoryBackend {
         worker: WorkerId,
         content: SourceValidationContent,
         owner: owner_lease::LeaseWatch,
-    ) -> Result<AssignmentGateResults, ServiceError> {
+    ) -> OwnedTaskResult<AssignmentGateResults> {
         self.require_assignment_validation_content(&claim, &worker, &content)
             .await?;
         let (batch, binding, _) = self.gate_batch(&claim, &worker, &content, None).await?;
@@ -532,13 +540,24 @@ impl FactoryBackend {
             Operation::Replay(_) => Err(ServiceError::Unavailable),
         }
     }
+    #[cfg(target_os = "macos")]
+    async fn run_required_gate(
+        self: Arc<Self>,
+        _claim: &DispatchLease,
+        _binding: &GateBinding,
+        _spec: &GateSpec,
+        _owner: &owner_lease::LeaseWatch,
+    ) -> OwnedTaskResult<GateResult> {
+        Err(ServiceError::Unavailable.into())
+    }
+    #[cfg(target_os = "linux")]
     async fn run_required_gate(
         self: Arc<Self>,
         claim: &DispatchLease,
         binding: &GateBinding,
         spec: &GateSpec,
         owner: &owner_lease::LeaseWatch,
-    ) -> Result<GateResult, ServiceError> {
+    ) -> OwnedTaskResult<GateResult> {
         let span = telemetry::assignment(claim);
         async {
 
@@ -807,10 +826,11 @@ impl FactoryBackend {
             .await?;
         Ok(result)
             }.await;
-            match &result { Ok(gate) if gate.status != GateStatus::Passed => measurement.failed("gate_failed"), _ => telemetry::finish(measurement, &result) }
+            match &result { Ok(gate) if gate.status != GateStatus::Passed => measurement.failed("gate_failed"), _ => telemetry::finish_owned(measurement, &result) }
             result
         }.instrument(span).await
     }
+    #[cfg(target_os = "linux")]
     async fn observe_gate(
         &self,
         claim: &DispatchLease,
@@ -885,6 +905,7 @@ impl FactoryBackend {
     }
     // Control observations admit no effect. Capture exact metadata under the existing locks, then
     // release them before external permission I/O so the original owner's renewal can progress.
+    #[cfg(target_os = "linux")]
     async fn observe_gate_control(
         &self,
         claim: &DispatchLease,
@@ -958,6 +979,7 @@ impl FactoryBackend {
         self.store.observe_claim(claim).await.map_err(database)?;
         Ok(())
     }
+    #[cfg(target_os = "linux")]
     async fn maintain_gate(
         self: Arc<Self>,
         execution: GateExecution,
@@ -1043,9 +1065,10 @@ impl FactoryBackend {
                 );
             }
         }
-        // Drop pending database guards before terminal observation; close the original native wait.
+        // Discard only a pure authority read; join every already admitted stop, expiry and
+        // source-invalidation write before settling the same original process rows.
         drop(guard);
-        drop(work);
+        while work.next().await.is_some() {}
         let close_failed = source.close().await.is_err();
         source_changed || close_failed
     }
@@ -1075,6 +1098,7 @@ fn gate_record(
     }
     Ok(record)
 }
+#[cfg(target_os = "linux")]
 fn unavailable_gate() -> GateObservation {
     GateObservation {
         result: GateResult::failed(NO_EXIT_CODE, "gate launch unavailable"),

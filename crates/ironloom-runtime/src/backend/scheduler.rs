@@ -40,7 +40,7 @@ impl FactoryBackend {
         self: Arc<Self>,
         claim: DispatchLease,
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
-    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+    ) -> tokio::task::JoinHandle<OwnedTaskResult<AssignmentProgress>> {
         self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }), false, false)
     }
 
@@ -50,7 +50,7 @@ impl FactoryBackend {
     pub fn start_configured_assignment(
         self: Arc<Self>,
         claim: DispatchLease,
-    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+    ) -> tokio::task::JoinHandle<OwnedTaskResult<AssignmentProgress>> {
         let backend = self.clone();
         let captured = claim.clone();
         self.start_assignment_with(
@@ -67,7 +67,7 @@ impl FactoryBackend {
     pub fn start_configured_assignment_finalization(
         self: Arc<Self>,
         claim: DispatchLease,
-    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+    ) -> tokio::task::JoinHandle<OwnedTaskResult<AssignmentProgress>> {
         let backend = self.clone();
         let captured = claim.clone();
         self.start_assignment_with(
@@ -84,7 +84,7 @@ impl FactoryBackend {
         self: Arc<Self>,
         claim: DispatchLease,
         providers: BTreeMap<ActorId, Arc<dyn Provider>>,
-    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+    ) -> tokio::task::JoinHandle<OwnedTaskResult<AssignmentProgress>> {
         self.start_assignment_with(claim, Box::pin(async move { Ok(providers) }), false, true)
     }
 
@@ -94,7 +94,7 @@ impl FactoryBackend {
         providers: ProviderPreparation,
         configured: bool,
         finalize: bool,
-    ) -> tokio::task::JoinHandle<Result<AssignmentProgress, ServiceError>> {
+    ) -> tokio::task::JoinHandle<OwnedTaskResult<AssignmentProgress>> {
         let span = telemetry::assignment(&claim);
         tokio::spawn(
             async move {
@@ -105,7 +105,7 @@ impl FactoryBackend {
                     Ok(owner) => owner,
                     Err(error) => {
                         telemetry::finish::<()>(measurement, &Err(error.clone()));
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
                 let result = async {
@@ -159,7 +159,7 @@ impl FactoryBackend {
                 }
                 .await;
                 owner.finish().await;
-                telemetry::finish(measurement, &result);
+                telemetry::finish_owned(measurement, &result);
                 result
             }
             .instrument(span)

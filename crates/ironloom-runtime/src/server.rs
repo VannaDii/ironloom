@@ -18,12 +18,75 @@ const OIDC_ENV: &str = "IRONLOOM_OIDC_CONNECTIONS";
 // Selecting the adapter does not establish namespace/seccomp availability.
 #[cfg(target_os = "linux")]
 const PACKAGED_BUBBLEWRAP: &str = "/usr/bin/bwrap";
-#[cfg(target_os = "macos")]
-const SYSTEM_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// Redacted configuration/dependency failure. Never print connection strings, keys or issuer responses.
 #[derive(Debug, thiserror::Error)]
 #[error("factory service configuration or dependency unavailable")]
 pub struct StartupError;
+/// Redacted service teardown failure retaining original observations not committed to storage.
+/// All owned execution joins finish before this value reaches the service caller.
+pub struct ServiceTeardown {
+    pending: Vec<crate::backend::PendingCommandReport>,
+}
+impl ServiceTeardown {
+    /// Borrows final original reports without granting workflow or resource-release authority.
+    pub fn pending_reports(&self) -> &[crate::backend::PendingCommandReport] {
+        &self.pending
+    }
+    /// Transfers final uncommitted observations to the actual service caller.
+    pub fn into_pending_reports(self) -> Vec<crate::backend::PendingCommandReport> {
+        self.pending
+    }
+}
+impl From<StartupError> for ServiceTeardown {
+    fn from(_: StartupError) -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+}
+impl std::fmt::Debug for ServiceTeardown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServiceTeardown")
+            .field("uncommitted_reports", &self.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Display for ServiceTeardown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "factory service unavailable; {} original execution reports remain uncommitted",
+            self.pending.len()
+        )
+    }
+}
+impl std::error::Error for ServiceTeardown {}
+
+fn merge_teardown(
+    left: Result<(), ServiceTeardown>,
+    right: Result<(), ServiceTeardown>,
+) -> Result<(), ServiceTeardown> {
+    match (left, right) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(mut left), Err(right)) => {
+            left.pending.extend(right.pending);
+            Err(left)
+        }
+    }
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch_teardown(joined: crate::backend::DispatchTeardown) -> Result<(), ServiceTeardown> {
+    if joined.result.is_err() || !joined.pending.is_empty() {
+        Err(ServiceTeardown {
+            pending: joined.pending,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn required(name: &str) -> Result<String, StartupError> {
     std::env::var(name)
         .ok()
@@ -133,16 +196,18 @@ pub async fn check_grant_events() -> Result<(), StartupError> {
 }
 /// Starts the authenticated service against the selected existing installation.
 /// Existing managed dependencies may start or attach; Serve never initializes storage or falls back.
-pub async fn serve(bind: &str) -> Result<(), StartupError> {
+pub async fn serve(bind: &str) -> Result<(), ServiceTeardown> {
     let telemetry =
         ironloom_observability::telemetry::Telemetry::from_env().map_err(|_| StartupError)?;
     telemetry.install().map_err(|_| StartupError)?;
     let result = serve_inner(bind).await;
     // Blocking exporter settlement is separate from runtime/physical ownership cleanup.
-    let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
-    result
+    let telemetry_result = tokio::task::spawn_blocking(move || telemetry.shutdown())
+        .await
+        .map_err(|_| ServiceTeardown::from(StartupError));
+    merge_teardown(result, telemetry_result)
 }
-async fn serve_inner(bind: &str) -> Result<(), StartupError> {
+async fn serve_inner(bind: &str) -> Result<(), ServiceTeardown> {
     let values = std::env::vars().collect();
     let node =
         ironloom_config::infrastructure::node_configuration(&values).map_err(|_| StartupError)?;
@@ -184,7 +249,7 @@ async fn serve_inner(bind: &str) -> Result<(), StartupError> {
     }
     .await;
     let shutdown = dependencies.shutdown().await.map_err(|_| StartupError);
-    result.and(shutdown)
+    merge_teardown(result, shutdown.map_err(Into::into))
 }
 async fn serve_selected(
     bind: &str,
@@ -192,7 +257,7 @@ async fn serve_selected(
     dependencies: &DependencyServices,
     node: ironloom_config::infrastructure::NodeConfiguration,
     _state_root: Option<&std::path::Path>,
-) -> Result<(), StartupError> {
+) -> Result<(), ServiceTeardown> {
     use base64::Engine;
     store.installation().await.map_err(|_| StartupError)?;
     let client = OpenFga::new(
@@ -247,16 +312,6 @@ async fn serve_selected(
             ironloom_workers::sandbox::Runner::new(
                 std::env::current_exe().map_err(|_| StartupError)?,
                 PACKAGED_BUBBLEWRAP.into(),
-            )
-            .map_err(|_| StartupError)?,
-        ))
-        .await;
-    #[cfg(target_os = "macos")]
-    let backend = backend
-        .with_qualified_command_runner(Arc::new(
-            ironloom_workers::sandbox::Runner::new(
-                std::env::current_exe().map_err(|_| StartupError)?,
-                SYSTEM_SANDBOX_EXEC.into(),
             )
             .map_err(|_| StartupError)?,
         ))
@@ -358,9 +413,17 @@ async fn serve_selected(
         if native.is_err() {
             backend.close_subscriptions();
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let _ = dispatch.finish().await;
-            let _ = maintenance.await;
-            return Err(StartupError);
+            let dispatch_result = dispatch_teardown(dispatch.finish().await);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let dispatch_result = Ok(());
+            let maintenance_result = maintenance
+                .await
+                .map_err(|_| ServiceTeardown::from(StartupError))
+                .and_then(|result| result.map_err(|_| ServiceTeardown::from(StartupError)));
+            return merge_teardown(
+                merge_teardown(Err(StartupError.into()), dispatch_result),
+                maintenance_result,
+            );
         }
         let native = native.map_err(|_| StartupError)?;
         let transport_backend = backend.clone();
@@ -377,21 +440,33 @@ async fn serve_selected(
         // both exits, then keep all owning pools alive while the actual current work settles.
         backend.close_subscriptions();
         // Keep the backend and store alive until the same admitted enrollment/socket work settles.
-        let native_result = native.finish().await.map_err(|_| StartupError);
+        let native_result = native
+            .finish()
+            .await
+            .map_err(|_| ServiceTeardown::from(StartupError));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
+        let dispatch_result = dispatch_teardown(dispatch.finish().await);
         let maintenance_result = maintenance
             .await
-            .map_err(|_| StartupError)?
-            .map_err(|_| StartupError);
-        let result = result.and(native_result).and(maintenance_result);
+            .map_err(|_| ServiceTeardown::from(StartupError))
+            .and_then(|result| result.map_err(|_| ServiceTeardown::from(StartupError)));
+        let result = merge_teardown(
+            merge_teardown(result.map_err(Into::into), native_result),
+            maintenance_result,
+        );
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let result = result.and(dispatch_result);
+        let result = merge_teardown(result, dispatch_result);
         result
     }
     .await;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let serving = serving.and(local.finish().await.map_err(|_| StartupError));
+    let serving = merge_teardown(
+        serving,
+        local
+            .finish()
+            .await
+            .map_err(|_| ServiceTeardown::from(StartupError)),
+    );
     authority.close_grant_reader().await;
     serving
 }
@@ -483,13 +558,16 @@ type MaintenanceTask = tokio::task::JoinHandle<Result<(), ironloom_service::fact
 pub(crate) async fn settle_maintenance_registration(
     maintenance: Result<MaintenanceTask, ironloom_service::factory::ServiceError>,
     dispatch: crate::backend::NodeDispatch,
-) -> Result<(MaintenanceTask, crate::backend::NodeDispatch), StartupError> {
+) -> Result<(MaintenanceTask, crate::backend::NodeDispatch), ServiceTeardown> {
     match maintenance {
         Ok(maintenance) => Ok((maintenance, dispatch)),
         Err(_) => {
             // Stop admission and join actual fencing/drain work while all owning pools stay open.
-            let _ = dispatch.finish().await;
-            Err(StartupError)
+            let mut error = ServiceTeardown::from(StartupError);
+            if let Err(joined) = dispatch_teardown(dispatch.finish().await) {
+                error.pending.extend(joined.pending);
+            }
+            Err(error)
         }
     }
 }
@@ -514,6 +592,75 @@ async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn earlier_service_failure_preserves_all_final_dispatch_reports_without_logging_payloads() {
+        use crate::backend::{DispatchTeardown, PendingCommandReport};
+        use ironloom_core::{
+            CommandCleanupReceipt, CommandExecutionFacts, CommandProcessIdentity, Counter,
+        };
+        use ironloom_storage::postgres::dispatch::DispatchLease;
+        const PRIVATE_OUTPUT: &[u8] = b"private captured command output";
+        let root = CommandProcessIdentity::Linux {
+            boot: ActorId::new("test-boot").unwrap(),
+            pid: 41,
+            start: Counter::new(7),
+        };
+        let stage = CommandProcessIdentity::Linux {
+            boot: ActorId::new("test-boot").unwrap(),
+            pid: 42,
+            start: Counter::new(8),
+        };
+        let claim = DispatchLease {
+            assignment_id: ironloom_core::AssignmentId::new("test-assignment").unwrap(),
+            project_id: ironloom_core::ProjectId::new("test-project").unwrap(),
+            node_id: ironloom_core::NodeId::new("test-node").unwrap(),
+            instance: ActorId::new("test-instance").unwrap(),
+            fence: Counter::new(3),
+            expires_at_ms: Counter::new(11),
+            body: serde_json::json!({}),
+        };
+        let mut facts = CommandExecutionFacts::empty();
+        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
+            namespace: stage.clone(),
+        });
+        facts.stdout.captured = PRIVATE_OUTPUT.to_vec();
+        facts.stdout.total_bytes = Counter::new(PRIVATE_OUTPUT.len() as u64);
+        facts.stdout.state = ironloom_core::CommandStreamState::Complete;
+        facts.stderr.state = ironloom_core::CommandStreamState::Failed {
+            error: ironloom_core::CommandStreamError::Read,
+        };
+        let operation = ActorId::new("original-operation").unwrap();
+        let report = PendingCommandReport {
+            operation: operation.clone(),
+            claim: claim.clone(),
+            root: root.clone(),
+            stage: Some(stage.clone()),
+            facts: facts.clone(),
+        };
+        let dispatch = dispatch_teardown(DispatchTeardown {
+            result: Err(ironloom_service::factory::ServiceError::Unavailable),
+            pending: vec![report],
+        });
+        let error = merge_teardown(Err(StartupError.into()), dispatch).unwrap_err();
+        assert_eq!(error.pending_reports().len(), 1);
+        let redacted = format!("{error:?} {error}");
+        assert!(!redacted.contains(std::str::from_utf8(PRIVATE_OUTPUT).unwrap()));
+        assert!(!redacted.contains(operation.as_str()));
+        let mut reports = error.into_pending_reports();
+        let original = reports.pop().unwrap();
+        assert!(
+            reports.is_empty(),
+            "the exact original report transfers only once"
+        );
+        assert_eq!(original.operation, operation);
+        assert_eq!(original.root, root);
+        assert_eq!(original.stage, Some(stage));
+        assert_eq!(original.claim.assignment_id, claim.assignment_id);
+        assert_eq!(original.claim.instance, claim.instance);
+        assert_eq!(original.claim.fence, claim.fence);
+        assert_eq!(original.facts, facts);
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn packaged_metadata_constructor_materializes_verified_bytes_without_execution() {

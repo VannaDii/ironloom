@@ -48,7 +48,7 @@ impl FactoryBackend {
         run: AssignmentRun,
         mut dialog: RoleDialog,
         call: ToolInvocation,
-    ) -> tokio::task::JoinHandle<Result<(), ServiceError>> {
+    ) -> tokio::task::JoinHandle<OwnedTaskResult<()>> {
         tokio::spawn(
             async move {
                 let owner = self.owner_leases.acquire(&self.store, &claim).await?;
@@ -66,7 +66,7 @@ impl FactoryBackend {
                         .await
                     {
                         if matches!(error, ServiceError::Conflict) {
-                            return Err(error);
+                            return Err(error.into());
                         }
                         result =
                             command_failure(&run, &dialog, &call, file_tools::failure_kind(&error));
@@ -87,6 +87,7 @@ impl FactoryBackend {
                     .map_err(ServiceError::Validation)?;
                     self.role_tool_result_value(&claim, &run, &mut dialog, &call, result, None)
                         .await
+                        .map_err(Into::into)
                 }
                 .await;
                 owner.finish().await;
@@ -337,7 +338,7 @@ impl FactoryBackend {
         dialog: &RoleDialog,
         call: &ToolInvocation,
         owner: &owner_lease::LeaseWatch,
-    ) -> Result<CommandOutcome, ServiceError> {
+    ) -> OwnedTaskResult<CommandOutcome> {
         let span = telemetry::worker_span(
             telemetry::COMMAND,
             claim,
@@ -562,7 +563,7 @@ CommandObservation { outcome: state.terminal().then_some(&failed), cleanup: quie
         )
         .await
             }.await;
-            match &result { Ok(outcome) if outcome.status != ToolResultStatus::Succeeded => measurement.failed("command_failed"), _ => telemetry::finish(measurement, &result) }
+            match &result { Ok(outcome) if outcome.status != ToolResultStatus::Succeeded => measurement.failed("command_failed"), _ => telemetry::finish_owned(measurement, &result) }
             result
         }.instrument(span).await
     }
@@ -669,7 +670,7 @@ impl FactoryBackend {
         observation: owned_process::Observation,
         proposal: CommandProposal,
         control: owner_control::OwnedControl,
-    ) -> Result<CommandOutcome, ServiceError> {
+    ) -> OwnedTaskResult<CommandOutcome> {
         let (sink, chunks) = output::channel();
         let (cancel, cancelled) = watch::channel(false);
         let (done, completed) = watch::channel(false);
@@ -797,7 +798,7 @@ impl FactoryBackend {
                     Some(async move { service.observe_command_control(&execution).await }.boxed());
             }
             let stop = tokio::select! {
-                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}return;},
+                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}break;},
                 _=execution.owner.lost(), if !stopping=>true,
                 wake = control.next() => match wake {
                     OwnerWake::Recheck => { dirty=true; false },
@@ -840,6 +841,10 @@ impl FactoryBackend {
                 );
             }
         }
+        // Only a superseded pure authority read may be dropped. Accepted stop/expiry writes
+        // remain owned through completion before final observation uses these same rows.
+        drop(guard);
+        while work.next().await.is_some() {}
     }
     async fn command_events(
         self: Arc<Self>,
