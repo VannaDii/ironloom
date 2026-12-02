@@ -4,6 +4,8 @@ Status: agreed product direction recorded on 2026-11-27; implementation remains 
 
 This plan supersedes the product direction in [the Rust migration plan](ironloom-rust-platform-migration.md). [PLATFORM.md](../../PLATFORM.md) remains the authoritative foundation-scope document. Keep this specification in the repository so GitHub remains the source of truth when published.
 
+The [Execution Corrective Plan](ironloom-execution-corrective-plan.md) records the normative ownership, termination, settlement and validation requirements refined on 2026-12-01. Execution correction remains paused pending its contract and platform-boundary decisions; publishing that plan does not authorize implementation.
+
 ## Purpose and current baseline
 
 Ironloom becomes a persistent, cost-conscious software factory and background harness service. Humans refine ideas, approve plans, configure a digital development team, and supervise delivery through a streaming web interface or native ChatGPT/Codex remote-host integration.
