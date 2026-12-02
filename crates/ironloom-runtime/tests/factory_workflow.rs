@@ -707,7 +707,8 @@ async fn workflow_fixture(cases: WorkflowCases) {
         .await
         .unwrap();
 
-    let root = tempfile::tempdir().unwrap();
+    // Source observation rejects aliased ancestors; macOS TMPDIR may start at /var.
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let node = NodeId::new("workflow-node").unwrap();
     store
         .enroll_node(

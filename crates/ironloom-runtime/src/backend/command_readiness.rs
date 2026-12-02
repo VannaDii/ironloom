@@ -105,6 +105,12 @@ async fn qualify(runner: Arc<Runner>) -> bool {
             return false;
         }
     };
+    // Stage has already registered the exact original exit/control observers. Release must
+    // precede their transfer because PendingLaunch retains the one-shot release authority.
+    if owned_process::release_payload(&mut pending).await.is_err() {
+        let _ = owned_process::stop_staged(pending, &original, &stage).await;
+        return false;
+    }
     let observation = match owned_process::take_observation(&mut pending, &stage) {
         Ok(observation) => observation,
         Err(_) => {
@@ -112,10 +118,6 @@ async fn qualify(runner: Arc<Runner>) -> bool {
             return false;
         }
     };
-    if owned_process::release_payload(&mut pending).await.is_err() {
-        let _ = owned_process::stop_staged(pending, &original, &stage).await;
-        return false;
-    }
     let (cancel, cancelled) = tokio::sync::watch::channel(false);
     let (sink, chunks) = output::channel();
     drop(chunks);

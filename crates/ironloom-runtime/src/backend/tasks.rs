@@ -213,7 +213,7 @@ impl FactoryBackend {
             {
                 return Err(ServiceError::Conflict);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if self
                 .assignment_repair_active(batch, claim, &previous.worker, completed.revision)
                 .await?
@@ -228,14 +228,14 @@ impl FactoryBackend {
             if context.plan != plan || context.task != task || context.worker == *delegator {
                 return Err(ServiceError::Conflict);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(repair) = &decision.repair {
                 self.enroll_repair_task(batch, claim, repair, &context)
                     .await?;
             }
             return Ok(Some(context));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if decision.repair.is_some() {
             return Err(ServiceError::Conflict);
         }

@@ -61,7 +61,7 @@ impl Provider for CommandProvider {
                         "# release-failure\nprintf must-not-run >> command-owned/executions"
                     }
                     "uncertain" => "printf once >> command-owned/executions; sleep 3 & exit 0",
-                    "timeout" | "cancel" => "printf waiting; sleep 30",
+                    "timeout" | "cancel" | "owner-lost" => "printf waiting; sleep 30",
                     _ => "printf must-not-run >> command-owned/executions",
                 };
                 (
@@ -133,7 +133,15 @@ impl CommandFixture {
             #[cfg(target_os = "macos")]
             let helper = PathBuf::from(env!("CARGO_BIN_EXE_ironloom"));
             #[cfg(target_os = "macos")]
-            let modes = ["denied", "success", "timeout", "cancel"];
+            let modes = [
+                "denied",
+                "success",
+                "timeout",
+                "cancel",
+                "replay",
+                "revoked",
+                "owner-lost",
+            ];
             #[cfg(target_os = "linux")]
             let modes = [
                 "denied",
@@ -271,6 +279,62 @@ impl CommandFixture {
                         .unwrap(),
                     AssignmentProgress::Controlled
                 ));
+            } else if mode == "owner-lost" {
+                let key = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some((worker, call)) = pending_call(&requests) {
+                            let key = id(&format!("command-{}-{}", worker.as_str(), call.as_str()));
+                            if self.store.process(&key).await.unwrap().is_some_and(|record| {
+                                record.state == ironloom_storage::postgres::processes::ProcessState::Running && record.stage.is_some()
+                            }) && self.store.events(&conversation, 0, 100).await.unwrap().iter().any(|event| {
+                                event["event"]["kind"] == "stdout" && event["event"]["tool_call_id"] == call.as_str()
+                            }) { break key; }
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("native command did not release its original payload");
+                self.store.uncertain_claim(&claim).await.unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(10), running)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_err()
+                );
+                let process = self.store.process(&key).await.unwrap().unwrap();
+                assert_eq!(
+                    process.state,
+                    ironloom_storage::postgres::processes::ProcessState::Uncertain
+                );
+                assert!(process.identity.is_some() && process.stage.is_some());
+                assert_eq!(process.cleanup, None);
+                assert!(
+                    self.store
+                        .get("command_outcome", &key)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    backend
+                        .clone()
+                        .start_assignment(claim.clone(), providers)
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+                assert!(
+                    self.store
+                        .claim_next(
+                            &self.node,
+                            &id("native-owner-loss-replacement"),
+                            Duration::from_secs(30)
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                return;
             } else if mode == "uncertain" {
                 assert!(
                     running.await.unwrap().is_err(),

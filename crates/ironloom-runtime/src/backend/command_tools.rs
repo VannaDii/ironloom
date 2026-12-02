@@ -525,13 +525,19 @@ CommandObservation { outcome: None, cleanup: None })
                 ProcessState::Uncertain
             };
             let failed = command_failure(run, dialog, call, file_tools::failure_kind(&error));
-            self.finish_command(claim,
+            let recorded = self.finish_command(claim,
 run,
 call,
 &key,
 state,
 CommandObservation { outcome: state.terminal().then_some(&failed), cleanup: quiescent.map(|receipt| (receipt, owner)) })
-            .await?;
+            .await;
+            if recorded.is_err() && quiescent == Some(CommandCleanupReceipt::MacBestEffortObserved) {
+                let _ = self.finish_command(claim, run, call, &key, ProcessState::Uncertain,
+                    CommandObservation { outcome: None, cleanup: None }).await;
+                let _ = self.store.uncertain_claim(claim).await;
+            }
+            recorded?;
             return if state.terminal() {
                 Ok(failed)
             } else {

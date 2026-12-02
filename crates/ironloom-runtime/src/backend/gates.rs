@@ -711,7 +711,7 @@ impl FactoryBackend {
         let release = tokio::select! { biased; _=owner.lost()=>Err(ServiceError::Conflict),result=release=>result };
         if let Err(error) = release {
             let stopped = owned_process::stop_staged(pending, &identity, &stage).await;
-            self.observe_gate(
+            let recorded = self.observe_gate(
                 claim,
                 &run,
                 &key,
@@ -723,7 +723,12 @@ impl FactoryBackend {
                 stopped.map(|_| unavailable_gate()),
                 stopped.map(|receipt| (receipt, owner)),
             )
-            .await?;
+            .await;
+            if recorded.is_err() && stopped == Some(CommandCleanupReceipt::MacBestEffortObserved) {
+                let _ = self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None).await;
+                let _ = self.store.uncertain_claim(claim).await;
+            }
+            recorded?;
             if stopped.is_none() {
                 let _ = self.store.uncertain_claim(claim).await;
             }

@@ -317,6 +317,7 @@ impl Fixture {
             .await
             .unwrap();
         let name = format!("ironloom_validation_{}", uuid::Uuid::new_v4().simple());
+        eprintln!("owned validation fixture: {name}");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
@@ -373,7 +374,8 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let root = tempfile::tempdir().unwrap();
+        // Source observation rejects aliased ancestors; macOS TMPDIR may start at /var.
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let helper = root.path().join("scripted-gate-helper");
         #[cfg(target_os = "linux")]
         {
@@ -4418,8 +4420,27 @@ async fn native_gate_uses_original_payload_status_and_observational_cleanup_rece
             case.worker.clone(),
             case.content.clone(),
         )
-        .await
-        .unwrap();
+        .await;
+    if result.is_err() {
+        for (key, _) in fixture
+            .store
+            .assignment_records("gate_execution", &case.claim.assignment_id, None, 10)
+            .await
+            .unwrap()
+        {
+            let process = fixture.store.process(&key).await.unwrap();
+            eprintln!(
+                "native gate failure process: {:?}",
+                process.as_ref().map(|value| (
+                    &value.state,
+                    &value.identity,
+                    &value.stage,
+                    &value.cleanup
+                ))
+            );
+        }
+    }
+    let result = result.unwrap();
     assert!(
         result.passed(),
         "payload success must not become the anchor's cleanup SIGKILL status"
@@ -4517,9 +4538,117 @@ async fn failed_native_qualification_disables_execution_without_disabling_config
         )
         .await
         .unwrap();
-    assert_eq!(
-        conversation.session.project_id.as_ref(),
-        Some(&fixture.project)
-    );
+    assert_eq!(&conversation.session.project_id, &fixture.project);
+    Box::pin(fixture.close()).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual native commands retain paths after owner loss"]
+async fn native_gate_owner_loss_never_commits_observational_cleanup_or_releases_paths() {
+    let fixture = Box::pin(Fixture::open()).await;
+    for expired in [false, true] {
+        let name = if expired {
+            "native-expired"
+        } else {
+            "native-lost"
+        };
+        let case = Box::pin(fixture.case(
+            name,
+            if expired {
+                "printf running; sleep 0.5"
+            } else {
+                "printf running; sleep 30"
+            },
+            60_000,
+            Duration::from_secs(90),
+        ))
+        .await;
+        let backend = fixture.backend.clone();
+        let claim = case.claim.clone();
+        let worker = case.worker.clone();
+        let content = case.content.clone();
+        let running =
+            tokio::spawn(async move { backend.run_assignment_gates(claim, worker, content).await });
+        let key = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let records = fixture
+                    .store
+                    .assignment_records("gate_execution", &case.claim.assignment_id, None, 10)
+                    .await
+                    .unwrap();
+                if let Some((key, _)) = records.first()
+                    && fixture
+                        .store
+                        .process(key)
+                        .await
+                        .unwrap()
+                        .is_some_and(|process| {
+                            process.state
+                                == ironloom_storage::postgres::processes::ProcessState::Running
+                                && process.stage.is_some()
+                        })
+                {
+                    break key.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("native gate never reached original durable running identity");
+        if expired {
+            let owned = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    fixture
+                        .admin
+                        .connect_options()
+                        .as_ref()
+                        .clone()
+                        .database(&fixture.name),
+                )
+                .await
+                .unwrap();
+            sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1")
+                .bind(case.claim.assignment_id.as_str()).execute(&owned).await.unwrap();
+            owned.close().await;
+        } else {
+            fixture.store.uncertain_claim(&case.claim).await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), running)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        let process = fixture.store.process(&key).await.unwrap().unwrap();
+        assert_eq!(
+            process.state,
+            ironloom_storage::postgres::processes::ProcessState::Uncertain
+        );
+        assert_eq!(process.cleanup, None);
+        assert!(process.identity.is_some() && process.stage.is_some());
+        assert!(
+            fixture
+                .backend
+                .clone()
+                .run_assignment_gates(
+                    case.claim.clone(),
+                    case.worker.clone(),
+                    case.content.clone()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .store
+                .claim_next(&fixture.node, &id(name), Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     Box::pin(fixture.close()).await;
 }
