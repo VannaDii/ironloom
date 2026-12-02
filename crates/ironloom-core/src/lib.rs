@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod command_observation;
+pub use command_observation::{
+    COMMAND_OUTPUT_CAPTURE_BYTES, CommandExecutionFacts, CommandPayloadExit, CommandScopeError,
+    CommandStopCause, CommandStopTrigger, CommandStreamError, CommandStreamFacts,
+    CommandStreamState,
+};
 mod command_process;
 pub use command_process::{CommandCleanupReceipt, CommandProcessIdentity};
 

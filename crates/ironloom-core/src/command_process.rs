@@ -47,90 +47,80 @@ impl CommandProcessIdentity {
         };
         self.pid() > 0 && i32::try_from(self.pid()).is_ok() && birth.get() > 0
     }
-    /// Checks that a cleanup observation belongs to this identity's platform.
-    pub fn accepts(&self, receipt: CommandCleanupReceipt) -> bool {
-        matches!(
-            (self, receipt),
-            (
-                Self::Linux { .. },
-                CommandCleanupReceipt::LinuxNamespaceGone
-            ) | (
-                Self::Mac { .. },
-                CommandCleanupReceipt::MacBestEffortObserved
-            )
-        )
+    /// Checks that the authoritative closure belongs to this process platform and kernel boot.
+    /// Storage additionally requires its exact namespace identity to match the saved stage.
+    pub fn accepts(&self, receipt: &CommandCleanupReceipt) -> bool {
+        match (self, receipt) {
+            (Self::Linux { boot, .. }, CommandCleanupReceipt::LinuxNamespaceGone { namespace }) => {
+                matches!(namespace, Self::Linux { .. })
+                    && namespace.is_valid()
+                    && namespace.boot() == boot
+            }
+            _ => false,
+        }
     }
 }
 
-/// Original-owner cleanup observation, independent from the command's exit status.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, JsonSchema)]
+/// Authoritative closure of the original execution scope, independent from payload/output facts.
+/// No macOS observation-only variant satisfies this contract.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommandCleanupReceipt {
-    /// Original Linux containment namespace disappeared after its init process was reaped.
-    LinuxNamespaceGone,
-    /// Uninterrupted Mac owner joined root/output/control work, cleaned its original group and
-    /// observed descendants, and completed one finite reconciliation without observed survivors
-    /// or observation errors. This is best effort, not Linux namespace disappearance proof.
-    MacBestEffortObserved,
-}
-
-impl<'de> Deserialize<'de> for CommandCleanupReceipt {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
-        enum Receipt {
-            LinuxNamespaceGone {},
-            MacBestEffortObserved {},
-        }
-        Ok(match Receipt::deserialize(deserializer)? {
-            Receipt::LinuxNamespaceGone {} => Self::LinuxNamespaceGone,
-            Receipt::MacBestEffortObserved {} => Self::MacBestEffortObserved,
-        })
-    }
+    /// Exact original Linux namespace disappeared after its init process was reaped.
+    LinuxNamespaceGone {
+        /// Captured original namespace-init identity, matched to the operation's stored stage.
+        namespace: CommandProcessIdentity,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn platform_identity_and_cleanup_cannot_be_interchanged() {
-        let boot = ActorId::new("boot").unwrap();
+    fn only_exact_platform_closure_is_supported() {
         let linux = CommandProcessIdentity::Linux {
-            boot: boot.clone(),
+            boot: ActorId::new("boot").unwrap(),
             pid: 7,
             start: Counter::new(9),
         };
         let mac = CommandProcessIdentity::Mac {
-            boot,
+            boot: ActorId::new("boot").unwrap(),
             pid: 7,
             birth_absolute: Counter::new(9),
         };
-        for (identity, receipt) in [
-            (&linux, CommandCleanupReceipt::LinuxNamespaceGone),
-            (&mac, CommandCleanupReceipt::MacBestEffortObserved),
-        ] {
-            assert!(identity.is_valid());
-            assert!(identity.accepts(receipt));
-            let encoded = serde_json::to_value(identity).unwrap();
-            assert_eq!(
-                serde_json::from_value::<CommandProcessIdentity>(encoded).unwrap(),
-                *identity
-            );
-        }
-        assert!(!linux.accepts(CommandCleanupReceipt::MacBestEffortObserved));
-        assert!(!mac.accepts(CommandCleanupReceipt::LinuxNamespaceGone));
-        assert!(serde_json::from_str::<CommandProcessIdentity>(r#"{"pid":7,"start":9}"#).is_err());
+        let receipt = CommandCleanupReceipt::LinuxNamespaceGone {
+            namespace: linux.clone(),
+        };
+        assert!(linux.is_valid() && mac.is_valid());
+        assert!(linux.accepts(&receipt));
+        assert!(!mac.accepts(&receipt));
+        assert_eq!(
+            serde_json::from_value::<CommandCleanupReceipt>(
+                serde_json::to_value(&receipt).unwrap()
+            )
+            .unwrap(),
+            receipt
+        );
         assert!(
             serde_json::from_str::<CommandCleanupReceipt>(
-                r#"{"platform":"mac_best_effort_observed","proof":true}"#
+                r#"{"platform":"mac_best_effort_observed"}"#
             )
             .is_err()
         );
+        assert!(serde_json::from_value::<CommandCleanupReceipt>(serde_json::json!({"platform":"linux_namespace_gone","namespace":linux,"proof":true})).is_err());
         let invalid = CommandProcessIdentity::Mac {
             boot: ActorId::new("boot").unwrap(),
             pid: 0,
             birth_absolute: Counter::new(0),
         };
         assert!(!invalid.is_valid());
+        let foreign = CommandCleanupReceipt::LinuxNamespaceGone {
+            namespace: CommandProcessIdentity::Linux {
+                boot: ActorId::new("other-boot").unwrap(),
+                pid: 8,
+                start: Counter::new(10),
+            },
+        };
+        assert!(!linux.accepts(&foreign));
     }
 }

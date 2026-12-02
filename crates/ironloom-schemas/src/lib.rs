@@ -77,6 +77,9 @@ pub fn check_schema_files(root: &Path) -> SchemaResult<()> {
 
 fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
     Ok(vec![
+        schema::<ironloom_core::CommandExecutionFacts>(
+            "crates/ironloom-core/schemas/command-execution-facts.schema.json",
+        )?,
         schema::<ironloom_core::CommandProcessIdentity>(
             "crates/ironloom-core/schemas/command-process-identity.schema.json",
         )?,
