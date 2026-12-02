@@ -1681,7 +1681,7 @@ impl ironloom_runtime::local_engines::LocalEngineInstallation for LargeInstallat
 #[cfg(target_os = "linux")]
 async fn finish_configured_local(
     task: tokio::task::JoinHandle<
-        Result<ironloom_runtime::backend::AssignmentProgress, ServiceError>,
+        ironloom_runtime::backend::OwnedTaskResult<ironloom_runtime::backend::AssignmentProgress>,
     >,
     driver: &ScriptDriver,
 ) {
@@ -2004,7 +2004,7 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
             );
             assert!(matches!(
                 tokio::time::timeout(WAIT, task).await.unwrap().unwrap(),
-                Err(ServiceError::Conflict)
+                Err(error) if matches!(error.source_error(),ServiceError::Conflict)
             ));
             let wait = fixture
                 .store
@@ -2064,7 +2064,7 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
                         .start_configured_assignment(next.claim.clone())
                         .await
                         .unwrap(),
-                    Err(ServiceError::Conflict)
+                    Err(error) if matches!(error.source_error(),ServiceError::Conflict)
                 ),
                 "the original Lost owner cannot revive after reconnect"
             );

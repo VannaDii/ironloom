@@ -407,7 +407,7 @@ pub(super) async fn run(
         gate: gate.clone(),
     });
     let helper = temporary.path().join("delivery-scripted-child");
-    command_cases::prepare_scripted_helper(&helper).await;
+    command_cases::prepare_command_helper(&helper).await;
     let backend = backend
         .clone()
         .with_publication_writer(remote.clone())

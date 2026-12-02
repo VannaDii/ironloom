@@ -722,6 +722,17 @@ async fn exercise() {
         .require_assignment_gate_results(&success.claim, &success.worker, &result)
         .await
         .unwrap();
+    // Model the exact durable boundary after final process facts but before outcome publication.
+    let (original_key, _) = fixture.observation(&success).await;
+    let changed=sqlx::query("UPDATE ironloom.records SET body=jsonb_set(body,'{outcome}','null'::jsonb) WHERE kind='gate_execution' AND record_id=$1 AND assignment_id=$2")
+        .bind(original_key.as_str()).bind(success.claim.assignment_id.as_str()).execute(&fixture.pool).await.unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let original_process = fixture.store.process(&original_key).await.unwrap().unwrap();
+    assert!(original_process.settled());
+    assert!(matches!(
+        original_process.facts.closure,
+        Some(CommandCleanupReceipt::LinuxNamespaceGone { .. })
+    ));
     let replay = fixture
         .backend
         .clone()
