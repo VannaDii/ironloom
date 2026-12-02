@@ -1,10 +1,13 @@
 //! Scripted Linux process ownership and output-EOF regressions, without sandbox qualification.
 #![cfg(target_os = "linux")]
 
-use ironloom_workers::{output, process};
+use ironloom_workers::process;
 use nix::unistd::{Pid, getpgid};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, sync::watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -47,7 +50,7 @@ async fn matching_identity_without_group_leadership_cannot_signal_the_child() {
 }
 
 #[tokio::test]
-async fn exited_leader_with_descendant_held_output_is_uncertain_until_eof() {
+async fn reaped_leader_does_not_close_descendant_held_output() {
     let directory = tempfile::tempdir().unwrap();
     let ready = directory.path().join("ready");
     let released = directory.path().join("released");
@@ -92,27 +95,35 @@ exit 0"#;
         "the descendant still holds its output pipes"
     );
 
-    let (sink, _viewer) = output::channel();
-    let (_control, cancel) = watch::channel(false);
-    let result = tokio::time::timeout(
-        FIXTURE_TIMEOUT,
-        output::monitor(child, original, observation, FIXTURE_TIMEOUT, cancel, sink),
-    )
-    .await;
+    observation.wait_closed().await.unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut drained = tokio::spawn(async move {
+        let mut stdout = stdout;
+        let mut stderr = stderr;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)).unwrap();
+        (out, err)
+    });
+    assert!(
+        tokio::time::timeout(POLL_INTERVAL, &mut drained)
+            .await
+            .is_err(),
+        "actual leader reap does not complete descendant-held output"
+    );
     let held_until_release = !released.exists();
     drop(release);
     wait_for_file(&released).await;
-
+    let (stdout, stderr) = tokio::time::timeout(FIXTURE_TIMEOUT, drained)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         held_until_release,
-        "the descendant must remain blocked during monitoring"
+        "the descendant remained blocked until its owned input closed"
     );
-    assert!(
-        result
-            .expect("output monitoring must return bounded uncertainty")
-            .is_err(),
-        "leader success without descendant pipe EOF must not become a quiescent outcome"
-    );
+    assert!(stdout.is_empty() && stderr.is_empty());
 }
 
 #[tokio::test]
@@ -157,14 +168,23 @@ exit 0"#;
     std::fs::write(&gate, b"exit").unwrap();
     assert!(child.wait().await.unwrap().success());
     assert_eq!(process::identity(pid).unwrap(), namespace);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)).unwrap();
+    assert!(
+        out.is_empty() && err.is_empty(),
+        "both original output pipes reached EOF"
+    );
 
-    let (sink, _viewer) = output::channel();
-    let (_control, cancel) = watch::channel(false);
-    let result = tokio::time::timeout(
-        FIXTURE_TIMEOUT,
-        output::monitor(child, original, observation, FIXTURE_TIMEOUT, cancel, sink),
-    )
-    .await;
+    let mut closed = Box::pin(observation.wait_closed());
+    assert!(
+        tokio::time::timeout(POLL_INTERVAL, &mut closed)
+            .await
+            .is_err(),
+        "outer exit and pipe EOF cannot close the separately identified live descendant"
+    );
     let still_original = process::identity(pid).unwrap() == namespace;
     let still_blocked = !released.exists();
     drop(release);
@@ -173,12 +193,10 @@ exit 0"#;
         still_original && still_blocked,
         "the separately identified descendant remained alive after pipe EOF"
     );
-    assert!(
-        result
-            .expect("namespace observation must be bounded")
-            .is_err(),
-        "outer exit and both pipe EOFs must not release a live namespace descendant"
-    );
+    tokio::time::timeout(FIXTURE_TIMEOUT, closed)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -207,7 +225,7 @@ async fn invalid_or_replaced_namespace_observation_never_signals_a_live_process(
 }
 
 #[tokio::test]
-async fn closed_pipe_monitor_completes_only_after_identified_surrogate_is_reaped() {
+async fn closed_pipes_do_not_complete_identified_surrogate_before_reap() {
     let mut namespace_child = Command::new("/bin/sh")
         .args(["-c", "read -r release"])
         .stdin(Stdio::piped())
@@ -229,22 +247,24 @@ async fn closed_pipe_monitor_completes_only_after_identified_surrogate_is_reaped
         .unwrap();
     let original = process::identity(outer.id().unwrap()).unwrap();
     assert!(outer.wait().await.unwrap().success());
-    let (sink, _viewer) = output::channel();
-    let (_control, cancel) = watch::channel(false);
-    let monitor = output::monitor(outer, original, observation, FIXTURE_TIMEOUT, cancel, sink);
-    tokio::pin!(monitor);
+    process::verify_gone(&original).unwrap();
+    let mut stdout = outer.stdout.take().unwrap();
+    let mut stderr = outer.stderr.take().unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)).unwrap();
+    assert!(out.is_empty() && err.is_empty());
+    let mut closed = Box::pin(observation.wait_closed());
     assert!(
-        tokio::time::timeout(POLL_INTERVAL, &mut monitor)
+        tokio::time::timeout(POLL_INTERVAL, &mut closed)
             .await
             .is_err(),
         "closed pipes cannot complete while the identified surrogate lives"
     );
     drop(release);
     namespace_child.wait().await.unwrap();
-    let outcome = tokio::time::timeout(FIXTURE_TIMEOUT, monitor)
+    tokio::time::timeout(FIXTURE_TIMEOUT, closed)
         .await
         .unwrap()
         .unwrap();
-    assert!(outcome.status.success());
-    assert!(!outcome.cancelled && !outcome.timed_out);
 }
