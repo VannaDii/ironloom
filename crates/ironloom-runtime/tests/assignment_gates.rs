@@ -288,6 +288,8 @@ struct Fixture {
     #[cfg(target_os = "linux")]
     auth: Arc<AuthenticationBackend>,
     store: Store,
+    #[cfg(target_os = "linux")]
+    pool: sqlx::PgPool,
     grants: Arc<Grants>,
     session: AuthenticatedSession,
     node: NodeId,
@@ -378,33 +380,11 @@ impl Fixture {
         let helper = root.path().join("scripted-gate-helper");
         #[cfg(target_os = "linux")]
         {
-            std::fs::write(
-                &helper,
-                br#"#!/usr/bin/python3
-import json,os,sys
-r=json.loads(sys.stdin.buffer.readline())['launch']
-assert r['paths']['write_files']==[] and r['paths']['write_directories']==[]
-assert r['paths']['artifact_area'].startswith('validation/gate-')
-with open(sys.argv[0]+'.launches','a') as f: f.write(json.dumps(r)+'\n')
-read,write=os.pipe()
-pid=os.fork()
-if pid==0:
-    os.close(0); os.close(write)
-    if os.read(read,1)!=b'r': os._exit(1)
-    os.close(read); os.chdir(r['worktree'])
-    os.execve(r['command'][0],r['command'],{})
-os.close(read)
-print(json.dumps({'child-pid':pid}),flush=True)
-if sys.stdin.buffer.read(1)!=b'r': os.kill(pid,9)
-else:
-    os.write(write,b'r')
-    with open(sys.argv[0]+'.released','a') as f: f.write('released\n')
-os.close(write)
-_,status=os.waitpid(pid,0)
-os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
-"#,
-            )
-            .unwrap();
+            // Count original launches without consuming any trusted control bytes/FDs.
+            std::fs::write(&helper,format!(
+                "#!/usr/bin/python3\nimport os,sys\nwith open(sys.argv[0]+'.launches','a') as f: f.write('launch\\n')\nos.execv({binary:?},[{binary:?}]+sys.argv[1:])\n",
+                binary=env!("CARGO_BIN_EXE_ironloom"),
+            )).unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -503,6 +483,8 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
             #[cfg(target_os = "linux")]
             auth,
             store,
+            #[cfg(target_os = "linux")]
+            pool,
             grants,
             session,
             node,
@@ -639,19 +621,20 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
     }
     #[cfg(target_os = "linux")]
     async fn released(&self, count: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        use ironloom_storage::postgres::changes::ChangeScope;
+        let mut events = self
+            .store
+            .subscribe_current_changes(ChangeScope::Node(self.node.clone()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10),async {
             loop {
-                let found = std::fs::read_to_string(self.helper.with_extension("released"))
-                    .map(|s| s.lines().count())
-                    .unwrap_or(0);
-                if found >= count {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                let acknowledged:i64=sqlx::query_scalar("SELECT COUNT(*) FROM ironloom.processes WHERE node_id=$1 AND body->>'release'='acknowledged'")
+                    .bind(self.node.as_str()).fetch_one(&self.pool).await.unwrap();
+                if acknowledged>=count as i64 {break;}
+                events.wait_for_wake().await.unwrap();
             }
-        })
-        .await
-        .expect("the original staged child must actually receive its one-shot release");
+        }).await.expect("the original staged child must actually acknowledge its one-shot release");
     }
     #[cfg(target_os = "linux")]
     async fn observation(&self, case: &Case) -> (ActorId, ironloom_storage::postgres::Record) {
@@ -687,7 +670,7 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
 }
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted process only, no host containment qualification"]
+#[ignore = "requires disposable PostgreSQL and approved GNU namespace fixture; no model execution"]
 async fn original_gate_processes_drain_and_recheck_exact_policy_content_and_claim() {
     Box::pin(exercise()).await;
 }
@@ -974,55 +957,56 @@ async fn exercise() {
     );
     assert_eq!(fixture.launches(), 6);
 
-    let uncertain = Box::pin(fixture.case(
-        "uncertain",
+    let background = Box::pin(fixture.case(
+        "background-child",
         "sleep 3 & exit 0",
         10_000,
         Duration::from_secs(30),
     ))
     .await;
-    assert!(
-        fixture
-            .backend
-            .clone()
-            .run_assignment_gates(
-                uncertain.claim.clone(),
-                uncertain.worker.clone(),
-                uncertain.content.clone()
-            )
-            .await
-            .is_err()
-    );
-    let rows = fixture
-        .store
-        .assignment_records("gate_execution", &uncertain.claim.assignment_id, None, 10)
+    let result = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(
+            background.claim.clone(),
+            background.worker.clone(),
+            background.content.clone(),
+        )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    let (key, record) = &rows[0];
     assert!(
-        record.body["outcome"].is_null(),
-        "EOF with unresolved descendant output cannot publish a passing or failed confirmed result"
+        result.passed(),
+        "ordinary background children are closed by the same namespace owner, not a generic uncertain terminal"
     );
+    let (key, _) = fixture.observation(&background).await;
+    let process = fixture.store.process(&key).await.unwrap().unwrap();
     assert_eq!(
-        fixture.store.process(key).await.unwrap().unwrap().state,
-        ironloom_storage::postgres::processes::ProcessState::Uncertain
+        process.state,
+        ironloom_storage::postgres::processes::ProcessState::Stopped
     );
-    assert!(
-        fixture
-            .backend
-            .clone()
-            .run_assignment_gates(
-                uncertain.claim.clone(),
-                uncertain.worker.clone(),
-                uncertain.content.clone()
-            )
-            .await
-            .is_err()
+    assert!(process.settled());
+    assert_eq!(
+        process.facts.payload,
+        Some(CommandPayloadExit::Code { code: 0 })
     );
+    assert!(matches!(
+        process.facts.closure,
+        Some(CommandCleanupReceipt::LinuxNamespaceGone { .. })
+    ));
+    assert_eq!(process.facts.stdout.state, CommandStreamState::Complete);
+    assert_eq!(process.facts.stderr.state, CommandStreamState::Complete);
+    let replay = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(
+            background.claim.clone(),
+            background.worker.clone(),
+            background.content.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.gates(), result.gates());
     assert_eq!(fixture.launches(), 7);
-    // The scripted background sleeper performs no further work; let it exit before fixture cleanup.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
     fixture.close().await;
 }
 
@@ -3050,7 +3034,7 @@ async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutof
         if lost {
             assert!(matches!(
                 delivery.await.unwrap(),
-                Err(ServiceError::Conflict)
+                Err(error) if matches!(error.source_error(),ServiceError::Conflict)
             ));
         } else {
             assert!(matches!(delivery.await, Err(error) if error.is_cancelled()));

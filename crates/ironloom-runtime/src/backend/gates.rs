@@ -118,7 +118,7 @@ struct GateRecord {
     spec: GateSpec,
     outcome: Option<GateObservation>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GateObservation {
     result: GateResult,
@@ -683,22 +683,19 @@ impl FactoryBackend {
                         )
                         .await
                         .map_err(database)?;
-                    if let Err(error) = (*batch).commit(&body).await {
-                        // No Child was created, even if the original commit response was lost.
-                        let observed = self
-                            .retain_command_observations(
-                                claim,
-                                &run,
-                                &key,
-                                (None, None, false),
-                                None,
-                                events,
-                            )
-                            .await;
-                        observed?;
-                        return Err(database(error).into());
-                    }
-
+                    let events = match self
+                        .retain_process_intent_commit(
+                            (claim, &run, &key),
+                            (*batch).commit(&body).await.map_err(database),
+                            events,
+                        )
+                        .await?
+                    {
+                        owned_process::ProcessIntentCommit::Ready(events) => events,
+                        owned_process::ProcessIntentCommit::NotStarted { error, .. } => {
+                            return Err(error.into());
+                        }
+                    };
                     if let Err(error) = owner.require_active() {
                         let observed = self
                             .retain_command_observations(
@@ -897,6 +894,8 @@ impl FactoryBackend {
                         Ok(false) => return Err(ServiceError::Conflict.into()),
                         Err(error) => return Err(error.into()),
                     }
+                    // Persist only the immutable original result; eligibility is checked separately.
+                    let observation = self.observe_gate_result(claim, &run, &key, &facts).await?;
                     if source_changed {
                         self.invalidate_observed_source(claim, &binding.worker, &binding.content())
                             .await?;
@@ -904,7 +903,6 @@ impl FactoryBackend {
                     }
                     self.require_gate_binding(claim, &binding.worker, binding)
                         .await?;
-                    let observation = self.observe_gate_result(claim, &run, &key, &facts).await?;
                     Ok(observation.result)
                 }
                 .await;
@@ -966,11 +964,23 @@ impl FactoryBackend {
         if record.binding.assignment != claim.assignment_id
             || record.binding.fence != claim.fence
             || record.binding.instance != claim.instance
-            || record.outcome.is_some()
+            || record.binding.node != claim.node_id
+            || record.binding.project != claim.project_id
+            || record.binding.worker != process.worker
+            || saved.project.as_ref() != Some(&claim.project_id)
+            || saved.assignment.as_ref() != Some(&claim.assignment_id)
+            || gate_key(&record.binding, &record.spec)? != *key
         {
             return Err(ServiceError::Conflict);
         }
-        batch.require_dispatch(claim).await.map_err(database)?;
+        if let Some(previous) = record.outcome {
+            return if previous == observation {
+                Ok(previous)
+            } else {
+                Err(ServiceError::Conflict)
+            };
+        }
+        // This exact settled-original projection grants no current dispatch/workflow authority.
         record.outcome = Some(observation.clone());
         batch
             .put(

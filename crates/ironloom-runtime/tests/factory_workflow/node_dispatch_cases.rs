@@ -165,10 +165,11 @@ pub(super) async fn run(
     .unwrap();
     // The lifecycle join preserves original ownership; it never asserts assignment completion.
     dispatch.request_stop();
-    tokio::time::timeout(BOUND, dispatch.finish())
+    let teardown = tokio::time::timeout(BOUND, dispatch.finish())
         .await
-        .unwrap()
         .unwrap();
+    assert!(teardown.pending_reports.is_empty());
+    teardown.result.unwrap();
     let final_snapshot = backend
         .snapshot(session.clone(), conversation_id)
         .await

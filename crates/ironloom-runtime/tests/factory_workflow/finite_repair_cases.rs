@@ -355,7 +355,9 @@ async fn case(
             .await
             .expect("failed pure read must drain the owned task")
             .unwrap();
-        assert!(matches!(stopped, Err(ServiceError::Unavailable)));
+        assert!(
+            matches!(stopped, Err(error) if matches!(error.source_error(),ServiceError::Unavailable))
+        );
         let live = store
             .observe_claim(&claim)
             .await
@@ -489,7 +491,9 @@ async fn case(
             .await
             .expect("the original unknown journal must deny the quiescent yield")
             .unwrap();
-        assert!(matches!(blocked, Err(ServiceError::Conflict)));
+        assert!(
+            matches!(blocked, Err(error) if matches!(error.source_error(),ServiceError::Conflict))
+        );
         assert!(store.observe_claim(&claim).await.is_ok());
         assert!(
             store
@@ -643,7 +647,7 @@ async fn case(
                     .await
                     .unwrap();
                 assert!(
-                    matches!(denied, Err(ServiceError::ApprovalRequired)),
+                    matches!(denied, Err(error) if matches!(error.source_error(),ServiceError::ApprovalRequired)),
                     "restored values cannot revive the original policy epoch"
                 );
             }
@@ -733,7 +737,7 @@ async fn case(
                 .unwrap();
             assert!(matches!(
                 denied,
-                Err(ServiceError::Authentication(AuthenticationError::Forbidden))
+                Err(error) if matches!(error.source_error(),ServiceError::Authentication(AuthenticationError::Forbidden))
             ));
             let unchanged = store
                 .get(

@@ -583,7 +583,9 @@ pub(super) async fn run(
     } else {
         let first = task.await.unwrap();
         let progress = if lose_create {
-            assert!(matches!(first, Err(ServiceError::Conflict)));
+            assert!(
+                matches!(first, Err(error) if matches!(error.source_error(),ServiceError::Conflict))
+            );
             let gate = SchedulerGate::open().await;
             let uncertain: i64 = sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND operation='github.pr.create' AND state='uncertain'")
             .bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();

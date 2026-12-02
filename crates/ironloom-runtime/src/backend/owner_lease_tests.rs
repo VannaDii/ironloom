@@ -727,23 +727,36 @@ async fn original_no_spawn_retention_settles_committed_intent_and_replays_but_ne
         .await
         .unwrap();
     // The caller has no Child, including when this successful COMMIT's response is lost.
-    let final_facts = backend
-        .retain_command_observations(
-            &fixture.claim,
-            &run,
-            &key,
-            (None, None, false),
-            None,
+    let final_facts = match backend
+        .retain_process_intent_commit(
+            (&fixture.claim, &run, &key),
+            Err(ServiceError::Unavailable),
             events,
         )
         .await
-        .unwrap();
+        .unwrap()
+    {
+        super::super::owned_process::ProcessIntentCommit::Ready(_) => {
+            panic!("a lost response cannot authorize creation")
+        }
+        super::super::owned_process::ProcessIntentCommit::NotStarted { facts, error } => {
+            assert!(matches!(error, ServiceError::Unavailable));
+            facts
+        }
+    };
     assert_eq!(final_facts.payload, None);
     assert_eq!(final_facts.closure, None);
     assert_eq!(final_facts.stdout.state, CommandStreamState::Complete);
     assert_eq!(final_facts.stderr.state, CommandStreamState::Complete);
     let record = fixture.store.process(&key).await.unwrap().unwrap();
     assert_eq!(record.state, ProcessState::NotStarted);
+    assert_eq!(record.pid, None);
+    assert_eq!(
+        record.release,
+        ironloom_storage::postgres::processes::ProcessRelease::NotRequested
+    );
+    assert!(record.facts.stdout.captured.is_empty() && record.facts.stderr.captured.is_empty());
+    assert!(record.facts.physical_stop.is_none() && record.facts.scope_errors.is_empty());
     assert!(record.settled());
     assert_eq!(record.identity, None);
     assert_eq!(record.stage, None);
