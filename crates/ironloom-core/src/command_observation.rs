@@ -200,6 +200,9 @@ impl CommandExecutionFacts {
                 .enumerate()
                 .all(|(index, error)| !self.scope_errors[..index].contains(error))
             && self.closure.as_ref().is_none_or(|receipt| match receipt {
+                CommandCleanupReceipt::ScopeNotCreated { helper } => {
+                    helper.is_valid() && self.payload.is_none()
+                }
                 CommandCleanupReceipt::LinuxNamespaceGone { namespace } => {
                     namespace.is_valid()
                         && matches!(namespace, CommandProcessIdentity::Linux { .. })

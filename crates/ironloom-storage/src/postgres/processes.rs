@@ -154,6 +154,12 @@ fn valid_body(body: &Body, pid: Option<u32>, boot: &ActorId, state: ProcessState
                 CommandCleanupReceipt::LinuxNamespaceGone { namespace } => {
                     body.stage.as_ref() == Some(namespace)
                 }
+                CommandCleanupReceipt::ScopeNotCreated { helper } => {
+                    body.identity.as_ref() == Some(helper)
+                        && body.stage.is_none()
+                        && body.release == ProcessRelease::NotRequested
+                        && body.facts.payload.is_none()
+                }
             }
     });
     identities
@@ -496,6 +502,37 @@ mod tests {
             accepted_stops: Vec::new(),
             launch: serde_json::json!({}),
         }
+    }
+    #[test]
+    fn no_scope_receipt_requires_exact_helper_and_no_stage_release_or_payload() {
+        let mut body = body();
+        body.stage = None;
+        body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
+            helper: body.identity.clone().unwrap(),
+        });
+        let boot = ActorId::new("boot").unwrap();
+        assert!(valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.facts.stdout.state = CommandStreamState::Failed {
+            error: ironloom_core::CommandStreamError::Read,
+        };
+        assert!(valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.stage = self::body().stage;
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.stage = None;
+        body.release = ProcessRelease::Requested;
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.release = ProcessRelease::NotRequested;
+        body.facts.payload = Some(ironloom_core::CommandPayloadExit::Code { code: 0 });
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.facts.payload = None;
+        body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
+            helper: CommandProcessIdentity::Linux {
+                boot: boot.clone(),
+                pid: 10,
+                start: Counter::new(99),
+            },
+        });
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
     }
     #[test]
     fn closure_requires_exact_original_scope_but_not_payload_or_complete_output() {

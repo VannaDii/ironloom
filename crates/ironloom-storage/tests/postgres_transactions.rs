@@ -1395,6 +1395,54 @@ async fn assert_original_scope_settlement_after_owner_loss(
                     .unwrap();
             }
         }
+        let no_scope = ActorId::new(format!("helper-never-requested-{loss}")).unwrap();
+        launched
+            .prepare_process(&claim, &no_scope, &worker, &boot, &body)
+            .await
+            .unwrap();
+        launched
+            .process_started(&claim, &no_scope, &root)
+            .await
+            .unwrap();
+        launched
+            .acquire_paths(
+                &claim,
+                &worker,
+                &PathOperation::Process(no_scope.clone()),
+                &[PathAccess::new(PathArea::Artifacts, format!("no-scope-{loss}"), true).unwrap()],
+            )
+            .await
+            .unwrap();
+        let mut reaped = CommandExecutionFacts::empty();
+        reaped.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
+            helper: root.clone(),
+        });
+        assert!(
+            launched
+                .process_facts(&claim, &no_scope, &reaped)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !launched
+                .process_facts(&claim, &no_scope, &reaped)
+                .await
+                .unwrap()
+        );
+        assert!(
+            launched
+                .release_paths(&claim, &PathOperation::Process(no_scope.clone()))
+                .await
+                .unwrap()
+        );
+        reaped.stdout.state = CommandStreamState::Failed {
+            error: CommandStreamError::Read,
+        };
+        reaped.stderr.state = CommandStreamState::Complete;
+        launched
+            .process_facts(&claim, &no_scope, &reaped)
+            .await
+            .unwrap();
         launched.process_started(&claim, &key, &root).await.unwrap();
         launched
             .process_stage(&claim, &key, &payload)

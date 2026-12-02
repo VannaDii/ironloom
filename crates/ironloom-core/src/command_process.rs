@@ -56,6 +56,9 @@ impl CommandProcessIdentity {
                     && namespace.is_valid()
                     && namespace.boot() == boot
             }
+            (_, CommandCleanupReceipt::ScopeNotCreated { helper }) => {
+                helper.is_valid() && helper == self
+            }
             _ => false,
         }
     }
@@ -66,6 +69,12 @@ impl CommandProcessIdentity {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommandCleanupReceipt {
+    /// Original trusted helper was reaped without ever attempting scope-creation request delivery.
+    /// Missing stage metadata alone is never evidence for this fact.
+    ScopeNotCreated {
+        /// Exact retained helper identity; storage also requires no stage, release or payload.
+        helper: CommandProcessIdentity,
+    },
     /// Exact original Linux namespace disappeared after its init process was reaped.
     LinuxNamespaceGone {
         /// Captured original namespace-init identity, matched to the operation's stored stage.
@@ -76,6 +85,38 @@ pub enum CommandCleanupReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn never_requested_scope_receipt_binds_exact_reaped_helper() {
+        let helper = CommandProcessIdentity::Linux {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 8,
+            start: Counter::new(2),
+        };
+        let receipt = CommandCleanupReceipt::ScopeNotCreated {
+            helper: helper.clone(),
+        };
+        assert!(helper.accepts(&receipt));
+        let foreign = CommandProcessIdentity::Linux {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 8,
+            start: Counter::new(3),
+        };
+        assert!(!foreign.accepts(&receipt));
+        assert_eq!(
+            serde_json::from_value::<CommandCleanupReceipt>(
+                serde_json::to_value(&receipt).unwrap()
+            )
+            .unwrap(),
+            receipt
+        );
+        assert!(
+            serde_json::from_value::<CommandCleanupReceipt>(
+                serde_json::json!({"platform":"scope_not_created"})
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_value::<CommandCleanupReceipt>(serde_json::json!({"platform":"scope_not_created","helper":helper,"requested":false})).is_err());
+    }
     #[test]
     fn only_exact_platform_closure_is_supported() {
         let linux = CommandProcessIdentity::Linux {
