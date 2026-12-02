@@ -192,6 +192,14 @@ fn complete_original_observation(
     Ok(())
 }
 
+// Exact handles destructured from the same retained Execution, never a replacement owner.
+#[cfg(target_os = "linux")]
+type OriginalCommandObservationParts = (
+    tokio::sync::watch::Receiver<CommandExecutionFacts>,
+    tokio::task::JoinHandle<CommandExecutionFacts>,
+    tokio::sync::watch::Sender<Option<CommandStopCause>>,
+);
+
 #[cfg(target_os = "linux")]
 impl FactoryBackend {
     /// Persists cumulative facts from the same retained physical owner, independently of effects.
@@ -204,6 +212,28 @@ impl FactoryBackend {
         key: &ActorId,
         identities: (Option<&process::Identity>, Option<&process::Identity>, bool),
         execution: Option<ironloom_workers::output::Execution>,
+        events: ironloom_storage::postgres::changes::ChangeSubscription,
+    ) -> super::OwnedTaskResult<CommandExecutionFacts> {
+        self.retain_command_observation_parts(
+            claim,
+            run,
+            key,
+            identities,
+            execution.map(|execution| (execution.facts, execution.finished, execution.stop)),
+            events,
+        )
+        .await
+    }
+
+    /// Runs the same original persistence loop over the exact handles owned by Execution.
+    /// This private split does not replace the physical owner or expose a new worker constructor.
+    pub(super) async fn retain_command_observation_parts(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        key: &ActorId,
+        identities: (Option<&process::Identity>, Option<&process::Identity>, bool),
+        execution: Option<OriginalCommandObservationParts>,
         mut events: ironloom_storage::postgres::changes::ChangeSubscription,
     ) -> super::OwnedTaskResult<CommandExecutionFacts> {
         let mut root = identities.0.map(durable_identity);
@@ -213,11 +243,7 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict.into());
         }
         let (mut latest, mut finished, stop) = match execution {
-            Some(execution) => (
-                Some(execution.facts),
-                Some(execution.finished),
-                Some(execution.stop),
-            ),
+            Some((facts, finished, stop)) => (Some(facts), Some(finished), Some(stop)),
             None => (None, None, None),
         };
         let mut final_facts = not_started.then(|| {
