@@ -267,7 +267,12 @@ impl ironloom_models::engines::runtime::EngineAuthority for Authority {
         Box::pin(async move {
             // Inert Linux service fixture. Production uses the runtime's approved native launcher;
             // this existing host utility installs the same kernel parent-death signal before exec.
-            let mut command = tokio::process::Command::new("/usr/bin/setpriv");
+            let setpriv = ["/usr/bin/setpriv", "/bin/setpriv"]
+                .into_iter()
+                .map(std::path::Path::new)
+                .find(|path| path.is_file())
+                .expect("fixture requires the installed util-linux setpriv utility");
+            let mut command = tokio::process::Command::new(setpriv);
             command
                 .args(["--pdeathsig", "KILL", "--"])
                 .arg(launch.command.as_std().get_program())
