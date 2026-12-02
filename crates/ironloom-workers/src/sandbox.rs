@@ -127,7 +127,9 @@ impl PendingLaunch {
         crate::output::linux::abort(self, original, cause)
     }
 
-    pub(crate) fn original(&self) -> Option<&crate::process::Identity> {
+    /// Original identity captured from this same owned helper before any setup request.
+    /// Missing metadata remains absent; callers must not invent or adopt an identity.
+    pub fn original_identity(&self) -> Option<&crate::process::Identity> {
         self.original.as_ref()
     }
     pub(crate) fn request_complete(&self) -> bool {
@@ -750,7 +752,7 @@ mod control_tests {
             .prepare(blocked_fixture(root.path()), SETUP_GRACE)
             .await
             .unwrap();
-        let original = pending.original().unwrap().clone();
+        let original = pending.original_identity().unwrap().clone();
         let pinned = crate::process::observe_exit(&original).unwrap();
         assert!(!pending.request_started());
         let execution = pending.abort(
@@ -797,7 +799,7 @@ mod control_tests {
             .prepare(blocked_fixture(root.path()), SETUP_GRACE)
             .await
             .unwrap();
-        let original = pending.original().unwrap().clone();
+        let original = pending.original_identity().unwrap().clone();
         let pinned = crate::process::observe_exit(&original).unwrap();
         // Cat echoes the actual request, which is not an authenticated namespace ACK.
         assert!(pending.stage(&original).await.is_err());
