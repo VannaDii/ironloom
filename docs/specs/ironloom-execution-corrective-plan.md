@@ -1,6 +1,6 @@
 # Ironloom Execution Corrective Plan
 
-Status: corrective plan recorded at Vanna's request on 2026-12-01. Publication is authorized; implementation remains paused while the corrected contract and unresolved execution boundary are settled. This document does not authorize the original delivery plan's step 5, real inference, or an unapproved platform substitution.
+Status: corrective plan recorded and implementation authorized by Vanna on 2026-12-01. Shared correction proceeds after contract alignment; dependent Mac execution remains held until its conforming execution boundary is decided. This document does not authorize the original delivery plan's step 5, real inference, or an unapproved platform substitution.
 
 This plan refines the execution architecture in [the Software Factory Plan](ironloom-software-factory.md). [PLATFORM.md](../../PLATFORM.md) remains the authoritative foundation-scope document. Current implementation work is preserved; statements below are requirements, not claims of implemented behavior.
 
@@ -278,4 +278,4 @@ These are corrective work stages, not authorization to enter the original delive
 
 Completion means the implementation demonstrates the contract end to end. A known command result survives ancillary failures; every admitted execution retains ownership through closure; resources are released only on authoritative facts; unrelated activity cannot affect settlement; and no routine path ends by abandoning a live process.
 
-Implementation remains paused while this refined contract and the unresolved execution boundary are settled. Current source and useful tests are preserved. Nothing in this plan authorizes a cosmetic state rename or another fallback that leaves the ownership gap intact.
+Implementation of the shared correction is authorized, with contract review before dependent changes. The unresolved Mac execution boundary remains a specific hold. Current source and useful tests are preserved. Nothing in this plan authorizes a cosmetic state rename or another fallback that leaves the ownership gap intact.
