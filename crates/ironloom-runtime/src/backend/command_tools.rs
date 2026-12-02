@@ -7,6 +7,7 @@ use ironloom_storage::postgres::changes::{ChangeScope, ChangeSubscription};
 use ironloom_storage::postgres::{
     dispatch::DispatchLease,
     paths::{PathAccess, PathArea, PathOperation},
+    processes::{ProcessRecord, ProcessState},
 };
 use ironloom_supervisor::commands::COMMAND_EXECUTE_PERMISSION;
 use ironloom_workers::{output, process, sandbox::Launch};
@@ -25,6 +26,14 @@ struct CommandOutcome {
     invocation: ToolInvocation,
     status: ToolResultStatus,
     content: String,
+}
+// Fresh private intent binds the entire original invocation, including timeout, for replay.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandIntent {
+    run_id: RunId,
+    invocation: ToolInvocation,
+    launch: Launch,
 }
 #[derive(Clone)]
 struct CommandExecution {
@@ -393,6 +402,9 @@ impl FactoryBackend {
                     };
                 }
                 drop(batch);
+                if let Some(original) = self.store.process(&key).await.map_err(database)? {
+                    return replay_command_result(run, dialog, call, &original).map_err(Into::into);
+                }
                 let Some(runner) = self.command_runner.as_ref() else {
                     return Ok(command_failure(run, dialog, call, "unavailable"));
                 };
@@ -415,7 +427,11 @@ impl FactoryBackend {
                     proposal.argv.clone(),
                 )
                 .map_err(|_| ServiceError::Unavailable)?;
-                let body = value(&launch)?;
+                let body = value(&CommandIntent {
+                    run_id: run.run_id.clone(),
+                    invocation: call.clone(),
+                    launch: launch.clone(),
+                })?;
                 let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
                 if !batch
                     .prepare_process(claim, &key, &dialog.worker_id, &boot, &body)
@@ -435,7 +451,6 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
-                (*batch).commit(&body).await.map_err(database)?;
                 let execution = CommandExecution {
                     claim: claim.clone(),
                     run: run.clone(),
@@ -444,8 +459,22 @@ impl FactoryBackend {
                     key,
                     owner: owner.clone(),
                 };
+                let events = match self
+                    .retain_process_intent_commit(
+                        (claim, run, &execution.key),
+                        (*batch).commit(&body).await.map_err(database),
+                        events,
+                    )
+                    .await?
+                {
+                    owned_process::ProcessIntentCommit::Ready(events) => events,
+                    owned_process::ProcessIntentCommit::NotStarted { facts, error } => {
+                        self.cache_not_started(&execution, &facts).await?;
+                        return Err(error.into());
+                    }
+                };
                 if let Err(error) = owner.require_active() {
-                    self.finish_not_started(&execution, None, events).await?;
+                    self.finish_not_started(&execution, events).await?;
                     return Err(error.into());
                 }
                 let mut pending = match runner
@@ -453,12 +482,7 @@ impl FactoryBackend {
                     .await
                 {
                     Ok(pending) => pending,
-                    Err(_) => {
-                        let failed = command_failure(run, dialog, call, "unavailable");
-                        self.finish_not_started(&execution, Some(&failed), events)
-                            .await?;
-                        return Ok(failed);
-                    }
+                    Err(_) => return self.finish_not_started(&execution, events).await,
                 };
                 let original = pending
                     .original_identity()
@@ -517,37 +541,50 @@ impl FactoryBackend {
     async fn finish_not_started(
         &self,
         execution: &CommandExecution,
-        outcome: Option<&CommandOutcome>,
         events: ChangeSubscription,
-    ) -> OwnedTaskResult<()> {
-        self.retain_command_observations(
-            &execution.claim,
+    ) -> OwnedTaskResult<CommandOutcome> {
+        let facts = self
+            .retain_command_observations(
+                &execution.claim,
+                &execution.run,
+                &execution.key,
+                (None, None, false),
+                None,
+                events,
+            )
+            .await?;
+        self.cache_not_started(execution, &facts).await
+    }
+    async fn cache_not_started(
+        &self,
+        execution: &CommandExecution,
+        facts: &CommandExecutionFacts,
+    ) -> OwnedTaskResult<CommandOutcome> {
+        let result = observed_command_result(
             &execution.run,
-            &execution.key,
-            (None, None, false),
-            None,
-            events,
-        )
-        .await?;
+            &execution.dialog,
+            &execution.call,
+            facts,
+            &[],
+            true,
+        );
         let mut batch = self.file_batch(&execution.run, &execution.call).await?;
-        if let Some(outcome) = outcome {
-            batch
-                .put(
-                    COMMAND_OUTCOME,
-                    &execution.key,
-                    Some(&execution.run.project_id),
-                    Some(&actor(execution.run.assignment_id.as_str())?),
-                    None,
-                    &value(outcome)?,
-                )
-                .await
-                .map_err(database)?;
-        }
-        (*batch)
-            .commit(&serde_json::json!({"process":execution.key,"state":"not_started"}))
+        batch
+            .put(
+                COMMAND_OUTCOME,
+                &execution.key,
+                Some(&execution.run.project_id),
+                Some(&actor(execution.run.assignment_id.as_str())?),
+                None,
+                &value(&result)?,
+            )
             .await
             .map_err(database)?;
-        Ok(())
+        (*batch)
+            .commit(&serde_json::json!({"process":execution.key,"outcome":result.status}))
+            .await
+            .map_err(database)?;
+        Ok(result)
     }
 }
 
@@ -603,6 +640,7 @@ impl FactoryBackend {
                     execution.clone(),
                     control,
                     physical.stop.clone(),
+                    physical.facts.clone(),
                     completed.clone(),
                 )
                 .in_current_span()
@@ -610,7 +648,13 @@ impl FactoryBackend {
         );
         let display = tokio::spawn(
             self.clone()
-                .command_events(execution.clone(), chunks, physical.stop.clone(), completed)
+                .command_events(
+                    execution.clone(),
+                    chunks,
+                    physical.stop.clone(),
+                    physical.facts.clone(),
+                    completed,
+                )
                 .in_current_span()
                 .with_current_subscriber(),
         );
@@ -651,7 +695,7 @@ impl FactoryBackend {
         done.send_replace(true);
         let _ = maintenance.await;
         let _ = display.await;
-        let facts = facts?;
+        let _facts = facts?;
         // Final collection is already durable; accepted stops cannot change after settlement.
         let record = self
             .store
@@ -660,7 +704,8 @@ impl FactoryBackend {
             .map_err(database)?
             .filter(|record| record.settled())
             .ok_or(ServiceError::Unavailable)?;
-        let result = command_result(&execution, &facts, &record.accepted_stops);
+        let result =
+            replay_command_result(&execution.run, &execution.dialog, &execution.call, &record)?;
         let mut batch = self.file_batch(&execution.run, &execution.call).await?;
         batch
             .put(
@@ -741,6 +786,7 @@ impl FactoryBackend {
         execution: CommandExecution,
         mut control: owner_control::OwnedControl,
         cancel: watch::Sender<Option<CommandStopCause>>,
+        mut facts: watch::Receiver<CommandExecutionFacts>,
         mut done: watch::Receiver<bool>,
     ) {
         use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -765,6 +811,7 @@ impl FactoryBackend {
             }
             let stop = tokio::select! {
                 changed=done.changed()=>{if changed.is_err(){owned_process::request_stop(&cancel, CommandStopCause::AuthorityLoss);}break;},
+                closed=facts.wait_for(|latest| latest.closure.is_some())=>{if closed.is_err(){owned_process::request_stop(&cancel, CommandStopCause::ControlFailure);}break;},
                 _=execution.owner.lost(), if !stopping=>true,
                 wake = control.next() => match wake {
                     OwnerWake::Recheck => { dirty=true; false },
@@ -823,15 +870,21 @@ impl FactoryBackend {
         execution: CommandExecution,
         mut chunks: mpsc::Receiver<output::Chunk>,
         cancel: watch::Sender<Option<CommandStopCause>>,
+        mut facts: watch::Receiver<CommandExecutionFacts>,
         mut done: watch::Receiver<bool>,
     ) {
+        let mut stopping = cancel.subscribe();
         loop {
             let chunk = tokio::select! {
                 _ = done.changed() => return,
+                _ = stopping.wait_for(Option::is_some) => return,
+                _ = facts.wait_for(|latest| latest.closure.is_some()) => return,
                 chunk = chunks.recv() => match chunk { Some(chunk) => chunk, None => return },
             };
             let published = tokio::select! {
                 _ = done.changed() => return,
+                _ = stopping.wait_for(Option::is_some) => return,
+                _ = facts.wait_for(|latest| latest.closure.is_some()) => return,
                 result = self.command_chunk(&execution, chunk) => result,
             };
             if published.is_err() {
@@ -914,26 +967,54 @@ impl FactoryBackend {
     }
 }
 
-fn command_result(
-    execution: &CommandExecution,
+fn replay_command_result(
+    run: &AssignmentRun,
+    dialog: &RoleDialog,
+    call: &ToolInvocation,
+    record: &ProcessRecord,
+) -> Result<CommandOutcome, ServiceError> {
+    let intent: CommandIntent =
+        serde_json::from_value(record.launch.clone()).map_err(|_| ServiceError::Unavailable)?;
+    if record.assignment != run.assignment_id
+        || record.worker != dialog.worker_id
+        || intent.run_id != run.run_id
+        || intent.invocation != *call
+        || !record.settled()
+    {
+        return Err(ServiceError::Conflict);
+    }
+    Ok(observed_command_result(
+        run,
+        dialog,
+        call,
+        &record.facts,
+        &record.accepted_stops,
+        record.state == ProcessState::NotStarted,
+    ))
+}
+fn observed_command_result(
+    run: &AssignmentRun,
+    dialog: &RoleDialog,
+    call: &ToolInvocation,
     facts: &CommandExecutionFacts,
     accepted_stops: &[CommandStopCause],
+    not_started: bool,
 ) -> CommandOutcome {
     CommandOutcome {
-        assignment: execution.run.assignment_id.clone(),
-        worker: execution.dialog.worker_id.clone(),
-        invocation: execution.call.clone(),
+        assignment: run.assignment_id.clone(),
+        worker: dialog.worker_id.clone(),
+        invocation: call.clone(),
         status: if owned_process::command_succeeded(facts, accepted_stops) {
             ToolResultStatus::Succeeded
         } else {
             ToolResultStatus::Failed
         },
-        content: command_content(facts).to_string(),
+        content: command_content(facts, not_started).to_string(),
     }
 }
 
-fn command_content(facts: &CommandExecutionFacts) -> Value {
-    serde_json::json!({"outcome":if facts.payload.is_some() {"exited"} else {"unobserved"},"payload":facts.payload,
+fn command_content(facts: &CommandExecutionFacts, not_started: bool) -> Value {
+    serde_json::json!({"not_started":not_started,"outcome":if not_started {"not_started"} else if facts.payload.is_some() {"exited"} else {"unobserved"},"payload":facts.payload,
             "cancelled":facts.physical_stop.as_ref().is_some_and(|stop| stop.cause != CommandStopCause::Timeout),
             "timed_out":facts.physical_stop.as_ref().is_some_and(|stop| stop.cause == CommandStopCause::Timeout),
             "exit_code":match facts.payload {Some(CommandPayloadExit::Code {code})=>Some(code),_=>None},
@@ -958,7 +1039,7 @@ mod tests {
         };
         facts.stderr.state = CommandStreamState::Complete;
         facts.scope_errors.push(CommandScopeError::Control);
-        let content = command_content(&facts);
+        let content = command_content(&facts, false);
         assert_eq!(content["exit_code"], 143);
         assert_eq!(content["stdout"]["text"], "known prefix");
         assert_eq!(content["stdout"]["bytes"], "12");
@@ -967,13 +1048,13 @@ mod tests {
         assert_eq!(content["scope_errors"], serde_json::json!(["control"]));
         assert!(!owned_process::command_succeeded(&facts, &[]));
         facts.payload = Some(CommandPayloadExit::Signal { signal: 15 });
-        let signalled = command_content(&facts);
+        let signalled = command_content(&facts, false);
         assert!(signalled["exit_code"].is_null());
         assert_eq!(
             signalled["payload"],
             serde_json::to_value(facts.payload).unwrap()
         );
         facts.payload = None;
-        assert!(command_content(&facts)["payload"].is_null());
+        assert!(command_content(&facts, false)["payload"].is_null());
     }
 }
