@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CommandProcessIdentity",
+  "description": "Original kernel process identity; the platform tag fixes the meaning of its birth value.",
+  "oneOf": [
+    {
+      "description": "Linux process start ticks on the captured kernel boot.",
+      "type": "object",
+      "properties": {
+        "boot": {
+          "description": "Original kernel boot identity.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "pid": {
+          "description": "Original positive OS process identifier.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "platform": {
+          "type": "string",
+          "const": "linux"
+        },
+        "start": {
+          "description": "Original kernel process start ticks.",
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "platform",
+        "boot",
+        "pid",
+        "start"
+      ]
+    },
+    {
+      "description": "macOS command birth identity, separate from in-process SDK ownership.",
+      "type": "object",
+      "properties": {
+        "birth_absolute": {
+          "description": "Kernel process birth in absolute clock units.",
+          "$ref": "#/$defs/Counter"
+        },
+        "boot": {
+          "description": "Original kernel boot-session UUID.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "pid": {
+          "description": "Original positive OS process identifier.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "platform": {
+          "type": "string",
+          "const": "mac"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "platform",
+        "boot",
+        "pid",
+        "birth_absolute"
+      ]
+    }
+  ],
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    }
+  }
+}

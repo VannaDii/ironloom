@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CommandCleanupReceipt",
+  "description": "Original-owner cleanup observation, independent from the command's exit status.",
+  "oneOf": [
+    {
+      "description": "Original Linux containment namespace disappeared after its init process was reaped.",
+      "type": "object",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "const": "linux_namespace_gone"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "platform"
+      ]
+    },
+    {
+      "description": "Uninterrupted Mac owner joined root/output/control work, cleaned its original group and\nobserved descendants, and completed one finite reconciliation without observed survivors\nor observation errors. This is best effort, not Linux namespace disappearance proof.",
+      "type": "object",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "const": "mac_best_effort_observed"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "platform"
+      ]
+    }
+  ]
+}

@@ -63,7 +63,7 @@ impl CommandProcessIdentity {
 }
 
 /// Original-owner cleanup observation, independent from the command's exit status.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommandCleanupReceipt {
     /// Original Linux containment namespace disappeared after its init process was reaped.
@@ -72,6 +72,21 @@ pub enum CommandCleanupReceipt {
     /// observed descendants, and completed one finite reconciliation without observed survivors
     /// or observation errors. This is best effort, not Linux namespace disappearance proof.
     MacBestEffortObserved,
+}
+
+impl<'de> Deserialize<'de> for CommandCleanupReceipt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
+        enum Receipt {
+            LinuxNamespaceGone {},
+            MacBestEffortObserved {},
+        }
+        Ok(match Receipt::deserialize(deserializer)? {
+            Receipt::LinuxNamespaceGone {} => Self::LinuxNamespaceGone,
+            Receipt::MacBestEffortObserved {} => Self::MacBestEffortObserved,
+        })
+    }
 }
 
 #[cfg(test)]
