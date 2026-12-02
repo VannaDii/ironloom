@@ -76,68 +76,12 @@
           "properties": {
             "helper": {
               "description": "Exact retained helper identity when capture succeeded. Null is permitted only for\ncapture failure before any request attempt and actual same-Child reap; never by inference.",
-              "oneOf": [
+              "anyOf": [
                 {
-                  "description": "Linux process start ticks on the captured kernel boot.",
-                  "type": "object",
-                  "properties": {
-                    "boot": {
-                      "description": "Original kernel boot identity.",
-                      "$ref": "#/$defs/ActorId"
-                    },
-                    "pid": {
-                      "description": "Original positive OS process identifier.",
-                      "type": "integer",
-                      "format": "uint32",
-                      "minimum": 0
-                    },
-                    "platform": {
-                      "type": "string",
-                      "const": "linux"
-                    },
-                    "start": {
-                      "description": "Original kernel process start ticks.",
-                      "$ref": "#/$defs/Counter"
-                    }
-                  },
-                  "additionalProperties": false,
-                  "required": [
-                    "platform",
-                    "boot",
-                    "pid",
-                    "start"
-                  ]
+                  "$ref": "#/$defs/CommandProcessIdentity"
                 },
                 {
-                  "description": "macOS command birth identity, separate from in-process SDK ownership.",
-                  "type": "object",
-                  "properties": {
-                    "birth_absolute": {
-                      "description": "Kernel process birth in absolute clock units.",
-                      "$ref": "#/$defs/Counter"
-                    },
-                    "boot": {
-                      "description": "Original kernel boot-session UUID.",
-                      "$ref": "#/$defs/ActorId"
-                    },
-                    "pid": {
-                      "description": "Original positive OS process identifier.",
-                      "type": "integer",
-                      "format": "uint32",
-                      "minimum": 0
-                    },
-                    "platform": {
-                      "type": "string",
-                      "const": "mac"
-                    }
-                  },
-                  "additionalProperties": false,
-                  "required": [
-                    "platform",
-                    "boot",
-                    "pid",
-                    "birth_absolute"
-                  ]
+                  "type": "null"
                 }
               ]
             },

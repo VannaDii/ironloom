@@ -633,6 +633,7 @@ mod tests {
         let operation = ActorId::new("original-operation").unwrap();
         let report = PendingCommandReport {
             operation: operation.clone(),
+            not_started: false,
             claim: claim.clone(),
             root: Some(root.clone()),
             stage: Some(stage.clone()),
@@ -660,6 +661,7 @@ mod tests {
         assert_eq!(original.claim.assignment_id, claim.assignment_id);
         assert_eq!(original.claim.instance, claim.instance);
         assert_eq!(original.claim.fence, claim.fence);
+        assert!(!original.not_started);
         assert!(original.release_acknowledged);
         assert_eq!(original.facts, facts);
     }

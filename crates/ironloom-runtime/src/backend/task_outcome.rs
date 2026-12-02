@@ -11,10 +11,13 @@ pub struct PendingCommandReport {
     pub operation: ActorId,
     /// Original node, instance, assignment and fence, independent of current authority.
     pub claim: DispatchLease,
-    /// Actual original helper identity. None is restricted to verified same-Child reap before
-    /// any scope request when original identity capture failed. It never represents a live owner.
+    /// True only when the original launch never created a Child or execution scope.
+    /// This is not a no-scope-after-helper-reap receipt.
+    pub not_started: bool,
+    /// Actual original helper identity. None means actual pre-spawn NotStarted, or verified
+    /// same-Child reap before any scope request when identity capture failed; never a live owner.
     pub root: Option<CommandProcessIdentity>,
-    /// Actual original execution scope, absent only in a proven never-requested case.
+    /// Actual original execution scope, absent only before spawn or in a proven never-requested case.
     pub stage: Option<CommandProcessIdentity>,
     /// Actual trusted original release acknowledgement not yet committed; never resend permission.
     pub release_acknowledged: bool,

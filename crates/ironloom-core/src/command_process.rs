@@ -75,7 +75,7 @@ pub enum CommandCleanupReceipt {
         /// Exact retained helper identity when capture succeeded. Null is permitted only for
         /// capture failure before any request attempt and actual same-Child reap; never by inference.
         #[serde(deserialize_with = "Option::deserialize")]
-        #[schemars(required)]
+        #[schemars(required, schema_with = "nullable_helper_schema")]
         helper: Option<CommandProcessIdentity>,
     },
     /// Exact original Linux namespace disappeared after its init process was reaped.
@@ -83,6 +83,12 @@ pub enum CommandCleanupReceipt {
         /// Captured original namespace-init identity, matched to the operation's stored stage.
         namespace: CommandProcessIdentity,
     },
+}
+
+// `required` controls presence while this explicit field schema preserves the admitted null value.
+// Schemars' default required-Option path otherwise strips null from its value schema.
+fn nullable_helper_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    generator.subschema_for::<Option<CommandProcessIdentity>>()
 }
 
 #[cfg(test)]
@@ -146,6 +152,49 @@ mod tests {
             start: Counter::new(2),
         };
         assert!(!saved.accepts(&receipt));
+    }
+    #[test]
+    fn required_nullable_helper_matches_actual_rust_and_both_generated_schemas() {
+        let cleanup = serde_json::to_value(schemars::schema_for!(CommandCleanupReceipt)).unwrap();
+        let facts =
+            serde_json::to_value(schemars::schema_for!(crate::CommandExecutionFacts)).unwrap();
+        for schema in [&cleanup, &facts["$defs"]["CommandCleanupReceipt"]] {
+            let variants = schema.get("oneOf").or_else(|| schema.get("anyOf")).unwrap();
+            let variant = variants
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|variant| variant["properties"]["platform"]["const"] == "scope_not_created")
+                .unwrap();
+            assert!(
+                variant["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "helper"),
+                "missing helper must remain invalid"
+            );
+            assert!(
+                variant["properties"]["helper"]["anyOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value["type"] == "null"),
+                "explicit null must remain a valid helper value"
+            );
+        }
+        assert!(
+            serde_json::from_value::<CommandCleanupReceipt>(
+                serde_json::json!({"platform":"scope_not_created","helper":null})
+            )
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<CommandCleanupReceipt>(
+                serde_json::json!({"platform":"scope_not_created"})
+            )
+            .is_err()
+        );
     }
     #[test]
     fn only_exact_platform_closure_is_supported() {

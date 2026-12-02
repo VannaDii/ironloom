@@ -1,6 +1,8 @@
 //! Shared bounded physical launch phases; callers retain admission, durable ownership and results.
+#[cfg(any(target_os = "linux", test))]
+use super::ServiceError;
 #[cfg(target_os = "linux")]
-use super::{FactoryBackend, ServiceError, actor, assignments::AssignmentRun, database};
+use super::{FactoryBackend, actor, assignments::AssignmentRun, database};
 #[cfg(any(target_os = "linux", test))]
 use ironloom_core::CommandCleanupReceipt;
 #[cfg(target_os = "linux")]
@@ -115,6 +117,81 @@ pub(super) fn durable_identity(identity: &process::Identity) -> CommandProcessId
     }
 }
 
+/// Completes only exact metadata observed by the same original owner, without rewriting identity.
+#[cfg(any(target_os = "linux", test))]
+fn complete_original_observation(
+    root: &mut Option<CommandProcessIdentity>,
+    stage: &mut Option<CommandProcessIdentity>,
+    acknowledged: bool,
+    not_started: bool,
+    facts: &CommandExecutionFacts,
+    final_report: bool,
+) -> Result<(), ServiceError> {
+    if !facts.is_valid() {
+        return Err(ServiceError::Conflict);
+    }
+    let mut observed_root = root.clone();
+    let mut observed_stage = stage.clone();
+    if not_started {
+        if observed_root.is_some()
+            || observed_stage.is_some()
+            || acknowledged
+            || facts.closure.is_some()
+            || facts.payload.is_some()
+            || facts.physical_stop.is_some()
+            || !facts.scope_errors.is_empty()
+            || facts.stdout.total_bytes.get() != 0
+            || facts.stderr.total_bytes.get() != 0
+            || facts.stdout.state != CommandStreamState::Complete
+            || facts.stderr.state != CommandStreamState::Complete
+        {
+            return Err(ServiceError::Conflict);
+        }
+    } else {
+        match &facts.closure {
+            Some(CommandCleanupReceipt::ScopeNotCreated { helper }) => {
+                if observed_stage.is_some() || acknowledged {
+                    return Err(ServiceError::Conflict);
+                }
+                if observed_root.is_none() {
+                    observed_root = helper.clone();
+                }
+                if observed_root.as_ref() != helper.as_ref() {
+                    return Err(ServiceError::Conflict);
+                }
+            }
+            Some(receipt @ CommandCleanupReceipt::LinuxNamespaceGone { namespace }) => {
+                if !observed_root
+                    .as_ref()
+                    .is_some_and(|root| root.accepts(receipt))
+                {
+                    return Err(ServiceError::Conflict);
+                }
+                if observed_stage.is_none() {
+                    observed_stage = Some(namespace.clone());
+                }
+                if observed_stage.as_ref() != Some(namespace) {
+                    return Err(ServiceError::Conflict);
+                }
+            }
+            None if final_report => return Err(ServiceError::Conflict),
+            None => {}
+        }
+        if acknowledged && (observed_root.is_none() || observed_stage.is_none()) {
+            return Err(ServiceError::Conflict);
+        }
+        if final_report
+            && (facts.stdout.state == CommandStreamState::Pending
+                || facts.stderr.state == CommandStreamState::Pending)
+        {
+            return Err(ServiceError::Conflict);
+        }
+    }
+    *root = observed_root;
+    *stage = observed_stage;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 impl FactoryBackend {
     /// Persists cumulative facts from the same retained physical owner, independently of effects.
@@ -126,12 +203,29 @@ impl FactoryBackend {
         run: &AssignmentRun,
         key: &ActorId,
         identities: (Option<&process::Identity>, Option<&process::Identity>, bool),
-        mut execution: ironloom_workers::output::Execution,
+        execution: Option<ironloom_workers::output::Execution>,
         mut events: ironloom_storage::postgres::changes::ChangeSubscription,
     ) -> super::OwnedTaskResult<CommandExecutionFacts> {
         let mut root = identities.0.map(durable_identity);
         let mut stage = identities.1.map(durable_identity);
-        let mut final_facts: Option<CommandExecutionFacts> = None;
+        let not_started = execution.is_none();
+        if not_started && (root.is_some() || stage.is_some() || identities.2) {
+            return Err(ServiceError::Conflict.into());
+        }
+        let (mut latest, mut finished, stop) = match execution {
+            Some(execution) => (
+                Some(execution.facts),
+                Some(execution.finished),
+                Some(execution.stop),
+            ),
+            None => (None, None, None),
+        };
+        let mut final_facts = not_started.then(|| {
+            let mut facts = CommandExecutionFacts::empty();
+            facts.stdout.state = CommandStreamState::Complete;
+            facts.stderr.state = CommandStreamState::Complete;
+            facts
+        });
         let mut dirty = true;
         let mut can_write = true;
         let mut watching = true;
@@ -140,34 +234,40 @@ impl FactoryBackend {
             if dirty && can_write {
                 let facts = match &final_facts {
                     Some(facts) => facts.clone(),
-                    None => execution.facts.borrow().clone(),
+                    None => latest
+                        .as_ref()
+                        .ok_or(ServiceError::Unavailable)?
+                        .borrow()
+                        .clone(),
                 };
-                // Only the authenticated same-owner closure may complete metadata captured
-                // during abort. Missing stage/identity by itself never creates a receipt.
-                match &facts.closure {
-                    Some(CommandCleanupReceipt::ScopeNotCreated { helper }) if root.is_none() => {
-                        root = helper.clone()
+                let validation = complete_original_observation(
+                    &mut root,
+                    &mut stage,
+                    identities.2,
+                    not_started,
+                    &facts,
+                    false,
+                );
+                let recorded = match validation {
+                    Err(error) => Err(error),
+                    Ok(()) => {
+                        self.record_original_command_facts(
+                            claim,
+                            run,
+                            key,
+                            (root.as_ref(), stage.as_ref(), identities.2),
+                            &facts,
+                            not_started,
+                        )
+                        .await
                     }
-                    Some(CommandCleanupReceipt::LinuxNamespaceGone { namespace })
-                        if stage.is_none() =>
-                    {
-                        stage = Some(namespace.clone())
-                    }
-                    _ => {}
-                }
-                match self
-                    .record_original_command_facts(
-                        claim,
-                        run,
-                        key,
-                        (root.as_ref(), stage.as_ref(), identities.2),
-                        &facts,
-                    )
-                    .await
-                {
+                };
+                match recorded {
                     Ok(()) => dirty = false,
                     Err(error) => {
-                        request_stop(&execution.stop, CommandStopCause::PersistenceFailure);
+                        if let Some(stop) = &stop {
+                            request_stop(stop, CommandStopCause::PersistenceFailure);
+                        }
                         can_write = false;
                         if !matches!(error, ServiceError::Unavailable) {
                             irrecoverable = Some(error);
@@ -178,15 +278,25 @@ impl FactoryBackend {
             if let Some(error) = irrecoverable.take() {
                 let facts = match final_facts {
                     Some(facts) => facts,
-                    None => execution
-                        .finished
+                    None => finished
+                        .take()
+                        .ok_or(ServiceError::Unavailable)?
                         .await
                         .map_err(|_| ServiceError::Unavailable)?,
                 };
+                complete_original_observation(
+                    &mut root,
+                    &mut stage,
+                    identities.2,
+                    not_started,
+                    &facts,
+                    true,
+                )?;
                 return Err(super::OwnedTaskFailure::pending(
                     error,
                     super::PendingCommandReport {
                         operation: key.clone(),
+                        not_started,
                         claim: claim.clone(),
                         root,
                         stage,
@@ -199,13 +309,13 @@ impl FactoryBackend {
                 return Ok(facts);
             }
             tokio::select! {
-                joined = &mut execution.finished, if final_facts.is_none() => {
+                joined = async { match &mut finished { Some(task) => task.await, None => std::future::pending().await } }, if final_facts.is_none() => {
                     // A JoinError never fabricates closure or releases paths; durable ownership
                     // remains unresolved rather than being turned into a successful observation.
                     final_facts = Some(joined.map_err(|_| ServiceError::Unavailable)?);
                     dirty = true;
                 },
-                changed = execution.facts.changed(), if watching && final_facts.is_none() => {
+                changed = async {match &mut latest {Some(latest) => latest.changed().await, None => std::future::pending().await}}, if watching && final_facts.is_none() => {
                     watching = changed.is_ok();
                     if watching { dirty = true; }
                 },
@@ -213,13 +323,14 @@ impl FactoryBackend {
                     match wake {
                         Ok(()) => can_write = true,
                         Err(_) => {
-                            request_stop(&execution.stop, CommandStopCause::PersistenceFailure);
+                            if let Some(stop) = &stop { request_stop(stop, CommandStopCause::PersistenceFailure); }
                             let facts = match final_facts {
                                 Some(facts) => facts,
-                                None => execution.finished.await.map_err(|_| ServiceError::Unavailable)?,
+                                None => finished.take().ok_or(ServiceError::Unavailable)?.await.map_err(|_| ServiceError::Unavailable)?,
                             };
+                            complete_original_observation(&mut root, &mut stage, identities.2, not_started, &facts, true)?;
                             return Err(super::OwnedTaskFailure::pending(ServiceError::Unavailable, super::PendingCommandReport {
-                                operation: key.clone(), claim: claim.clone(), root, stage, release_acknowledged: identities.2, facts,
+                                operation: key.clone(), not_started, claim: claim.clone(), root, stage, release_acknowledged: identities.2, facts,
                             }));
                         }
                     }
@@ -241,10 +352,24 @@ impl FactoryBackend {
             bool,
         ),
         facts: &CommandExecutionFacts,
+        not_started: bool,
     ) -> Result<(), ServiceError> {
+        if not_started
+            && (identities.0.is_some()
+                || identities.1.is_some()
+                || identities.2
+                || facts.closure.is_some()
+                || facts.payload.is_some()
+                || facts.stdout.state != CommandStreamState::Complete
+                || facts.stderr.state != CommandStreamState::Complete
+                || facts.stdout.total_bytes.get() != 0
+                || facts.stderr.total_bytes.get() != 0)
+        {
+            return Err(ServiceError::Conflict);
+        }
         let command = CommandId::new(format!("command-observation-{}", uuid::Uuid::new_v4()))
             .map_err(|_| ServiceError::Unavailable)?;
-        let body = serde_json::json!({"process":key,"facts":facts});
+        let body = serde_json::json!({"process":key,"facts":facts,"not_started":not_started,"release_acknowledged":identities.2});
         let Operation::Write(mut batch) = self
             .store
             .begin(
@@ -259,6 +384,16 @@ impl FactoryBackend {
             return Err(ServiceError::Unavailable);
         };
         // Root/stage and cumulative facts settle together even when an earlier write failed.
+        if not_started {
+            batch
+                .observe_process(
+                    claim,
+                    key,
+                    ironloom_storage::postgres::processes::ProcessState::NotStarted,
+                )
+                .await
+                .map_err(database)?;
+        }
         if let Some(root) = identities.0 {
             batch
                 .process_started(claim, key, root)
@@ -281,7 +416,7 @@ impl FactoryBackend {
             .process_facts(claim, key, facts)
             .await
             .map_err(database)?;
-        if facts.closure.is_some() {
+        if not_started || facts.closure.is_some() {
             batch
                 .release_paths(claim, &PathOperation::Process(key.clone()))
                 .await
@@ -310,6 +445,68 @@ pub(super) fn command_succeeded(
 mod tests {
     use super::*;
     use ironloom_core::{CommandStreamError, Counter};
+
+    #[test]
+    fn final_joined_report_completes_original_metadata_without_rewriting_conflicts() {
+        let root_identity = CommandProcessIdentity::Linux {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 7,
+            start: Counter::new(3),
+        };
+        let namespace = CommandProcessIdentity::Linux {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 8,
+            start: Counter::new(4),
+        };
+        let mut root = Some(root_identity.clone());
+        let mut stage = None;
+        let mut facts = CommandExecutionFacts::empty();
+        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
+            namespace: namespace.clone(),
+        });
+        facts.stdout.state = CommandStreamState::Failed {
+            error: CommandStreamError::Read,
+        };
+        facts.stderr.state = CommandStreamState::Complete;
+        complete_original_observation(&mut root, &mut stage, false, false, &facts, true).unwrap();
+        assert_eq!(root, Some(root_identity));
+        assert_eq!(stage, Some(namespace.clone()));
+        let foreign = CommandProcessIdentity::Linux {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 9,
+            start: Counter::new(5),
+        };
+        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone { namespace: foreign });
+        assert!(
+            complete_original_observation(&mut root, &mut stage, false, false, &facts, true)
+                .is_err()
+        );
+        assert_eq!(stage, Some(namespace));
+    }
+
+    #[test]
+    fn no_spawn_and_identityless_reap_remain_distinct_original_observations() {
+        let mut root = None;
+        let mut stage = None;
+        let mut facts = CommandExecutionFacts::empty();
+        facts.stdout.state = CommandStreamState::Complete;
+        facts.stderr.state = CommandStreamState::Complete;
+        complete_original_observation(&mut root, &mut stage, false, true, &facts, true).unwrap();
+        assert!(
+            complete_original_observation(&mut root, &mut stage, false, false, &facts, true)
+                .is_err()
+        );
+        facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated { helper: None });
+        assert!(
+            complete_original_observation(&mut root, &mut stage, false, true, &facts, true)
+                .is_err()
+        );
+        complete_original_observation(&mut root, &mut stage, false, false, &facts, true).unwrap();
+        assert!(
+            complete_original_observation(&mut root, &mut stage, true, false, &facts, true)
+                .is_err()
+        );
+    }
 
     #[test]
     fn closed_scope_without_usable_result_never_passes_workflow() {
