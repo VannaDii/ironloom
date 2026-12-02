@@ -146,22 +146,24 @@ fn valid_body(body: &Body, pid: Option<u32>, boot: &ActorId, state: ProcessState
                     )
                 )
         });
-    let closure = body.facts.closure.as_ref().is_none_or(|receipt| {
-        body.identity
-            .as_ref()
-            .is_some_and(|identity| identity.accepts(receipt))
-            && match receipt {
-                CommandCleanupReceipt::LinuxNamespaceGone { namespace } => {
-                    body.stage.as_ref() == Some(namespace)
-                }
-                CommandCleanupReceipt::ScopeNotCreated { helper } => {
-                    body.identity.as_ref() == Some(helper)
-                        && body.stage.is_none()
-                        && body.release == ProcessRelease::NotRequested
-                        && body.facts.payload.is_none()
-                }
+    let closure = body
+        .facts
+        .closure
+        .as_ref()
+        .is_none_or(|receipt| match receipt {
+            CommandCleanupReceipt::LinuxNamespaceGone { namespace } => {
+                body.identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.accepts(receipt))
+                    && body.stage.as_ref() == Some(namespace)
             }
-    });
+            CommandCleanupReceipt::ScopeNotCreated { helper } => {
+                body.identity.as_ref() == helper.as_ref()
+                    && body.stage.is_none()
+                    && body.release == ProcessRelease::NotRequested
+                    && body.facts.payload.is_none()
+            }
+        });
     identities
         && closure
         && body.facts.is_valid()
@@ -508,7 +510,7 @@ mod tests {
         let mut body = body();
         body.stage = None;
         body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
-            helper: body.identity.clone().unwrap(),
+            helper: body.identity.clone(),
         });
         let boot = ActorId::new("boot").unwrap();
         assert!(valid_body(&body, Some(10), &boot, ProcessState::Stopped));
@@ -526,13 +528,37 @@ mod tests {
         assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
         body.facts.payload = None;
         body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
-            helper: CommandProcessIdentity::Linux {
+            helper: Some(CommandProcessIdentity::Linux {
                 boot: boot.clone(),
                 pid: 10,
                 start: Counter::new(99),
-            },
+            }),
         });
         assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+    }
+    #[test]
+    fn identityless_reap_requires_no_saved_root_stage_release_or_payload() {
+        let mut body = body();
+        let boot = ActorId::new("boot").unwrap();
+        body.stage = None;
+        body.identity = None;
+        body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated { helper: None });
+        assert!(valid_body(&body, None, &boot, ProcessState::Stopped));
+        body.facts.stdout.state = CommandStreamState::Failed {
+            error: ironloom_core::CommandStreamError::Read,
+        };
+        assert!(valid_body(&body, None, &boot, ProcessState::Stopped));
+        body.identity = self::body().identity;
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.identity = None;
+        body.stage = self::body().stage;
+        assert!(!valid_body(&body, None, &boot, ProcessState::Stopped));
+        body.stage = None;
+        body.release = ProcessRelease::Requested;
+        assert!(!valid_body(&body, None, &boot, ProcessState::Stopped));
+        body.release = ProcessRelease::NotRequested;
+        body.facts.payload = Some(ironloom_core::CommandPayloadExit::Code { code: 0 });
+        assert!(!valid_body(&body, None, &boot, ProcessState::Stopped));
     }
     #[test]
     fn closure_requires_exact_original_scope_but_not_payload_or_complete_output() {

@@ -1,12 +1,98 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "CommandCleanupReceipt",
-  "description": "Original-owner cleanup observation, independent from the command's exit status.",
+  "description": "Authoritative closure of the original execution scope, independent from payload/output facts.\nNo macOS observation-only variant satisfies this contract.",
   "oneOf": [
     {
-      "description": "Original Linux containment namespace disappeared after its init process was reaped.",
+      "description": "Original trusted helper was reaped without ever attempting scope-creation request delivery.\nMissing stage metadata alone is never evidence for this fact.",
       "type": "object",
       "properties": {
+        "helper": {
+          "description": "Exact retained helper identity when capture succeeded. Null is permitted only for\ncapture failure before any request attempt and actual same-Child reap; never by inference.",
+          "oneOf": [
+            {
+              "description": "Linux process start ticks on the captured kernel boot.",
+              "type": "object",
+              "properties": {
+                "boot": {
+                  "description": "Original kernel boot identity.",
+                  "$ref": "#/$defs/ActorId"
+                },
+                "pid": {
+                  "description": "Original positive OS process identifier.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "platform": {
+                  "type": "string",
+                  "const": "linux"
+                },
+                "start": {
+                  "description": "Original kernel process start ticks.",
+                  "$ref": "#/$defs/Counter"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "platform",
+                "boot",
+                "pid",
+                "start"
+              ]
+            },
+            {
+              "description": "macOS command birth identity, separate from in-process SDK ownership.",
+              "type": "object",
+              "properties": {
+                "birth_absolute": {
+                  "description": "Kernel process birth in absolute clock units.",
+                  "$ref": "#/$defs/Counter"
+                },
+                "boot": {
+                  "description": "Original kernel boot-session UUID.",
+                  "$ref": "#/$defs/ActorId"
+                },
+                "pid": {
+                  "description": "Original positive OS process identifier.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "platform": {
+                  "type": "string",
+                  "const": "mac"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "platform",
+                "boot",
+                "pid",
+                "birth_absolute"
+              ]
+            }
+          ]
+        },
+        "platform": {
+          "type": "string",
+          "const": "scope_not_created"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "platform",
+        "helper"
+      ]
+    },
+    {
+      "description": "Exact original Linux namespace disappeared after its init process was reaped.",
+      "type": "object",
+      "properties": {
+        "namespace": {
+          "description": "Captured original namespace-init identity, matched to the operation's stored stage.",
+          "$ref": "#/$defs/CommandProcessIdentity"
+        },
         "platform": {
           "type": "string",
           "const": "linux_namespace_gone"
@@ -14,22 +100,92 @@
       },
       "additionalProperties": false,
       "required": [
-        "platform"
-      ]
-    },
-    {
-      "description": "Uninterrupted Mac owner joined root/output/control work, cleaned its original group and\nobserved descendants, and completed one finite reconciliation without observed survivors\nor observation errors. This is best effort, not Linux namespace disappearance proof.",
-      "type": "object",
-      "properties": {
-        "platform": {
-          "type": "string",
-          "const": "mac_best_effort_observed"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "platform"
+        "platform",
+        "namespace"
       ]
     }
-  ]
+  ],
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "CommandProcessIdentity": {
+      "description": "Original kernel process identity; the platform tag fixes the meaning of its birth value.",
+      "oneOf": [
+        {
+          "description": "Linux process start ticks on the captured kernel boot.",
+          "type": "object",
+          "properties": {
+            "boot": {
+              "description": "Original kernel boot identity.",
+              "$ref": "#/$defs/ActorId"
+            },
+            "pid": {
+              "description": "Original positive OS process identifier.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "platform": {
+              "type": "string",
+              "const": "linux"
+            },
+            "start": {
+              "description": "Original kernel process start ticks.",
+              "$ref": "#/$defs/Counter"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "platform",
+            "boot",
+            "pid",
+            "start"
+          ]
+        },
+        {
+          "description": "macOS command birth identity, separate from in-process SDK ownership.",
+          "type": "object",
+          "properties": {
+            "birth_absolute": {
+              "description": "Kernel process birth in absolute clock units.",
+              "$ref": "#/$defs/Counter"
+            },
+            "boot": {
+              "description": "Original kernel boot-session UUID.",
+              "$ref": "#/$defs/ActorId"
+            },
+            "pid": {
+              "description": "Original positive OS process identifier.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "platform": {
+              "type": "string",
+              "const": "mac"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "platform",
+            "boot",
+            "pid",
+            "birth_absolute"
+          ]
+        }
+      ]
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    }
+  }
 }

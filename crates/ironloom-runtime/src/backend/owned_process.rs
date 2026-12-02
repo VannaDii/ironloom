@@ -1,10 +1,12 @@
 //! Shared bounded physical launch phases; callers retain admission, durable ownership and results.
 #[cfg(target_os = "linux")]
 use super::{FactoryBackend, ServiceError, actor, assignments::AssignmentRun, database};
+#[cfg(any(target_os = "linux", test))]
+use ironloom_core::CommandCleanupReceipt;
 #[cfg(target_os = "linux")]
 use ironloom_core::CommandId;
 #[cfg(any(target_os = "linux", test))]
-use ironloom_core::{ActorId, CommandCleanupReceipt, CommandProcessIdentity};
+use ironloom_core::{ActorId, CommandProcessIdentity};
 use ironloom_core::{
     CommandExecutionFacts, CommandPayloadExit, CommandStopCause, CommandStreamState,
 };
@@ -19,8 +21,6 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 pub(super) const COMMAND_STOP_GRACE: Duration = Duration::from_secs(5);
 
-#[cfg(target_os = "linux")]
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -50,64 +50,48 @@ pub(super) async fn stage_command(
         .map_err(|_| ServiceError::Unavailable)
 }
 
-/// Releases the one-shot payload only after its caller persisted both original identities
-/// and rechecked current admission under its owning serialization boundary.
+/// Requests the existing owner's once-only release and preserves its actual acknowledgement.
+/// An error never permits a resend or replacement launch.
 #[cfg(target_os = "linux")]
-pub(super) async fn release_payload(pending: &mut PendingLaunch) -> Result<(), ServiceError> {
-    tokio::time::timeout(RELEASE_TIMEOUT, pending.release())
+pub(super) async fn release_payload(
+    release: &mut ironloom_workers::output::ReleaseHandle,
+) -> Result<bool, ServiceError> {
+    release
+        .release()
         .await
-        .map_err(|_| ServiceError::Unavailable)?
         .map_err(|_| ServiceError::Unavailable)
 }
 
-/// Original platform observation captured while the exact payload remains blocked.
+/// Original namespace and private control captured while the same payload is blocked.
 #[cfg(target_os = "linux")]
-pub(super) type Observation = process::ExitObservation;
-/// Takes the already registered original observation, without reconstructing another owner.
+pub(super) type Observation = ironloom_workers::sandbox::CommandObservation;
+
+/// Transfers only the already registered original namespace/control observation.
 #[cfg(target_os = "linux")]
 pub(super) fn take_observation(
     pending: &mut PendingLaunch,
     stage: &process::Identity,
 ) -> Result<Observation, ServiceError> {
-    #[cfg(target_os = "linux")]
-    let observation = pending.take_namespace_exit(stage);
-    #[cfg(target_os = "macos")]
-    let observation = pending.take_observation(stage);
-    observation.map_err(|_| ServiceError::Unavailable)
+    pending
+        .take_namespace_exit(stage)
+        .map_err(|_| ServiceError::Unavailable)
 }
 
-/// Cleans up the original staged launch after denial through its platform's actual observation.
-/// Failure retains uncertainty; Linux physical facts and Mac owner-policy facts remain distinct.
+/// Sends the first physical stop request without awaiting a database lock or transaction.
+/// The original owner independently latches its actual physical trigger and order.
 #[cfg(target_os = "linux")]
-pub(super) async fn stop_staged(
-    mut pending: PendingLaunch,
-    original: &process::Identity,
-    stage: &process::Identity,
-) -> Option<CommandCleanupReceipt> {
-    let observation = take_observation(&mut pending, stage).ok()?;
-    #[cfg(target_os = "linux")]
-    {
-        (process::stop(pending.child(), original).await.is_ok()
-            && observation.wait_gone(OBSERVATION_TIMEOUT).await.is_ok())
-        .then_some(CommandCleanupReceipt::LinuxNamespaceGone)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let (cancel, cancelled) = tokio::sync::watch::channel(true);
-        let (sink, chunks) = ironloom_workers::output::channel();
-        drop(chunks);
-        let result = ironloom_workers::output::monitor(
-            pending.into_child(),
-            original.clone(),
-            observation,
-            OBSERVATION_TIMEOUT,
-            cancelled,
-            sink,
-        )
-        .await;
-        drop(cancel);
-        result.ok().map(|outcome| outcome.cleanup)
-    }
+pub(super) fn request_stop(
+    stop: &tokio::sync::watch::Sender<Option<CommandStopCause>>,
+    cause: CommandStopCause,
+) {
+    stop.send_if_modified(|current| {
+        if current.is_some() {
+            false
+        } else {
+            *current = Some(cause);
+            true
+        }
+    });
 }
 
 /// Converts only an actually captured worker identity into its explicit durable platform tag.
@@ -133,6 +117,117 @@ pub(super) fn durable_identity(identity: &process::Identity) -> CommandProcessId
 
 #[cfg(target_os = "linux")]
 impl FactoryBackend {
+    /// Persists cumulative facts from the same retained physical owner, independently of effects.
+    /// Only actual subscription wakes retry a failed read/write. Permanent feed failure joins
+    /// original physical cleanup before transferring its final uncommitted report upward.
+    pub(super) async fn retain_command_observations(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        key: &ActorId,
+        identities: (Option<&process::Identity>, Option<&process::Identity>, bool),
+        mut execution: ironloom_workers::output::Execution,
+        mut events: ironloom_storage::postgres::changes::ChangeSubscription,
+    ) -> super::OwnedTaskResult<CommandExecutionFacts> {
+        let mut root = identities.0.map(durable_identity);
+        let mut stage = identities.1.map(durable_identity);
+        let mut final_facts: Option<CommandExecutionFacts> = None;
+        let mut dirty = true;
+        let mut can_write = true;
+        let mut watching = true;
+        let mut irrecoverable = None;
+        loop {
+            if dirty && can_write {
+                let facts = match &final_facts {
+                    Some(facts) => facts.clone(),
+                    None => execution.facts.borrow().clone(),
+                };
+                // Only the authenticated same-owner closure may complete metadata captured
+                // during abort. Missing stage/identity by itself never creates a receipt.
+                match &facts.closure {
+                    Some(CommandCleanupReceipt::ScopeNotCreated { helper }) if root.is_none() => {
+                        root = helper.clone()
+                    }
+                    Some(CommandCleanupReceipt::LinuxNamespaceGone { namespace })
+                        if stage.is_none() =>
+                    {
+                        stage = Some(namespace.clone())
+                    }
+                    _ => {}
+                }
+                match self
+                    .record_original_command_facts(
+                        claim,
+                        run,
+                        key,
+                        (root.as_ref(), stage.as_ref(), identities.2),
+                        &facts,
+                    )
+                    .await
+                {
+                    Ok(()) => dirty = false,
+                    Err(error) => {
+                        request_stop(&execution.stop, CommandStopCause::PersistenceFailure);
+                        can_write = false;
+                        if !matches!(error, ServiceError::Unavailable) {
+                            irrecoverable = Some(error);
+                        }
+                    }
+                }
+            }
+            if let Some(error) = irrecoverable.take() {
+                let facts = match final_facts {
+                    Some(facts) => facts,
+                    None => execution
+                        .finished
+                        .await
+                        .map_err(|_| ServiceError::Unavailable)?,
+                };
+                return Err(super::OwnedTaskFailure::pending(
+                    error,
+                    super::PendingCommandReport {
+                        operation: key.clone(),
+                        claim: claim.clone(),
+                        root,
+                        stage,
+                        release_acknowledged: identities.2,
+                        facts,
+                    },
+                ));
+            }
+            if !dirty && let Some(facts) = final_facts {
+                return Ok(facts);
+            }
+            tokio::select! {
+                joined = &mut execution.finished, if final_facts.is_none() => {
+                    // A JoinError never fabricates closure or releases paths; durable ownership
+                    // remains unresolved rather than being turned into a successful observation.
+                    final_facts = Some(joined.map_err(|_| ServiceError::Unavailable)?);
+                    dirty = true;
+                },
+                changed = execution.facts.changed(), if watching && final_facts.is_none() => {
+                    watching = changed.is_ok();
+                    if watching { dirty = true; }
+                },
+                wake = events.wait_for_wake(), if !can_write => {
+                    match wake {
+                        Ok(()) => can_write = true,
+                        Err(_) => {
+                            request_stop(&execution.stop, CommandStopCause::PersistenceFailure);
+                            let facts = match final_facts {
+                                Some(facts) => facts,
+                                None => execution.finished.await.map_err(|_| ServiceError::Unavailable)?,
+                            };
+                            return Err(super::OwnedTaskFailure::pending(ServiceError::Unavailable, super::PendingCommandReport {
+                                operation: key.clone(), claim: claim.clone(), root, stage, release_acknowledged: identities.2, facts,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Records only authenticated original observations, independent of current effect authority.
     /// Callers retain the original report across failure and wait on their registered feed wake.
     pub(super) async fn record_original_command_facts(
@@ -140,8 +235,11 @@ impl FactoryBackend {
         claim: &DispatchLease,
         run: &AssignmentRun,
         key: &ActorId,
-        root: &CommandProcessIdentity,
-        stage: Option<&CommandProcessIdentity>,
+        identities: (
+            Option<&CommandProcessIdentity>,
+            Option<&CommandProcessIdentity>,
+            bool,
+        ),
         facts: &CommandExecutionFacts,
     ) -> Result<(), ServiceError> {
         let command = CommandId::new(format!("command-observation-{}", uuid::Uuid::new_v4()))
@@ -161,13 +259,21 @@ impl FactoryBackend {
             return Err(ServiceError::Unavailable);
         };
         // Root/stage and cumulative facts settle together even when an earlier write failed.
-        batch
-            .process_started(claim, key, root)
-            .await
-            .map_err(database)?;
-        if let Some(stage) = stage {
+        if let Some(root) = identities.0 {
+            batch
+                .process_started(claim, key, root)
+                .await
+                .map_err(database)?;
+        }
+        if let Some(stage) = identities.1 {
             batch
                 .process_stage(claim, key, stage)
+                .await
+                .map_err(database)?;
+        }
+        if identities.2 {
+            batch
+                .acknowledge_process_release(claim, key)
                 .await
                 .map_err(database)?;
         }

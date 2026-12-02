@@ -1395,6 +1395,56 @@ async fn assert_original_scope_settlement_after_owner_loss(
                     .unwrap();
             }
         }
+        let identityless = ActorId::new(format!("helper-no-identity-{loss}")).unwrap();
+        launched
+            .prepare_process(&claim, &identityless, &worker, &boot, &body)
+            .await
+            .unwrap();
+        launched
+            .acquire_paths(
+                &claim,
+                &worker,
+                &PathOperation::Process(identityless.clone()),
+                &[
+                    PathAccess::new(PathArea::Artifacts, format!("identityless-{loss}"), true)
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        let mut reaped_without_identity = CommandExecutionFacts::empty();
+        reaped_without_identity.closure =
+            Some(CommandCleanupReceipt::ScopeNotCreated { helper: None });
+        assert!(
+            launched
+                .process_facts(&claim, &identityless, &reaped_without_identity)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !launched
+                .process_facts(&claim, &identityless, &reaped_without_identity)
+                .await
+                .unwrap()
+        );
+        assert!(
+            launched
+                .release_paths(&claim, &PathOperation::Process(identityless.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            launched.process_started(&claim, &identityless, &root).await,
+            Err(DatabaseError::Conflict)
+        ));
+        reaped_without_identity.stdout.state = CommandStreamState::Failed {
+            error: CommandStreamError::Read,
+        };
+        reaped_without_identity.stderr.state = CommandStreamState::Complete;
+        launched
+            .process_facts(&claim, &identityless, &reaped_without_identity)
+            .await
+            .unwrap();
         let no_scope = ActorId::new(format!("helper-never-requested-{loss}")).unwrap();
         launched
             .prepare_process(&claim, &no_scope, &worker, &boot, &body)
@@ -1415,7 +1465,7 @@ async fn assert_original_scope_settlement_after_owner_loss(
             .unwrap();
         let mut reaped = CommandExecutionFacts::empty();
         reaped.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
-            helper: root.clone(),
+            helper: Some(root.clone()),
         });
         assert!(
             launched

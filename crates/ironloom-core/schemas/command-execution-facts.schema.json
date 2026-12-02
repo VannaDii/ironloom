@@ -1,0 +1,477 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CommandExecutionFacts",
+  "description": "Monotonic facts from one original operation; absence of closure is owned nonterminal work.",
+  "type": "object",
+  "properties": {
+    "closure": {
+      "description": "Authoritative exact-scope closure when confirmed.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandCleanupReceipt"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "payload": {
+      "description": "Actual payload result when observed, independently of all other facts.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandPayloadExit"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "physical_stop": {
+      "description": "Immutable first physical stop trigger; durable request acceptance is stored separately.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandStopTrigger"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "scope_errors": {
+      "description": "Distinct observed infrastructure failures in original observation order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CommandScopeError"
+      }
+    },
+    "stderr": {
+      "description": "Retained original stderr collection.",
+      "$ref": "#/$defs/CommandStreamFacts"
+    },
+    "stdout": {
+      "description": "Retained original stdout collection.",
+      "$ref": "#/$defs/CommandStreamFacts"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "stdout",
+    "stderr",
+    "scope_errors"
+  ],
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "CommandCleanupReceipt": {
+      "description": "Authoritative closure of the original execution scope, independent from payload/output facts.\nNo macOS observation-only variant satisfies this contract.",
+      "oneOf": [
+        {
+          "description": "Original trusted helper was reaped without ever attempting scope-creation request delivery.\nMissing stage metadata alone is never evidence for this fact.",
+          "type": "object",
+          "properties": {
+            "helper": {
+              "description": "Exact retained helper identity when capture succeeded. Null is permitted only for\ncapture failure before any request attempt and actual same-Child reap; never by inference.",
+              "oneOf": [
+                {
+                  "description": "Linux process start ticks on the captured kernel boot.",
+                  "type": "object",
+                  "properties": {
+                    "boot": {
+                      "description": "Original kernel boot identity.",
+                      "$ref": "#/$defs/ActorId"
+                    },
+                    "pid": {
+                      "description": "Original positive OS process identifier.",
+                      "type": "integer",
+                      "format": "uint32",
+                      "minimum": 0
+                    },
+                    "platform": {
+                      "type": "string",
+                      "const": "linux"
+                    },
+                    "start": {
+                      "description": "Original kernel process start ticks.",
+                      "$ref": "#/$defs/Counter"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "platform",
+                    "boot",
+                    "pid",
+                    "start"
+                  ]
+                },
+                {
+                  "description": "macOS command birth identity, separate from in-process SDK ownership.",
+                  "type": "object",
+                  "properties": {
+                    "birth_absolute": {
+                      "description": "Kernel process birth in absolute clock units.",
+                      "$ref": "#/$defs/Counter"
+                    },
+                    "boot": {
+                      "description": "Original kernel boot-session UUID.",
+                      "$ref": "#/$defs/ActorId"
+                    },
+                    "pid": {
+                      "description": "Original positive OS process identifier.",
+                      "type": "integer",
+                      "format": "uint32",
+                      "minimum": 0
+                    },
+                    "platform": {
+                      "type": "string",
+                      "const": "mac"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "platform",
+                    "boot",
+                    "pid",
+                    "birth_absolute"
+                  ]
+                }
+              ]
+            },
+            "platform": {
+              "type": "string",
+              "const": "scope_not_created"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "platform",
+            "helper"
+          ]
+        },
+        {
+          "description": "Exact original Linux namespace disappeared after its init process was reaped.",
+          "type": "object",
+          "properties": {
+            "namespace": {
+              "description": "Captured original namespace-init identity, matched to the operation's stored stage.",
+              "$ref": "#/$defs/CommandProcessIdentity"
+            },
+            "platform": {
+              "type": "string",
+              "const": "linux_namespace_gone"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "platform",
+            "namespace"
+          ]
+        }
+      ]
+    },
+    "CommandPayloadExit": {
+      "description": "Actual payload result, never inferred from helper exit, output EOF or cleanup.",
+      "oneOf": [
+        {
+          "description": "Payload exited with its actual nonnegative code.",
+          "type": "object",
+          "properties": {
+            "code": {
+              "description": "Actual exit code.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "type": {
+              "type": "string",
+              "const": "code"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "code"
+          ]
+        },
+        {
+          "description": "Payload terminated through its actual positive signal.",
+          "type": "object",
+          "properties": {
+            "signal": {
+              "description": "Actual terminating signal.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "type": {
+              "type": "string",
+              "const": "signal"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "signal"
+          ]
+        }
+      ]
+    },
+    "CommandProcessIdentity": {
+      "description": "Original kernel process identity; the platform tag fixes the meaning of its birth value.",
+      "oneOf": [
+        {
+          "description": "Linux process start ticks on the captured kernel boot.",
+          "type": "object",
+          "properties": {
+            "boot": {
+              "description": "Original kernel boot identity.",
+              "$ref": "#/$defs/ActorId"
+            },
+            "pid": {
+              "description": "Original positive OS process identifier.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "platform": {
+              "type": "string",
+              "const": "linux"
+            },
+            "start": {
+              "description": "Original kernel process start ticks.",
+              "$ref": "#/$defs/Counter"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "platform",
+            "boot",
+            "pid",
+            "start"
+          ]
+        },
+        {
+          "description": "macOS command birth identity, separate from in-process SDK ownership.",
+          "type": "object",
+          "properties": {
+            "birth_absolute": {
+              "description": "Kernel process birth in absolute clock units.",
+              "$ref": "#/$defs/Counter"
+            },
+            "boot": {
+              "description": "Original kernel boot-session UUID.",
+              "$ref": "#/$defs/ActorId"
+            },
+            "pid": {
+              "description": "Original positive OS process identifier.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "platform": {
+              "type": "string",
+              "const": "mac"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "platform",
+            "boot",
+            "pid",
+            "birth_absolute"
+          ]
+        }
+      ]
+    },
+    "CommandScopeError": {
+      "description": "Specific physical infrastructure failure, retained even if later closure is confirmed.",
+      "oneOf": [
+        {
+          "description": "Original control channel failed.",
+          "type": "string",
+          "const": "control"
+        },
+        {
+          "description": "Original scope observation failed.",
+          "type": "string",
+          "const": "observation"
+        },
+        {
+          "description": "A physical termination request failed; ownership remains retained until actual closure.",
+          "type": "string",
+          "const": "termination"
+        }
+      ]
+    },
+    "CommandStopCause": {
+      "description": "Physical trigger latched by the original owner, distinct from durable cancellation acceptance.",
+      "oneOf": [
+        {
+          "description": "Original owner received cancellation.",
+          "type": "string",
+          "const": "cancellation"
+        },
+        {
+          "description": "Original operation's actual execution deadline fired.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "Assignment admission authority was lost.",
+          "type": "string",
+          "const": "authority_loss"
+        },
+        {
+          "description": "Original operation persistence failed and required stopping physical work.",
+          "type": "string",
+          "const": "persistence_failure"
+        },
+        {
+          "description": "Owning service shutdown requested stopping work.",
+          "type": "string",
+          "const": "shutdown"
+        },
+        {
+          "description": "Original output collection failed while execution remained active.",
+          "type": "string",
+          "const": "output_failure"
+        },
+        {
+          "description": "Original execution control failed.",
+          "type": "string",
+          "const": "control_failure"
+        }
+      ]
+    },
+    "CommandStopTrigger": {
+      "description": "First physical stop trigger in the original owner's event ordering, never DB scheduling order.",
+      "type": "object",
+      "properties": {
+        "cause": {
+          "description": "Actual first cause that triggered owned physical termination.",
+          "$ref": "#/$defs/CommandStopCause"
+        },
+        "order": {
+          "description": "Positive sequence in that original owner's ordered observations.",
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cause",
+        "order"
+      ]
+    },
+    "CommandStreamError": {
+      "description": "Specific output collection failure; it does not erase captured bytes or physical facts.",
+      "oneOf": [
+        {
+          "description": "Original pipe read failed.",
+          "type": "string",
+          "const": "read"
+        },
+        {
+          "description": "Original collection task failed to join normally.",
+          "type": "string",
+          "const": "join"
+        },
+        {
+          "description": "Output collection reached its own deadline, never a scope-closure deadline.",
+          "type": "string",
+          "const": "deadline"
+        }
+      ]
+    },
+    "CommandStreamFacts": {
+      "description": "Bounded original bytes and their independent collection state.",
+      "type": "object",
+      "properties": {
+        "captured": {
+          "description": "Original prefix bytes, before any lossy presentation decoding.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0
+          }
+        },
+        "state": {
+          "description": "Whether the same reader remains active, completed or specifically failed.",
+          "$ref": "#/$defs/CommandStreamState"
+        },
+        "total_bytes": {
+          "description": "Total original bytes actually consumed, including uncaptured overflow.",
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "captured",
+        "total_bytes",
+        "state"
+      ]
+    },
+    "CommandStreamState": {
+      "description": "Output collection progress independent from payload exit and scope closure.",
+      "oneOf": [
+        {
+          "description": "The original reader remains owned and may capture more bytes.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "pending"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "The original reader observed EOF and joined.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "complete"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Collection ended with its explicit failure and retained partial capture.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "description": "Specific original collection failure.",
+              "$ref": "#/$defs/CommandStreamError"
+            },
+            "type": {
+              "type": "string",
+              "const": "failed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "error"
+          ]
+        }
+      ]
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    }
+  }
+}

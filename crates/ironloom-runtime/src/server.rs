@@ -634,8 +634,9 @@ mod tests {
         let report = PendingCommandReport {
             operation: operation.clone(),
             claim: claim.clone(),
-            root: root.clone(),
+            root: Some(root.clone()),
             stage: Some(stage.clone()),
+            release_acknowledged: true,
             facts: facts.clone(),
         };
         let dispatch = dispatch_teardown(DispatchTeardown {
@@ -654,11 +655,12 @@ mod tests {
             "the exact original report transfers only once"
         );
         assert_eq!(original.operation, operation);
-        assert_eq!(original.root, root);
+        assert_eq!(original.root, Some(root));
         assert_eq!(original.stage, Some(stage));
         assert_eq!(original.claim.assignment_id, claim.assignment_id);
         assert_eq!(original.claim.instance, claim.instance);
         assert_eq!(original.claim.fence, claim.fence);
+        assert!(original.release_acknowledged);
         assert_eq!(original.facts, facts);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
