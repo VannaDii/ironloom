@@ -352,9 +352,9 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                         Some(ironloom_core::CommandCleanupReceipt::LinuxNamespaceGone {
                             namespace: stage.clone(),
                         });
-                    Err(OwnedTaskFailure::pending(
+                    Err(OwnedTaskFailure::from_parts(
                         ServiceError::Unavailable,
-                        PendingCommandReport {
+                        vec![PendingCommandReport {
                             operation: actor("uncommitted-original").unwrap(),
                             claim,
                             not_started: false,
@@ -362,7 +362,7 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                             stage: Some(stage),
                             release_acknowledged: true,
                             facts,
-                        },
+                        }],
                     ))
                 } else {
                     Err(ServiceError::Conflict.into())
