@@ -4,6 +4,8 @@ Status: contract candidate for Ivy compatibility review, based on planning revis
 
 ## File ownership and toolchain
 
+Use GNU/Linux with Rust on Debian for development and full-workspace validation. Alpine remains the production container target and needs its own packaging and target-specific checks; a GNU test pass does not qualify Alpine execution. Do not patch the pinned SDK or disable features to make an Alpine development build pass. macOS compilation and command execution require their own applicable checks; none of these checks authorizes model initialization or inference.
+
 Ironloom is unreleased. Use fresh-schema initialization only. Do not add backward compatibility shims, legacy wire/artifact formats or runtime adapters, data conversion/backfills, schema upgrades, migration history, or migration frameworks. Obsolete foundation code may remain only until its replacement lands during initial build-out; it must not become supported old-version behavior.
 
 Use the supported Rust **1.96** release line in `rust-toolchain.toml` and the Docker builder, allowing normal patch updates. Record the actual compiler version during candidate validation and update both release-line selectors together for a newer supported compiler. Weekly dependency proposals are reviewed and validated as compatible sets; committed lockfiles retain the tested resolution. The current root dependencies include Axum 0.8.9, Tokio 1.54.1 and SQLx 0.9.1 with PostgreSQL/Tokio/Rustls only. SQLx optional SQLite/MySQL packages may appear in the lockfile; neither backend is enabled or adopted. Do not independently change root manifests, schema initialization or dependency pins in the client lane.

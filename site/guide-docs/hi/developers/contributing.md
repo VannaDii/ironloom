@@ -1,5 +1,7 @@
 # योगदान
 
+विकास और पूरे workspace की जाँच के लिए Debian पर Rust के साथ GNU/Linux का उपयोग करें। उत्पादन कंटेनर का target Alpine ही रहता है और उसके packaging तथा target-specific checks अलग से ज़रूरी हैं; GNU पर tests पास होना Alpine execution की qualification नहीं है। Alpine development build पास कराने के लिए pinned SDK को patch न करें और features बंद न करें। macOS compilation और command execution के अपने लागू checks हैं; इनमें से कोई भी check model initialization या inference की अनुमति नहीं देता।
+
 Rust, `rust-toolchain.toml` और Docker builder दोनों में समर्थित `1.96` release line का उपयोग करता है, ताकि एक compiler patch पर रुकने के बजाय patch updates मिलें। Candidate की जाँच करते समय `rustup update 1.96` चलाएँ और `rustc --version` दर्ज करें। साप्ताहिक Dependabot updates में Cargo, runtime base images, documentation packages और GitHub Actions शामिल हैं; स्पष्ट अनुमति मिलने तक hosted workflows बंद रखें। संबंधित compiler, image और library बदलावों की साथ समीक्षा करें, मौजूदा लागू gates चलाएँ और जाँची गई lockfiles commit करें। नए समर्थित compiler पर जाते समय Rust release line और Docker builder साथ बदलें। SDK की exact revisions और सीमित policy exceptions तब तक न बदलें जब तक नए dependency graph की समीक्षा न हो; update proposal या compilation अकेले backend qualification नहीं हैं।
 
 Changes publish करने से पहले Rust और documentation validation gates चलाएं।

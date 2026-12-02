@@ -8,6 +8,8 @@ Rust follows the supported `1.96` release line in both `rust-toolchain.toml` and
 
 Use [`PLATFORM.md`](./PLATFORM.md) as the authoritative foundation-scope document for required crates, workflows, delivery surfaces, and acceptance criteria.
 
+Use GNU/Linux with Rust on Debian for development and full-workspace validation. Alpine remains the production container target and needs its own packaging and target-specific checks; a GNU test pass does not qualify Alpine execution. Do not patch the pinned SDK or disable features to make an Alpine development build pass. macOS compilation and command execution require their own applicable checks; none of these checks authorizes model initialization or inference.
+
 ## Workflow Contract
 
 1. Create a focused branch with a single lifecycle goal unless the maintainer asks for direct main-branch work.
