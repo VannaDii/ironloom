@@ -10,14 +10,14 @@ const IRONLOOM_GITHUB_CHECK_REF_ENV: &str = "IRONLOOM_GITHUB_CHECK_REF";
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("sandbox-child") => {
             if ironloom_workers::sandbox::child_main().is_err() {
                 eprintln!("required command containment unavailable or invalid");
                 std::process::exit(1);
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(ironloom_core::SANDBOX_RELEASE_EXEC) => {
             if ironloom_workers::sandbox::release_main(args.collect()).is_err() {
                 eprintln!("required command release unavailable or invalid");
