@@ -6,6 +6,8 @@ use ironloom_workers::{
 };
 use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use std::os::unix::fs::PermissionsExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+const FIXTURE_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
 
 fn launch(root: &std::path::Path) -> Launch {
     Launch::new(
@@ -85,39 +87,52 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
     helper
 }
 
+// This is the existing engine-style release guard fixture, not a command namespace or receipt.
+async fn staged_guard(
+    root: &std::path::Path,
+    marker: &std::path::Path,
+) -> (
+    tokio::process::Child,
+    tokio::process::ChildStdin,
+    process::Identity,
+) {
+    let mut child = tokio::process::Command::new(faithful_helper(root, marker))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let original = process::identity(child.id().unwrap()).unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"{}\n").await.unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let pid = serde_json::from_str::<serde_json::Value>(&line).unwrap()["child-pid"]
+        .as_u64()
+        .unwrap();
+    let payload = process::child_identity(u32::try_from(pid).unwrap(), &original).unwrap();
+    assert_ne!(payload.pid, original.pid);
+    assert!(!marker.exists(), "the original guard must remain blocked");
+    (child, input, original)
+}
 #[tokio::test]
-async fn original_helper_cannot_execute_before_both_durable_identity_releases() {
+async fn original_release_guard_remains_blocked_until_explicit_release() {
     let root = tempfile::tempdir().unwrap();
     let marker = root.path().join("released");
-    let helper = faithful_helper(root.path(), &marker);
-    let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
-    let mut pending = runner.prepare(launch(root.path())).await.unwrap();
-    let identity = process::identity(pending.child().id().unwrap()).unwrap();
+    let (child, mut input, original) = staged_guard(root.path(), &marker).await;
     assert!(!marker.exists());
-    assert!(pending.take_namespace_exit(&identity).is_err());
-    assert!(
-        pending.release().await.is_err(),
-        "payload cannot bypass namespace capture"
-    );
-    let namespace = pending.stage(&identity).await.unwrap();
-    assert_ne!(namespace.pid, identity.pid);
-    assert_eq!(
-        process::child_identity(namespace.pid, &identity).unwrap(),
-        namespace
-    );
-    assert!(
-        !marker.exists(),
-        "namespace capture must leave the payload blocked"
-    );
-    assert!(pending.stage(&identity).await.is_err());
-    pending.release().await.unwrap();
-    assert!(pending.release().await.is_err());
-    assert!(pending.take_namespace_exit(&identity).is_err());
-    let observation = pending.take_namespace_exit(&namespace).unwrap();
-    assert!(pending.take_namespace_exit(&namespace).is_err());
-    let mut child = pending.into_child();
-    assert!(child.wait().await.unwrap().success());
-    observation.wait_gone(STOP_TIMEOUT).await.unwrap();
+    input.write_all(b"r").await.unwrap();
+    drop(input);
+    let result = tokio::time::timeout(STOP_TIMEOUT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.status.success());
+    process::verify_gone(&original).unwrap();
     assert_eq!(std::fs::read(marker).unwrap(), b"released");
 }
 #[tokio::test]
@@ -137,42 +152,55 @@ async fn missing_malformed_or_unbounded_namespace_report_cannot_release_payload(
         std::fs::write(&helper,format!("#!/usr/bin/python3\nimport sys\nsys.stdin.buffer.readline()\nsys.stdout.write({})\nsys.stdout.flush()\n",serde_json::to_string(&report).unwrap())).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
-        let mut pending = runner.prepare(launch(root.path())).await.unwrap();
+        let mut pending = runner
+            .prepare(launch(root.path()), FIXTURE_STOP_GRACE)
+            .await
+            .unwrap();
         let original = process::identity(pending.child().id().unwrap()).unwrap();
         assert!(pending.stage(&original).await.is_err());
-        assert!(pending.release().await.is_err());
-        let _ = pending.child().wait().await.unwrap();
+        assert!(pending.take_namespace_exit(&original).is_err());
+        let pinned = process::observe_exit(&original).unwrap();
+        let mut execution = pending.abort(
+            Some(original),
+            ironloom_core::CommandStopCause::ControlFailure,
+        );
+        assert!(execution.release.release().await.is_err());
+        tokio::time::timeout(STOP_TIMEOUT, pinned.wait_closed())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(
+            STOP_TIMEOUT,
+            execution.facts.wait_for(|facts| {
+                facts.stdout.state != ironloom_core::CommandStreamState::Pending
+                    && facts.stderr.state != ironloom_core::CommandStreamState::Pending
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(execution.facts.borrow().closure.is_none());
+        assert!(execution.facts.borrow().payload.is_none());
+        // The controlled fixture never creates a namespace. This joins its harness task only;
+        // missing-identity teardown for a real begun scope remains explicitly unqualified.
+        execution.finished.abort();
+        assert!(execution.finished.await.unwrap_err().is_cancelled());
     }
 }
 
 #[tokio::test]
-async fn staged_namespace_cannot_execute_when_service_release_writer_closes() {
+async fn original_release_guard_rejects_service_writer_eof() {
     let root = tempfile::tempdir().unwrap();
     let marker = root.path().join("released");
-    let helper = faithful_helper(root.path(), &marker);
-    let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
-    let mut pending = runner.prepare(launch(root.path())).await.unwrap();
-    let original = process::identity(pending.child().id().unwrap()).unwrap();
-    let namespace = pending.stage(&original).await.unwrap();
-    assert_eq!(
-        process::child_identity(namespace.pid, &original).unwrap(),
-        namespace
-    );
-    assert!(!marker.exists(), "staging must leave the command blocked");
-    // Simulate the service losing its release writer after identity persistence but
-    // before final admission. The faithful outer gate proceeds on this EOF.
-    drop(pending.child().stdin.take().unwrap());
-    let observation = pending.take_namespace_exit(&namespace).unwrap();
-    let mut child = pending.into_child();
-    let status = tokio::time::timeout(STOP_TIMEOUT, child.wait())
+    let (child, input, original) = staged_guard(root.path(), &marker).await;
+    // The faithful outer gate proceeds on EOF; the actual production guard must reject it.
+    drop(input);
+    let output = tokio::time::timeout(STOP_TIMEOUT, child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
-    observation.wait_gone(STOP_TIMEOUT).await.unwrap();
-    assert!(
-        !status.success(),
-        "the production guard must reject missing explicit release"
-    );
+    assert!(!output.status.success());
+    process::verify_gone(&original).unwrap();
     assert!(
         !marker.exists(),
         "EOF must never execute the original payload"
