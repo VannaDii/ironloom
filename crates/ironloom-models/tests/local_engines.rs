@@ -776,7 +776,12 @@ fn fixture_parent_service() {
 #[tokio::test]
 async fn killed_service_leaves_durable_identity_and_parent_death_stops_only_its_helper() {
     let (root, _, _, _) = fixture();
-    let mut unrelated = tokio::process::Command::new("/usr/bin/sleep")
+    let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|path| path.is_file())
+        .expect("fixture requires the installed sleep utility");
+    let mut unrelated = tokio::process::Command::new(sleep)
         .arg("30")
         .kill_on_drop(true)
         .spawn()
