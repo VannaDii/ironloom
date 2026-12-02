@@ -383,7 +383,7 @@ pub(crate) fn abort(
     let (sink, viewer) = super::channel();
     drop(viewer);
     let finished = tokio::spawn(async move {
-        let actual = pending_launch.original().cloned().or_else(|| pending_launch.child().id().and_then(|pid| crate::process::identity(pid).ok()));
+        let actual = pending_launch.original_identity().cloned().or_else(|| pending_launch.child().id().and_then(|pid| crate::process::identity(pid).ok()));
         let original = actual.filter(|actual| expected.as_ref().is_none_or(|expected| expected == actual));
         if !pending_launch.request_started() {
             let grace = pending_launch.stop_grace();
