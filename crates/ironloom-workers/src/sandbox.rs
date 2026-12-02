@@ -879,5 +879,10 @@ mod control_tests {
             execution.facts.borrow().closure.is_none(),
             "first-write attempt is irreversible even when the ACK is missing"
         );
+        // This controlled utility fixture never creates a namespace, and its exact Child is
+        // already reaped above. Join the deliberately pending harness task without claiming
+        // any application scope receipt or using this teardown for a real setup failure.
+        execution.finished.abort();
+        assert!(execution.finished.await.unwrap_err().is_cancelled());
     }
 }

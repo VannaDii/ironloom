@@ -4212,14 +4212,13 @@ async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
         .unwrap();
     std::fs::create_dir(workspace.root().join("command-owned")).unwrap();
     let fifo = workspace.root().join("command-owned/release");
-    assert!(
-        tokio::process::Command::new("/usr/bin/mkfifo")
-            .arg(&fifo)
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
+    // Pre-existing special inodes are deliberately rejected by the production grant scan.
+    // Observe the payload creating its FIFO after launch, before opening the host writer.
+    use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+    let created = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK).unwrap();
+    created
+        .add_watch(fifo.parent().unwrap(), AddWatchFlags::IN_CREATE)
+        .unwrap();
     // Preserve the exact launch counter while delegating all request/control/status behavior
     // to the existing production binary. Exec retains this actual original Child identity.
     let helper = format!(
@@ -4231,7 +4230,7 @@ async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
         id("fixture"),
         Arc::new(WorkflowResponse {
             name: "command",
-            arguments: json!({"argv":["/bin/sh","-c","read release < command-owned/release; printf held-output; sleep 30"],"timeout_ms":"40000"}),
+            arguments: json!({"argv":["/bin/sh","-c","/usr/bin/mkfifo command-owned/release; read release < command-owned/release; printf held-output; sleep 30"],"timeout_ms":"40000"}),
         }) as Arc<dyn ironloom_models::providers::Provider>,
     )]);
     assert!(matches!(
@@ -4281,6 +4280,33 @@ async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
         .expect(
             "initial unlocked control observation must complete while the child waits on its FIFO",
         );
+    tokio::task::spawn_blocking(move || {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::fd::AsFd;
+        const FIFO_EVENT_WAIT_MS: u16 = 5_000;
+        let mut ready = [PollFd::new(created.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(
+            poll(&mut ready, PollTimeout::from(FIFO_EVENT_WAIT_MS)).unwrap(),
+            1,
+            "the actual released payload must create its FIFO"
+        );
+        assert!(
+            created
+                .read_events()
+                .unwrap()
+                .iter()
+                .any(|event| { event.name.as_deref() == Some(std::ffi::OsStr::new("release")) })
+        );
+    })
+    .await
+    .unwrap();
+    use std::os::unix::fs::FileTypeExt;
+    assert!(
+        std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
     pending.armed.store(true, Ordering::SeqCst);
     let mut release = tokio::process::Command::new("/bin/sh")
         .args(["-c", "printf 'release\n' > \"$1\"", "fixture-release"])
