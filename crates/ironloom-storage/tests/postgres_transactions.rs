@@ -1,4 +1,7 @@
-use ironloom_core::{ActorId, CommandId, ConversationId, OperatorId, ProjectId};
+use ironloom_core::{
+    ActorId, CommandCleanupReceipt, CommandId, CommandProcessIdentity, ConversationId, OperatorId,
+    ProjectId,
+};
 use ironloom_storage::factory::{CommandClaim, FactoryStore, StoredCommand, StoredCommandData};
 use ironloom_storage::postgres::{DatabaseError, Operation, Store};
 use serde_json::json;
@@ -762,47 +765,62 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         .process_started(
             &claim,
             &owned_process,
-            4242,
-            ironloom_core::Counter::new(9876),
+            &CommandProcessIdentity::Linux {
+                boot: boot.clone(),
+                pid: 4242,
+                start: ironloom_core::Counter::new(9876),
+            },
         )
         .await
         .unwrap();
     assert!(matches!(
         observed
-            .process_namespace(
+            .process_stage(
                 &forged,
                 &owned_process,
-                4243,
-                ironloom_core::Counter::new(9880)
+                &CommandProcessIdentity::Linux {
+                    boot: boot.clone(),
+                    pid: 4243,
+                    start: ironloom_core::Counter::new(9880)
+                }
             )
             .await,
         Err(DatabaseError::Conflict)
     ));
     observed
-        .process_namespace(
+        .process_stage(
             &claim,
             &owned_process,
-            4243,
-            ironloom_core::Counter::new(9880),
+            &CommandProcessIdentity::Linux {
+                boot: boot.clone(),
+                pid: 4243,
+                start: ironloom_core::Counter::new(9880),
+            },
         )
         .await
         .unwrap();
     observed
-        .process_namespace(
+        .process_stage(
             &claim,
             &owned_process,
-            4243,
-            ironloom_core::Counter::new(9880),
+            &CommandProcessIdentity::Linux {
+                boot: boot.clone(),
+                pid: 4243,
+                start: ironloom_core::Counter::new(9880),
+            },
         )
         .await
         .unwrap();
     assert!(matches!(
         observed
-            .process_namespace(
+            .process_stage(
                 &claim,
                 &owned_process,
-                4244,
-                ironloom_core::Counter::new(9881)
+                &CommandProcessIdentity::Linux {
+                    boot: boot.clone(),
+                    pid: 4244,
+                    start: ironloom_core::Counter::new(9881)
+                }
             )
             .await,
         Err(DatabaseError::Conflict)
@@ -814,9 +832,22 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     (*observed).commit(&json!({"observed":true})).await.unwrap();
     let saved = store.process(&owned_process).await.unwrap().unwrap();
     assert_eq!(saved.pid, Some(4242));
-    assert_eq!(saved.start.unwrap().get(), 9876);
-    assert_eq!(saved.namespace_pid, Some(4243));
-    assert_eq!(saved.namespace_start.unwrap().get(), 9880);
+    assert_eq!(
+        saved.identity,
+        Some(CommandProcessIdentity::Linux {
+            boot: boot.clone(),
+            pid: 4242,
+            start: ironloom_core::Counter::new(9876)
+        })
+    );
+    assert_eq!(
+        saved.stage,
+        Some(CommandProcessIdentity::Linux {
+            boot: boot.clone(),
+            pid: 4243,
+            start: ironloom_core::Counter::new(9880)
+        })
+    );
     assert_eq!(saved.boot, boot);
     assert_eq!(saved.instance, claim.instance);
     let Operation::Write(mut stopped) = store
@@ -833,7 +864,11 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     };
     assert!(matches!(
         stopped
-            .observe_process(&forged, &owned_process, ProcessState::Stopped)
+            .process_cleanup(
+                &forged,
+                &owned_process,
+                CommandCleanupReceipt::LinuxNamespaceGone
+            )
             .await,
         Err(DatabaseError::Conflict)
     ));
@@ -847,10 +882,49 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         .observe_process(&claim, &owned_process, ProcessState::Uncertain)
         .await
         .unwrap();
-    stopped
-        .observe_process(&claim, &owned_process, ProcessState::Stopped)
-        .await
-        .unwrap();
+    assert!(
+        matches!(
+            stopped
+                .process_cleanup(
+                    &claim,
+                    &owned_process,
+                    CommandCleanupReceipt::MacBestEffortObserved
+                )
+                .await,
+            Err(DatabaseError::Conflict)
+        ),
+        "Mac observational settlement cannot replace Linux namespace proof"
+    );
+    assert!(
+        matches!(
+            stopped
+                .observe_process(&claim, &owned_process, ProcessState::Stopped)
+                .await,
+            Err(DatabaseError::Conflict)
+        ),
+        "a state name cannot fabricate a cleanup receipt"
+    );
+    assert!(
+        stopped
+            .process_cleanup(
+                &claim,
+                &owned_process,
+                CommandCleanupReceipt::LinuxNamespaceGone
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !stopped
+            .process_cleanup(
+                &claim,
+                &owned_process,
+                CommandCleanupReceipt::LinuxNamespaceGone
+            )
+            .await
+            .unwrap(),
+        "exact original receipt replay is silent"
+    );
     assert!(matches!(
         stopped
             .observe_process(&claim, &owned_process, ProcessState::Running)
