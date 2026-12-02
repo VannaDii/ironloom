@@ -6,8 +6,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const PRIVATE_METADATA_RULE: &str =
-    "(deny file-read* file-write* (regex #\"(^|/)(\\.git|\\.ironloom)(/|$)\"))\n";
+const GIT_METADATA_RULE: &str = "(deny file-read* file-write* (regex #\"(^|/)\\.git(/|$)\"))\n";
+const PRIVATE_COMPONENT_PATTERN: &str = "(^|/)\\.ironloom(/|$)";
+const NESTED_PRIVATE_SUFFIX: &str = "/(.*/)?\\.ironloom(/|$)";
+const REGEX_META: &str = ".^$*+?()[]{}|\\";
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 256;
 const SYSTEM_READ: [&str; 6] = [
@@ -97,6 +99,22 @@ impl Profile {
         compile(launch).map(Self)
     }
 
+    pub(super) fn allow_helper(&mut self, helper: &Path) -> Result<(), SandboxError> {
+        let metadata = fs::symlink_metadata(helper).map_err(|_| SandboxError)?;
+        if !helper.is_absolute() || !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(SandboxError);
+        }
+        self.0.push_str(&format!(
+            "(allow file-read* file-map-executable (literal {}))\n",
+            literal(helper)?
+        ));
+        self.0.push_str(&format!(
+            "(allow file-read-metadata (path-ancestors {}))\n",
+            literal(helper)?
+        ));
+        Ok(())
+    }
+
     /// Fixed policy text passed directly to the service-selected system Seatbelt launcher.
     /// Callers must not append worker-controlled policy expressions.
     pub fn as_str(&self) -> &str {
@@ -112,7 +130,7 @@ fn compile(launch: &Launch) -> Result<String, SandboxError> {
         return Err(SandboxError);
     }
     let artifact = beneath(&artifacts, &launch.paths.artifact_area)?;
-    let mut writable = vec![artifact];
+    let mut writable = vec![artifact.clone()];
     for path in &launch.paths.write_directories {
         writable.push(beneath(&workspace, path)?);
     }
@@ -153,7 +171,32 @@ fn compile(launch: &Launch) -> Result<String, SandboxError> {
     profile.push_str("(allow file-read* file-write-data (literal \"/dev/null\"))\n");
     // No granted subtree may expose repository metadata or private service records,
     // including nested repositories created inside otherwise writable source paths.
-    profile.push_str(PRIVATE_METADATA_RULE);
+    profile.push_str(GIT_METADATA_RULE);
+    // Storage may place the trusted role artifact area below its private state root.
+    // Exempt only that exact granted subtree from the ancestor-name denial. Private
+    // directories created within the role area remain inaccessible as well.
+    profile.push_str(&format!(
+        "(deny file-read* file-write* (require-all (regex #\"{}\") (require-not (subpath {}))))\n",
+        PRIVATE_COMPONENT_PATTERN,
+        literal(&artifact)?
+    ));
+    let escaped: String = artifact
+        .to_str()
+        .ok_or(SandboxError)?
+        .chars()
+        .flat_map(|value| {
+            if REGEX_META.contains(value) {
+                vec!['\\', value]
+            } else {
+                vec![value]
+            }
+        })
+        .collect();
+    let nested = format!("^{escaped}{NESTED_PRIVATE_SUFFIX}");
+    profile.push_str(&format!(
+        "(deny file-read* file-write* (regex #\"{}\"))\n",
+        nested.replace('"', "\\\"")
+    ));
     Ok(profile)
 }
 
@@ -166,7 +209,9 @@ mod tests {
     fn launch() -> (tempfile::TempDir, Launch) {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
-        let artifacts = root.path().join("artifacts");
+        let artifacts = root
+            .path()
+            .join("project[scope]/.ironloom/artifacts/assignment");
         fs::create_dir_all(workspace.join("source")).unwrap();
         fs::create_dir_all(artifacts.join("role")).unwrap();
         let launch = Launch::new(
@@ -264,6 +309,16 @@ mod tests {
         let (root, launch) = launch();
         fs::create_dir(launch.worktree.join(".git")).unwrap();
         fs::create_dir(launch.worktree.join("source/.ironloom")).unwrap();
+        fs::create_dir(launch.artifact_root.join("role/.ironloom")).unwrap();
+        fs::create_dir(launch.artifact_root.join("role/.git")).unwrap();
+        fs::create_dir(
+            launch
+                .artifact_root
+                .parent()
+                .unwrap()
+                .join("other-assignment"),
+        )
+        .unwrap();
         let allowed = launch.worktree.join("source/allowed");
         let artifact = launch.artifact_root.join("role/output");
         let ordinary_dotfile = launch.worktree.join("source/.gitignore");
@@ -273,6 +328,20 @@ mod tests {
             launch.worktree.join(".git/config"),
             launch.worktree.join("source/.ironloom/private"),
             launch.artifact_root.join("other-role"),
+            launch.artifact_root.join("role/.ironloom/private"),
+            launch.artifact_root.join("role/.git/config"),
+            launch
+                .artifact_root
+                .parent()
+                .unwrap()
+                .join("other-assignment/output"),
+            launch
+                .artifact_root
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("credential"),
         ];
         for path in [&allowed, &artifact, &ordinary_dotfile]
             .into_iter()
@@ -313,6 +382,23 @@ mod tests {
                     path.display()
                 );
             }
+        }
+        // Existing private bytes must not become readable through the role exception.
+        for path in &denied[2..] {
+            fs::write(path, "private bytes").unwrap();
+            let result = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &compile(&launch).unwrap(), "/bin/cat"])
+                .arg(path)
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(
+                !result.status.success(),
+                "private read permitted: {}",
+                path.display()
+            );
+            assert!(result.stdout.is_empty());
+            assert_eq!(fs::read_to_string(path).unwrap(), "private bytes");
         }
     }
 }

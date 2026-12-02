@@ -1,13 +1,19 @@
 //! Bounded continuously drained command output, independent from viewers or a slow event sink.
-use crate::{
-    process::{ExitObservation, Identity, stop},
-    sandbox::SandboxError,
-};
+#[cfg(target_os = "linux")]
+use crate::process::{ExitObservation, Identity, stop};
+use crate::sandbox::SandboxError;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::monitor;
 use std::{process::ExitStatus, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    sync::{mpsc, watch},
+    sync::mpsc,
 };
+
+#[cfg(target_os = "linux")]
+use tokio::sync::watch;
 
 const CAPTURE_BYTES: usize = 64 * 1024;
 const READ_BYTES: usize = 4096;
@@ -34,6 +40,8 @@ pub struct Capture {
 pub struct Outcome {
     /// Actual original child status; success is never inferred from EOF.
     pub status: ExitStatus,
+    /// Platform-specific original-owner cleanup observation, never inferred from status or EOF.
+    pub cleanup: ironloom_core::CommandCleanupReceipt,
     /// True when command lifetime expired and owned stop was requested.
     pub timed_out: bool,
     /// True when live authority/control requested owned stop.
@@ -77,6 +85,7 @@ async fn drain<R: AsyncRead + Unpin>(
 }
 /// Owns output consumption and timeout/cancellation until exact-child exit and both pipe EOFs.
 /// Pipe/identity/wait uncertainty returns an error; callers retain durable process/path ownership.
+#[cfg(target_os = "linux")]
 pub async fn monitor(
     mut child: tokio::process::Child,
     identity: Identity,
@@ -106,7 +115,7 @@ pub async fn monitor(
         // Pipe EOF precedes PID-namespace cleanup in the kernel exit path. Observe
         // the original namespace init itself disappearing before declaring quiescence.
         namespace.wait_gone(DRAIN_TIMEOUT).await?;
-        Ok(Outcome {status,timed_out,cancelled,stdout:stdout?,stderr:stderr?})
+        Ok(Outcome {status,cleanup:ironloom_core::CommandCleanupReceipt::LinuxNamespaceGone,timed_out,cancelled,stdout:stdout?,stderr:stderr?})
     }.await;
     if result.is_err() {
         out.abort();
@@ -114,7 +123,7 @@ pub async fn monitor(
     }
     result
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     fn child(script: &str) -> tokio::process::Child {

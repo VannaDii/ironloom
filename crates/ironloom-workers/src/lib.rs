@@ -16,8 +16,13 @@ pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod process;
 
+/// Native Mac original process ownership and finite best-effort cleanup observations.
+#[cfg(target_os = "macos")]
+#[path = "process/macos.rs"]
+pub mod process;
+
 /// Bounded continuously drained output from original owned command children.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod output;
 
 use std::collections::BTreeMap;

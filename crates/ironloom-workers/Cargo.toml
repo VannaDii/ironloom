@@ -26,6 +26,10 @@ nix.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "=0.15.0"
+sysctl = "=0.6.0"
+
 [lints]
 workspace = true
 
