@@ -50,7 +50,10 @@ pub struct EngineLoadAdmission {
 /// Internal admission outcome keeps capacity shortage distinct from stale authority or CAS.
 pub(crate) enum EngineReservation {
     Admitted(EngineLoadAdmission),
+    /// Only this successful transaction created the never-launched allocation.
+    Fresh(EngineLoadAdmission),
     Missing,
+    Observation(Counter),
     Capacity(AdmissionFailure, Counter),
 }
 impl FactoryBackend {
@@ -164,8 +167,7 @@ impl FactoryBackend {
         let installation =
             ironloom_models::sources::downloads::installation_key(&context.model.source);
         let root = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?
             .root
             .join(installation);
@@ -188,8 +190,7 @@ impl FactoryBackend {
             .await
             .map_err(|_| ServiceError::Unavailable)?;
         let configured = &self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?
             .root;
         if !canonical.starts_with(configured) || !canonical.is_dir() {
@@ -228,9 +229,13 @@ impl FactoryBackend {
         requirements: &EngineRequirements,
     ) -> Result<EngineLoadAdmission, ServiceError> {
         match self.reserve_engine_capacity(binding, requirements).await? {
-            EngineReservation::Admitted(admission) => Ok(admission),
+            EngineReservation::Admitted(admission) | EngineReservation::Fresh(admission) => {
+                Ok(admission)
+            }
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
-            EngineReservation::Missing => Err(ServiceError::Unavailable),
+            EngineReservation::Missing | EngineReservation::Observation(_) => {
+                Err(ServiceError::Unavailable)
+            }
         }
     }
 
@@ -242,12 +247,15 @@ impl FactoryBackend {
         requirements: &EngineRequirements,
     ) -> Result<Option<EngineLoadAdmission>, ServiceError> {
         match self
-            .reserve_engine_with(binding, requirements, false)
+            .reserve_engine_with(binding, requirements, false, false)
             .await?
         {
             EngineReservation::Admitted(admission) => Ok(Some(admission)),
             EngineReservation::Missing => Ok(None),
             EngineReservation::Capacity(_, _) => Err(ServiceError::Conflict),
+            EngineReservation::Observation(_) | EngineReservation::Fresh(_) => {
+                Err(ServiceError::Unavailable)
+            }
         }
     }
 
@@ -258,14 +266,25 @@ impl FactoryBackend {
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
     ) -> Result<EngineReservation, ServiceError> {
-        self.reserve_engine_with(binding, requirements, true).await
+        self.reserve_engine_with(binding, requirements, true, false)
+            .await
     }
 
+    /// Registered composition cannot infer an unregistered mode from an absent owner record.
+    pub(crate) async fn reserve_registered_engine_capacity(
+        &self,
+        binding: &EngineRequestBinding,
+        requirements: &EngineRequirements,
+    ) -> Result<EngineReservation, ServiceError> {
+        self.reserve_engine_with(binding, requirements, true, true)
+            .await
+    }
     async fn reserve_engine_with(
         &self,
         binding: &EngineRequestBinding,
         requirements: &EngineRequirements,
         create: bool,
+        registered: bool,
     ) -> Result<EngineReservation, ServiceError> {
         let mut context = self.checked_engine_context(binding).await?;
         if requirements.compatibility != Compatibility::Supported {
@@ -356,8 +375,7 @@ impl FactoryBackend {
         let selected = &context.load.selection.devices[0];
         let expires_at_ms = Counter::new(
             now.checked_add(
-                self.local_resources
-                    .as_ref()
+                self.selected_local_resources()
                     .ok_or(ServiceError::Unavailable)?
                     .owner_lease_ms
                     .get(),
@@ -374,6 +392,21 @@ impl FactoryBackend {
                 .map(|_| selected.device_id.clone()),
         }];
         let demand: Vec<_> = requested.iter().map(|item| item.demand.clone()).collect();
+        for request in &demand {
+            if observation_missing(
+                &mut context.transaction,
+                &context.catalog,
+                &request.device_id,
+                registered,
+                now,
+            )
+            .await?
+            {
+                let revision = Counter::new(context.previous.ok_or(ServiceError::Unavailable)?);
+                context.transaction.commit().await.map_err(database)?;
+                return Ok(EngineReservation::Observation(revision));
+            }
+        }
         if let Err(reason) = context
             .catalog
             .ledger
@@ -410,13 +443,15 @@ impl FactoryBackend {
         loads.push(origin);
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
-        Ok(EngineReservation::Admitted(result))
+        self.commit_engine_resource_catalog(
+            context,
+            binding,
+            &catalog,
+            Some(&demand),
+            result.owner.expires_at_ms,
+        )
+        .await?;
+        Ok(EngineReservation::Fresh(result))
     }
     /// Rechecks the exact service-issued reservation set and returns its original resident identity.
     /// This does not allocate, launch, silently reuse an uncertain owner, or extend an expired lease.
@@ -631,12 +666,14 @@ impl FactoryBackend {
             .push(request.inference_id.clone());
         let catalog = ResourceCatalog::new(ResourceCatalogData { ledger, loads })
             .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_engine_resource_catalog(
+            context,
+            binding,
+            &catalog,
+            None,
+            admission.owner.expires_at_ms,
+        )
+        .await?;
         Ok(admission)
     }
     /// Admits an idle unload without releasing reservations before actual engine/helper stop.
@@ -702,12 +739,14 @@ impl FactoryBackend {
             loads: context.catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        context
-            .transaction
-            .save(context.previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        context.transaction.commit().await.map_err(database)?;
+        self.commit_engine_resource_catalog(
+            context,
+            binding,
+            &catalog,
+            None,
+            admission.owner.expires_at_ms,
+        )
+        .await?;
         Ok(admission)
     }
 
@@ -753,6 +792,82 @@ impl FactoryBackend {
         context.transaction.commit().await.map_err(database)?;
         Ok(observations)
     }
+    async fn commit_engine_resource_catalog(
+        &self,
+        mut context: Context,
+        binding: &EngineRequestBinding,
+        next: &ResourceCatalog,
+        new_demand: Option<&[PoolDemand]>,
+        original_owner_expires: Counter,
+    ) -> Result<(), ServiceError> {
+        self.append_resource_catalog(&mut context.transaction, context.previous, next)
+            .await?;
+        // Keep the original transaction and request. The append can wait after any of the
+        // initial current-grant checks; no new context, request, selection or reservation is made.
+        let run = stored_run(
+            context
+                .transaction
+                .get("assignment", &actor(binding.claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or_else(forbidden)?,
+            &binding.claim.assignment_id,
+        )?;
+        self.role_authority(&binding.claim, &run).await?;
+        self.require_worker(
+            &run.operator_id,
+            &binding.worker_id,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        let source = self
+            .source_access(
+                &binding.session,
+                Some(&run.project_id),
+                &context.model.source.host,
+            )
+            .await?;
+        let (global, project) = self.configuration_records(Some(&run.project_id)).await?;
+        let current = actor(&hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&global, &project, &source.binding, &binding.load))
+                .map_err(|_| ServiceError::Unavailable)?,
+        )))?;
+        if source.binding != context.source_binding || current != binding.configuration_binding {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(demand) = new_demand {
+            for request in demand {
+                require_current_observer(
+                    &mut context.transaction,
+                    &context.catalog,
+                    &request.device_id,
+                )
+                .await?;
+            }
+        }
+        let now = Counter::new(
+            context
+                .transaction
+                .database_time_ms()
+                .await
+                .map_err(database)?,
+        );
+        if original_owner_expires <= now {
+            return Err(ServiceError::Conflict);
+        }
+        if let Some(demand) = new_demand {
+            // The untouched pre-reservation ledger excludes this candidate; its exact demand
+            // must remain eligible at final DB time, without double-counting its staged claims.
+            context
+                .catalog
+                .ledger
+                .check_capacity(demand, now)
+                .map_err(|_| ServiceError::Conflict)?;
+        }
+        context.transaction.commit().await.map_err(database)
+    }
+
     async fn checked_engine_context(
         &self,
         binding: &EngineRequestBinding,
@@ -773,10 +888,6 @@ impl FactoryBackend {
         Ok(context)
     }
     async fn engine_context(&self, origin: &Origin<'_>) -> Result<Context, ServiceError> {
-        let local = self
-            .local_resources
-            .as_ref()
-            .ok_or(ServiceError::Unavailable)?;
         let original = stored_run(
             self.store
                 .get("assignment", &actor(origin.claim.assignment_id.as_str())?)
@@ -951,9 +1062,15 @@ impl FactoryBackend {
             )
             .await?;
         let (previous, catalog) = resource_state(&mut transaction).await?;
+        let local = self
+            .current_local_resources(&mut transaction, &catalog)
+            .await?;
         let mut canonical = Vec::new();
         let mut placements = Vec::new();
         for device in &local.devices {
+            if matches!(device.placement.address, NativeAddress::HostMemory) {
+                continue;
+            }
             let mapping = catalog
                 .ledger
                 .devices
@@ -966,6 +1083,14 @@ impl FactoryBackend {
                         && mapping.evidence.parent_id == device.placement.device.parent_id
                 })
                 .ok_or(ServiceError::Unavailable)?;
+            if local.registered.is_some()
+                && !local
+                    .policies
+                    .iter()
+                    .any(|policy| policy.device_id == mapping.pool_id)
+            {
+                continue;
+            }
             let raw = &device.placement.device;
             let identity = ironloom_models::factory::DeviceIdentity::new(DeviceIdentityData {
                 device_id: if raw.parent_id.is_some() {
@@ -1110,7 +1235,7 @@ pub(super) fn capacity_demand(
             .unwrap_or(&device.device_id)
             .clone(),
         bytes: requirements
-            .total_bytes()
+            .reservation_bytes(load.options.memory_allowance_bytes)
             .ok_or(ServiceError::Unavailable)?
             .get(),
         concurrency: load.options.concurrency.get(),
@@ -1160,6 +1285,7 @@ impl FactoryBackend {
         &self,
         load: &EngineLoadRequest,
         requirements: &EngineRequirements,
+        registered: bool,
     ) -> Result<(Counter, Result<(), AdmissionFailure>, bool), ServiceError> {
         let demand = capacity_demand(load, requirements)?;
         let mut transaction = self.store.resource_observation().await.map_err(database)?;
@@ -1172,14 +1298,95 @@ impl FactoryBackend {
                     .checked_sub(pool.observed_at_ms.get())
                     .is_none_or(|age| age > pool.max_age_ms.get())
         });
-        let result = catalog.ledger.check_capacity(&[demand], now);
+        let missing = observation_missing(
+            &mut transaction,
+            &catalog,
+            &demand.device_id,
+            registered,
+            now.get(),
+        )
+        .await?;
+        let result = if missing {
+            Err(AdmissionFailure::Unknown)
+        } else {
+            catalog.ledger.check_capacity(&[demand], now)
+        };
         transaction.commit().await.map_err(database)?;
         Ok((
             Counter::new(revision.ok_or(ServiceError::Unavailable)?),
             result,
-            expired,
+            expired || missing,
         ))
     }
+}
+
+// Called only after the exact configured demand/authority has been established.
+async fn observation_missing(
+    transaction: &mut ResourceTransaction,
+    catalog: &ResourceCatalogData,
+    pool: &DeviceId,
+    registered: bool,
+    now: u64,
+) -> Result<bool, ServiceError> {
+    use ironloom_storage::postgres::resource_observers::ObserverPressure;
+    let hosts = catalog
+        .ledger
+        .devices
+        .iter()
+        .filter(|mapping| mapping.pool_id == *pool)
+        .map(|mapping| mapping.evidence.host_id.clone())
+        .collect::<BTreeSet<_>>();
+    if hosts.is_empty() {
+        return Err(ServiceError::Conflict);
+    }
+    let mut current = false;
+    for host in hosts {
+        match transaction
+            .resource_observer_pressure(&host, pool)
+            .await
+            .map_err(database)?
+        {
+            ObserverPressure::Absent if registered => return Ok(true),
+            ObserverPressure::Absent => {}
+            ObserverPressure::Missing => return Ok(true),
+            ObserverPressure::Current => current = true,
+        }
+    }
+    let pool = catalog
+        .ledger
+        .pools
+        .iter()
+        .find(|record| record.device_id == *pool)
+        .ok_or(ServiceError::Conflict)?;
+    Ok(current
+        && now
+            .checked_sub(pool.observed_at_ms.get())
+            .is_none_or(|age| age > pool.max_age_ms.get()))
+}
+
+// Registered hosts never substitute historical pressure or an unowned fallback for a NEW fit.
+async fn require_current_observer(
+    transaction: &mut ResourceTransaction,
+    catalog: &ResourceCatalogData,
+    pool: &DeviceId,
+) -> Result<(), ServiceError> {
+    let hosts = catalog
+        .ledger
+        .devices
+        .iter()
+        .filter(|mapping| mapping.pool_id == *pool)
+        .map(|mapping| mapping.evidence.host_id.clone())
+        .collect::<BTreeSet<_>>();
+    if hosts.is_empty() {
+        return Err(ServiceError::Conflict);
+    }
+    for host in hosts {
+        transaction
+            .resource_observer_current(&host, pool)
+            .await
+            .map_err(database)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

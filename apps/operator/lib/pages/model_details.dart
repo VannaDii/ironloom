@@ -10,10 +10,12 @@ class ModelAssessment extends StatefulWidget {
     required this.client,
     required this.model,
     this.project,
+    this.inventoryId,
     this.configurationRevision,
   });
   final IronloomClient client;
   final ModelCard model;
+  final ActorId? inventoryId;
   final ProjectId? project;
   final Counter? configurationRevision;
   @override
@@ -31,6 +33,8 @@ class _ModelAssessmentState extends State<ModelAssessment> {
     super.didUpdateWidget(old);
     if (old.configurationRevision != widget.configurationRevision ||
         old.project?.value != widget.project?.value ||
+        old.inventoryId != widget.inventoryId ||
+        old.model.source.host != widget.model.source.host ||
         old.model.repositoryId.value != widget.model.repositoryId.value ||
         old.model.source.revision.value != widget.model.source.revision.value) {
       ++epoch;
@@ -56,8 +60,14 @@ class _ModelAssessmentState extends State<ModelAssessment> {
     final value = await widget.client.assessModel(
       ModelAssessmentQuery(
         projectId: widget.project,
-        repositoryId: widget.model.repositoryId,
-        revision: widget.model.source.revision,
+        inventoryId: widget.inventoryId,
+        host: widget.inventoryId == null ? widget.model.source.host : null,
+        repositoryId: widget.inventoryId == null
+            ? widget.model.repositoryId
+            : null,
+        revision: widget.inventoryId == null
+            ? widget.model.source.revision
+            : null,
         profileId: profile.text.trim().isEmpty
             ? null
             : ModelProfileId(profile.text.trim()),
@@ -124,10 +134,12 @@ class ModelInventory extends StatefulWidget {
     super.key,
     required this.client,
     this.project,
+    this.configurationRevision,
     this.onRecover,
   });
   final IronloomClient client;
   final ProjectId? project;
+  final Counter? configurationRevision;
   final Future<void> Function(ActorId)? onRecover;
   @override
   State<ModelInventory> createState() => _ModelInventoryState();
@@ -141,7 +153,8 @@ class _ModelInventoryState extends State<ModelInventory> {
   @override
   void didUpdateWidget(covariant ModelInventory old) {
     super.didUpdateWidget(old);
-    if (old.project?.value != widget.project?.value) {
+    if (old.project?.value != widget.project?.value ||
+        old.configurationRevision != widget.configurationRevision) {
       ++epoch;
       entries = [];
       after = null;
@@ -203,6 +216,13 @@ class _ModelInventoryState extends State<ModelInventory> {
             'Inventory ID: ${entry.inventoryId.value}\nPublisher: ${entry.model.source.publisher.value} · Host: ${entry.model.source.host.value}\nRevision: ${entry.model.source.revision.value}\nDownload: ${entry.downloadId?.value ?? 'None'}\nTransfer complete: ${entry.transferComplete}\nVerification: ${entry.verification.value}\nVerified manifest: ${entry.verifiedManifestHash?.value ?? 'None'}\nVerified at: ${entry.verifiedAtMs?.toJson() ?? 'Unknown'}\nStorage: ${entry.storageAvailable ? 'Available' : 'Unavailable'}',
           ),
           children: [
+            ModelAssessment(
+              client: widget.client,
+              model: entry.model,
+              inventoryId: entry.inventoryId,
+              project: widget.project,
+              configurationRevision: widget.configurationRevision,
+            ),
             PinnedFiles(
               client: widget.client,
               project: widget.project,

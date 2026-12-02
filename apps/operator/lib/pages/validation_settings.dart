@@ -288,6 +288,11 @@ class _GateEditorState extends State<_GateEditor> {
 
 /// Compares only the current authoritative policy snapshot, never conferring execution authority.
 bool matchesPlanValidation(PlanRevision plan, ConfigurationSnapshot? current) =>
+    plan.gitIdentity != null &&
+    plan.gitIdentityRevision != null &&
+    current?.gitIdentityRevision?.compareTo(plan.gitIdentityRevision!) == 0 &&
+    jsonEncode(current?.setup?.gitIdentity.toJson()) ==
+        jsonEncode(plan.gitIdentity!.toJson()) &&
     plan.validation != null &&
     plan.validationRevision != null &&
     current != null &&
@@ -313,6 +318,12 @@ class PlanValidationSummary extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text('Validation settings revision ${plan.validationRevision}'),
+        Text(
+          plan.gitIdentity == null
+              ? 'Git identity: unknown; execution approval unavailable'
+              : 'Git author and committer: ${plan.gitIdentity!.name} <${plan.gitIdentity!.email}>',
+        ),
+        Text('Git identity revision: ${plan.gitIdentityRevision ?? "unknown"}'),
         Text('Reviewer role: ${policy.reviewerRoleId.value}'),
         Text(
           policy.maxRepairRounds == null

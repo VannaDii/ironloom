@@ -45,6 +45,20 @@ struct Protected {
 struct RegistrationOwner {
     operator_id: OperatorId,
     node_id: NodeId,
+    admission: EnrollmentAdmission,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum EnrollmentAdmission {
+    Prepared,
+    Admitted {
+        generation: Counter,
+    },
+    Confirmed {
+        generation: Counter,
+        server: ServerId,
+        environment: EnvironmentId,
+    },
 }
 fn invalid() -> ServiceError {
     ServiceError::Validation(ValidationErrors::field(
@@ -196,6 +210,14 @@ async fn rotate_account(
     Ok(rotated)
 }
 impl FactoryBackend {
+    pub(super) fn native_target(&self) -> Result<RelayTarget, ServiceError> {
+        #[cfg(test)]
+        if let Some(target) = &self.native_test_target {
+            return Ok(target.clone());
+        }
+        target()
+    }
+
     /// Reads this authenticated human's current node connection, without exposing protected material.
     pub async fn native_connection(
         &self,
@@ -304,6 +326,24 @@ impl FactoryBackend {
         let old_secret = batch.get(PRIVATE_KIND, &id).await.map_err(database)?;
         let material = match request.operation {
             NativeConnectionOperation::Import => {
+                // Replacing credentials cannot erase the disposition of an original remote effect.
+                if let Some(registration) = &state.registration_id {
+                    let original = batch
+                        .get(REGISTRATION_KIND, &actor(registration.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .ok_or(ServiceError::Unavailable)?;
+                    let original: RegistrationOwner = serde_json::from_value(original.body)
+                        .map_err(|_| ServiceError::Unavailable)?;
+                    if original.operator_id != session.operator_id
+                        || original.node_id != request.node_id
+                    {
+                        return Err(ServiceError::Unavailable);
+                    }
+                    if matches!(original.admission, EnrollmentAdmission::Admitted { .. }) {
+                        return Err(ServiceError::Conflict);
+                    }
+                }
                 let account = account_import(
                     request
                         .protected_registration
@@ -322,6 +362,7 @@ impl FactoryBackend {
                         &value(&RegistrationOwner {
                             operator_id: session.operator_id.clone(),
                             node_id: request.node_id.clone(),
+                            admission: EnrollmentAdmission::Prepared,
                         })?,
                     )
                     .await
@@ -373,7 +414,8 @@ impl FactoryBackend {
                 Some(material)
             }
             NativeConnectionOperation::Delete => {
-                state.registration_id = None;
+                // Retain the private original-effect reference even after removing its credentials.
+                // A later import must not turn an admitted unknown enrollment into Prepared.
                 state.enabled = false;
                 state.state = NativeConnectionState::new(NativeConnectionStateData {
                     node_id: request.node_id.clone(),
@@ -426,6 +468,22 @@ impl FactoryBackend {
             .map_err(database)?;
         batch.audit(None,"native.connection_changed",&serde_json::json!({"node":request.node_id,"generation":next,"enabled":state.enabled})).await.map_err(database)?;
         batch
+            .append_changes(&[ChangeInput {
+                scope: ChangeScope::Node(request.node_id.clone()),
+                change: Change::StateChanged {},
+            }])
+            .await
+            .map_err(database)?;
+        if !batch
+            .session_active(&session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated,
+            ));
+        }
+        batch
             .commit(&serde_json::json!({"generation":next}))
             .await
             .map_err(database)?;
@@ -470,7 +528,8 @@ impl FactoryBackend {
             .ok_or(EnrollmentError::Authentication)?;
         let current: NativeConnectionRecord =
             serde_json::from_value(record.body).map_err(|_| EnrollmentError::Protocol)?;
-        if current.operator_id != owner.operator_id
+        if owner.node_id != self.infrastructure.node_id
+            || current.operator_id != owner.operator_id
             || current.node_id != owner.node_id
             || current.registration_id.as_ref() != Some(registration)
             || current.generation != generation
@@ -502,6 +561,76 @@ impl FactoryBackend {
             serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::Protocol)?;
         Ok((tx, id, current, material, row.revision))
     }
+    /// Durably admits one exact imported generation before its original external enrollment.
+    /// Only a never-admitted generation may win. Errors, including a lost commit response, never
+    /// grant permission to send; an admitted unconfirmed generation remains uncertain on restart.
+    pub async fn admit_native_enrollment(
+        &self,
+        registration: CredentialId,
+        generation: Counter,
+    ) -> Result<(), EnrollmentError> {
+        let (mut tx, _, current, _, _) = self.native_material(&registration, generation).await?;
+        if current.state.enrollment.is_some() {
+            return Err(EnrollmentError::Unavailable);
+        }
+        let id = actor(registration.as_str()).map_err(enrollment_error)?;
+        let row = tx
+            .get(REGISTRATION_KIND, &id)
+            .await
+            .map_err(|_| EnrollmentError::Unavailable)?
+            .ok_or(EnrollmentError::Authentication)?;
+        let mut original: RegistrationOwner =
+            serde_json::from_value(row.body).map_err(|_| EnrollmentError::Protocol)?;
+        if original.operator_id != current.operator_id
+            || original.node_id != current.node_id
+            || !matches!(original.admission, EnrollmentAdmission::Prepared)
+        {
+            return Err(EnrollmentError::Unavailable);
+        }
+        original.admission = EnrollmentAdmission::Admitted { generation };
+        tx.put(
+            REGISTRATION_KIND,
+            &id,
+            Some(row.revision),
+            &serde_json::to_value(original).map_err(|_| EnrollmentError::Protocol)?,
+        )
+        .await
+        .map_err(|_| EnrollmentError::Unavailable)?;
+        if !tx
+            .session_active(&current.session.session_id)
+            .await
+            .map_err(|_| EnrollmentError::Unavailable)?
+        {
+            return Err(EnrollmentError::Authentication);
+        }
+        tx.commit().await.map_err(|_| EnrollmentError::Unavailable)
+    }
+    pub(super) async fn native_control_remaining(
+        &self,
+        enrollment: &NativeEnrollment,
+    ) -> Result<std::time::Duration, EnrollmentError> {
+        let (tx, _, current, material, _) = self
+            .native_material(
+                &enrollment.control_registration_ref,
+                enrollment.authentication_generation,
+            )
+            .await?;
+        if current.state.enrollment.as_ref() != Some(enrollment) {
+            return Err(EnrollmentError::Authentication);
+        }
+        let expiry = material
+            .control
+            .ok_or(EnrollmentError::Authentication)?
+            .expires_at_ms
+            .get();
+        let now = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        let remaining =
+            u64::try_from(i128::from(expiry) - now).map_err(|_| EnrollmentError::Authentication)?;
+        tx.commit()
+            .await
+            .map_err(|_| EnrollmentError::Unavailable)?;
+        Ok(std::time::Duration::from_millis(remaining))
+    }
     /// Applies the current imported account only to its approved enrollment/refresh/pairing target.
     pub async fn native_account_request(
         &self,
@@ -512,7 +641,7 @@ impl FactoryBackend {
     ) -> Result<reqwest::RequestBuilder, EnrollmentError> {
         let (mut tx, id, current, mut material, revision) =
             self.native_material(&registration, generation).await?;
-        let target = target().map_err(enrollment_error)?;
+        let target = self.native_target().map_err(enrollment_error)?;
         let prepared = request
             .try_clone()
             .ok_or(EnrollmentError::Protocol)?
@@ -643,12 +772,36 @@ impl FactoryBackend {
         header(&response.token)?;
         let (mut tx, id, mut current, mut material, revision) =
             self.native_material(&registration, generation).await?;
+        let registration_key = actor(registration.as_str()).map_err(enrollment_error)?;
+        let original_row = tx
+            .get(REGISTRATION_KIND, &registration_key)
+            .await
+            .map_err(|_| EnrollmentError::Unavailable)?
+            .ok_or(EnrollmentError::Authentication)?;
+        let mut original: RegistrationOwner =
+            serde_json::from_value(original_row.body).map_err(|_| EnrollmentError::Protocol)?;
+        if original.operator_id != current.operator_id || original.node_id != current.node_id {
+            return Err(EnrollmentError::Authentication);
+        }
         if current.state.enrollment.as_ref().is_some_and(|old| {
             old.server_id != response.server || old.environment_id != response.environment
         }) {
             return Err(EnrollmentError::Protocol);
         }
-        let target = target().map_err(enrollment_error)?;
+        match &original.admission {
+            EnrollmentAdmission::Admitted {
+                generation: admitted,
+            } if *admitted == generation && current.state.enrollment.is_none() => {}
+            EnrollmentAdmission::Confirmed {
+                server,
+                environment,
+                ..
+            } if current.state.enrollment.is_some()
+                && *server == response.server
+                && *environment == response.environment => {}
+            _ => return Err(EnrollmentError::Authentication),
+        }
+        let target = self.native_target().map_err(enrollment_error)?;
         let enrollment = NativeEnrollment::new(NativeEnrollmentData {
             installation_id: InstallationId::new(self.installation.as_str())
                 .map_err(|_| EnrollmentError::Protocol)?,
@@ -666,7 +819,7 @@ impl FactoryBackend {
             operator_id: current.operator_id.clone(),
             enabled: true,
             authentication_generation: generation,
-            control_registration_ref: registration,
+            control_registration_ref: registration.clone(),
             inference_credential_ref: None,
         })
         .map_err(|_| EnrollmentError::Protocol)?;
@@ -709,10 +862,30 @@ impl FactoryBackend {
             NATIVE_CONNECTION_KIND,
             &id,
             Some(row.revision),
-            &serde_json::to_value(current).map_err(|_| EnrollmentError::Protocol)?,
+            &serde_json::to_value(&current).map_err(|_| EnrollmentError::Protocol)?,
         )
         .await
         .map_err(|_| EnrollmentError::Unavailable)?;
+        original.admission = EnrollmentAdmission::Confirmed {
+            generation,
+            server: enrollment.server_id.clone(),
+            environment: enrollment.environment_id.clone(),
+        };
+        tx.put(
+            REGISTRATION_KIND,
+            &registration_key,
+            Some(original_row.revision),
+            &serde_json::to_value(original).map_err(|_| EnrollmentError::Protocol)?,
+        )
+        .await
+        .map_err(|_| EnrollmentError::Unavailable)?;
+        if !tx
+            .session_active(&current.session.session_id)
+            .await
+            .map_err(|_| EnrollmentError::Unavailable)?
+        {
+            return Err(EnrollmentError::Authentication);
+        }
         tx.commit()
             .await
             .map_err(|_| EnrollmentError::Unavailable)?;

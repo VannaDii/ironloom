@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+/// Committed metadata from the separately owned OpenFGA PostgreSQL database.
+pub mod grant_changes;
+
 /// Managed per-role command artifacts; no other crate constructs private state paths.
 pub mod command_artifacts;
 

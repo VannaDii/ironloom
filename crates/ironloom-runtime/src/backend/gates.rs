@@ -13,11 +13,9 @@ use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::sync::watch;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const GATE_KIND: &str = "gate_execution";
-const CONTROL_INTERVAL: Duration = Duration::from_secs(1);
-const LEASE_INTERVAL: Duration = Duration::from_secs(10);
-const GATE_LEASE: Duration = Duration::from_secs(30);
 const NO_EXIT_CODE: i32 = -1;
 
 /// One exact configured required check and its confirmed, bounded observed result.
@@ -90,6 +88,13 @@ struct GateBinding {
     plan: PlanRevision,
     approval: PlanApproval,
 }
+struct GateExecution {
+    claim: DispatchLease,
+    binding: GateBinding,
+    run: AssignmentRun,
+    key: ActorId,
+    owner: owner_lease::LeaseWatch,
+}
 impl GateBinding {
     fn content(&self) -> SourceValidationContent {
         SourceValidationContent {
@@ -128,9 +133,20 @@ impl FactoryBackend {
         worker: WorkerId,
         content: SourceValidationContent,
     ) -> Result<AssignmentGateResults, ServiceError> {
-        tokio::spawn(async move { self.run_required_gates(claim, worker, content).await })
-            .await
-            .map_err(|_| ServiceError::Unavailable)?
+        tokio::spawn(
+            async move {
+                let owner = self.owner_leases.acquire(&self.store, &claim).await?;
+                let result = self
+                    .run_required_gates(claim, worker, content, owner.watch())
+                    .await;
+                owner.finish().await;
+                result
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
+        .await
+        .map_err(|_| ServiceError::Unavailable)?
     }
     /// Rechecks current original authority, exact plan/policy and content plus every saved confirmed
     /// process result before a later consumer uses this token. Historical results remain observations.
@@ -213,9 +229,10 @@ impl FactoryBackend {
     }
     async fn run_required_gates(
         self: Arc<Self>,
-        mut claim: DispatchLease,
+        claim: DispatchLease,
         worker: WorkerId,
         content: SourceValidationContent,
+        owner: owner_lease::LeaseWatch,
     ) -> Result<AssignmentGateResults, ServiceError> {
         self.require_assignment_validation_content(&claim, &worker, &content)
             .await?;
@@ -234,15 +251,11 @@ impl FactoryBackend {
                 // A sequence of checks shorter than the per-process renewal interval still owns
                 // one continuous claim. Renew at each boundary only after the current binding check.
                 self.require_gate_binding(&claim, &worker, &binding).await?;
-                claim = self
-                    .store
-                    .renew_claim(&claim, GATE_LEASE)
-                    .await
-                    .map_err(database)?;
+                owner.require_active()?;
             }
             let result = self
                 .clone()
-                .run_required_gate(&claim, &binding, &spec)
+                .run_required_gate(&claim, &binding, &spec, &owner)
                 .await?;
             gates.push(RequiredGateResult { spec, result });
         }
@@ -421,6 +434,57 @@ impl FactoryBackend {
         self.require_saved_gate_results(expected).await
     }
 
+    /// Rechecks ordinary drained-source gates before recording a confirmed delivery.
+    pub(super) async fn require_settled_publication_gates(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentGateResults,
+    ) -> Result<(), ServiceError> {
+        self.gate_authority_in_batch(
+            batch,
+            claim,
+            &expected.binding.worker,
+            &expected.content(),
+            Some(&expected.binding),
+            run,
+        )
+        .await?;
+        self.require_validation_record(batch, claim, &expected.content())
+            .await?;
+        self.require_saved_gate_results(expected).await
+    }
+    /// Retains current gate authority for only the exact original pending publication.
+    pub(super) async fn require_publication_gates(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentGateResults,
+        original: (&ActorId, &ActorId, &Value),
+    ) -> Result<(), ServiceError> {
+        self.gate_authority_in_batch(
+            batch,
+            claim,
+            &expected.binding.worker,
+            &expected.content(),
+            Some(&expected.binding),
+            run,
+        )
+        .await?;
+        self.require_publication_content(
+            batch,
+            claim,
+            &expected.content(),
+            original.0,
+            original.1,
+            original.2,
+        )
+        .await?;
+        self.require_saved_gate_results(expected).await
+    }
+
     /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
     /// retain their complete source-drain requirement and accept no caller-selected exclusion.
     pub(super) async fn require_integration_commit_gates(
@@ -472,14 +536,40 @@ impl FactoryBackend {
         claim: &DispatchLease,
         binding: &GateBinding,
         spec: &GateSpec,
+        owner: &owner_lease::LeaseWatch,
     ) -> Result<GateResult, ServiceError> {
+        let span = telemetry::assignment(claim);
+        async {
+
+            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::GATE);
+            let result = async {
+        let run = stored_run(
+            self.store
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        self.record_project_name(&run).await;
+        self.record_existing_worker(&run, &binding.worker).await;
+        let control = owner_control::OwnedControl::register(&self, claim, &run).await?;
+        let workspace = self.assignment_workspace(claim, &binding.worker).await?;
+        // Register native observation before the initial consuming digest check. Its action
+        // deadline is fixed; lease renewals never prolong source-observation capability.
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_millis(spec.timeout_ms.get()))
+            .ok_or(ServiceError::Unavailable)?;
+        let source = workspace
+            .observe_source(deadline)
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
         self.require_gate_binding(claim, &binding.worker, binding)
             .await?;
         let runner = self
             .command_runner
             .as_ref()
             .ok_or(ServiceError::Unavailable)?;
-        let workspace = self.assignment_workspace(claim, &binding.worker).await?;
         let key = gate_key(binding, spec)?;
         let paths = WorkerPaths::new(WorkerPathsData {
             assignment_id: claim.assignment_id.clone(),
@@ -551,6 +641,17 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
+        if let Err(error) = owner.require_active() {
+            self.observe_gate(
+                claim,
+                &run,
+                &key,
+                ProcessState::NotStarted,
+                Some(unavailable_gate()),
+            )
+            .await?;
+            return Err(error);
+        }
         let mut pending = match runner.prepare(launch).await {
             Ok(pending) => pending,
             Err(_) => {
@@ -601,11 +702,12 @@ impl FactoryBackend {
             let (batch, _, _) = self
                 .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
                 .await?;
+            owner.require_active()?;
             let result = owned_process::release_payload(&mut pending).await;
             drop(batch);
             result
-        }
-        .await;
+        };
+        let release = tokio::select! { biased; _=owner.lost()=>Err(ServiceError::Conflict),result=release=>result };
         if let Err(error) = release {
             let stopped = owned_process::stop_namespace(&mut pending, &identity, &namespace).await;
             self.observe_gate(
@@ -641,16 +743,21 @@ impl FactoryBackend {
             sink,
         ));
         let maintain = tokio::spawn(self.clone().maintain_gate(
-            claim.clone(),
-            binding.clone(),
-            run.clone(),
-            key.clone(),
+            GateExecution {
+                claim: claim.clone(),
+                binding: binding.clone(),
+                run: run.clone(),
+                key: key.clone(),
+                owner: owner.clone(),
+            },
+            control,
+            source,
             cancel,
             completed,
         ));
         let observed = monitor.await;
         done.send_replace(true);
-        let _ = maintain.await;
+        let source_changed = maintain.await.unwrap_or(true);
         let outcome = match observed {
             Ok(Ok(outcome)) => outcome,
             _ => {
@@ -681,9 +788,18 @@ impl FactoryBackend {
         let result = observation.result.clone();
         self.observe_gate(claim, &run, &key, ProcessState::Stopped, Some(observation))
             .await?;
+        if source_changed {
+            self.invalidate_observed_source(claim, &binding.worker, &binding.content())
+                .await?;
+            return Err(ServiceError::Conflict);
+        }
         self.require_gate_binding(claim, &binding.worker, binding)
             .await?;
         Ok(result)
+            }.await;
+            match &result { Ok(gate) if gate.status != GateStatus::Passed => measurement.failed("gate_failed"), _ => telemetry::finish(measurement, &result) }
+            result
+        }.instrument(span).await
     }
     async fn observe_gate(
         &self,
@@ -694,7 +810,7 @@ impl FactoryBackend {
         outcome: Option<GateObservation>,
     ) -> Result<(), ServiceError> {
         let mut batch = self.gate_observation_batch(run).await?;
-        batch
+        let mut changed = batch
             .observe_process(claim, key, state)
             .await
             .map_err(database)?;
@@ -713,22 +829,32 @@ impl FactoryBackend {
             {
                 return Err(ServiceError::Conflict);
             }
-            record.outcome = outcome;
-            batch
-                .put(
-                    GATE_KIND,
-                    key,
-                    Some(&claim.project_id),
-                    Some(&actor(claim.assignment_id.as_str())?),
-                    Some(saved.revision),
-                    &value(&record)?,
-                )
-                .await
-                .map_err(database)?;
-            batch
+            if outcome.is_some() {
+                record.outcome = outcome;
+                batch
+                    .put(
+                        GATE_KIND,
+                        key,
+                        Some(&claim.project_id),
+                        Some(&actor(claim.assignment_id.as_str())?),
+                        Some(saved.revision),
+                        &value(&record)?,
+                    )
+                    .await
+                    .map_err(database)?;
+                changed = true;
+            }
+            changed |= batch
                 .release_paths(claim, &PathOperation::Process(key.clone()))
                 .await
                 .map_err(database)?;
+        }
+        if changed {
+            let changes = batch
+                .dispatch_changes(&claim.assignment_id)
+                .await
+                .map_err(database)?;
+            batch.append_changes(&changes).await.map_err(database)?;
         }
         (*batch)
             .commit(&serde_json::json!({"process":key,"state":state.name()}))
@@ -736,40 +862,170 @@ impl FactoryBackend {
             .map_err(database)?;
         Ok(())
     }
+    // Control observations admit no effect. Capture exact metadata under the existing locks, then
+    // release them before external permission I/O so the original owner's renewal can progress.
+    async fn observe_gate_control(
+        &self,
+        claim: &DispatchLease,
+        binding: &GateBinding,
+    ) -> Result<(), ServiceError> {
+        let id = actor(claim.assignment_id.as_str())?;
+        let run = stored_run(
+            self.store
+                .get("assignment", &id)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        let mut batch = self.gate_observation_batch(&run).await?;
+        batch.lock_configuration().await.map_err(database)?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        let run = stored_run(
+            batch
+                .get("assignment", &id)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        let snapshot = conversations::stored_snapshot(
+            batch
+                .get("conversation", &actor(run.conversation_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &run.conversation_id,
+        )?;
+        if snapshot.active_assignment_id.as_ref() != Some(&claim.assignment_id)
+            || snapshot.session.active_turn_id.as_ref() != Some(&run.turn_id)
+            || !snapshot.pending_questions.is_empty()
+            || snapshot.plan.as_ref() != Some(&binding.plan)
+            || snapshot.approval.as_ref() != Some(&binding.approval)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        self.require_current_plan_validation(&mut batch, &binding.plan)
+            .await?;
+        self.require_validation_record(&mut batch, claim, &binding.content())
+            .await?;
+        batch
+            .require_source_frozen(claim, binding.freeze_revision)
+            .await
+            .map_err(database)?;
+        if !batch
+            .session_active(&run.origin_session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(forbidden());
+        }
+        drop(batch);
+        self.workspace_authority(claim, &binding.worker, &run)
+            .await?;
+        self.require(
+            &binding.approval.approved_by,
+            Resource::new(ResourceData {
+                kind: ResourceKind::Project,
+                id: actor(run.project_id.as_str())?,
+                project_id: Some(run.project_id.clone()),
+            })
+            .map_err(ServiceError::Validation)?,
+            Permission::Approve,
+        )
+        .await?;
+        self.store.observe_claim(claim).await.map_err(database)?;
+        Ok(())
+    }
     async fn maintain_gate(
         self: Arc<Self>,
-        mut claim: DispatchLease,
-        binding: GateBinding,
-        run: AssignmentRun,
-        key: ActorId,
+        execution: GateExecution,
+        mut control: owner_control::OwnedControl,
+        mut source: ironloom_worktrees::observation::SourceObservation,
         cancel: watch::Sender<bool>,
         mut done: watch::Receiver<bool>,
-    ) {
-        let mut interval = tokio::time::interval(CONTROL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut renewed = tokio::time::Instant::now();
+    ) -> bool {
+        use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+        use owner_control::OwnerWake;
+        let GateExecution {
+            claim,
+            binding,
+            run,
+            key,
+            owner,
+        } = execution;
+        enum Work {
+            Recorded,
+            Expired,
+            Invalidated,
+        }
+        let mut work = FuturesUnordered::new();
+        let mut guard: Option<BoxFuture<'static, Result<(), ServiceError>>> = None;
+        let mut dirty = true;
+        let mut stopping = false;
+        let mut source_changed = false;
         loop {
-            tokio::select! {_=done.changed()=>return,_=interval.tick()=>{}}
-            let check = async {
-                self.require_gate_binding(&claim, &binding.worker, &binding)
-                    .await?;
-                if renewed.elapsed() >= LEASE_INTERVAL {
-                    claim = self
-                        .store
-                        .renew_claim(&claim, GATE_LEASE)
-                        .await
-                        .map_err(database)?;
-                    renewed = tokio::time::Instant::now();
-                }
-                Ok::<(), ServiceError>(())
+            if dirty && !stopping {
+                dirty = false;
+                // Only a superseded read-only observation is cancelled. Admitted cancellation,
+                // content invalidation and other durable effects remain in their owned work set.
+                drop(guard.take());
+                let service = self.clone();
+                let original = claim.clone();
+                let binding = binding.clone();
+                guard = Some(
+                    async move { service.observe_gate_control(&original, &binding).await }.boxed(),
+                );
+            }
+            let stop = tokio::select! {
+                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}break;},
+                _=owner.lost(), if !stopping=>true,
+                _=source.changed(), if !source_changed => {
+                    source_changed=true;
+                    let service=self.clone(); let original=claim.clone(); let binding=binding.clone();
+                    work.push(async move { let _=service.invalidate_observed_source(&original,&binding.worker,&binding.content()).await; Work::Invalidated }.boxed());
+                    true
+                },
+                wake=control.next()=>match wake {
+                    OwnerWake::Recheck=>{dirty=true;false},
+                    OwnerWake::Stop=>true,
+                    OwnerWake::Expired(original)=>{ let store=self.store.clone(); work.push(async move {let _=store.expire_claim(&original).await;Work::Expired}.boxed());true },
+                },
+                result=async {match &mut guard {Some(guard)=>guard.await,None=>std::future::pending().await}}=>{guard=None;result.is_err()},
+                result=work.next(), if !work.is_empty()=>match result {
+                    Some(Work::Recorded|Work::Expired|Work::Invalidated)|None=>false,
+                },
             };
-            let checked = tokio::select! {_=done.changed()=>return,result=check=>result};
-            if checked.is_err() {
+            if stop && !stopping {
+                stopping = true;
+                drop(guard.take());
                 cancel.send_replace(true);
-                tokio::select! {_=done.changed()=>{},_=self.observe_gate(&claim,&run,&key,ProcessState::CancellationRequested,None)=>{}}
-                return;
+                let service = self.clone();
+                let original = claim.clone();
+                let run = run.clone();
+                let key = key.clone();
+                work.push(
+                    async move {
+                        let _ = service
+                            .observe_gate(
+                                &original,
+                                &run,
+                                &key,
+                                ProcessState::CancellationRequested,
+                                None,
+                            )
+                            .await;
+                        Work::Recorded
+                    }
+                    .boxed(),
+                );
             }
         }
+        // Drop pending database guards before terminal observation; close the original native wait.
+        drop(guard);
+        drop(work);
+        let close_failed = source.close().await.is_err();
+        source_changed || close_failed
     }
 }
 fn gate_key(binding: &GateBinding, spec: &GateSpec) -> Result<ActorId, ServiceError> {

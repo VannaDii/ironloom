@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/PublicationDestinationData",
+  "$defs": {
+    "BranchName": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Git branch reference.",
+      "type": "string",
+      "minLength": 1
+    },
+    "CredentialId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom CredentialId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "PublicationDestinationData": {
+      "description": "Unchecked construction draft for `PublicationDestination`; validate before use.",
+      "type": "object",
+      "properties": {
+        "base_branch": {
+          "description": "Exact base branch for the proposed pull request.",
+          "$ref": "#/$defs/BranchName"
+        },
+        "branch": {
+          "description": "Exact branch to publish; never inferred from the imported repository.",
+          "$ref": "#/$defs/BranchName"
+        },
+        "credential_id": {
+          "description": "Protected credential reference; saving this value never exposes or uses its secret.",
+          "$ref": "#/$defs/CredentialId"
+        },
+        "repository": {
+          "description": "Exact GitHub owner/repository selected by the project manager.",
+          "$ref": "#/$defs/RepositorySlug"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "credential_id",
+        "branch",
+        "base_branch"
+      ]
+    },
+    "RepositorySlug": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated `owner/repository` GitHub repository slug.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

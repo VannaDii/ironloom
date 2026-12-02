@@ -37,6 +37,15 @@ fn destinations(
             selected.insert((credential.clone(), destination));
         }
     }
+    if let Some(destination) = configuration
+        .publication
+        .as_ref()
+        .and_then(|publication| publication.destination.as_ref())
+    {
+        let target = serde_json::to_string(&("publication", &destination.repository))
+            .map_err(|_| ServiceError::Unavailable)?;
+        selected.insert((destination.credential_id.clone(), target));
+    }
     Ok(selected)
 }
 

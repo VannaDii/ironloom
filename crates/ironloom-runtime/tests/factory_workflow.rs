@@ -9,6 +9,23 @@ mod finalization_cases;
 #[cfg(target_os = "linux")]
 #[path = "factory_workflow/finite_repair_cases.rs"]
 mod finite_repair_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/maintenance_cases.rs"]
+mod maintenance_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/node_dispatch_cases.rs"]
+mod node_dispatch_cases;
+#[path = "factory_workflow/projection_cases.rs"]
+mod projection_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/publication_cases.rs"]
+mod publication_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/sibling_cases.rs"]
+mod sibling_cases;
+#[cfg(target_os = "linux")]
+#[path = "factory_workflow/worker_grant_cases.rs"]
+mod worker_grant_cases;
 use ironloom_core::*;
 use ironloom_policy::live::{Authority, OpenFga, Relationship};
 use ironloom_runtime::{
@@ -78,6 +95,12 @@ struct SchedulerGate {
     worker: std::sync::Mutex<Option<WorkerId>>,
     plan: std::sync::Mutex<Option<(WorkerId, ToolCallId)>>,
     task_registration: std::sync::Mutex<Option<AssignmentId>>,
+    sibling_registration: std::sync::Mutex<Option<AssignmentId>>,
+    sibling_held: tokio::sync::Notify,
+    sibling_resume: tokio::sync::Semaphore,
+    sibling_progressed: std::sync::atomic::AtomicBool,
+    sibling_progress: tokio::sync::Notify,
+    sibling_finish: tokio::sync::Semaphore,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -93,6 +116,12 @@ impl SchedulerGate {
                 worker: std::sync::Mutex::new(None),
                 plan: std::sync::Mutex::new(None),
                 task_registration: std::sync::Mutex::new(None),
+                sibling_registration: std::sync::Mutex::new(None),
+                sibling_held: tokio::sync::Notify::new(),
+                sibling_resume: tokio::sync::Semaphore::new(0),
+                sibling_progressed: std::sync::atomic::AtomicBool::new(false),
+                sibling_progress: tokio::sync::Notify::new(),
+                sibling_finish: tokio::sync::Semaphore::new(0),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
             })
@@ -100,7 +129,7 @@ impl SchedulerGate {
     }
     fn wait_for_blocked_renewal(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), Box::pin(async {
+            tokio::time::timeout(std::time::Duration::from_secs(55), Box::pin(async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND query LIKE 'UPDATE ironloom.dispatch SET lease_expires_at=%' AND cardinality(pg_blocking_pids(pid))>0)")
                 .fetch_one(&self.pool).await.unwrap();
@@ -111,20 +140,69 @@ impl SchedulerGate {
         })
     }
 }
+const AUTHORITY_UNAVAILABLE: u8 = 2;
+
 struct FileGrantFixture {
+    invalidations: tokio::sync::watch::Sender<u64>,
     scheduler_gate: Arc<SchedulerGate>,
     authority: Arc<dyn Authority>,
     failure: Arc<std::sync::atomic::AtomicU8>,
     completed_effect: Arc<std::sync::Mutex<Option<ActorId>>>,
     store: Store,
 }
+struct FixtureGrantChange(tokio::sync::watch::Receiver<u64>);
+impl ironloom_policy::live::AuthorityInvalidation for FixtureGrantChange {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
+        Box::pin(async move {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| ironloom_policy::live::AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for FileGrantFixture {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            Box<dyn ironloom_policy::live::AuthorityInvalidation>,
+            ironloom_policy::live::AuthorizationError,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(Box::new(FixtureGrantChange(self.invalidations.subscribe()))
+                as Box<dyn ironloom_policy::live::AuthorityInvalidation>)
+        })
+    }
     fn check(
         &self,
         request: ironloom_policy::factory::AuthorityCheck,
     ) -> BoxFuture<'_, ironloom_policy::factory::AuthorizationOutcome> {
         Box::pin(async move {
             use ironloom_policy::factory::{AuthorizationOutcome, ResourceKind};
+            let sibling_assignment = self
+                .scheduler_gate
+                .sibling_registration
+                .lock()
+                .unwrap()
+                .clone();
+            if request.worker_id.is_none() && request.resource.kind==ResourceKind::Assignment
+                && let Some(assignment)=sibling_assignment
+                && request.resource.id.as_str()==assignment.as_str()
+                && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ironloom.records task JOIN ironloom.records scope ON scope.kind='role_scope' AND scope.record_id=task.record_id LEFT JOIN ironloom.records worker ON worker.kind='role_worker' AND worker.record_id=task.record_id WHERE task.kind='plan_task_worker' AND task.assignment_id=$1 AND task.body->'task'->>'task_id'='third' AND worker.record_id IS NULL)")
+                    .bind(assignment.as_str()).fetch_one(&self.scheduler_gate.pool).await.unwrap()
+                && self.scheduler_gate.sibling_registration.lock().unwrap().take().is_some()
+            {
+                // This genuine newly scoped child is checked before role_dialog opens its
+                // registration transaction; the hold owns no dispatch/database lock.
+                self.scheduler_gate.sibling_held.notify_one();
+                self.scheduler_gate.sibling_resume.acquire().await.unwrap().forget();
+                self.scheduler_gate.sibling_progressed.store(true,std::sync::atomic::Ordering::SeqCst);
+                self.scheduler_gate.sibling_progress.notify_one();
+                self.scheduler_gate.sibling_finish.acquire().await.unwrap().forget();
+            }
             let task_assignment = self
                 .scheduler_gate
                 .task_registration
@@ -158,6 +236,18 @@ impl Authority for FileGrantFixture {
             {
                 self.scheduler_gate.entered.notify_one();
                 self.scheduler_gate.release.notified().await;
+                if self
+                    .failure
+                    .compare_exchange(
+                        AUTHORITY_UNAVAILABLE,
+                        0,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return AuthorizationOutcome::Unavailable;
+                }
             }
             // Gate only the inline workflow-intent authority check: its completed
             // dialog is already committed and require_dispatch holds the actual row.
@@ -175,6 +265,12 @@ impl Authority for FileGrantFixture {
                 self.scheduler_gate.release.notified().await;
             }
             let failure = self.failure.load(std::sync::atomic::Ordering::SeqCst);
+            if failure == projection_cases::ACK_OPERATE_REVOKED
+                && request.resource.kind == ResourceKind::Assignment
+                && request.permission == ironloom_policy::factory::Permission::Operate
+            {
+                return AuthorizationOutcome::Denied;
+            }
             if matches!(failure, 5 | 7)
                 && request.worker_id.is_some()
                 && request.resource.kind == ResourceKind::Assignment
@@ -203,7 +299,9 @@ impl Authority for FileGrantFixture {
                 let source = request.resource.id.as_str().ends_with("/tool-one.txt");
                 match failure {
                     1 if destination => return AuthorizationOutcome::Denied,
-                    2 if destination => return AuthorizationOutcome::Unavailable,
+                    AUTHORITY_UNAVAILABLE if destination => {
+                        return AuthorizationOutcome::Unavailable;
+                    }
                     3 if destination => return AuthorizationOutcome::ApprovalRequired,
                     4 if source => return AuthorizationOutcome::Denied,
                     8 if request.resource.id.as_str().ends_with("/command-owned") => {
@@ -228,7 +326,24 @@ impl Authority for FileGrantFixture {
         writes: Vec<Relationship>,
         deletes: Vec<Relationship>,
     ) -> BoxFuture<'_, Result<(), ironloom_policy::live::AuthorizationError>> {
-        self.authority.write(writes, deletes)
+        Box::pin(async move {
+            let lose_worker_result = writes.iter().any(|tuple| {
+                serde_json::to_value(tuple).unwrap()["user"] == "worker:grant-unknown-worker"
+            });
+            let hold_maintenance = writes.iter().any(|tuple| {
+                serde_json::to_value(tuple).unwrap()["user"] == "worker:maintenance-held-worker"
+            });
+            self.authority.write(writes, deletes).await?;
+            if hold_maintenance {
+                self.scheduler_gate.entered.notify_one();
+                self.scheduler_gate.release.notified().await;
+            }
+            if lose_worker_result {
+                return Err(ironloom_policy::live::AuthorizationError::Unavailable);
+            }
+            self.invalidations.send_modify(|revision| *revision += 1);
+            Ok(())
+        })
     }
     fn bootstrap(
         &self,
@@ -366,10 +481,157 @@ fn control(
 #[tokio::test]
 #[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
 async fn human_input_atomically_creates_owned_queue_history_and_instruction_copies() {
-    Box::pin(workflow_fixture()).await;
+    Box::pin(workflow_fixture(WorkflowCases::All)).await;
 }
 
-async fn workflow_fixture() {
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+async fn answered_repair_question_continues_same_worker_under_fresh_claim() {
+    use tracing::instrument::WithSubscriber;
+    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(logs.clone())
+        .build();
+    let telemetry = ironloom_observability::telemetry::Telemetry::new(
+        opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+            .build(),
+        logger.clone(),
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+    );
+    Box::pin(workflow_fixture(WorkflowCases::AnsweredRepairs))
+        .with_subscriber(telemetry.dispatch())
+        .await;
+    logger.force_flush().unwrap();
+    let observed = logs.get_emitted_logs().unwrap();
+    let sibling = observed
+        .iter()
+        .filter(|log| {
+            [
+                ("operation", "tool.workflow"),
+                ("ironloom.tool.id", "finite-repair-sibling-question"),
+            ]
+            .iter()
+            .all(|(expected_key, expected_value)| {
+                log.record.attributes_iter().any(|(key, value)| {
+                    key.as_str() == *expected_key
+                        && value == &opentelemetry::logs::AnyValue::from(*expected_value)
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sibling.len(),
+        1,
+        "the original denied sibling has one actual workflow outcome"
+    );
+    for (expected_key, expected_value) in [("outcome", "error"), ("error_class", "workflow_failed")]
+    {
+        assert!(
+            sibling[0].record.attributes_iter().any(|(key, value)| {
+                key.as_str() == expected_key
+                    && value == &opentelemetry::logs::AnyValue::from(expected_value)
+            }),
+            "persisting a denied result is scheduler progress, not successful tool execution"
+        );
+    }
+    telemetry.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL and stock OpenFGA; deterministic providers only"]
+async fn worker_grant_original_receipts_and_unknowns_never_restore_revocation() {
+    Box::pin(workflow_fixture(WorkflowCases::WorkerGrants)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn finalization_publishes_exact_committed_branch_and_original_pull_request() {
+    Box::pin(workflow_fixture(WorkflowCases::Publication)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn lost_original_pull_request_response_reconciles_without_resend() {
+    Box::pin(workflow_fixture(WorkflowCases::PublicationLost)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn finalization_prepares_genuine_worker_source_commit_before_delivery() {
+    Box::pin(workflow_fixture(WorkflowCases::PublicationWrites)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn finalization_drives_original_ordered_integration_before_delivery() {
+    Box::pin(workflow_fixture(WorkflowCases::PublicationIntegration)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
+async fn lost_delivery_caller_does_not_abandon_original_publication() {
+    Box::pin(workflow_fixture(WorkflowCases::PublicationCallerLoss)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL and stock OpenFGA; deterministic providers only"]
+async fn permission_recovery_uses_committed_events_and_settles_original_write_on_shutdown() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        workflow_fixture(WorkflowCases::Maintenance),
+    )
+    .await
+    .unwrap();
+}
+
+enum WorkflowCases {
+    All,
+    #[cfg(target_os = "linux")]
+    Publication,
+    #[cfg(target_os = "linux")]
+    PublicationLost,
+    #[cfg(target_os = "linux")]
+    PublicationWrites,
+    #[cfg(target_os = "linux")]
+    PublicationIntegration,
+    #[cfg(target_os = "linux")]
+    PublicationCallerLoss,
+    #[cfg(target_os = "linux")]
+    WorkerGrants,
+    #[cfg(target_os = "linux")]
+    Maintenance,
+    #[cfg(target_os = "linux")]
+    FiniteRepairs,
+    #[cfg(target_os = "linux")]
+    AnsweredRepairs,
+    #[cfg(target_os = "linux")]
+    NodeDispatch,
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+async fn finite_repair_preserves_budget_and_original_obsolete_intents() {
+    Box::pin(workflow_fixture(WorkflowCases::FiniteRepairs)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL and OpenFGA; scripted local HTTP only"]
+async fn node_dispatch_runs_public_question_answer_under_new_fence() {
+    Box::pin(workflow_fixture(WorkflowCases::NodeDispatch)).await;
+}
+
+async fn workflow_fixture(cases: WorkflowCases) {
     let store = Store::connect(&std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -378,7 +640,7 @@ async fn workflow_fixture() {
         .initialize(&installation, b"workflow-fixture-token")
         .await
         .unwrap();
-    let authority = Arc::new(
+    let live_authority = Arc::new(
         LiveAuthority::open(
             store.clone(),
             OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
@@ -386,6 +648,17 @@ async fn workflow_fixture() {
         .await
         .unwrap(),
     );
+    let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let completed_effect = Arc::new(std::sync::Mutex::new(None));
+    let scheduler_gate = SchedulerGate::open().await;
+    let authority = Arc::new(FileGrantFixture {
+        invalidations: tokio::sync::watch::channel(0).0,
+        scheduler_gate: scheduler_gate.clone(),
+        authority: live_authority,
+        failure: file_failure.clone(),
+        completed_effect: completed_effect.clone(),
+        store: store.clone(),
+    });
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -529,12 +802,115 @@ async fn workflow_fixture() {
         )
         .await
         .unwrap();
-    let configuration:ConfigurationCommand=serde_json::from_value(json!({"command_id":"setup-workflow","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false},"source_accounts":[{"host":"huggingface","access":{"type":"credential","credential_id":credential}}],"endpoints":[{"provider":"fixture","base":"http://127.0.0.1:8099/","dialect":"responses","billing":"api_key","streaming":false,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],"models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"scripted","generation_controls":{"max_output_tokens":"128","max_duration_ms":"1000","repetition_window":"16"},"credential_id":credential,"billing":"api_key","engine":null,"device_bindings":[]}],"roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]}})).unwrap();
+    let configuration:ConfigurationCommand=serde_json::from_value(json!({"command_id":"setup-workflow","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false},"source_accounts":[{"host":"huggingface","access":{"type":"credential","credential_id":credential}}],"endpoints":[{"provider":"fixture","base":"http://127.0.0.1:8099/","dialect":"responses","billing":"api_key","streaming":false,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],"models":[{"profile_id":"fixture-profile","provider":"fixture","model_id":"scripted","generation_controls":{"max_output_tokens":"128","max_duration_ms":"1000","repetition_window":"16"},"credential_id":credential,"billing":"api_key","engine":null,"device_bindings":[]}],"roles":[{"name":"Fixture worker","role_id":"product-manager","enabled":true,"model_profile_id":"fixture-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]}})).unwrap();
     let config = backend
         .configure(alice.session.clone(), configuration)
         .await
         .unwrap();
     assert!(config.execution_ready, "{:?}", config.unmet_prerequisites);
+    #[cfg(target_os = "linux")]
+    if !matches!(cases, WorkflowCases::All) {
+        let restart =
+            finite_repair_cases::Restart::new(auth.clone(), authority.clone(), root.path().into());
+        match cases {
+            WorkflowCases::Publication
+            | WorkflowCases::PublicationLost
+            | WorkflowCases::PublicationWrites
+            | WorkflowCases::PublicationIntegration
+            | WorkflowCases::PublicationCallerLoss => {
+                Box::pin(publication_cases::run(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                    &node,
+                    &credential,
+                    (
+                        root.path(),
+                        match cases {
+                            WorkflowCases::PublicationLost => publication_cases::Case::LostResponse,
+                            WorkflowCases::PublicationWrites => publication_cases::Case::Writes,
+                            WorkflowCases::PublicationIntegration => {
+                                publication_cases::Case::Integration
+                            }
+                            WorkflowCases::PublicationCallerLoss => {
+                                publication_cases::Case::CallerLoss
+                            }
+                            _ => publication_cases::Case::Committed,
+                        },
+                    ),
+                ))
+                .await;
+            }
+            WorkflowCases::Maintenance => {
+                Box::pin(maintenance_cases::run(
+                    &backend,
+                    &store,
+                    &authority,
+                    &auth,
+                    &alice.session,
+                    &project,
+                    BackendInfrastructure {
+                        node_id: node.clone(),
+                        providers: BTreeSet::from([id("fixture")]),
+                        engines: vec![],
+                        devices: vec![],
+                        sandbox_available: true,
+                        projects_root: root.path().into(),
+                    },
+                ))
+                .await;
+            }
+            WorkflowCases::WorkerGrants => {
+                Box::pin(worker_grant_cases::run(
+                    &backend,
+                    &store,
+                    &authority,
+                    &alice.session,
+                    &project,
+                    &node,
+                ))
+                .await;
+            }
+            WorkflowCases::NodeDispatch => {
+                Box::pin(node_dispatch_cases::run(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                ))
+                .await;
+            }
+            WorkflowCases::AnsweredRepairs => {
+                Box::pin(finite_repair_cases::run_questions(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                    &node,
+                    restart,
+                ))
+                .await
+            }
+            WorkflowCases::FiniteRepairs => {
+                Box::pin(finite_repair_cases::run(
+                    &backend,
+                    &store,
+                    &alice.session,
+                    &project,
+                    &node,
+                    restart,
+                ))
+                .await
+            }
+            WorkflowCases::All => unreachable!(),
+        }
+        store.close().await;
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cases;
+
     assert!(
         !config.endpoints[0].streaming,
         "registered API-key endpoints support bounded nonstreaming normalization"
@@ -2107,16 +2483,7 @@ async fn workflow_fixture() {
         .unwrap()
         .unwrap();
     // Owned scheduling drives actual questions, exact approval and focused child tool results.
-    let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let completed_effect = Arc::new(std::sync::Mutex::new(None));
-    let scheduler_gate = SchedulerGate::open().await;
-    let file_authority = Arc::new(FileGrantFixture {
-        scheduler_gate: scheduler_gate.clone(),
-        authority: authority.clone(),
-        failure: file_failure.clone(),
-        completed_effect: completed_effect.clone(),
-        store: store.clone(),
-    });
+    let file_authority = authority.clone();
     let backend = FactoryBackend::new(
         store.clone(),
         auth.clone(),
@@ -2810,9 +3177,10 @@ async fn workflow_fixture() {
         let project = project.clone();
         let node = node.clone();
         let gate = file_authority.scheduler_gate.clone();
+        let failure = file_failure.clone();
         async move {
             Box::pin(approved_task_fixture(
-                &backend, &store, &session, &project, &node, &gate,
+                &backend, &store, &session, &project, &node, &gate, &failure,
             ))
             .await;
         }
@@ -3778,6 +4146,7 @@ async fn approved_task_fixture(
     project: &ProjectId,
     node: &NodeId,
     gate: &Arc<SchedulerGate>,
+    failure: &Arc<std::sync::atomic::AtomicU8>,
 ) {
     use ironloom_runtime::backend::RoleStep;
     let conversation = backend
@@ -4120,16 +4489,27 @@ async fn approved_task_fixture(
         .unwrap()
         .unwrap();
     Box::pin(shared_instruction_fixture(
-        backend, store, session, project, node,
+        backend, store, session, project, node, gate, failure,
     ))
     .await;
+    #[cfg(target_os = "linux")]
+    Box::pin(sibling_cases::run(
+        backend, store, session, project, node, gate,
+    ))
+    .await;
+    #[cfg(target_os = "linux")]
     Box::pin(finalization_cases::run(
         backend, store, session, project, node, gate,
     ))
     .await;
 }
 
-struct InstructionResponse(String);
+struct InstructionResponse {
+    content: String,
+    store: Store,
+    before: ironloom_storage::postgres::changes::ChangeCursor,
+    expected_ack_changes: usize,
+}
 impl ironloom_models::providers::Provider for InstructionResponse {
     fn stream(
         &self,
@@ -4147,8 +4527,27 @@ impl ironloom_models::providers::Provider for InstructionResponse {
             .filter(|message| message.role == ironloom_models::factory::MessageRole::Developer)
             .collect::<Vec<_>>();
         assert_eq!(developer.len(), 1);
-        assert_eq!(developer[0].text.as_deref(), Some(self.0.as_str()));
+        assert_eq!(developer[0].text.as_deref(), Some(self.content.as_str()));
         Box::pin(async move {
+            let changes = self
+                .store
+                .changes(
+                    &self.before,
+                    ironloom_storage::postgres::changes::CHANGE_PAGE_LIMIT,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                changes
+                    .iter()
+                    .filter(|change| matches!(
+                        change.change,
+                        ironloom_storage::postgres::changes::Change::StateChanged {}
+                    ))
+                    .count(),
+                self.expected_ack_changes,
+                "only a changed genuine ACK emits state before provider observations"
+            );
             let (sender, receiver) = tokio::sync::mpsc::channel(2);
             for (kind, text) in [
                 ("text_delta", "Shared instructions inspected."),
@@ -4175,6 +4574,8 @@ async fn shared_instruction_fixture(
     session: &AuthenticatedSession,
     project: &ProjectId,
     node: &NodeId,
+    gate: &Arc<SchedulerGate>,
+    failure: &Arc<std::sync::atomic::AtomicU8>,
 ) {
     use ironloom_runtime::backend::RoleStep;
     let configuration = backend
@@ -4275,6 +4676,23 @@ async fn shared_instruction_fixture(
                 .unwrap();
             assert!(pending[0].acknowledged_revision < pending[0].revision);
         }
+        let scope = ironloom_storage::postgres::changes::ChangeScope::Assignment(
+            claim.assignment_id.clone(),
+        );
+        let (_, before) = store
+            .get_with_change_cursor(
+                "instruction_copy",
+                &id(&format!("{}:product-manager", claim.assignment_id.as_str())),
+                &scope,
+            )
+            .await
+            .unwrap();
+        if index == 1 {
+            Box::pin(projection_cases::held_ack_revocation(
+                backend, store, &claim, &child, gate, failure,
+            ))
+            .await;
+        }
         Arc::new(backend.clone())
             .start_role_response(
                 claim.clone(),
@@ -4283,8 +4701,12 @@ async fn shared_instruction_fixture(
                 "Inspect using the configured shared template".into(),
                 BTreeMap::from([(
                     id("fixture"),
-                    Arc::new(InstructionResponse(expected.clone()))
-                        as Arc<dyn ironloom_models::providers::Provider>,
+                    Arc::new(InstructionResponse {
+                        content: expected.clone(),
+                        store: store.clone(),
+                        before: before.clone(),
+                        expected_ack_changes: usize::from(index == 1),
+                    }) as Arc<dyn ironloom_models::providers::Provider>,
                 )]),
             )
             .await

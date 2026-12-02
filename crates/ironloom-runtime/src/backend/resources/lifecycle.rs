@@ -38,11 +38,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
     /// Keeps original physical execution protected after its owned stream ends without confirmation.
     /// An ID rejected before dispatch has no execution to mark; confirmed stopped/completed IDs
@@ -68,11 +65,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     /// Returns a renewal cadence derived only from this service's explicit residency lease.
@@ -80,8 +74,7 @@ impl FactoryBackend {
     pub fn engine_residency_renewal_interval(&self) -> Result<std::time::Duration, ServiceError> {
         const RENEWALS_PER_LEASE: u64 = 3;
         let local = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?;
         Ok(std::time::Duration::from_millis(
             (local.owner_lease_ms.get() / RENEWALS_PER_LEASE).max(1),
@@ -121,11 +114,8 @@ impl FactoryBackend {
             loads: catalog.loads.clone(),
         })
         .map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 
     /// Records an actual owned engine load result before checking whether its caller may use it.
@@ -181,11 +171,8 @@ impl FactoryBackend {
         }
         .map_err(|_| ServiceError::Conflict)?;
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)?;
+        self.commit_resource_catalog(transaction, previous, &catalog)
+            .await?;
         if expired {
             Err(ServiceError::Conflict)
         } else {
@@ -201,8 +188,7 @@ impl FactoryBackend {
         admission: &EngineLoadAdmission,
     ) -> Result<EngineLoadAdmission, ServiceError> {
         let local = self
-            .local_resources
-            .as_ref()
+            .selected_local_resources()
             .ok_or(ServiceError::Unavailable)?;
         let mut transaction = self.store.resource_observation().await.map_err(database)?;
         let (previous, catalog) = resource_state(&mut transaction).await?;
@@ -221,11 +207,8 @@ impl FactoryBackend {
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
         let resident = original_resident(&catalog, admission, &self.infrastructure.node_id)?;
         let result = super::authority::allocation(&catalog.ledger, resident)?;
-        transaction
-            .save(previous, &value(&catalog)?)
-            .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)?;
+        self.commit_resource_catalog(transaction, previous, &catalog)
+            .await?;
         Ok(result)
     }
 
@@ -244,11 +227,8 @@ impl FactoryBackend {
             .uncertain(&admission.resident_id, &admission.owner)
             .map_err(|_| ServiceError::Conflict)?;
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
-        transaction
-            .save(previous, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, previous, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 }
 

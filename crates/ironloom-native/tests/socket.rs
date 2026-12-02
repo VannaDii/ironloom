@@ -222,7 +222,7 @@ async fn websocket_replays_durable_reply_without_repeating_dispatch_after_discon
     for _ in 0..2 {
         assert!(matches!(
             adapter.connect(enrollment(&base), token.clone()).await,
-            Err(RelayError::Unavailable)
+            Err(RelayError::ConnectionLost { .. })
         ));
     }
     let outputs = server.await.unwrap();
@@ -307,7 +307,7 @@ async fn slow_rpc_does_not_block_websocket_pings_or_lose_durable_reply() {
     let (_stop, token) = watch::channel(false);
     assert!(matches!(
         adapter.connect(enrollment(&base), token).await,
-        Err(RelayError::Unavailable)
+        Err(RelayError::ConnectionLost { .. })
     ));
     server.await.unwrap();
     assert_eq!(rpc.calls.load(Ordering::SeqCst), 1);

@@ -7,11 +7,10 @@ use ironloom_queue::factory::ExecutionState;
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use ironloom_workers::factory::{StreamKind, WorkerEvent, WorkerEventData};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use tracing::Instrument;
 
 const RESOURCE_WAIT: &str = "assignment_resource_wait";
 const WAKE_PAGE_SIZE: i64 = 100;
-const DRAIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Exact already-checked refusal context; wake checks never use it as allocation authority.
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,7 +64,7 @@ impl Wire for ResourceWait {
         Ok((*decode::<validation::Validated<Self>>(bytes)?).clone())
     }
 }
-/// One bounded service poll; blocked waits retain their original ownership and explanation.
+/// One bounded event-triggered service page; blocked waits retain their original ownership and explanation.
 #[derive(Debug)]
 pub struct ResourceWakeProgress {
     /// Continue after this assignment when another bounded page may remain.
@@ -78,8 +77,9 @@ pub struct ResourceWakeProgress {
 
 impl FactoryBackend {
     /// Publishes only an actual typed capacity refusal, then waits for original ledgers to drain.
-    /// The scheduler polls this future alongside the existing lease renewal. A timeout or caller
-    /// disconnect never supplies quiescence; suspended execution keeps all uncertain ownership.
+    /// Registers durable completion/control notifications before the first snapshot. The actual
+    /// owned task retains shared renewal until proven drain and its durable result; caller loss
+    /// or a deadline never supplies quiescence or releases uncertain ownership.
     pub(super) async fn wait_for_role_resources(
         &self,
         claim: &DispatchLease,
@@ -96,6 +96,48 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &claim.assignment_id,
         )?;
+        let owner = self.owner_leases.acquire(&self.store, claim).await?;
+        let result = self
+            .wait_for_role_resources_owned(
+                claim,
+                (worker, role, reason, capacity),
+                original,
+                &owner,
+            )
+            .await;
+        owner.finish().await;
+        result
+    }
+    async fn wait_for_role_resources_owned(
+        &self,
+        claim: &DispatchLease,
+        context: (
+            &WorkerId,
+            &ActorId,
+            ResourceWaitReason,
+            &ResourceWaitCapacity,
+        ),
+        original: AssignmentRun,
+        owner: &owner_lease::OwnerLease,
+    ) -> Result<(), ServiceError> {
+        let span = telemetry::worker_span(telemetry::RESOURCE_WAIT, claim, context.0, context.1);
+        async {
+            self.record_project_name(&original).await;
+            telemetry::record_worker(&original, context.1, context.0);
+            self.record_worker_task(&original, context.0).await;
+            telemetry::record_selection(&context.3.load.selection);
+            let measurement = ironloom_observability::telemetry::Operation::start(telemetry::RESOURCE_WAIT);
+            let result = async {
+        let (worker, role, reason, capacity) = context;
+        let mut control = owner_control::OwnedControl::register(self, claim, &original).await?;
+        let mut completions = self
+            .store
+            .subscribe_current_changes(ironloom_storage::postgres::changes::ChangeScope::Node(
+                claim.node_id.clone(),
+            ))
+            .await
+            .map_err(database)?;
+        owner.require_active()?;
         self.authenticated(&original.origin_session).await?;
         self.role_authority(claim, &original).await?;
         let key = actor(claim.assignment_id.as_str())?;
@@ -268,102 +310,165 @@ impl FactoryBackend {
             )
             .await?;
         }
+        // A database observation/release remains owned once started. Strong controls and owner
+        // loss are still consumed while it waits; they never cancel a possible committed write.
         loop {
-            let drain_command = CommandId::new(format!(
-                "resource-drain-{}-{}",
-                claim.assignment_id.as_str(),
-                claim.fence.get()
-            ))
-            .map_err(|_| ServiceError::Unavailable)?;
-            let operation = self
-                .store
-                .begin(
-                    &original.operator_id,
-                    &drain_command,
-                    &value(&wait)?,
-                    &actor(&format!(
-                        "conversation:{}",
-                        original.conversation_id.as_str()
-                    ))?,
+            let drain = self.resource_drain_once(claim, &original, &wait, owner);
+            tokio::pin!(drain);
+            let mut stopped = false;
+            let mut dirty = false;
+            let mut failure = None;
+            let drained = loop {
+                tokio::select! {
+                    result = &mut drain => break result?,
+                    _ = owner.lost(), if !stopped => stopped = true,
+                    wake = control.next(), if !stopped => {
+                        if matches!(wake, owner_control::OwnerWake::Stop | owner_control::OwnerWake::Expired(_)) {
+                            stopped = true;
+                        } else {
+                            dirty = true;
+                        }
+                    },
+                    event = completions.next(), if !stopped => {
+                        match event {
+                            Ok(_) => dirty = true,
+                            Err(error) => {
+                                failure = Some(database(error));
+                                stopped = true;
+                            }
+                        }
+                    },
+                }
+            };
+            if drained {
+                return Ok(());
+            }
+            if stopped {
+                return Err(failure.unwrap_or(ServiceError::Conflict));
+            }
+            if dirty {
+                continue;
+            }
+            // Initial observation is unconditional. Every subsequent one requires an actual
+            // committed completion/control event or explicit durable-feed resynchronization.
+            tokio::select! {
+                _ = owner.lost() => return Err(ServiceError::Conflict),
+                wake = control.next() => match wake {
+                    owner_control::OwnerWake::Recheck => {},
+                    owner_control::OwnerWake::Stop | owner_control::OwnerWake::Expired(_) => return Err(ServiceError::Conflict),
+                },
+                event = completions.next() => { event.map_err(database)?; }
+            }
+        }
+            }.await;
+            telemetry::finish(measurement, &result);
+            result
+        }.instrument(span).await
+    }
+    async fn resource_drain_once(
+        &self,
+        claim: &DispatchLease,
+        original: &AssignmentRun,
+        wait: &ResourceWait,
+        owner: &owner_lease::OwnerLease,
+    ) -> Result<bool, ServiceError> {
+        let key = actor(claim.assignment_id.as_str())?;
+        let drain_command = CommandId::new(format!(
+            "resource-drain-{}-{}",
+            claim.assignment_id.as_str(),
+            claim.fence.get()
+        ))
+        .map_err(|_| ServiceError::Unavailable)?;
+        let operation = self
+            .store
+            .begin(
+                &original.operator_id,
+                &drain_command,
+                &value(wait)?,
+                &actor(&format!(
+                    "conversation:{}",
+                    original.conversation_id.as_str()
+                ))?,
+            )
+            .await
+            .map_err(database)?;
+        let mut batch = match operation {
+            Operation::Write(batch) => batch,
+            Operation::Replay(outcome) if outcome == serde_json::json!({"released":true}) => {
+                return Ok(true);
+            }
+            Operation::Replay(_) => return Err(ServiceError::Unavailable),
+        };
+        batch.require_claim(claim).await.map_err(database)?;
+        let run = stored_run(
+            batch
+                .get("assignment", &key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?,
+            &claim.assignment_id,
+        )?;
+        if run.state != ExecutionState::WaitingForResources || run.pause_requested {
+            return Err(ServiceError::Conflict);
+        }
+        if batch.claim_quiescent(claim).await.map_err(database)? {
+            let released_lease = batch.yield_suspended_claim(claim).await.map_err(database)?;
+            let row = batch
+                .get(RESOURCE_WAIT, &key)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Unavailable)?;
+            let mut released: ResourceWait = read(row.body)?;
+            if released.fence != claim.fence || released.assignment != claim.assignment_id {
+                return Err(ServiceError::Conflict);
+            }
+            released.released = true;
+            batch
+                .put(
+                    RESOURCE_WAIT,
+                    &key,
+                    Some(&run.project_id),
+                    Some(&key),
+                    Some(row.revision),
+                    &value(&released)?,
                 )
                 .await
                 .map_err(database)?;
-            let mut batch = match operation {
-                Operation::Write(batch) => batch,
-                Operation::Replay(outcome) if outcome == serde_json::json!({"released":true}) => {
-                    return Ok(());
-                }
-                Operation::Replay(_) => return Err(ServiceError::Unavailable),
-            };
-            batch.require_claim(claim).await.map_err(database)?;
-            let run = stored_run(
-                batch
-                    .get("assignment", &key)
-                    .await
-                    .map_err(database)?
-                    .ok_or(ServiceError::Unavailable)?,
-                &claim.assignment_id,
-            )?;
-            if run.state != ExecutionState::WaitingForResources || run.pause_requested {
-                return Err(ServiceError::Conflict);
+            let mut changes = batch
+                .dispatch_changes(&run.assignment_id)
+                .await
+                .map_err(database)?;
+            changes.push(
+                released_lease
+                    .change(ironloom_storage::postgres::changes::LeaseTransition::Released),
+            );
+            batch.append_changes(&changes).await.map_err(database)?;
+            owner.require_active()?;
+            if !batch
+                .session_active_for(
+                    &run.origin_session.session_id,
+                    &run.origin_session.operator_id,
+                )
+                .await
+                .map_err(database)?
+            {
+                return Err(ServiceError::Authentication(
+                    AuthenticationError::Unauthenticated,
+                ));
             }
-            if batch.claim_quiescent(claim).await.map_err(database)? {
-                let released_lease = batch.yield_suspended_claim(claim).await.map_err(database)?;
-                let row = batch
-                    .get(RESOURCE_WAIT, &key)
-                    .await
-                    .map_err(database)?
-                    .ok_or(ServiceError::Unavailable)?;
-                let mut released: ResourceWait = read(row.body)?;
-                if released.fence != claim.fence || released.assignment != claim.assignment_id {
-                    return Err(ServiceError::Conflict);
-                }
-                released.released = true;
-                batch
-                    .put(
-                        RESOURCE_WAIT,
-                        &key,
-                        Some(&run.project_id),
-                        Some(&key),
-                        Some(row.revision),
-                        &value(&released)?,
-                    )
-                    .await
-                    .map_err(database)?;
-                let mut changes = batch
-                    .dispatch_changes(&run.assignment_id)
-                    .await
-                    .map_err(database)?;
-                changes.push(
-                    released_lease
-                        .change(ironloom_storage::postgres::changes::LeaseTransition::Released),
-                );
-                batch.append_changes(&changes).await.map_err(database)?;
-                if !batch
-                    .session_active_for(
-                        &run.origin_session.session_id,
-                        &run.origin_session.operator_id,
-                    )
-                    .await
-                    .map_err(database)?
-                {
-                    return Err(ServiceError::Authentication(
-                        AuthenticationError::Unauthenticated,
-                    ));
-                }
-                batch
-                    .require_released_claim(&released_lease)
-                    .await
-                    .map_err(database)?;
-                batch
-                    .commit(&serde_json::json!({"released":true}))
-                    .await
-                    .map_err(database)?;
-                return Ok(());
-            }
-            drop(batch); // Roll back the read-only drain attempt; no pending receipt is retained.
-            tokio::time::sleep(DRAIN_INTERVAL).await;
+            batch
+                .require_released_claim(&released_lease)
+                .await
+                .map_err(database)?;
+            batch
+                .commit(&serde_json::json!({"released":true}))
+                .await
+                .map_err(database)?;
+            return Ok(true);
         }
+        // No command receipt or state change exists for an incomplete observation.
+        drop(batch);
+        Ok(false)
     }
 
     async fn require_wait_configuration(
@@ -547,8 +652,13 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Unavailable);
         }
+        let registered = wait.reason == ResourceWaitReason::Observation
+            || self
+                .local_engines
+                .upgrade()
+                .is_some_and(|owners| owners.uses_registered_observer());
         let (mut revision, mut capacity, expired) = self
-            .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements)
+            .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements, registered)
             .await?;
         if wait.checked_revision == Some(revision) && !expired {
             return Ok(false);
@@ -582,7 +692,11 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?;
             owners.refresh_wait_pressure(self).await?;
             (revision, capacity, _) = self
-                .resource_wait_capacity(&wait.capacity.load, &wait.capacity.requirements)
+                .resource_wait_capacity(
+                    &wait.capacity.load,
+                    &wait.capacity.requirements,
+                    registered,
+                )
                 .await?;
         }
         let reclaimable = if wait.reason == ResourceWaitReason::Memory
@@ -823,6 +937,174 @@ impl FactoryBackend {
         )))?;
         if binding != wait.capacity.configuration_binding {
             return Err(ServiceError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+/// Owned bounded resource-wake task. Dropping it stops future pages without aborting a Resume.
+pub struct ResourceWaitWaker {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<Result<(), ServiceError>>>,
+}
+impl ResourceWaitWaker {
+    /// Joins the current original page/Resume before ending this event consumer.
+    pub async fn shutdown(mut self) -> Result<(), ServiceError> {
+        self.stop.send_replace(true);
+        self.task
+            .take()
+            .ok_or(ServiceError::Unavailable)?
+            .await
+            .map_err(|_| ServiceError::Unavailable)?
+    }
+}
+impl Drop for ResourceWaitWaker {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+impl FactoryBackend {
+    /// Registers before the first bounded queue snapshot. Only committed capacity/control changes,
+    /// grant invalidations or explicit durable-feed resynchronization trigger subsequent pages.
+    /// This opens no engine, probes no device and preserves each original Resume guard.
+    pub async fn spawn_resource_wait_waker(
+        self: &Arc<Self>,
+    ) -> Result<ResourceWaitWaker, ServiceError> {
+        use ironloom_storage::postgres::changes::ChangeScope;
+        let mut subscriptions = BTreeMap::new();
+        for scope in [
+            ChangeScope::Node(self.infrastructure.node_id.clone()),
+            ChangeScope::Installation(
+                InstallationId::new(self.installation.as_str())
+                    .map_err(|_| ServiceError::Unavailable)?,
+            ),
+        ] {
+            let stream = self
+                .store
+                .subscribe_current_changes(scope.clone())
+                .await
+                .map_err(database)?;
+            subscriptions.insert(scope, stream);
+        }
+        let mut grants = self
+            .authority
+            .subscribe_invalidation()
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let service = self.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let mut interests = BTreeSet::from([
+                    ironloom_storage::postgres::changes::ChangeScope::Node(
+                        service.infrastructure.node_id.clone(),
+                    ),
+                    ironloom_storage::postgres::changes::ChangeScope::Installation(
+                        InstallationId::new(service.installation.as_str())
+                            .map_err(|_| ServiceError::Unavailable)?,
+                    ),
+                ]);
+                let mut after = None;
+                loop {
+                    if *stopped.borrow() {
+                        return Ok(());
+                    }
+                    // Register every exact page interest before its eligibility snapshot. Node
+                    // registration already covers waits introduced while these rows are read.
+                    service
+                        .register_resource_wait_interests(
+                            &mut subscriptions,
+                            &mut interests,
+                            after.as_ref(),
+                        )
+                        .await?;
+                    let progress = service.wake_resource_waits(after.as_ref()).await?;
+                    after = progress.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                subscriptions.retain(|scope, _| interests.contains(scope));
+                loop {
+                    let events = subscriptions
+                        .values_mut()
+                        .map(|stream| Box::pin(stream.next()))
+                        .collect::<Vec<_>>();
+                    tokio::select! {
+                        biased;
+                        _=stopped.changed()=>return Ok(()),
+                        invalidated=grants.next()=>{ invalidated.map_err(|_|ServiceError::Unavailable)?; break; },
+                        event=futures_util::future::select_all(events)=>{
+                            use ironloom_storage::postgres::changes::{Change,ChangeDelivery,LeaseTransition};
+                            match event.0.map_err(database)? {
+                                ChangeDelivery::Change(change) if matches!(change.change,Change::LeaseChanged {transition:LeaseTransition::Renewed,..})=>{},
+                                _=>break,
+                            }
+                        },
+                    }
+                }
+            }
+        });
+        Ok(ResourceWaitWaker {
+            stop,
+            task: Some(task),
+        })
+    }
+    async fn register_resource_wait_interests(
+        &self,
+        subscriptions: &mut BTreeMap<
+            ironloom_storage::postgres::changes::ChangeScope,
+            ironloom_storage::postgres::changes::ChangeSubscription,
+        >,
+        interests: &mut BTreeSet<ironloom_storage::postgres::changes::ChangeScope>,
+        after: Option<&AssignmentId>,
+    ) -> Result<(), ServiceError> {
+        use ironloom_storage::postgres::changes::ChangeScope;
+        let mut scopes = BTreeSet::new();
+        scopes.extend(
+            self.resource_wait_pools()
+                .await?
+                .into_iter()
+                .map(ChangeScope::ResourcePool),
+        );
+        let after = after.map(|id| actor(id.as_str())).transpose()?;
+        for (key, record) in self
+            .store
+            .list(RESOURCE_WAIT, None, after.as_ref(), WAKE_PAGE_SIZE)
+            .await
+            .map_err(database)?
+        {
+            let wait: ResourceWait = read(record.body)?;
+            if !wait.released {
+                continue;
+            }
+            let run = stored_run(
+                self.store
+                    .get("assignment", &key)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Unavailable)?,
+                &wait.assignment,
+            )?;
+            if run.owner_node != self.infrastructure.node_id
+                || run.state != ExecutionState::WaitingForResources
+            {
+                continue;
+            }
+            scopes.insert(ChangeScope::Assignment(run.assignment_id));
+            scopes.insert(ChangeScope::Project(run.project_id));
+            scopes.insert(ChangeScope::Operator(run.operator_id));
+        }
+        interests.extend(scopes.iter().cloned());
+        for scope in scopes {
+            if let std::collections::btree_map::Entry::Vacant(entry) = subscriptions.entry(scope) {
+                let stream = self
+                    .store
+                    .subscribe_current_changes(entry.key().clone())
+                    .await
+                    .map_err(database)?;
+                entry.insert(stream);
+            }
         }
         Ok(())
     }

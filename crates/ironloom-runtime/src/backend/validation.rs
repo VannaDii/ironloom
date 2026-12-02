@@ -4,6 +4,13 @@ use assignments::{AssignmentRun, stored_run};
 use ironloom_gates::factory::{ValidationContent, ValidationContentData};
 use ironloom_storage::postgres::{dispatch::DispatchLease, validation::SourceFreeze};
 
+fn source_change(claim: &DispatchLease) -> ChangeInput {
+    ChangeInput {
+        scope: ChangeScope::Assignment(claim.assignment_id.clone()),
+        change: Change::StateChanged {},
+    }
+}
+
 const CONTENT_KIND: &str = "validation_content";
 
 /// Exact inspected source content and the frozen revision that keeps it eligible for validation.
@@ -40,7 +47,20 @@ impl FactoryBackend {
         worker: &WorkerId,
     ) -> Result<SourceFreeze, ServiceError> {
         let mut batch = self.source_validation_batch(claim, worker).await?;
+        let previous = batch
+            .source_freeze_revision(claim)
+            .await
+            .map_err(database)?;
         let frozen = batch.freeze_source(claim).await.map_err(database)?;
+        if previous != Some(frozen.revision) {
+            batch
+                .append_changes(&[source_change(claim)])
+                .await
+                .map_err(database)?;
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"revision":frozen.revision}))
             .await
@@ -61,6 +81,13 @@ impl FactoryBackend {
             .resume_source(claim, freeze_revision)
             .await
             .map_err(database)?;
+        batch
+            .append_changes(&[source_change(claim)])
+            .await
+            .map_err(database)?;
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"revision":resumed.revision}))
             .await
@@ -110,6 +137,7 @@ impl FactoryBackend {
         let id = actor(claim.assignment_id.as_str())?;
         let previous = batch.get(CONTENT_KIND, &id).await.map_err(database)?;
         let mut valid = token.is_some();
+        let mut changed = false;
         if let Some(record) = &previous {
             let old = content_record(record, claim)?;
             if old.freeze_revision == freeze_revision
@@ -131,6 +159,7 @@ impl FactoryBackend {
                     )
                     .await
                     .map_err(database)?;
+                changed = true;
             }
         }
         if valid {
@@ -151,10 +180,18 @@ impl FactoryBackend {
                 )
                 .await
                 .map_err(database)?;
+            changed = true;
+        }
+        if changed {
+            batch
+                .append_changes(&[source_change(claim)])
+                .await
+                .map_err(database)?;
         }
         // Authorization awaits do not extend the lease/session beyond their database deadline.
         batch.require_dispatch(claim).await.map_err(database)?;
-        self.require_source_session(&mut batch, claim).await?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"content_valid":valid}))
             .await
@@ -231,8 +268,15 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
         }
+        if !valid {
+            batch
+                .append_changes(&[source_change(claim)])
+                .await
+                .map_err(database)?;
+        }
         batch.require_dispatch(claim).await.map_err(database)?;
-        self.require_source_session(&mut batch, claim).await?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
         (*batch)
             .commit(&serde_json::json!({"content_valid":valid}))
             .await
@@ -242,6 +286,59 @@ impl FactoryBackend {
         } else {
             Err(ServiceError::Conflict)
         }
+    }
+
+    /// Invalidates only the exact original frozen content after a native source notification.
+    /// Restoring bytes cannot turn an already observed mutation into a valid historical token.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn invalidate_observed_source(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        expected: &SourceValidationContent,
+    ) -> Result<(), ServiceError> {
+        let mut batch = self.source_validation_batch(claim, worker).await?;
+        batch
+            .require_source_frozen(claim, expected.freeze_revision)
+            .await
+            .map_err(database)?;
+        let id = actor(claim.assignment_id.as_str())?;
+        let record = batch
+            .get(CONTENT_KIND, &id)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let mut body = content_record(&record, claim)?;
+        if body.matches(expected) {
+            body.valid = false;
+            batch
+                .put(
+                    CONTENT_KIND,
+                    &id,
+                    Some(&claim.project_id),
+                    Some(&id),
+                    Some(record.revision),
+                    &value(&body)?,
+                )
+                .await
+                .map_err(database)?;
+            batch
+                .append_changes(&[source_change(claim)])
+                .await
+                .map_err(database)?;
+        } else if body.content != expected.content
+            || body.freeze_revision != expected.freeze_revision
+        {
+            return Err(ServiceError::Conflict);
+        }
+        batch.require_dispatch(claim).await.map_err(database)?;
+        self.require_source_final_authority(&mut batch, claim, worker)
+            .await?;
+        (*batch)
+            .commit(&serde_json::json!({"content_valid":false}))
+            .await
+            .map_err(database)?;
+        Ok(())
     }
 
     /// Checks the exact persisted content token and drained freeze under the caller's existing
@@ -267,6 +364,7 @@ impl FactoryBackend {
 
     /// Checks the same durable content record for the fixed original commit continuation.
     /// The caller must first validate its exact pending frozen Git journal, not an ordinary bypass.
+    #[cfg(target_os = "linux")]
     pub(super) async fn require_source_commit_content(
         &self,
         batch: &mut Batch,
@@ -282,8 +380,27 @@ impl FactoryBackend {
         self.require_content_record(batch, claim, expected).await
     }
 
+    /// Rechecks the original publication journal and unchanged frozen content, without allowing replay.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn require_publication_content(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        expected: &SourceValidationContent,
+        id: &ActorId,
+        operation: &ActorId,
+        inputs: &Value,
+    ) -> Result<(), ServiceError> {
+        batch
+            .require_publication_source(claim, expected.freeze_revision, id, operation, inputs)
+            .await
+            .map_err(database)?;
+        self.require_content_record(batch, claim, expected).await
+    }
+
     /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
     /// retain their complete source-drain requirement and accept no caller-selected exclusion.
+    #[cfg(target_os = "linux")]
     pub(super) async fn require_integration_commit_content(
         &self,
         batch: &mut Batch,
@@ -299,6 +416,7 @@ impl FactoryBackend {
         self.require_content_record(batch, claim, expected).await
     }
 
+    #[cfg(target_os = "linux")]
     async fn require_content_record(
         &self,
         batch: &mut Batch,
@@ -321,10 +439,11 @@ impl FactoryBackend {
         Ok(())
     }
 
-    async fn require_source_session(
+    async fn require_source_final_authority(
         &self,
         batch: &mut Batch,
         claim: &DispatchLease,
+        worker: &WorkerId,
     ) -> Result<(), ServiceError> {
         let run = stored_run(
             batch
@@ -334,6 +453,10 @@ impl FactoryBackend {
                 .ok_or(ServiceError::Unavailable)?,
             &claim.assignment_id,
         )?;
+        // Event-head acquisition can wait. Recheck current human/worker grants afterward;
+        // only then perform the final database owner/session checks before the same commit.
+        self.workspace_authority(claim, worker, &run).await?;
+        batch.require_dispatch(claim).await.map_err(database)?;
         if !batch
             .session_active(&run.origin_session.session_id)
             .await

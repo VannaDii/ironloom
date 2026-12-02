@@ -9,9 +9,20 @@ publish.workspace = true
 description = "Ironloom telemetry and audit contracts."
 
 [dependencies]
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-opentelemetry.workspace = true
+opentelemetry-appender-tracing.workspace = true
 ironloom-core = { path = "../ironloom-core", version = "0.1.0" }
 schemars.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tokio.workspace = true
 
 [lints]
 workspace = true

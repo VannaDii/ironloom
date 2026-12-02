@@ -60,7 +60,7 @@ fn native_question_reply_retains_question_turn_item_revision_and_choice_text_mod
 fn exact_plan_approval_rejects_new_revision_and_uses_current_authenticated_human() {
     let mut value = state();
     value["pending_questions"] = json!([]);
-    value["plan"] = json!({"plan_id":"plan-1","revision":"4","project_id":"project-1","scope":"Implement only the approved scope","assumptions":[],"acceptance_criteria":["deterministic tests"],"content_hash":"hash-4","model_assignments":[],"allowed_permissions":[]});
+    value["plan"] = json!({"plan_id":"plan-1","revision":"4","project_id":"project-1","scope":"Implement only the approved scope","assumptions":[],"acceptance_criteria":["deterministic tests"],"content_hash":"hash-4","model_assignments":[],"allowed_permissions":[],"tasks":[],"integration_order":[]});
     let state = decode_state(&value);
     let operator = OperatorId::new("current-human").unwrap();
     let request = &prompts::requests(&state).unwrap()[0];

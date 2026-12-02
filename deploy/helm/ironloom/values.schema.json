@@ -330,6 +330,23 @@
         },
         "resources": {
           "type": "object"
+        },
+        "grantReader": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "existingSecret",
+            "urlKey"
+          ],
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "urlKey": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },

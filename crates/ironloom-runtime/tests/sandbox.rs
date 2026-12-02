@@ -99,16 +99,7 @@ async fn missing_enforcement_or_symlinked_mount_never_runs_the_command() {
         "/missing/required-bubblewrap".into(),
     )
     .unwrap();
-    assert!(
-        !missing
-            .spawn(launch())
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap()
-            .success()
-    );
+    assert!(missing.spawn(launch()).await.is_err());
     assert!(!root.path().join("workspace/src/uncontained").exists());
     std::fs::remove_dir(root.path().join("workspace/src")).unwrap();
     std::os::unix::fs::symlink(
@@ -116,16 +107,7 @@ async fn missing_enforcement_or_symlinked_mount_never_runs_the_command() {
         root.path().join("workspace/src"),
     )
     .unwrap();
-    assert!(
-        !runner()
-            .spawn(launch())
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap()
-            .success()
-    );
+    assert!(runner().spawn(launch()).await.is_err());
     assert!(!root.path().join("artifacts/worker/uncontained").exists());
     let mut forbidden = (*paths()).clone();
     forbidden.write_directories = vec![".git".into()];
@@ -234,11 +216,10 @@ async fn hard_link_aliases_in_workspace_and_artifacts_fail_before_execution() {
         roots(root.path());
         std::fs::write(root.path().join("external"), "external-original").unwrap();
         std::fs::hard_link(root.path().join(source), root.path().join(destination)).unwrap();
-        let output = runner().spawn(Launch::new(
+        assert!(runner().spawn(Launch::new(
             root.path().join("workspace"), root.path().join("artifacts"), paths(),
             command("echo escaped > src/alias; echo escaped > /artifacts/alias; echo ran > src/ran"),
-        ).unwrap()).await.unwrap().wait_with_output().await.unwrap();
-        assert!(!output.status.success());
+        ).unwrap()).await.is_err());
         assert!(!root.path().join("workspace/src/ran").exists());
         assert_eq!(
             std::fs::read_to_string(root.path().join("workspace/readonly")).unwrap(),

@@ -1,6 +1,10 @@
 //! Private current-format managed-service records and cross-process ownership locks.
 //! Dropping a lock never terminates a service or resets its persistent data.
 use crate::secrets::SecretCipher;
+mod executables;
+pub use executables::{ManagedExecutable, materialize_executable};
+mod probes;
+pub use probes::{ManagedProbe, ManagedProbeSnapshot, ManagedProbeStatus};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -56,6 +60,7 @@ pub struct ManagedState {
     control: Option<File>,
     owner: Option<File>,
     consumer: Option<File>,
+    probes: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<ManagedService, u64>>>,
 }
 impl ManagedState {
     /// Opens existing private state; only explicit initialization may create its directory/locks.
@@ -85,6 +90,7 @@ impl ManagedState {
             control: Some(control),
             owner,
             consumer: Some(consumer),
+            probes: Default::default(),
         })
     }
     /// Whether this process holds the designated local ownership lease; not proof of child identity.
@@ -179,7 +185,7 @@ impl ManagedState {
     }
 }
 /// Current exact process observation; credentials and command lines are never persisted here.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedProcess {
     /// Material generation this process serves.
@@ -190,7 +196,7 @@ pub struct ManagedProcess {
     pub identity: String,
 }
 /// The only two supported managed process records.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ManagedService {
     /// The selected PostgreSQL 18 cluster.
     Postgres,
@@ -315,6 +321,21 @@ impl ManagedDatabase {
             return Err(ManagedError);
         }
         Ok(Self { pool })
+    }
+    /// Authenticates the exact selected PostgreSQL 18 writable primary, not hot standby.
+    pub async fn connect_primary(url: &str) -> Result<Self, ManagedError> {
+        let database = Self::connect(url).await?;
+        let writable: bool = sqlx::query_scalar(
+            "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'",
+        )
+        .fetch_one(&database.pool)
+        .await
+        .map_err(|_| ManagedError)?;
+        if !writable {
+            database.close().await;
+            return Err(ManagedError);
+        }
+        Ok(database)
     }
     /// Creates separate roles/databases only on a pristine managed cluster; no existing role is altered.
     pub async fn provision(&self, material: &ManagedMaterial) -> Result<(), ManagedError> {

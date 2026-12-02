@@ -28,6 +28,14 @@ void _validateIdentity(String type, String value) {
 // Keep ordering aligned with Rust Validate implementations: the first failure wins.
 void _validateModel(WireModel model) {
   switch (model) {
+    case GitIdentity v:
+      for (final entry in {'name': v.name, 'email': v.email}.entries) {
+        _required(entry.key, entry.value);
+        if (entry.value.trim() != entry.value ||
+            ['<', '>', '\u0000', '\r', '\n'].any(entry.value.contains)) {
+          _fail(entry.key, 'exact_git_identity_required');
+        }
+      }
     case FactorySetup v:
       if (!v.deliveryConfirmed) {
         _fail('delivery_confirmed', 'confirmation_required');
@@ -54,6 +62,9 @@ void _validateModel(WireModel model) {
       if (!v.reasoningApplicable && v.reasoningEffort != null) {
         _fail('reasoning_effort', 'unsupported_effort');
       }
+    case PoolPolicyConfiguration v:
+      _positive('concurrency', v.concurrency);
+      _positive('observation_max_age_ms', v.observationMaxAgeMs);
     case DeviceIdentity v:
       if (v.parentId?.value == v.deviceId.value) {
         _fail('parent_id', 'self_parent');
@@ -252,6 +263,12 @@ void _validateModel(WireModel model) {
       if ((v.workerId != null) != (v.assignmentId != null)) {
         _fail('assignment_id', 'delegation_required');
       }
+    case InstructionCopiesProjection v:
+      if (v.copies.any(
+        (copy) => copy.assignmentId.value != v.assignmentId.value,
+      )) {
+        _fail('copies', 'assignment_mismatch');
+      }
     case InstructionCopy v:
       if (v.acknowledgedRevision > v.revision) {
         _fail('acknowledged_revision', 'future_revision');
@@ -273,6 +290,12 @@ void _validateModel(WireModel model) {
     case PlanIntegration v:
       _positive('source_plan_revision', v.sourcePlanRevision);
     case PlanRevision v:
+      if ((v.gitIdentity != null) != (v.gitIdentityRevision != null)) {
+        _fail('git_identity_revision', 'git_identity_pair_required');
+      }
+      if (v.gitIdentityRevision case final revision?) {
+        _positive('git_identity_revision', revision);
+      }
       if ((v.validation != null) != (v.validationRevision != null))
         _fail('validation_revision', 'validation_pair_required');
       if (v.validationRevision case final revision?)
@@ -428,6 +451,19 @@ void _validateModel(WireModel model) {
           v.bytes == null) {
         _fail('bytes', 'measured_size_required');
       }
+    case ModelAssessmentQuery v:
+      if (v.contextTokens.value == BigInt.zero)
+        _fail('context_tokens', 'must_be_positive');
+      if (v.concurrency.value == BigInt.zero)
+        _fail('concurrency', 'must_be_positive');
+      final source =
+          v.host != null || v.repositoryId != null || v.revision != null;
+      if (v.inventoryId != null && source)
+        _fail('inventory_id', 'exclusive_assessment_selector_required');
+      if (v.inventoryId == null &&
+          !(v.host != null && v.repositoryId != null && v.revision != null)) {
+        _fail('host', 'complete_pinned_source_required');
+      }
     case ModelFilesQuery v:
       _pageLimit(v.limit);
       final source =
@@ -500,6 +536,8 @@ void _validateModel(WireModel model) {
     case ContextCache v:
       if (v.capacityBytes case final bytes?) _positive('capacity_bytes', bytes);
     case EngineLoadOptions v:
+      if (v.memoryAllowanceBytes case final bytes?)
+        _positive('memory_allowance_bytes', bytes);
       if (v.accelerators.map((a) => a.value).toSet().length !=
           v.accelerators.length) {
         _fail('accelerators', 'duplicate_accelerator');
@@ -687,24 +725,64 @@ void _validateModel(WireModel model) {
           v.reasoningEfforts.length) {
         _fail('reasoning_efforts', 'duplicate_effort');
       }
+    case PublicationDestination v:
+      for (final entry in {
+        'branch': v.branch.value,
+        'base_branch': v.baseBranch.value,
+      }.entries) {
+        final text = entry.value;
+        if (text == 'HEAD' ||
+            text.startsWith('-') ||
+            text.endsWith('.') ||
+            text.contains('@{') ||
+            text.runes.any(
+              (rune) =>
+                  rune < 32 ||
+                  rune == 127 ||
+                  ':?*[^~'.contains(String.fromCharCode(rune)),
+            ) ||
+            text
+                .split('/')
+                .any(
+                  (part) => part.startsWith('.') || part.endsWith('.lock'),
+                )) {
+          _fail(entry.key, 'invalid_publication_branch');
+        }
+      }
+      if (v.branch == v.baseBranch) {
+        _fail('base_branch', 'distinct_publication_branch_required');
+      }
     case ConfigurationChange v:
-      if (v.validation == null &&
+      if (v.publication == null &&
+          v.validation == null &&
           v.setup == null &&
           v.roles == null &&
           v.models == null &&
           v.devicePreferences == null &&
+          v.poolPolicies == null &&
           v.endpoints == null &&
           v.sourceAccounts == null) {
         _fail(r'$', 'configuration_change_required');
       }
+      if (v.poolPolicies case final policies?) _poolPolicies(policies);
       _configurationBindings(v.endpoints, v.sourceAccounts);
     case ConfigurationCommand v:
+      if (v.projectId != null && v.changes.poolPolicies != null) {
+        _fail('changes.pool_policies', 'installation_scope_required');
+      }
+      if (v.projectId == null && v.changes.publication != null) {
+        _fail('changes.publication', 'project_scope_required');
+      }
       if (v.projectId == null && v.changes.validation != null)
         _fail('changes.validation', 'project_scope_required');
       if (v.projectId != null && v.changes.setup != null) {
         _fail('changes.setup', 'installation_scope_required');
       }
     case ConfigurationSnapshot v:
+      _poolPolicies(v.poolPolicies);
+      if (v.projectId == null && v.publication != null) {
+        _fail('publication', 'project_scope_required');
+      }
       if (v.roles.map((role) => role.roleId.value).toSet().length !=
           v.roles.length) {
         _fail('roles', 'duplicate_role');
@@ -973,5 +1051,12 @@ void _planTasks(List<PlanTask> tasks) {
     }
     if (ready == null) _fail('depends_on', 'dependency_cycle');
     remaining.remove(ready);
+  }
+}
+
+void _poolPolicies(List<PoolPolicyConfiguration> policies) {
+  if (policies.map((policy) => policy.poolId.value).toSet().length !=
+      policies.length) {
+    _fail('pool_policies', 'duplicate_pool');
   }
 }

@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:ironloom_client/ironloom_client.dart';
 import 'package:ironloom_operator/app.dart';
+import 'package:ironloom_operator/pages/settings_page.dart';
 import 'package:ironloom_operator/widgets.dart';
 
 IronloomClient api(Future<http.Response> Function(http.Request) handler) =>
@@ -34,7 +35,7 @@ void main() {
         }
         if (request.url.path.endsWith('/configuration')) {
           return http.Response(
-            '{"revision":"1","roles":[],"models":[],"device_preferences":[],"endpoints":[],"source_accounts":[],"discovered_devices":[],"execution_ready":false,"unmet_prerequisites":["lesson_handling","role_models"]}',
+            '{"revision":"1","roles":[],"models":[],"device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":false,"unmet_prerequisites":["lesson_handling","role_models"]}',
             200,
           );
         }
@@ -68,6 +69,19 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pump(const Duration(milliseconds: 500));
       expect(authenticated, isTrue);
+      final loaded = tester
+          .widget<SettingsPage>(find.byType(SettingsPage))
+          .settings;
+      expect(
+        loaded,
+        isNotNull,
+        reason: 'The successful response must load strict configuration, not an error fallback.',
+      );
+      expect(loaded!.poolPolicies, isEmpty);
+      expect(
+        loaded.unmetPrerequisites.map((value) => value.value),
+        contains('lesson_handling'),
+      );
 
       await tester.scrollUntilVisible(
         find.text('Required lesson handling'),
@@ -99,7 +113,7 @@ void main() {
             ? '[]'
             : request.url.path.endsWith('/projects')
             ? '{"projects":[]}'
-            : '{"revision":"1","roles":[],"models":[],"device_preferences":[],"endpoints":[],"source_accounts":[],"discovered_devices":[],"execution_ready":false,"unmet_prerequisites":["lesson_handling"]}',
+            : '{"revision":"1","roles":[],"models":[],"device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":false,"unmet_prerequisites":["lesson_handling"]}',
         200,
       ),
     );
@@ -116,6 +130,19 @@ void main() {
       () => Future<void>.delayed(const Duration(milliseconds: 50)),
     );
     await tester.pump(const Duration(milliseconds: 500));
+    final loaded = tester
+        .widget<SettingsPage>(find.byType(SettingsPage))
+        .settings;
+    expect(
+      loaded,
+      isNotNull,
+      reason: 'The successful response must load strict configuration, not an error fallback.',
+    );
+    expect(loaded!.poolPolicies, isEmpty);
+    expect(
+      loaded.unmetPrerequisites.map((value) => value.value),
+      contains('lesson_handling'),
+    );
     await tester.scrollUntilVisible(
       find.text('Save lesson & delivery choices'),
       250,

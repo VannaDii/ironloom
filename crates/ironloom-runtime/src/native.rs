@@ -9,6 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 mod authority;
 mod projection;
 mod registration;
+mod service;
 mod stores;
 mod transport;
 
@@ -52,6 +53,37 @@ impl NativeRuntime {
             home,
             projects_root,
         })
+    }
+    /// Constructs the native socket over the same service backend and durable viewer/outbox ports.
+    /// This remains inert: enrollment and socket connection belong to the retained service task.
+    pub fn socket(
+        self: Arc<Self>,
+        downloads: Arc<crate::source_downloads::SourceDownloads>,
+        name: String,
+    ) -> Result<ironloom_native::socket::NativeSocket, RelayError> {
+        let service = Arc::new(service::NativeService {
+            backend: self.backend.clone(),
+            downloads,
+        });
+        let wakeup = Arc::new(tokio::sync::Notify::new());
+        let views = Arc::new(ironloom_native::views::NativeViews::new(
+            service.clone(),
+            self.clone(),
+            self.clone(),
+            wakeup.clone(),
+        ));
+        let rpc = Arc::new(ironloom_native::rpc::NativeRpc::new(
+            service,
+            self.clone(),
+            views,
+        ));
+        ironloom_native::socket::NativeSocket::new(
+            self.clone(),
+            self.backend.clone(),
+            rpc,
+            name,
+            wakeup,
+        )
     }
     async fn transaction(&self) -> Result<NativeTransaction, RelayError> {
         let mut tx = self

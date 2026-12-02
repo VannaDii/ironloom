@@ -957,19 +957,33 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     else {
         panic!("new observation")
     };
-    observation
-        .observe_inference(
-            &claim,
-            &inference,
-            InferenceState::Uncertain,
-            Some(&json!({"transport":"lost"})),
-        )
-        .await
-        .unwrap();
+    assert!(
+        observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::Uncertain,
+                Some(&json!({"transport":"lost"})),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::Uncertain,
+                Some(&json!({"transport":"lost"}))
+            )
+            .await
+            .unwrap()
+    );
     (*observation)
         .commit(&json!({"uncertain":true}))
         .await
         .unwrap();
+    assert_late_inference_cancel(&store, &alice, &scope, &claim, &inference).await;
     let Operation::Write(mut recovery) = store
         .begin(
             &alice,
@@ -1012,15 +1026,28 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
             .await,
         Err(DatabaseError::Conflict)
     ));
-    observation
-        .observe_inference(
-            &claim,
-            &inference,
-            InferenceState::TerminationConfirmed,
-            Some(&json!({"owned_execution":"ended"})),
-        )
-        .await
-        .unwrap();
+    assert!(
+        observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::TerminationConfirmed,
+                Some(&json!({"owned_execution":"ended"})),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !observation
+            .observe_inference(
+                &claim,
+                &inference,
+                InferenceState::TerminationConfirmed,
+                Some(&json!({"owned_execution":"ended"}))
+            )
+            .await
+            .unwrap()
+    );
     (*observation)
         .commit(&json!({"confirmed":true}))
         .await
@@ -1034,6 +1061,7 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
             .state,
         InferenceState::TerminationConfirmed
     );
+    assert_late_inference_cancel(&store, &alice, &scope, &claim, &inference).await;
 
     let Operation::Write(mut recovery) = store
         .begin(
@@ -1135,4 +1163,61 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         .await
         .unwrap();
     admin.close().await;
+}
+
+// Cancellation is an intent, not a replacement for an already persisted execution fact.
+async fn assert_late_inference_cancel(
+    store: &Store,
+    operator: &OperatorId,
+    scope: &ActorId,
+    claim: &ironloom_storage::postgres::dispatch::DispatchLease,
+    inference: &ironloom_core::InferenceId,
+) {
+    use ironloom_storage::postgres::requests::InferenceState;
+    let previous = store.inference_record(inference).await.unwrap().unwrap();
+    let command = CommandId::new(format!("late-cancel-{}", previous.state.name())).unwrap();
+    let intent = json!({"cancellation_requested":true});
+    let Operation::Write(mut batch) = store
+        .begin(operator, &command, &intent, scope)
+        .await
+        .unwrap()
+    else {
+        panic!("fresh cancellation intent");
+    };
+    let mut stale = claim.clone();
+    stale.instance = ActorId::new("not-the-original-inference-owner").unwrap();
+    assert!(matches!(
+        batch
+            .observe_inference(
+                &stale,
+                inference,
+                InferenceState::CancellationRequested,
+                Some(&intent)
+            )
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    batch
+        .observe_inference(
+            claim,
+            inference,
+            InferenceState::CancellationRequested,
+            Some(&intent),
+        )
+        .await
+        .unwrap();
+    (*batch).commit(&intent).await.unwrap();
+    let current = store.inference_record(inference).await.unwrap().unwrap();
+    assert_eq!(
+        current.state, previous.state,
+        "late cancellation must preserve execution facts"
+    );
+    assert_eq!(current.outcome, previous.outcome);
+    assert!(matches!(
+        store
+            .begin(operator, &command, &intent, scope)
+            .await
+            .unwrap(),
+        Operation::Replay(_)
+    ));
 }

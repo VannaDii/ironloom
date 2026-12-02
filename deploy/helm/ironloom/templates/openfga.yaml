@@ -41,6 +41,21 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+      initContainers:
+        - name: require-grant-hook
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          args: [check-grant-events]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: IRONLOOM_OPENFGA_GRANT_READER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ironloom.grantReaderSecret" . }}
+                  key: {{ include "ironloom.grantReaderKey" . }}
       containers:
         - name: openfga
           image: {{ .Values.openfga.image | quote }}

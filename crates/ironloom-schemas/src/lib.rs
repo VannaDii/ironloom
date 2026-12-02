@@ -125,6 +125,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_service::factory::CredentialCommand>(
             "crates/ironloom-service/schemas/credential-command.schema.json",
         )?,
+        schema::<ironloom_service::factory::EnrollNode>(
+            "crates/ironloom-service/schemas/enroll-node.schema.json",
+        )?,
         schema::<ironloom_service::factory::NativeConnectionCommand>(
             "crates/ironloom-service/schemas/native-connection-command.schema.json",
         )?,
@@ -140,11 +143,20 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_config::factory::ModelProfileConfiguration>(
             "crates/ironloom-config/schemas/model-profile-configuration.schema.json",
         )?,
+        schema::<ironloom_config::factory::PoolPolicyConfiguration>(
+            "crates/ironloom-config/schemas/pool-policy-configuration.schema.json",
+        )?,
         schema::<ironloom_config::factory::DevicePreference>(
             "crates/ironloom-config/schemas/device-preference.schema.json",
         )?,
         schema::<ironloom_config::factory::ProviderEndpoint>(
             "crates/ironloom-config/schemas/provider-endpoint.schema.json",
+        )?,
+        schema::<ironloom_config::factory::PublicationDestination>(
+            "crates/ironloom-config/schemas/publication-destination.schema.json",
+        )?,
+        schema::<ironloom_config::factory::ProjectPublication>(
+            "crates/ironloom-config/schemas/project-publication.schema.json",
         )?,
         schema::<ironloom_config::factory::SourceAccountBinding>(
             "crates/ironloom-config/schemas/source-account-binding.schema.json",
@@ -249,6 +261,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
             "crates/ironloom-core/schemas/validation-errors.schema.json",
         )?,
         schema::<ironloom_core::Counter>("crates/ironloom-core/schemas/counter.schema.json")?,
+        schema::<ironloom_core::git::GitIdentity>(
+            "crates/ironloom-core/schemas/git-identity.schema.json",
+        )?,
         schema::<ironloom_process_graph::factory::PlanTask>(
             "crates/ironloom-process-graph/schemas/plan-task.schema.json",
         )?,
@@ -317,6 +332,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         )?,
         schema::<ironloom_models::factory::ModelSource>(
             "crates/ironloom-models/schemas/model-source.schema.json",
+        )?,
+        schema::<ironloom_service::factory::DownloadProjection>(
+            "crates/ironloom-service/schemas/download-projection.schema.json",
+        )?,
+        schema::<ironloom_service::factory::InstructionCopiesProjection>(
+            "crates/ironloom-service/schemas/instruction-copies-projection.schema.json",
         )?,
         schema::<ironloom_models::factory::DownloadProgress>(
             "crates/ironloom-models/schemas/download-progress.schema.json",
@@ -465,6 +486,12 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<RuntimeConfig>("crates/ironloom-config/schemas/runtime-config.schema.json")?,
         schema::<GateStatus>("crates/ironloom-gates/schemas/gate-status.schema.json")?,
         schema::<GateResult>("crates/ironloom-gates/schemas/gate-result.schema.json")?,
+        schema::<ironloom_github::publication::PublicationRequest>(
+            "crates/ironloom-github/schemas/publication-request.schema.json",
+        )?,
+        schema::<ironloom_github::publication::PublishedPullRequest>(
+            "crates/ironloom-github/schemas/published-pull-request.schema.json",
+        )?,
         schema::<RepositoryProjection>(
             "crates/ironloom-github/schemas/repository-projection.schema.json",
         )?,

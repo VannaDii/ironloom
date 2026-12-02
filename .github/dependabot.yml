@@ -62,3 +62,24 @@ updates:
       docs:
         patterns:
           - '*'
+
+  - package-ecosystem: docker
+    directory: /docker/ironloom-runtime
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:45'
+      timezone: America/Los_Angeles
+    open-pull-requests-limit: 5
+    rebase-strategy: auto
+    commit-message:
+      prefix: chore
+      include: scope
+    pull-request-branch-name:
+      separator: '-'
+    labels:
+      - dependencies
+    groups:
+      runtime-images:
+        patterns:
+          - '*'

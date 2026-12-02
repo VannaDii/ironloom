@@ -5,6 +5,7 @@ use ironloom_gates::factory::ReviewDecision;
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 
 const REVIEW_KIND: &str = "assignment_review";
 /// Original service-created reviewer context marker, shared only by runtime siblings.
@@ -401,129 +402,143 @@ impl FactoryBackend {
         decision: ReviewDecision,
         summary: &str,
     ) -> Result<RecordedAssignmentReview, ServiceError> {
-        validation::required("summary", summary).map_err(ServiceError::Validation)?;
-        let target = self.assignment_review_target(claim, reviewer).await?;
-        let result = AssignmentReviewResult {
-            target: target.clone(),
-            decision,
-            summary: summary.into(),
-        };
-        let mut eligibility = if self
-            .require_assignment_review_target(claim, reviewer)
-            .await
-            .is_ok()
-        {
-            ReviewEligibility::Current
-        } else {
-            ReviewEligibility::Obsolete
-        };
-        let run = assignments::stored_run(
-            self.store
-                .get("assignment", &actor(claim.assignment_id.as_str())?)
-                .await
-                .map_err(database)?
-                .ok_or(ServiceError::Unavailable)?,
-            &claim.assignment_id,
-        )?;
-        let mut batch = self.review_observation_batch(claim, &run, &target).await?;
-        if self
-            .require_current_plan_validation(&mut batch, target.plan())
-            .await
-            .is_err()
-            || self
-                .require_review_configuration(&mut batch, &run, &target.gates, &target.role)
-                .await
-                .is_err()
-            || self
-                .require_validation_record(&mut batch, claim, &target.content())
-                .await
-                .is_err()
-        {
-            eligibility = ReviewEligibility::Obsolete;
-        }
-        let saved = batch
-            .get(REVIEW_KIND, &target.key)
-            .await
-            .map_err(database)?
-            .ok_or(ServiceError::Conflict)?;
-        let revision = saved.revision;
-        let mut record = review_record(saved, &run)?;
-        if !record.prepared || record.target != target {
-            return Err(ServiceError::Conflict);
-        }
-        let mut observed = RecordedAssignmentReview {
-            result,
-            eligibility,
-        };
-        if let Some(previous) = &record.result {
-            if previous.result != observed.result {
-                return Err(ServiceError::Conflict);
+        let span = telemetry::assignment(claim);
+        async {
+            let measurement =
+                ironloom_observability::telemetry::Operation::start(telemetry::REVIEW);
+            let result = async {
+                validation::required("summary", summary).map_err(ServiceError::Validation)?;
+                let target = self.assignment_review_target(claim, reviewer).await?;
+                let result = AssignmentReviewResult {
+                    target: target.clone(),
+                    decision,
+                    summary: summary.into(),
+                };
+                let mut eligibility = if self
+                    .require_assignment_review_target(claim, reviewer)
+                    .await
+                    .is_ok()
+                {
+                    ReviewEligibility::Current
+                } else {
+                    ReviewEligibility::Obsolete
+                };
+                let run = assignments::stored_run(
+                    self.store
+                        .get("assignment", &actor(claim.assignment_id.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .ok_or(ServiceError::Unavailable)?,
+                    &claim.assignment_id,
+                )?;
+                self.record_project_name(&run).await;
+                telemetry::record_worker(&run, &target.role, reviewer);
+                let mut batch = self.review_observation_batch(claim, &run, &target).await?;
+                if self
+                    .require_current_plan_validation(&mut batch, target.plan())
+                    .await
+                    .is_err()
+                    || self
+                        .require_review_configuration(&mut batch, &run, &target.gates, &target.role)
+                        .await
+                        .is_err()
+                    || self
+                        .require_validation_record(&mut batch, claim, &target.content())
+                        .await
+                        .is_err()
+                {
+                    eligibility = ReviewEligibility::Obsolete;
+                }
+                let saved = batch
+                    .get(REVIEW_KIND, &target.key)
+                    .await
+                    .map_err(database)?
+                    .ok_or(ServiceError::Conflict)?;
+                let revision = saved.revision;
+                let mut record = review_record(saved, &run)?;
+                if !record.prepared || record.target != target {
+                    return Err(ServiceError::Conflict);
+                }
+                let mut observed = RecordedAssignmentReview {
+                    result,
+                    eligibility,
+                };
+                if let Some(previous) = &record.result {
+                    if previous.result != observed.result {
+                        return Err(ServiceError::Conflict);
+                    }
+                    if previous.eligibility == ReviewEligibility::Obsolete {
+                        observed.eligibility = ReviewEligibility::Obsolete;
+                    }
+                }
+                record.result = Some(observed.clone());
+                batch
+                    .put(
+                        REVIEW_KIND,
+                        &target.key,
+                        Some(&run.project_id),
+                        Some(&actor(run.assignment_id.as_str())?),
+                        Some(revision),
+                        &value(&record)?,
+                    )
+                    .await
+                    .map_err(database)?;
+                self.require_review_current(&mut batch, claim, &run).await?;
+                (*batch)
+                    .commit(&value(&observed)?)
+                    .await
+                    .map_err(database)?;
+                // Source capture can observe outside changes while locks are dropped. Preserve the opinion,
+                // but never return a current stage if final exact-content verification now rejects it.
+                if observed.eligibility == ReviewEligibility::Current
+                    && self
+                        .require_assignment_review_result(claim, &target.root, &observed.result)
+                        .await
+                        .is_err()
+                {
+                    observed.eligibility = ReviewEligibility::Obsolete;
+                    let mut batch = self.review_observation_batch(claim, &run, &target).await?;
+                    let saved = batch
+                        .get(REVIEW_KIND, &target.key)
+                        .await
+                        .map_err(database)?
+                        .ok_or(ServiceError::Conflict)?;
+                    let revision = saved.revision;
+                    let mut record = review_record(saved, &run)?;
+                    if record.target != target
+                        || record
+                            .result
+                            .as_ref()
+                            .is_none_or(|previous| previous.result != observed.result)
+                    {
+                        return Err(ServiceError::Conflict);
+                    }
+                    record.result = Some(observed.clone());
+                    batch
+                        .put(
+                            REVIEW_KIND,
+                            &target.key,
+                            Some(&run.project_id),
+                            Some(&actor(run.assignment_id.as_str())?),
+                            Some(revision),
+                            &value(&record)?,
+                        )
+                        .await
+                        .map_err(database)?;
+                    self.require_review_current(&mut batch, claim, &run).await?;
+                    (*batch)
+                        .commit(&value(&observed)?)
+                        .await
+                        .map_err(database)?;
+                }
+                Ok(observed)
             }
-            if previous.eligibility == ReviewEligibility::Obsolete {
-                observed.eligibility = ReviewEligibility::Obsolete;
-            }
+            .await;
+            telemetry::finish(measurement, &result);
+            result
         }
-        record.result = Some(observed.clone());
-        batch
-            .put(
-                REVIEW_KIND,
-                &target.key,
-                Some(&run.project_id),
-                Some(&actor(run.assignment_id.as_str())?),
-                Some(revision),
-                &value(&record)?,
-            )
-            .await
-            .map_err(database)?;
-        self.require_review_current(&mut batch, claim, &run).await?;
-        (*batch)
-            .commit(&value(&observed)?)
-            .await
-            .map_err(database)?;
-        // Source capture can observe outside changes while locks are dropped. Preserve the opinion,
-        // but never return a current stage if final exact-content verification now rejects it.
-        if observed.eligibility == ReviewEligibility::Current
-            && self
-                .require_assignment_review_result(claim, &target.root, &observed.result)
-                .await
-                .is_err()
-        {
-            observed.eligibility = ReviewEligibility::Obsolete;
-            let mut batch = self.review_observation_batch(claim, &run, &target).await?;
-            let saved = batch
-                .get(REVIEW_KIND, &target.key)
-                .await
-                .map_err(database)?
-                .ok_or(ServiceError::Conflict)?;
-            let revision = saved.revision;
-            let mut record = review_record(saved, &run)?;
-            if record.target != target
-                || record
-                    .result
-                    .as_ref()
-                    .is_none_or(|previous| previous.result != observed.result)
-            {
-                return Err(ServiceError::Conflict);
-            }
-            record.result = Some(observed.clone());
-            batch
-                .put(
-                    REVIEW_KIND,
-                    &target.key,
-                    Some(&run.project_id),
-                    Some(&actor(run.assignment_id.as_str())?),
-                    Some(revision),
-                    &value(&record)?,
-                )
-                .await
-                .map_err(database)?;
-            self.require_review_current(&mut batch, claim, &run).await?;
-            (*batch)
-                .commit(&value(&observed)?)
-                .await
-                .map_err(database)?;
-        }
-        Ok(observed)
+        .instrument(span)
+        .await
     }
 
     /// Requires the same persisted explicit verdict and all current original target authority.
@@ -597,6 +612,74 @@ impl FactoryBackend {
         self.require_worker(
             &run.operator_id,
             &target.worker,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        self.require_review_current(batch, claim, run).await
+    }
+
+    /// Rechecks the exact independent approval after all publication effects are settled.
+    pub(super) async fn require_settled_publication_review(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentReviewResult,
+    ) -> Result<(), ServiceError> {
+        if expected.decision != ReviewDecision::Approve {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        self.require_settled_publication_gates(batch, claim, run, &expected.target.gates)
+            .await?;
+        self.require_assignment_review_record(batch, claim, &expected.target.root, expected)
+            .await?;
+        self.require_review_configuration(
+            batch,
+            run,
+            &expected.target.gates,
+            &expected.target.role,
+        )
+        .await?;
+        self.require_readonly_reviewer(batch, run, &expected.target)
+            .await?;
+        self.require_worker(
+            &run.operator_id,
+            &expected.target.worker,
+            &run.assignment_id,
+            &run.project_id,
+        )
+        .await?;
+        self.require_review_current(batch, claim, run).await
+    }
+    /// Rechecks the same review/configuration/worker for the fresh original publication continuation.
+    pub(super) async fn require_publication_review(
+        &self,
+        batch: &mut Batch,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        expected: &AssignmentReviewResult,
+        original: (&ActorId, &ActorId, &Value),
+    ) -> Result<(), ServiceError> {
+        if expected.decision != ReviewDecision::Approve {
+            return Err(ServiceError::ApprovalRequired);
+        }
+        self.require_publication_gates(batch, claim, run, &expected.target.gates, original)
+            .await?;
+        self.require_assignment_review_record(batch, claim, &expected.target.root, expected)
+            .await?;
+        self.require_review_configuration(
+            batch,
+            run,
+            &expected.target.gates,
+            &expected.target.role,
+        )
+        .await?;
+        self.require_readonly_reviewer(batch, run, &expected.target)
+            .await?;
+        self.require_worker(
+            &run.operator_id,
+            &expected.target.worker,
             &run.assignment_id,
             &run.project_id,
         )

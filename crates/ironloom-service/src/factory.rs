@@ -470,6 +470,25 @@ pub trait Authentication: Send + Sync {
         session: AuthenticatedSession,
     ) -> BoxFuture<'_, Result<(), AuthenticationError>>;
 }
+ironloom_core::contract! {
+/// Explicit administrator enrollment of the service's configured node using provisioned identities.
+EnrollNode, EnrollNodeData {
+    /// Actor-scoped immutable enrollment command identity.
+    command_id: CommandId,
+    /// Must equal the receiving service's configured stable identity.
+    node_id: NodeId,
+    /// Provisioned physical host shared by all views of this machine.
+    host_id: HostId,
+    /// Provisioned public node authentication key; never a generated browser secret.
+    public_key: ActorId,
+    /// Infrastructure-provisioned wrapped-key access reference, not plaintext key material.
+    key_access_ref: CredentialId,
+    /// Explicit coordinated installation protocol revision.
+    protocol_revision: Counter,
+} |value| {
+    positive("protocol_revision", value.protocol_revision)
+}
+}
 /// Web/native service operations. Caller identity must be resolved by trusted authentication.
 pub trait FactoryService: Send + Sync {
     /// Lists only currently viewable project metadata, ordered by authenticated human interaction.
@@ -902,6 +921,10 @@ HistoryPage, HistoryPageData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationChange, ConfigurationChangeData {
+    /// Installation-only replacement of explicit canonical physical pool policies.
+    pool_policies: Option<Vec<ironloom_config::factory::PoolPolicyConfiguration>>,
+    /// Explicit project publication routing, independent of import provenance and consent.
+    publication: Option<ironloom_config::factory::ProjectPublication>,
     /// Project-only required gate/reviewer selection, never inferred from role prose.
     validation: Option<ironloom_gates::factory::ProjectValidation>,
     /// Explicit installation setup handling/delivery confirmation.
@@ -918,11 +941,13 @@ ConfigurationChange, ConfigurationChangeData {
     source_accounts: Option<Vec<ironloom_config::factory::SourceAccountBinding>>,
 } |value| {
     let _ = value;
-    if value.validation.is_none()
+    if value.publication.is_none()
+        && value.validation.is_none()
         && value.setup.is_none()
         && value.roles.is_none()
         && value.models.is_none()
         && value.device_preferences.is_none()
+        && value.pool_policies.is_none()
         && value.endpoints.is_none()
         && value.source_accounts.is_none()
     {
@@ -930,6 +955,9 @@ ConfigurationChange, ConfigurationChangeData {
             "$",
             "configuration_change_required",
         ));
+    }
+    if let Some(policies) = &value.pool_policies {
+        ironloom_config::factory::validate_pool_policies(policies)?;
     }
     configuration_bindings(value.endpoints.as_deref(),value.source_accounts.as_deref())
 }
@@ -948,8 +976,14 @@ ConfigurationCommand, ConfigurationCommandData {
 } |value| {
     let _ = value;
     positive("expected_revision", value.expected_revision)?;
+    if value.project_id.is_none() && value.changes.publication.is_some() {
+        return Err(ValidationErrors::field("changes.publication","project_scope_required"));
+    }
     if value.project_id.is_none() && value.changes.validation.is_some() {
         return Err(ValidationErrors::field("changes.validation","project_scope_required"));
+    }
+    if value.project_id.is_some() && value.changes.pool_policies.is_some() {
+        return Err(ValidationErrors::field("changes.pool_policies", "installation_scope_required"));
     }
     if value.project_id.is_some() && value.changes.setup.is_some() {
         return Err(ValidationErrors::field(
@@ -963,6 +997,12 @@ ConfigurationCommand, ConfigurationCommandData {
 ironloom_core::contract! {
 /// Validated factory record.
 ConfigurationSnapshot, ConfigurationSnapshotData {
+    /// Shared installation policies; project views cannot override these values.
+    pool_policies: Vec<ironloom_config::factory::PoolPolicyConfiguration>,
+    /// Saved project-only publication target; absent never implies publication to the import source.
+    publication: Option<ironloom_config::factory::ProjectPublication>,
+    /// Installation CAS revision at the last actual Git attribution change; absent is unknown.
+    git_identity_revision: Option<Counter>,
     /// Existing project configuration CAS revision at the last material validation change.
     validation_revision: Option<Counter>,
     /// Explicit project-only validation requirements. None keeps finalization unconfigured.
@@ -991,7 +1031,11 @@ ConfigurationSnapshot, ConfigurationSnapshotData {
     unmet_prerequisites: Vec<ActorId>,
 } |value| {
     let _ = value;
+    ironloom_config::factory::validate_pool_policies(&value.pool_policies)?;
     positive("revision", value.revision)?;
+    if value.project_id.is_none() && value.publication.is_some() {
+        return Err(ValidationErrors::field("publication", "project_scope_required"));
+    }
     if value.execution_ready != value.unmet_prerequisites.is_empty() {
         return Err(ValidationErrors::field(
             "execution_ready",
@@ -1679,10 +1723,14 @@ ironloom_core::contract! {
 ModelAssessmentQuery, ModelAssessmentQueryData {
     /// Optional authorized project context for profiles/source access.
     project_id: Option<ProjectId>,
-    /// Selected source repository from the model card.
-    repository_id: ActorId,
+    /// Service-owned inventory selector, exclusive with source selector fields.
+    inventory_id: Option<ActorId>,
+    /// Exact registered source host; required with repository and revision.
+    host: Option<ActorId>,
+    /// Selected source repository, never an authenticated arbitrary URL.
+    repository_id: Option<ActorId>,
     /// Exact source revision, not an implicit latest selection.
-    revision: ActorId,
+    revision: Option<ActorId>,
     /// Optional human-selected profile; its bindings restrict placements.
     profile_id: Option<ModelProfileId>,
     /// Optional explicit engine/version/backend filter; absence evaluates configured candidates.
@@ -1694,7 +1742,13 @@ ModelAssessmentQuery, ModelAssessmentQueryData {
 } |value| {
     let _ = value;
     positive("context_tokens", value.context_tokens)?;
-    positive("concurrency", value.concurrency)
+    positive("concurrency", value.concurrency)?;
+    let source=value.host.is_some() || value.repository_id.is_some() || value.revision.is_some();
+    if value.inventory_id.is_some() && source {return Err(ValidationErrors::field("inventory_id","exclusive_assessment_selector_required"));}
+    if value.inventory_id.is_none() && !(value.host.is_some() && value.repository_id.is_some() && value.revision.is_some()) {
+        return Err(ValidationErrors::field("host","complete_pinned_source_required"));
+    }
+    Ok(())
 }
 }
 ironloom_core::contract! {
@@ -1987,4 +2041,69 @@ InstructionCommand, InstructionCommandData {
     }
     Ok(())
 }
+}
+
+ironloom_core::contract! {
+/// Current authorized download state paired with its exact durable aggregate watermark.
+DownloadProjection, DownloadProjectionData {
+    /// Current progress; this is a coalesced snapshot, never an old event payload.
+    progress: ironloom_models::factory::DownloadProgress,
+    /// Exact download-scope sequence observed in the same database statement.
+    watermark: Counter,
+} |value| { let _ = value; Ok(()) }
+}
+ironloom_core::contract! {
+/// Current authorized copied instructions paired with their exact durable assignment watermark.
+InstructionCopiesProjection, InstructionCopiesProjectionData {
+    /// Exact route scope, including when the current copy list is empty.
+    assignment_id: AssignmentId,
+    /// Complete current copied instructions, ordered by stored identity.
+    copies: Vec<ironloom_process_graph::factory::InstructionCopy>,
+    /// Exact assignment-scope sequence observed with this current list.
+    watermark: Counter,
+} |value| {
+    if value.copies.iter().any(|copy| copy.assignment_id != value.assignment_id) {
+        return Err(ValidationErrors::field("copies", "assignment_mismatch"));
+    }
+    Ok(())
+}
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn instruction_projection_accepts_empty_zero_but_rejects_foreign_copies() {
+        let empty: InstructionCopiesProjection =
+            serde_json::from_value(json!({"assignment_id":"A","copies":[],"watermark":"0"}))
+                .unwrap();
+        assert!(empty.copies.is_empty());
+        assert_eq!(empty.watermark.get(), 0);
+        assert!(serde_json::from_value::<InstructionCopiesProjection>(json!({"assignment_id":"A","copies":[{"assignment_id":"B","instruction_id":"role","revision":"1","acknowledged_revision":"0","content":"foreign"}],"watermark":"1"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    #[test]
+    fn enrollment_requires_explicit_provisioned_references_and_rejects_identity_overrides() {
+        let input = serde_json::json!({"command_id":"enroll","node_id":"configured-node","host_id":"host","public_key":"public-key","key_access_ref":"key-ref","protocol_revision":"1"});
+        let decode = |value: &serde_json::Value| {
+            ironloom_core::validation::decode::<EnrollNode>(&serde_json::to_vec(value).unwrap())
+        };
+        assert_eq!(decode(&input).unwrap().node_id.as_str(), "configured-node");
+        for (field, value) in [
+            ("protocol_revision", serde_json::json!("0")),
+            ("public_key", serde_json::json!("")),
+            ("approved_by", serde_json::json!("forged-admin")),
+            ("installation_id", serde_json::json!("foreign-installation")),
+        ] {
+            let mut changed = input.clone();
+            changed[field] = value;
+            assert!(decode(&changed).is_err(), "{field}");
+        }
+    }
 }

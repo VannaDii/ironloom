@@ -155,10 +155,17 @@ impl FactoryBackend {
                         if pending.fence != claim.fence {
                             return Err(ServiceError::Conflict);
                         }
-                        batch
+                        let changed = batch
                             .observe_mutation(claim, &mutation, MutationState::Applied)
                             .await
                             .map_err(database)?;
+                        if changed {
+                            let changes = batch
+                                .dispatch_changes(&claim.assignment_id)
+                                .await
+                                .map_err(database)?;
+                            batch.append_changes(&changes).await.map_err(database)?;
+                        }
                     }
                     (*batch).commit(&value(&binding)?).await.map_err(database)?;
                     Ok(workspace)
@@ -169,10 +176,17 @@ impl FactoryBackend {
                         MutationState::Pending | MutationState::Uncertain
                     ) && pending.fence == claim.fence
                     {
-                        batch
+                        let changed = batch
                             .observe_mutation(claim, &mutation, MutationState::Uncertain)
                             .await
                             .map_err(database)?;
+                        if changed {
+                            let changes = batch
+                                .dispatch_changes(&claim.assignment_id)
+                                .await
+                                .map_err(database)?;
+                            batch.append_changes(&changes).await.map_err(database)?;
+                        }
                         (*batch).commit(&value(&binding)?).await.map_err(database)?;
                     }
                     Err(ServiceError::Unavailable)
@@ -182,6 +196,7 @@ impl FactoryBackend {
     }
     /// Attaches only the already recorded original worktree while the caller holds the project
     /// Git lock and original mutation-observer fence. This never creates or repairs native state.
+    #[cfg(target_os = "linux")]
     pub(super) async fn observe_assignment_workspace(
         &self,
         batch: &mut Batch,
@@ -201,6 +216,7 @@ impl FactoryBackend {
 
     /// Attaches immutable existing workspace provenance only after the caller establishes current
     /// View authority. The caller holds the project Git lock; no old source lease is adopted.
+    #[cfg(target_os = "linux")]
     pub(super) async fn attach_recorded_workspace(
         &self,
         batch: &mut Batch,
@@ -315,10 +331,17 @@ impl FactoryBackend {
             )
             .await
             .map_err(|_| ServiceError::Unavailable)?;
-            batch
+            let changed = batch
                 .observe_mutation(claim, &mutation, MutationState::Applied)
                 .await
                 .map_err(database)?;
+            if changed {
+                let changes = batch
+                    .dispatch_changes(&claim.assignment_id)
+                    .await
+                    .map_err(database)?;
+                batch.append_changes(&changes).await.map_err(database)?;
+            }
             (*batch).commit(&value(&binding)?).await.map_err(database)?;
             Ok(())
         })

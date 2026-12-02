@@ -59,6 +59,7 @@ pub struct HelperLaunch {
 /// Live child handle whose durable process identity has already been committed by the service.
 pub struct OwnedHelper {
     /// Exact child launched through the service's parent-death boundary, never an attached PID.
+    /// Original stdout/stderr must be piped and transferred intact to the helper output owner.
     pub child: tokio::process::Child,
     /// Service-owned process record including node, boot/start identity and residency fence.
     pub process_id: ActorId,
@@ -100,7 +101,8 @@ pub trait EngineAuthority: Send + Sync {
         launch: HelperLaunch,
     ) -> BoxFuture<'a, Result<OwnedHelper, AdapterError>>;
     /// Verifies that this exact connected TCP peer belongs to the original persisted child.
-    /// The caller retains the same connection and sends no HTTP or credential bytes beforehand.
+    /// The caller retains the same connection. Only the one fixed public HEAD /health handshake
+    /// may precede this proof; credentials, project/model facts and other requests wait for success.
     /// Missing observations fail closed; this never adopts another listener or process generation.
     fn helper_connection<'a>(
         &'a self,

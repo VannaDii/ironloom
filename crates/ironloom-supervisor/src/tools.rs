@@ -13,6 +13,9 @@ pub const WORKFLOW_TOOL: &str = "workflow";
 /// Plan permission required before a role can receive workspace write ownership.
 pub const WORKSPACE_WRITE_PERMISSION: &str = "workspace.write";
 
+/// Approved-plan permission for explicitly configured branch/PR delivery, never merge or deployment.
+pub const PUBLICATION_PERMISSION: &str = "publication.publish";
+
 /// A role's complete proposed workflow action; the service supplies all authority and correlation.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

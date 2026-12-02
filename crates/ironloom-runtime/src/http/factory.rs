@@ -7,7 +7,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, header},
     middleware,
-    routing::get,
+    routing::{get, post},
 };
 use ironloom_core::*;
 use ironloom_service::factory::*;
@@ -33,6 +33,14 @@ impl FactoryTransport {
             catalogs: Arc::new(crate::source_downloads::OfficialSourceCatalogs),
         }
     }
+    /// Binds trusted metadata adapters without enabling download or execution operations.
+    pub fn with_sources(
+        mut self,
+        catalogs: Arc<dyn crate::source_downloads::SourceCatalogs>,
+    ) -> Self {
+        self.catalogs = catalogs;
+        self
+    }
     /// Binds the service-owned original download adapters; the transport makes no admission decisions.
     pub fn with_downloads(
         mut self,
@@ -46,17 +54,31 @@ impl FactoryTransport {
 /// Builds currently implemented routes relative to the configured deployment base.
 pub fn router(state: FactoryTransport) -> Router {
     Router::new()
-        .route("/api/v1/projects", get(projects))
+        .route("/api/v1/projects", get(projects).post(create_project))
+        .route("/api/v1/nodes", post(enroll_node))
+        .route(
+            "/api/v1/projects/{project}/self-grant",
+            axum::routing::post(self_grant_project),
+        )
         .route("/api/v1/models/files", get(model_files))
+        .route("/api/v1/models/inventory", get(model_inventory))
+        .route("/api/v1/models/assessments", post(model_assessment))
         .route("/api/v1/models/search", axum::routing::post(source_search))
         .route("/api/v1/models/downloads", axum::routing::post(download))
         .route("/api/v1/models/downloads/{id}", get(download_status))
+        .route("/api/v1/models/downloads/{id}/events", get(download_events))
         .route("/api/v1/credentials", get(credentials).post(credential))
+        .route("/api/v1/native/connections/{node}", get(native_connection))
+        .route("/api/v1/native/connections", post(configure_native))
         .route("/api/v1/configuration", get(configuration).post(configure))
         .route("/api/v1/instructions", get(instructions).post(instruction))
         .route(
             "/api/v1/assignments/{id}/instructions",
             get(instruction_copies),
+        )
+        .route(
+            "/api/v1/assignments/{id}/instructions/events",
+            get(instruction_copy_events),
         )
         .route("/api/v1/sessions", get(sessions).post(create_conversation))
         .route("/api/v1/sessions/{id}/snapshot", get(snapshot))
@@ -74,6 +96,7 @@ pub fn router(state: FactoryTransport) -> Router {
                 response
             },
         ))
+        .layer(middleware::from_fn(super::telemetry::observe))
         .with_state(state)
 }
 #[derive(Deserialize)]
@@ -141,6 +164,62 @@ async fn download_status(
         .map(Json)
         .map_err(HttpError)
 }
+async fn enroll_node(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<ironloom_storage::factory::NodeEnrollment>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .enroll_node(session, body(&headers, &bytes)?)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn native_connection(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(node): Path<NodeId>,
+) -> Result<Json<NativeConnectionState>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let current = state
+        .backend
+        .native_connection(session)
+        .await
+        .map_err(HttpError)?;
+    if current.node_id != node {
+        return Err(HttpError(ServiceError::Authentication(
+            AuthenticationError::Forbidden,
+        )));
+    }
+    Ok(Json(current))
+}
+async fn configure_native(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<NativeConnectionState>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .configure_native(session, body(&headers, &bytes)?)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
 async fn credentials(
     State(state): State<FactoryTransport>,
     headers: HeaderMap,
@@ -199,6 +278,51 @@ async fn projects(
     state
         .backend
         .projects(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn create_project(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<ProjectSummary>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    state
+        .backend
+        .create_project(session, body(&headers, &bytes)?)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ProjectGrantCommand(CommandId);
+impl ironloom_core::validation::Validate for ProjectGrantCommand {
+    fn validate(&self) -> Result<(), ironloom_core::validation::ValidationErrors> {
+        Ok(())
+    }
+}
+async fn self_grant_project(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(project): Path<ProjectId>,
+    bytes: Bytes,
+) -> Result<Json<ProjectSummary>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let command: ironloom_core::validation::Validated<ProjectGrantCommand> =
+        body(&headers, &bytes)?;
+    state
+        .backend
+        .self_grant_project(session, project, command.0.clone())
         .await
         .map(Json)
         .map_err(HttpError)
@@ -501,6 +625,61 @@ async fn history(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct InventoryParameters {
+    project_id: Option<ProjectId>,
+    after: Option<ActorId>,
+    limit: Counter,
+    publisher: Option<ActorId>,
+    host: Option<ActorId>,
+    verification: Option<ModelVerification>,
+}
+async fn model_inventory(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Query(query): Query<InventoryParameters>,
+) -> Result<Json<ModelInventoryPage>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let query = ModelInventoryQuery::new(ModelInventoryQueryData {
+        project_id: query.project_id,
+        after: query.after,
+        limit: query.limit,
+        publisher: query.publisher,
+        host: query.host,
+        verification: query.verification,
+    })
+    .map_err(|error| HttpError(ServiceError::Validation(error)))?;
+    state
+        .backend
+        .inventory(session, query)
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+async fn model_assessment(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Vec<EngineAssessment>>, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, true)
+        .await
+        .map_err(HttpError)?;
+    let query = body(&headers, &bytes)?;
+    state
+        .backend
+        .assess_model_with(session, query, state.catalogs.as_ref())
+        .await
+        .map(Json)
+        .map_err(HttpError)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModelFilesParameters {
     project_id: Option<ProjectId>,
     inventory_id: Option<ActorId>,
@@ -536,4 +715,94 @@ async fn model_files(
         .await
         .map(Json)
         .map_err(HttpError)
+}
+
+fn projection_after(headers: &HeaderMap) -> Result<Option<Counter>, HttpError> {
+    headers
+        .get("last-event-id")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(Counter::new)
+                .ok_or_else(|| {
+                    HttpError(ServiceError::Validation(
+                        ironloom_core::validation::ValidationErrors::field(
+                            "watermark",
+                            "invalid_counter",
+                        ),
+                    ))
+                })
+        })
+        .transpose()
+}
+fn projection_response(
+    subscription: crate::backend::StateProjectionSubscription,
+    name: &'static str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use futures_util::StreamExt;
+    let stream =
+        tokio_stream::wrappers::ReceiverStream::new(subscription.updates).map(move |result| {
+            let event = match result {
+                Ok(projection) => axum::response::sse::Event::default()
+                    .event(name)
+                    .id(projection.watermark().get().to_string())
+                    .json_data(projection)
+                    .expect("validated typed projection serializes"),
+                Err(error) => axum::response::sse::Event::default()
+                    .event("ironloom.error")
+                    .json_data(error)
+                    .expect("redacted service error serializes"),
+            };
+            Ok::<_, std::convert::Infallible>(event)
+        });
+    axum::response::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+async fn download_events(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<axum::response::Response, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let id = ActorId::new(raw).map_err(|_| {
+        HttpError(ServiceError::Validation(
+            ironloom_core::validation::ValidationErrors::field("download_id", "invalid_identity"),
+        ))
+    })?;
+    let subscription = state
+        .backend
+        .subscribe_download_progress(session, id, projection_after(&headers)?)
+        .await
+        .map_err(HttpError)?;
+    Ok(projection_response(subscription, "ironloom.download"))
+}
+async fn instruction_copy_events(
+    State(state): State<FactoryTransport>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<axum::response::Response, HttpError> {
+    let session = state
+        .auth
+        .authenticate(&headers, false)
+        .await
+        .map_err(HttpError)?;
+    let id = AssignmentId::new(raw).map_err(|_| {
+        HttpError(ServiceError::Validation(
+            ironloom_core::validation::ValidationErrors::field("assignment_id", "invalid_identity"),
+        ))
+    })?;
+    let subscription = state
+        .backend
+        .subscribe_instruction_copies(session, id, projection_after(&headers)?)
+        .await
+        .map_err(HttpError)?;
+    Ok(projection_response(subscription, "ironloom.instructions"))
 }

@@ -110,6 +110,34 @@ SourceAccountBinding, SourceAccountBindingData {
     access: SourceAccountAccess,
 } |value| { let _=value; Ok(()) }
 }
+ironloom_core::contract! {
+/// Explicit GitHub publication target, separate from project import provenance and delivery consent.
+PublicationDestination, PublicationDestinationData {
+    /// Exact GitHub owner/repository selected by the project manager.
+    repository: ironloom_core::RepositorySlug,
+    /// Protected credential reference; saving this value never exposes or uses its secret.
+    credential_id: CredentialId,
+    /// Exact branch to publish; never inferred from the imported repository.
+    branch: ironloom_core::BranchName,
+    /// Exact base branch for the proposed pull request.
+    base_branch: ironloom_core::BranchName,
+} |value| {
+    for (field, branch) in [("branch", &value.branch), ("base_branch", &value.base_branch)] {
+        ironloom_core::git::publication_branch(branch).map_err(|_|ValidationErrors::field(field,"invalid_publication_branch"))?;
+    }
+    if value.branch == value.base_branch {
+        return Err(ValidationErrors::field("base_branch", "distinct_publication_branch_required"));
+    }
+    Ok(())
+}
+}
+ironloom_core::contract! {
+/// Project-only publication selection; an explicit absent destination disables publication routing.
+ProjectPublication, ProjectPublicationData {
+    /// None explicitly clears the target; it does not select an imported or default repository.
+    destination: Option<PublicationDestination>,
+} |value| { let _=value; Ok(()) }
+}
 /// Required explicit setup choice; no implicit default.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +152,8 @@ pub enum LessonHandling {
 ironloom_core::contract! {
 /// Validated factory record.
 FactorySetup, FactorySetupData {
+    /// Required operator-provided attribution for every original product Git operation.
+    git_identity: ironloom_core::git::GitIdentity,
     /// Explicitly saved lesson handling choice.
     lesson_handling: LessonHandling,
     /// Human explicitly confirmed delivery authority.
@@ -177,6 +207,8 @@ ironloom_core::contract! {
 RoleConfiguration, RoleConfigurationData {
     /// Editable standard or custom role identity.
     role_id: ActorId,
+    /// Human-configured worker display name, copied into each assignment role.
+    name: String,
     /// Disabled roles do not dispatch.
     enabled: bool,
     /// Explicit human-selected model; no implicit default.
@@ -190,7 +222,7 @@ RoleConfiguration, RoleConfigurationData {
     /// Template copied into assignments.
     instructions_id: InstructionId,
 } |value| {
-    let _ = value;
+    required("name", &value.name)?;
     if value.enabled && value.model_profile_id.is_none() {
         return Err(ValidationErrors::field(
             "model_profile_id",
@@ -292,6 +324,35 @@ LocalModelBinding, LocalModelBindingData {
 }
 }
 ironloom_core::contract! {
+/// Installation-wide policy for one reconciled canonical physical root pool.
+PoolPolicyConfiguration, PoolPolicyConfigurationData {
+    /// Existing canonical DeviceMapping pool ID, never a view alias or partition.
+    pool_id: DeviceId,
+    /// Explicit reserved margin; zero is valid and never supplied as a default.
+    headroom_bytes: ironloom_core::Counter,
+    /// Shared pool request limit, independent from a model request's concurrency.
+    concurrency: ironloom_core::Counter,
+    /// Existing maximum observation age in milliseconds for the shared observer.
+    observation_max_age_ms: ironloom_core::Counter,
+} |value| {
+    ironloom_core::validation::positive("concurrency", value.concurrency)?;
+    ironloom_core::validation::positive("observation_max_age_ms", value.observation_max_age_ms)
+}
+}
+/// Rejects multiple policies for the same canonical physical pool.
+pub fn validate_pool_policies(
+    policies: &[PoolPolicyConfiguration],
+) -> Result<(), ValidationErrors> {
+    let ids = policies
+        .iter()
+        .map(|policy| &policy.pool_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    if ids.len() != policies.len() {
+        return Err(ValidationErrors::field("pool_policies", "duplicate_pool"));
+    }
+    Ok(())
+}
+ironloom_core::contract! {
 /// Validated factory record.
 DevicePreference, DevicePreferenceData {
     /// Desired canonical device, resolved against service discovery records.
@@ -319,6 +380,40 @@ DownloadLimits, DownloadLimitsData {
 
 #[cfg(test)]
 mod source_access_tests {
+    #[test]
+    fn pool_policy_preserves_explicit_zero_margin_and_rejects_invalid_limits() {
+        use super::*;
+        let policy = serde_json::json!({"pool_id":"physical","headroom_bytes":"0","concurrency":"2","observation_max_age_ms":"1000"});
+        let valid: PoolPolicyConfiguration = serde_json::from_value(policy.clone()).unwrap();
+        assert_eq!(valid.headroom_bytes, ironloom_core::Counter::new(0));
+        assert!(validate_pool_policies(std::slice::from_ref(&valid)).is_ok());
+        assert!(validate_pool_policies(&[valid.clone(), valid]).is_err());
+        for (field, invalid) in [
+            ("headroom_bytes", "-1"),
+            ("concurrency", "0"),
+            ("observation_max_age_ms", "0"),
+        ] {
+            let mut value = policy.clone();
+            value[field] = serde_json::json!(invalid);
+            assert!(
+                serde_json::from_value::<PoolPolicyConfiguration>(value).is_err(),
+                "{field}"
+            );
+        }
+        for field in [
+            "pool_id",
+            "headroom_bytes",
+            "concurrency",
+            "observation_max_age_ms",
+        ] {
+            let mut value = policy.clone();
+            value.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<PoolPolicyConfiguration>(value).is_err(),
+                "required {field}"
+            );
+        }
+    }
     use super::*;
     use ironloom_core::validation::decode;
 

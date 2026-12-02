@@ -21,6 +21,7 @@ void main() {
         'device_preferences': [],
         'endpoints': <Object?>[],
         'source_accounts': <Object?>[],
+        'pool_policies': <Object?>[],
         'discovered_devices': [],
         'execution_ready': false,
         'unmet_prerequisites': ['role_models'],
@@ -84,6 +85,10 @@ void main() {
         'project-reviewer',
       );
       await tester.enterText(
+        find.widgetWithText(TextField, 'Worker name'),
+        'Release reviewer',
+      );
+      await tester.enterText(
         find.widgetWithText(TextField, 'Instruction template ID'),
         'project-instructions',
       );
@@ -103,6 +108,7 @@ void main() {
       expect(submitted!['project_id'], 'project-A');
       expect(submitted!['expected_revision'], '1');
       expect(submitted!['changes']['roles'][0]['role_id'], 'project-reviewer');
+      expect(submitted!['changes']['roles'][0]['name'], 'Release reviewer');
       await tester.pumpWidget(const SizedBox());
       client.close();
     },
@@ -133,6 +139,10 @@ void main() {
         'release-reviewer',
       );
       await tester.enterText(
+        find.widgetWithText(TextField, 'Worker name'),
+        'Release reviewer',
+      );
+      await tester.enterText(
         find.widgetWithText(TextField, 'Instruction template ID'),
         'release-instructions',
       );
@@ -149,10 +159,24 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('No').last);
       await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Worker name'),
+        '   ',
+      );
+      await tester.ensureVisible(find.text('Save role'));
+      await tester.tap(find.text('Save role'));
+      await tester.pumpAndSettle();
+      expect(saved, isEmpty);
+      expect(find.textContaining('name: required'), findsOneWidget);
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Worker name'),
+        'Release reviewer',
+      );
       await tester.ensureVisible(find.text('Save role'));
       await tester.tap(find.text('Save role'));
       await tester.pumpAndSettle();
       expect(saved.single.roleId.value, 'release-reviewer');
+      expect(saved.single.name, 'Release reviewer');
       expect(saved.single.instructionsId.value, 'release-instructions');
       expect(saved.single.enabled, isFalse);
       expect(saved.single.modelProfileId, isNull);

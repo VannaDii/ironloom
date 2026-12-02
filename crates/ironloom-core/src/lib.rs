@@ -232,9 +232,15 @@ pub const ORCHESTRATOR_ROLE_ID: &str = "orchestrator";
 pub const CREDENTIAL_RECORD_KIND: &str = "credential";
 /// Shared serialization scope for source configuration changes and current download authorization.
 pub const CONFIGURATION_SCOPE: &str = "configuration";
+/// Durable operator configuration record kind, shared by runtime and scoped storage readers.
+pub const CONFIGURATION_KIND: &str = "configuration";
+/// Installation-wide operator configuration key; project overrides use their separate project key.
+pub const INSTALLATION_CONFIGURATION_KEY: &str = "installation";
 
 /// Explicit separately owned PostgreSQL storage selected for a managed authorization service.
 pub const OPENFGA_DATABASE_URL_ENV: &str = "IRONLOOM_OPENFGA_DATABASE_URL";
+/// Explicit metadata-only reader connection to the actual OpenFGA grant database.
+pub const OPENFGA_GRANT_READER_URL_ENV: &str = "IRONLOOM_OPENFGA_GRANT_READER_URL";
 /// Maximum UTF-8 file content carried by one workspace tool operation, bounding memory and results.
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 1024 * 1024;
 
@@ -243,3 +249,5 @@ pub const SANDBOX_RELEASE_EXEC: &str = "sandbox-exec";
 
 /// Shared argument and lifetime validation for controlled commands and required gates.
 pub mod commands;
+/// Operator-provided Git attribution shared by setup and fixed native operations.
+pub mod git;

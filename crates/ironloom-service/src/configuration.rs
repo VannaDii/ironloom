@@ -7,17 +7,36 @@ use ironloom_config::{
 use ironloom_core::{Counter, ProjectId, validation::ValidationErrors};
 use ironloom_models::factory::DeviceIdentity;
 
+/// Current configuration CAS revision and installation-wide attribution provenance.
+#[derive(Clone, Copy, Debug)]
+pub struct ConfigurationRevision {
+    /// Current scope's configuration CAS revision.
+    pub current: Counter,
+    /// Installation CAS revision at its last actual selected Git identity change.
+    pub git_identity: Option<Counter>,
+}
+
 /// Builds the effective snapshot without mutating templates, copied instructions or active selections.
 /// Project changes inherit unmodified installation fields; the setup choice remains installation-wide.
 pub fn effective_snapshot(
     project: Option<ProjectId>,
-    revision: Counter,
+    revision: ConfigurationRevision,
     validation_revision: Option<Counter>,
     base: Option<&ConfigurationSnapshot>,
     changes: Option<&ConfigurationChange>,
     devices: Vec<DeviceIdentity>,
     facts: &ReadinessFacts<'_>,
 ) -> Result<ConfigurationSnapshot, ValidationErrors> {
+    let ConfigurationRevision {
+        current: revision,
+        git_identity: git_identity_revision,
+    } = revision;
+    let publication = changes
+        .and_then(|change| change.publication.clone())
+        .or_else(|| {
+            base.filter(|base| project.is_some() && base.project_id == project)
+                .and_then(|base| base.publication.clone())
+        });
     let validation = changes
         .and_then(|change| change.validation.clone())
         .or_else(|| {
@@ -60,7 +79,20 @@ pub fn effective_snapshot(
         .and_then(|change| change.source_accounts.clone())
         .or_else(|| base.map(|base| base.source_accounts.clone()))
         .unwrap_or_default();
+    let pool_policies = if project.is_some() {
+        base.map(|base| base.pool_policies.clone())
+            .unwrap_or_default()
+    } else {
+        changes
+            .and_then(|change| change.pool_policies.clone())
+            .or_else(|| base.map(|base| base.pool_policies.clone()))
+            .unwrap_or_default()
+    };
     ConfigurationSnapshot::new(ConfigurationSnapshotData {
+        pool_policies,
+        publication,
+        git_identity_revision: git_identity_revision
+            .or_else(|| base.and_then(|base| base.git_identity_revision)),
         validation,
         validation_revision,
         project_id: project,
@@ -83,6 +115,14 @@ pub fn merge_overrides(
 ) -> Result<ConfigurationChange, ValidationErrors> {
     use crate::factory::ConfigurationChangeData;
     ConfigurationChange::new(ConfigurationChangeData {
+        pool_policies: change
+            .pool_policies
+            .clone()
+            .or_else(|| previous.and_then(|value| value.pool_policies.clone())),
+        publication: change
+            .publication
+            .clone()
+            .or_else(|| previous.and_then(|value| value.publication.clone())),
         validation: change
             .validation
             .clone()
@@ -130,12 +170,14 @@ mod tests {
             node_enrolled: true,
         };
         let base:ConfigurationSnapshot=serde_json::from_value(serde_json::json!({
-            "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
-            "roles":[{"role_id":"planner","enabled":true,"model_profile_id":"remote-profile","reasoning_applicable":true,"reasoning_effort":"medium","device_bindings":[],"instructions_id":"planner"}],
+            "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
+            "roles":[{"name":"Fixture worker","role_id":"planner","enabled":true,"model_profile_id":"remote-profile","reasoning_applicable":true,"reasoning_effort":"medium","device_bindings":[],"instructions_id":"planner"}],
             "models":[{"profile_id":"remote-profile","provider":"fixture-provider","model_id":"explicit-model","generation_controls":{"max_output_tokens":"100","max_duration_ms":"1000","repetition_window":"20"},"credential_id":null,"billing":"api_key","engine":null,"device_bindings":[]}],
-            "device_preferences":[],"endpoints":[],"source_accounts":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
+            "device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
         })).unwrap();
         let change = ConfigurationChange::new(ConfigurationChangeData {
+            pool_policies: None,
+            publication: None,
             validation: None,
             setup: None,
             roles: None,
@@ -147,7 +189,10 @@ mod tests {
         .unwrap();
         let project = effective_snapshot(
             Some(ProjectId::new("project").unwrap()),
-            Counter::new(2),
+            ConfigurationRevision {
+                current: Counter::new(2),
+                git_identity: None,
+            },
             None,
             Some(&base),
             Some(&change),
@@ -155,10 +200,36 @@ mod tests {
             &facts,
         )
         .unwrap();
+        assert!(
+            project.pool_policies.is_empty(),
+            "remote readiness does not invent pool policy"
+        );
         assert!(project.execution_ready);
         assert!(project.discovered_devices.is_empty());
         assert_eq!(project.roles, base.roles);
         assert_eq!(project.models, base.models);
+        let policies = serde_json::json!([{"pool_id":"shared","headroom_bytes":"0","concurrency":"2","observation_max_age_ms":"900"}]);
+        let mut installed_json = serde_json::to_value(&base).unwrap();
+        installed_json["pool_policies"] = policies.clone();
+        let installed: ConfigurationSnapshot = serde_json::from_value(installed_json).unwrap();
+        let inherited = effective_snapshot(
+            project.project_id.clone(),
+            ConfigurationRevision {
+                current: Counter::new(2),
+                git_identity: None,
+            },
+            None,
+            Some(&installed),
+            Some(&change),
+            vec![],
+            &facts,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&inherited.pool_policies).unwrap(),
+            policies
+        );
+        assert!(serde_json::from_value::<crate::factory::ConfigurationCommand>(serde_json::json!({"command_id":"project-policy","project_id":"project","expected_revision":"2","changes":{"pool_policies":policies}})).is_err());
         let merged = merge_overrides(None, &change).unwrap();
         assert!(merged.roles.is_none());
         assert!(merged.models.is_none());
@@ -167,7 +238,10 @@ mod tests {
         let policy:ConfigurationChange=serde_json::from_value(serde_json::json!({"validation":{"required_gates":[{"gate_id":"tests","argv":["check"],"timeout_ms":"1"}],"reviewer_role_id":"planner"}})).unwrap();
         let configured = effective_snapshot(
             Some(ProjectId::new("project").unwrap()),
-            Counter::new(4),
+            ConfigurationRevision {
+                current: Counter::new(4),
+                git_identity: None,
+            },
             Some(Counter::new(3)),
             Some(&base),
             Some(&policy),
@@ -179,7 +253,10 @@ mod tests {
         assert_eq!(configured.validation_revision, Some(Counter::new(3)));
         let recomposed = effective_snapshot(
             configured.project_id.clone(),
-            Counter::new(5),
+            ConfigurationRevision {
+                current: Counter::new(5),
+                git_identity: None,
+            },
             configured.validation_revision,
             Some(&configured),
             None,
@@ -195,7 +272,10 @@ mod tests {
         for project in [None, Some(ProjectId::new("other").unwrap())] {
             let other = effective_snapshot(
                 project,
-                Counter::new(5),
+                ConfigurationRevision {
+                    current: Counter::new(5),
+                    git_identity: None,
+                },
                 None,
                 Some(&configured),
                 None,
@@ -210,7 +290,10 @@ mod tests {
             assert!(
                 effective_snapshot(
                     Some(ProjectId::new("project").unwrap()),
-                    Counter::new(revision),
+                    ConfigurationRevision {
+                        current: Counter::new(revision),
+                        git_identity: None
+                    },
                     epoch.map(Counter::new),
                     Some(&base),
                     Some(&policy),
@@ -234,7 +317,10 @@ mod tests {
         let available = BTreeSet::new();
         let snapshot = effective_snapshot(
             None,
-            Counter::new(1),
+            ConfigurationRevision {
+                current: Counter::new(1),
+                git_identity: None,
+            },
             None,
             None,
             None,
@@ -260,10 +346,10 @@ mod tests {
     #[test]
     fn local_readiness_obeys_effective_profile_role_and_device_restrictions() {
         let base:ConfigurationSnapshot=serde_json::from_value(serde_json::json!({
-            "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
-            "roles":[{"role_id":"planner","enabled":true,"model_profile_id":"local-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"planner"}],
+            "project_id":null,"revision":"1","setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":true,"merge":false,"deploy":false},
+            "roles":[{"name":"Fixture worker","role_id":"planner","enabled":true,"model_profile_id":"local-profile","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"planner"}],
             "models":[{"profile_id":"local-profile","provider":"local","model_id":"verified-fixture","generation_controls":{"max_output_tokens":"100","max_duration_ms":"1000","repetition_window":"20"},"credential_id":null,"billing":"local_estimate","engine":{"name":"fixture","version":"1","backend":"simulated","configuration_hash":"fixture"},"device_bindings":["device-a"]}],
-            "device_preferences":[],"endpoints":[],"source_accounts":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
+            "device_preferences":[],"endpoints":[],"source_accounts":[],"pool_policies":[],"discovered_devices":[],"execution_ready":true,"unmet_prerequisites":[]
         })).unwrap();
         let devices=vec![serde_json::from_value(serde_json::json!({"device_id":"device-a","host_id":"fixture-host","parent_id":null,"hardware_key":"fixture-a","reconciled":true})).unwrap()];
         let available = BTreeSet::from([ModelProfileId::new("local-profile").unwrap()]);
@@ -276,7 +362,10 @@ mod tests {
         assert!(
             effective_snapshot(
                 None,
-                base.revision,
+                ConfigurationRevision {
+                    current: base.revision,
+                    git_identity: None
+                },
                 None,
                 Some(&base),
                 None,
@@ -307,7 +396,10 @@ mod tests {
                 serde_json::from_value(serde_json::json!({field:changed})).unwrap();
             let state = effective_snapshot(
                 None,
-                base.revision,
+                ConfigurationRevision {
+                    current: base.revision,
+                    git_identity: None,
+                },
                 None,
                 Some(&base),
                 Some(&change),

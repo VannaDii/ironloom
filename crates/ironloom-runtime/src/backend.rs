@@ -17,7 +17,10 @@ use ironloom_service::{
     configuration::{effective_snapshot, merge_overrides},
     factory::*,
 };
-use ironloom_storage::postgres::{Batch, DatabaseError, Operation, Record, Store};
+use ironloom_storage::postgres::{
+    Batch, DatabaseError, Operation, Record, Store,
+    changes::{Change, ChangeInput, ChangeScope},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -26,22 +29,29 @@ use std::{
     sync::Arc,
 };
 
-const CONFIGURATION_KIND: &str = "configuration";
 mod assignments;
 mod boundaries;
 mod commands;
 mod configuration_bindings;
 mod controls;
 mod conversations;
+mod state_projections;
+pub(crate) mod telemetry;
+pub use state_projections::{StateProjection, StateProjectionSubscription};
 mod credential_material;
 mod credentials;
 mod download_authority;
+mod download_control;
 mod lessons;
 mod maintenance;
 mod native_commands;
 mod native_connections;
+mod native_lifecycle;
+pub use native_lifecycle::NativeConnections;
 mod native_support;
+mod node_enrollment;
 pub use native_support::native_turn_metadata;
+mod model_assessments;
 mod model_files;
 mod plan_validation;
 mod projects;
@@ -54,6 +64,8 @@ pub use source_access::SourceAccessBinding;
 mod command_tools;
 #[cfg(target_os = "linux")]
 mod finalization;
+mod owner_control;
+mod owner_lease;
 #[cfg(target_os = "linux")]
 pub use finalization::{AssignmentFinalization, FinalizationFeedback};
 #[cfg(target_os = "linux")]
@@ -82,22 +94,39 @@ pub use review::{AssignmentReview, AssignmentReviewResult};
 mod owned_process;
 #[cfg(target_os = "linux")]
 pub use gates::{AssignmentGateResults, RequiredGateResult};
+mod resource_observer;
+pub use resource_observer::SharedResourceObserver;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod local_resources;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use local_resources::{LocalDeviceFactory, LocalResourceComposition};
 mod resources;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use resources::EngineReservation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod resource_wait;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use resource_wait::ResourceWaitCapacity;
-#[cfg(target_os = "linux")]
-pub use resource_wait::ResourceWakeProgress;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use resource_wait::{ResourceWaitWaker, ResourceWakeProgress};
 pub(crate) use resources::InferenceAdmission;
 mod role_authority;
 #[cfg(target_os = "linux")]
 pub use resources::EngineHelperPolicy;
+pub use resources::ResourceObserverOwner;
 pub use resources::{
     EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy,
 };
+#[cfg(target_os = "linux")]
+mod node_dispatch;
+#[cfg(target_os = "linux")]
+pub use node_dispatch::NodeDispatch;
+#[cfg(target_os = "linux")]
+mod publication;
+#[cfg(target_os = "linux")]
+pub use publication::{AssignmentPublication, PublicationWriter};
 mod plan_sources;
+mod role_frontier;
 mod role_tools;
 mod roles;
 mod scheduler;
@@ -134,9 +163,19 @@ pub struct FactoryBackend {
     installation: ActorId,
     infrastructure: BackendInfrastructure,
     remote_http: bool,
-    reader_shutdown: tokio::sync::watch::Sender<bool>,
-    local_resources: Option<Arc<LocalResources>>,
+    #[cfg(test)]
+    native_test_target: Option<RelayTarget>,
+    #[cfg(test)]
+    native_test_reconnect_delay: Option<std::time::Duration>,
+    project_github: Option<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
     #[cfg(target_os = "linux")]
+    publication_writer: Option<Arc<dyn PublicationWriter>>,
+    reader_shutdown: tokio::sync::watch::Sender<bool>,
+    owner_leases: owner_lease::OwnerLeases,
+    local_resources: Option<Arc<LocalResources>>,
+    deferred_local_resources: Arc<std::sync::OnceLock<Arc<LocalResources>>>,
+    deferred_resource_source: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
     #[cfg(target_os = "linux")]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
@@ -202,6 +241,7 @@ struct StoredConfiguration {
     project_id: Option<ProjectId>,
     revision: Counter,
     validation_revision: Option<Counter>,
+    git_identity_revision: Option<Counter>,
     changes: ConfigurationChange,
 }
 impl FactoryBackend {
@@ -220,14 +260,34 @@ impl FactoryBackend {
             installation,
             infrastructure,
             remote_http: false,
-            reader_shutdown: tokio::sync::watch::channel(false).0,
-            local_resources: None,
+            #[cfg(test)]
+            native_test_target: None,
+            #[cfg(test)]
+            native_test_reconnect_delay: None,
+            project_github: None,
             #[cfg(target_os = "linux")]
+            publication_writer: None,
+            reader_shutdown: tokio::sync::watch::channel(false).0,
+            owner_leases: owner_lease::OwnerLeases::default(),
+            local_resources: None,
+            deferred_local_resources: Arc::new(std::sync::OnceLock::new()),
+            deferred_resource_source: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_engines: std::sync::Weak::new(),
             #[cfg(target_os = "linux")]
             command_runner: None,
         })
     }
+    /// Binds the existing GitHub metadata transport for project import source-of-truth reads.
+    /// This never changes the fixed native source host or supplies credential material.
+    pub fn with_project_github(
+        mut self,
+        transport: Arc<dyn ironloom_github::GitHubTransport + Send + Sync>,
+    ) -> Self {
+        self.project_github = Some(transport);
+        self
+    }
+
     /// Binds the compiled HTTP adapter for explicitly configured remote profiles only.
     /// Availability still requires a supported matching endpoint, billing and credential reference;
     /// this neither registers bare provider IDs nor chooses a model, endpoint or credential.
@@ -238,7 +298,7 @@ impl FactoryBackend {
 
     /// Installs the service's retained physical handle owner without creating a reference cycle.
     /// The composition root must retain the strong owner; a missing owner never triggers fallback.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_local_engines(
         mut self,
         owners: &Arc<crate::local_engines::LocalEngineOwners>,
@@ -253,7 +313,8 @@ impl FactoryBackend {
         self
     }
     /// Closes transport readers during service shutdown so graceful HTTP draining can finish.
-    /// This never cancels or confirms termination of assignment/process execution.
+    /// Stops new permission-recovery admission; the owned maintenance task still settles its
+    /// actual current write/receipt. This never confirms termination of assignment/process work.
     pub fn close_subscriptions(&self) {
         self.reader_shutdown.send_replace(true);
     }
@@ -339,6 +400,7 @@ impl FactoryBackend {
         profiles: &[ModelProfileConfiguration],
         endpoints: &[ironloom_config::factory::ProviderEndpoint],
         preferences: &[ironloom_config::factory::DevicePreference],
+        devices: &[DeviceIdentity],
         mut batch: Option<&mut Batch>,
     ) -> Result<BTreeSet<ModelProfileId>, ServiceError> {
         let mut available = BTreeSet::new();
@@ -436,13 +498,8 @@ impl FactoryBackend {
                 {
                     continue;
                 }
-                if ironloom_config::team::permitted_devices(
-                    profile,
-                    None,
-                    preferences,
-                    &self.infrastructure.devices,
-                )
-                .is_empty()
+                if ironloom_config::team::permitted_devices(profile, None, preferences, devices)
+                    .is_empty()
                 {
                     continue;
                 }
@@ -459,6 +516,12 @@ impl FactoryBackend {
         local: Option<&StoredConfiguration>,
         mut batch: Option<&mut Batch>,
     ) -> Result<ConfigurationSnapshot, ServiceError> {
+        let discovered = match batch.as_deref_mut() {
+            Some(batch) if self.registered_local_resources() => {
+                self.configuration_batch_devices(batch).await?
+            }
+            _ => self.infrastructure.devices.clone(),
+        };
         let empty = BTreeSet::new();
         let facts = ReadinessFacts {
             usable_profiles: &empty,
@@ -468,24 +531,30 @@ impl FactoryBackend {
         };
         let base = effective_snapshot(
             None,
-            global
-                .map(|state| state.revision)
-                .unwrap_or(Counter::new(1)),
+            ironloom_service::configuration::ConfigurationRevision {
+                current: global
+                    .map(|state| state.revision)
+                    .unwrap_or(Counter::new(1)),
+                git_identity: global.and_then(|state| state.git_identity_revision),
+            },
             global.and_then(|state| state.validation_revision),
             None,
             global.map(|state| &state.changes),
-            self.infrastructure.devices.clone(),
+            discovered.clone(),
             &facts,
         )
         .map_err(ServiceError::Validation)?;
         let effective = if let Some(project) = project {
             effective_snapshot(
                 Some(project.clone()),
-                local.map(|state| state.revision).unwrap_or(Counter::new(1)),
+                ironloom_service::configuration::ConfigurationRevision {
+                    current: local.map(|state| state.revision).unwrap_or(Counter::new(1)),
+                    git_identity: None,
+                },
                 local.and_then(|state| state.validation_revision),
                 Some(&base),
                 local.map(|state| &state.changes),
-                self.infrastructure.devices.clone(),
+                discovered.clone(),
                 &facts,
             )
             .map_err(ServiceError::Validation)?
@@ -498,6 +567,7 @@ impl FactoryBackend {
                 &effective.models,
                 &effective.endpoints,
                 &effective.device_preferences,
+                &discovered,
                 batch.as_deref_mut(),
             )
             .await?;
@@ -536,7 +606,10 @@ impl FactoryBackend {
         };
         effective_snapshot(
             effective.project_id.clone(),
-            effective.revision,
+            ironloom_service::configuration::ConfigurationRevision {
+                current: effective.revision,
+                git_identity: effective.git_identity_revision,
+            },
             effective.validation_revision,
             Some(&effective),
             None,
@@ -558,6 +631,46 @@ impl FactoryBackend {
             Permission::View,
         )
         .await?;
+        if self.registered_local_resources() {
+            let mut tx = self
+                .store
+                .resource_configuration()
+                .await
+                .map_err(database)?;
+            let global = tx
+                .configuration_record(&configuration_key(None)?)
+                .await
+                .map_err(database)?
+                .map(|record| configuration_record(record, None))
+                .transpose()?;
+            let local = if let Some(project) = &project {
+                tx.configuration_record(&configuration_key(Some(project))?)
+                    .await
+                    .map_err(database)?
+                    .map(|record| configuration_record(record, Some(project)))
+                    .transpose()?
+            } else {
+                None
+            };
+            let enrollment = tx
+                .node_enrollment(&self.infrastructure.node_id)
+                .await
+                .map_err(database)?;
+            let catalog = tx.state().await.map_err(database)?;
+            let mut current = self.clone();
+            current.infrastructure.devices =
+                self.configuration_catalog_devices(catalog, enrollment)?;
+            tx.commit().await.map_err(database)?;
+            return current
+                .effective_configuration(
+                    &session.operator_id,
+                    project.as_ref(),
+                    global.as_ref(),
+                    local.as_ref(),
+                    None,
+                )
+                .await;
+        }
         let (global, local) = self.configuration_records(project.as_ref()).await?;
         self.effective_configuration(
             &session.operator_id,
@@ -634,7 +747,7 @@ impl FactoryBackend {
         if request.changes.setup.as_ref().is_some_and(|setup| {
             setup.lesson_handling == ironloom_config::factory::LessonHandling::ShareAcrossProjects
         }) {
-            self.require(&session.operator_id, resource, Permission::Share)
+            self.require(&session.operator_id, resource.clone(), Permission::Share)
                 .await?;
         }
         let key = configuration_key(request.project_id.as_ref())?;
@@ -651,6 +764,10 @@ impl FactoryBackend {
         if current != request.expected_revision.get() {
             return Err(ServiceError::Conflict);
         }
+        if let Some(policies) = &request.changes.pool_policies {
+            self.validate_configured_pool_policies(&mut batch, policies)
+                .await?;
+        }
         let revision = current.checked_add(1).ok_or(ServiceError::Conflict)?;
         let changes = merge_overrides(
             previous.as_ref().map(|state| &state.changes),
@@ -660,6 +777,18 @@ impl FactoryBackend {
         let state = StoredConfiguration {
             project_id: request.project_id.clone(),
             revision: Counter::new(revision),
+            git_identity_revision: if previous
+                .as_ref()
+                .and_then(|state| state.changes.setup.as_ref())
+                .map(|setup| &setup.git_identity)
+                == changes.setup.as_ref().map(|setup| &setup.git_identity)
+            {
+                previous
+                    .as_ref()
+                    .and_then(|state| state.git_identity_revision)
+            } else {
+                changes.setup.as_ref().map(|_| Counter::new(revision))
+            },
             validation_revision: if previous
                 .as_ref()
                 .and_then(|state| state.changes.validation.as_ref())
@@ -714,66 +843,6 @@ impl FactoryBackend {
                 Some(&mut batch),
             )
             .await?;
-        self.authorize_destination_changes(&session.operator_id, &before, &snapshot)
-            .await?;
-        if request.project_id.is_none() {
-            let mut after = None;
-            let empty = BTreeSet::new();
-            let facts = ReadinessFacts {
-                usable_profiles: &empty,
-                workspace_available: true,
-                sandbox_available: false,
-                node_enrolled: false,
-            };
-            loop {
-                let rows = batch
-                    .list(CONFIGURATION_KIND, after.as_ref(), 100)
-                    .await
-                    .map_err(database)?;
-                if rows.is_empty() {
-                    break;
-                }
-                for (id, record) in rows {
-                    after = Some(id.clone());
-                    let Some(project) = record.project.clone() else {
-                        continue;
-                    };
-                    if configuration_key(Some(&project))? != id {
-                        return Err(ServiceError::Unavailable);
-                    }
-                    let local = configuration_record(record, Some(&project))?;
-                    let candidate = effective_snapshot(
-                        Some(project.clone()),
-                        local.revision,
-                        local.validation_revision,
-                        Some(&snapshot),
-                        Some(&local.changes),
-                        vec![],
-                        &facts,
-                    )
-                    .map_err(|_| {
-                        ServiceError::Validation(
-                            ironloom_core::validation::ValidationErrors::field(
-                                "changes",
-                                "incompatible_project_configuration",
-                            ),
-                        )
-                    })?;
-                    let previous = effective_snapshot(
-                        Some(project),
-                        local.revision,
-                        local.validation_revision,
-                        Some(&before),
-                        Some(&local.changes),
-                        vec![],
-                        &facts,
-                    )
-                    .map_err(|_| ServiceError::Unavailable)?;
-                    self.authorize_destination_changes(&session.operator_id, &previous, &candidate)
-                        .await?;
-                }
-            }
-        }
         if previous.is_some() {
             batch
                 .put(
@@ -811,11 +880,114 @@ impl FactoryBackend {
             )
             .await
             .map_err(database)?;
+        batch
+            .append_changes(&[ChangeInput {
+                scope: self.configuration_change_scope(request.project_id.as_ref())?,
+                change: Change::StateChanged {},
+            }])
+            .await
+            .map_err(database)?;
+        self.authorize_destination_changes(&session.operator_id, &before, &snapshot)
+            .await?;
+        if request.project_id.is_none() {
+            let mut after = None;
+            let empty = BTreeSet::new();
+            let facts = ReadinessFacts {
+                usable_profiles: &empty,
+                workspace_available: true,
+                sandbox_available: false,
+                node_enrolled: false,
+            };
+            loop {
+                let rows = batch
+                    .list(CONFIGURATION_KIND, after.as_ref(), 100)
+                    .await
+                    .map_err(database)?;
+                if rows.is_empty() {
+                    break;
+                }
+                for (id, record) in rows {
+                    after = Some(id.clone());
+                    let Some(project) = record.project.clone() else {
+                        continue;
+                    };
+                    if configuration_key(Some(&project))? != id {
+                        return Err(ServiceError::Unavailable);
+                    }
+                    let local = configuration_record(record, Some(&project))?;
+                    let candidate = effective_snapshot(
+                        Some(project.clone()),
+                        ironloom_service::configuration::ConfigurationRevision {
+                            current: local.revision,
+                            git_identity: None,
+                        },
+                        local.validation_revision,
+                        Some(&snapshot),
+                        Some(&local.changes),
+                        vec![],
+                        &facts,
+                    )
+                    .map_err(|_| {
+                        ServiceError::Validation(
+                            ironloom_core::validation::ValidationErrors::field(
+                                "changes",
+                                "incompatible_project_configuration",
+                            ),
+                        )
+                    })?;
+                    let previous = effective_snapshot(
+                        Some(project),
+                        ironloom_service::configuration::ConfigurationRevision {
+                            current: local.revision,
+                            git_identity: None,
+                        },
+                        local.validation_revision,
+                        Some(&before),
+                        Some(&local.changes),
+                        vec![],
+                        &facts,
+                    )
+                    .map_err(|_| ServiceError::Unavailable)?;
+                    self.authorize_destination_changes(&session.operator_id, &previous, &candidate)
+                        .await?;
+                }
+            }
+        }
+        self.require(&session.operator_id, resource.clone(), Permission::Manage)
+            .await?;
+        if request.changes.setup.as_ref().is_some_and(|setup| {
+            setup.lesson_handling == ironloom_config::factory::LessonHandling::ShareAcrossProjects
+        }) {
+            self.require(&session.operator_id, resource.clone(), Permission::Share)
+                .await?;
+        }
+        if !batch
+            .session_active(&session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated,
+            ));
+        }
         (*batch)
             .commit(&value(&snapshot)?)
             .await
             .map_err(database)?;
         Ok(snapshot)
+    }
+    fn configuration_change_scope(
+        &self,
+        project: Option<&ProjectId>,
+    ) -> Result<ChangeScope, ServiceError> {
+        if let Some(project) = project {
+            Ok(ChangeScope::Project(project.clone()))
+        } else {
+            Ok(ChangeScope::Installation(
+                InstallationId::new(self.installation.as_str())
+                    .map_err(|_| ServiceError::Unavailable)?,
+            ))
+        }
     }
     /// Lists currently viewable installation/project templates with stable public identity pagination.
     pub async fn instructions(
@@ -949,6 +1121,7 @@ impl FactoryBackend {
             content: request.content.clone(),
         })
         .map_err(ServiceError::Validation)?;
+        let mut changed_assignments = BTreeMap::new();
         for assignment in &request.assignments {
             let record = batch
                 .get("assignment", &actor(assignment.as_str())?)
@@ -1045,6 +1218,7 @@ impl FactoryBackend {
                     ),
                 ));
             }
+            changed_assignments.insert(assignment.clone(), active.project_id);
         }
         if let Some(previous) = previous {
             batch
@@ -1088,6 +1262,48 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         batch.audit(request.project_id.as_ref(),"instruction.changed",&serde_json::json!({"instruction_id":request.instruction_id,"revision":revision.to_string(),"active_update":request.active_update,"assignments":request.assignments})).await.map_err(database)?;
+        let mut changes = vec![ChangeInput {
+            scope: self.configuration_change_scope(request.project_id.as_ref())?,
+            change: Change::StateChanged {},
+        }];
+        changes.extend(
+            changed_assignments
+                .keys()
+                .cloned()
+                .map(|assignment| ChangeInput {
+                    scope: ChangeScope::Assignment(assignment),
+                    change: Change::StateChanged {},
+                }),
+        );
+        batch.append_changes(&changes).await.map_err(database)?;
+        self.require(
+            &session.operator_id,
+            self.resource(request.project_id.as_ref()).await?,
+            Permission::Manage,
+        )
+        .await?;
+        for (assignment, project) in changed_assignments {
+            self.require(
+                &session.operator_id,
+                Resource::new(ResourceData {
+                    kind: ResourceKind::Assignment,
+                    id: actor(assignment.as_str())?,
+                    project_id: Some(project),
+                })
+                .map_err(ServiceError::Validation)?,
+                Permission::Manage,
+            )
+            .await?;
+        }
+        if !batch
+            .session_active(&session.session_id)
+            .await
+            .map_err(database)?
+        {
+            return Err(ServiceError::Authentication(
+                AuthenticationError::Unauthenticated,
+            ));
+        }
         (*batch)
             .commit(&value(&template)?)
             .await
@@ -1099,7 +1315,7 @@ fn configuration_key(project: Option<&ProjectId>) -> Result<ActorId, ServiceErro
     actor(
         &project
             .map(|id| format!("project:{}", id.as_str()))
-            .unwrap_or_else(|| "installation".into()),
+            .unwrap_or_else(|| INSTALLATION_CONFIGURATION_KEY.into()),
     )
 }
 fn configuration_record(
@@ -1114,6 +1330,10 @@ fn configuration_record(
         || record.project.as_ref() != project
         || record.assignment.is_some()
         || state.changes.validation.is_some() != state.validation_revision.is_some()
+        || state.changes.setup.is_some() != state.git_identity_revision.is_some()
+        || state
+            .git_identity_revision
+            .is_some_and(|revision| revision.get() == 0 || revision > state.revision)
         || state
             .validation_revision
             .is_some_and(|revision| revision.get() == 0 || revision > state.revision)

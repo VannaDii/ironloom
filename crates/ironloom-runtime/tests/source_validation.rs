@@ -208,7 +208,7 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         .unwrap(),
     );
     let credential=backend.credential(session.clone(),decode(json!({"command_id":"credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture","secret":{"type":"token","value":"inert fixture material"},"grantee":null,"permissions":[],"revoke":false}))).await.unwrap().unwrap().credential_id.clone();
-    backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
+    backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
     let project = ProjectId::new("project").unwrap();
     let repository = root.path().join(project.as_str()).join("repository");
     std::fs::create_dir_all(&repository).unwrap();
@@ -258,7 +258,7 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
     let configured=backend.configure(session.clone(),decode(json!({"command_id":"configure","project_id":project,"expected_revision":"1","changes":{
         "endpoints":[{"provider":"fixture","base":"https://provider.invalid/v1/","dialect":"responses","billing":"api_key","streaming":true,"tools":true,"stream_usage":true,"reasoning_efforts":[]}],
         "models":[{"profile_id":"fixture","provider":"fixture","model_id":"inert-model","generation_controls":{"max_output_tokens":"128","max_duration_ms":"60000","repetition_window":"16"},"credential_id":credential,"billing":"api_key","engine":null,"device_bindings":[]}],
-        "roles":[{"role_id":"product-manager","enabled":true,"model_profile_id":"fixture","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
+        "roles":[{"name":"Fixture worker","role_id":"product-manager","enabled":true,"model_profile_id":"fixture","reasoning_applicable":false,"reasoning_effort":null,"device_bindings":[],"instructions_id":"product-manager"}]
     }}))).await.unwrap();
     assert!(
         configured.execution_ready,

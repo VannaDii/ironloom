@@ -80,7 +80,7 @@ DeviceIdentity, DeviceIdentityData {
     device_id: DeviceId,
     /// Physical host identity distinct from node ID.
     host_id: HostId,
-    /// Parent physical GPU for partition/virtual views.
+    /// Parent physical capacity pool for partitioned GPUs or unified host memory.
     parent_id: Option<DeviceId>,
     /// Vendor UUID or reconciled host-scoped hardware identity.
     hardware_key: ActorId,
@@ -180,7 +180,8 @@ GenerationControls, GenerationControlsData {
     max_output_tokens: Counter,
     /// Runaway bound.
     max_duration_ms: Counter,
-    /// Incremental monitoring window; unavailable on nonstreaming engines.
+    /// Unicode text characters per window; two equal adjacent windows signal cancellation.
+    /// Incremental monitoring is unavailable on nonstreaming engines.
     repetition_window: Counter,
 } |value| {
     let _ = value;
@@ -740,6 +741,9 @@ ContextCache, ContextCacheData {
 ironloom_core::contract! {
 /// Validated factory record.
 EngineLoadOptions, EngineLoadOptionsData {
+    /// Optional operator-selected total load reservation for this exact configuration.
+    /// This includes weights, draft, cache, concurrency and overhead; it is not a fit measurement.
+    memory_allowance_bytes: Option<Counter>,
     /// Explicit optional draft model.
     draft: Option<DraftModel>,
     /// Optional isolated context cache; absence does not imply cross-session reuse.
@@ -754,6 +758,9 @@ EngineLoadOptions, EngineLoadOptionsData {
     let _ = value;
     positive("context_tokens", value.context_tokens)?;
     positive("concurrency", value.concurrency)?;
+    if let Some(bytes) = value.memory_allowance_bytes {
+        positive("memory_allowance_bytes", bytes)?;
+    }
     let unique = value
         .accelerators
         .iter()
@@ -808,6 +815,25 @@ EngineRequirements, EngineRequirementsData {
 }
 }
 impl EngineRequirementsData {
+    /// Selects total reservation without turning unknown estimates into measurements.
+    /// An explicit allowance must cover every known component and is counted once, not added
+    /// to those estimates. Without it, all components must be known. Pool headroom is separate.
+    pub fn reservation_bytes(&self, allowance: Option<Counter>) -> Option<Counter> {
+        let Some(allowance) = allowance else {
+            return self.total_bytes();
+        };
+        let known = [
+            self.target_weight_bytes,
+            self.draft_weight_bytes,
+            self.cache_bytes,
+            self.runtime_overhead_bytes,
+            self.accelerator_bytes,
+        ]
+        .into_iter()
+        .flatten()
+        .try_fold(0_u64, |total, bytes| total.checked_add(bytes.get()))?;
+        (allowance.get() > 0 && allowance.get() >= known).then_some(allowance)
+    }
     /// Computes full demand only when every component is known and addition does not overflow.
     /// Absent draft/cache/overhead/accelerator estimates are unknown, never implicit zero.
     pub fn total_bytes(&self) -> Option<Counter> {

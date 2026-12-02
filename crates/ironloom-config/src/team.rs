@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 pub struct StandardRole {
     /// Stable role identity.
     pub role_id: ActorId,
+    /// Shipped editable worker display name; independent of its stable role ID.
+    pub name: &'static str,
     /// Stable template identity for assignment copies.
     pub instruction_id: InstructionId,
     /// Initial behavior, editable through the authorized instruction-template API.
@@ -21,6 +23,7 @@ impl StandardRole {
     pub fn unconfigured(&self) -> RoleConfiguration {
         RoleConfiguration::new(RoleConfigurationData {
             role_id: self.role_id.clone(),
+            name: self.name.to_owned(),
             enabled: false,
             model_profile_id: None,
             reasoning_applicable: false,
@@ -36,24 +39,32 @@ pub fn standard_team() -> Vec<StandardRole> {
     [
         (
             ironloom_core::PRODUCT_MANAGER_ROLE_ID,
+            "Product manager",
             include_str!("../roles/product-manager.md"),
         ),
-        ("planner", include_str!("../roles/planner.md")),
+        ("planner", "Planner", include_str!("../roles/planner.md")),
         (
             ironloom_core::ORCHESTRATOR_ROLE_ID,
+            "Orchestrator",
             include_str!("../roles/orchestrator.md"),
         ),
-        ("implementor", include_str!("../roles/implementor.md")),
-        ("tester", include_str!("../roles/tester.md")),
-        ("reviewer", include_str!("../roles/reviewer.md")),
+        (
+            "implementor",
+            "Implementor",
+            include_str!("../roles/implementor.md"),
+        ),
+        ("tester", "Tester", include_str!("../roles/tester.md")),
+        ("reviewer", "Reviewer", include_str!("../roles/reviewer.md")),
         (
             "documentation-writer",
+            "Documentation writer",
             include_str!("../roles/documentation-writer.md"),
         ),
     ]
     .into_iter()
-    .map(|(id, instructions)| StandardRole {
+    .map(|(id, name, instructions)| StandardRole {
         role_id: ActorId::new(id).expect("static role identity"),
+        name,
         instruction_id: InstructionId::new(id).expect("static instruction identity"),
         instructions,
     })

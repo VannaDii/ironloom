@@ -20,6 +20,7 @@ pub struct LiveAuthority {
     client: OpenFga,
     binding: Binding,
     installation: String,
+    grant_reader: Option<ironloom_storage::grant_changes::GrantChangeReader>,
 }
 impl LiveAuthority {
     /// Opens the existing binding, or initializes the fresh installation once under a shared lock.
@@ -69,11 +70,51 @@ impl LiveAuthority {
             .await
             .map_err(|_| AuthorizationError::Unavailable)?;
         Ok(Self {
+            grant_reader: None,
             database,
             client,
             binding,
             installation: installation.as_str().to_owned(),
         })
+    }
+    /// Binds an explicitly selected committed-grant reader to this installation's actual API store.
+    /// Connecting verifies the hook; it never installs it or substitutes API-result notifications.
+    pub async fn with_grant_reader(mut self, url: &str) -> Result<Self, AuthorizationError> {
+        let reader = ironloom_storage::grant_changes::GrantChangeReader::connect(url)
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)?;
+        let store = ironloom_storage::grant_changes::GrantStoreId::new(self.binding.store.clone())
+            .map_err(|_| AuthorizationError::Unavailable)?;
+        if reader.require_store(&store).await.is_err() {
+            reader.close().await;
+            return Err(AuthorizationError::Unavailable);
+        }
+        self.grant_reader = Some(reader);
+        Ok(self)
+    }
+    /// Registers internal grant metadata delivery for the saved installation store only.
+    /// Consumers still check current session/grants before projecting events or admitting actions.
+    pub async fn subscribe_grant_changes(
+        &self,
+        sequence: u64,
+    ) -> Result<ironloom_storage::grant_changes::GrantSubscription, AuthorizationError> {
+        use ironloom_storage::grant_changes::{GrantCursor, GrantStoreId};
+        self.grant_reader
+            .as_ref()
+            .ok_or(AuthorizationError::Unavailable)?
+            .subscribe(GrantCursor {
+                store: GrantStoreId::new(self.binding.store.clone())
+                    .map_err(|_| AuthorizationError::Unavailable)?,
+                sequence,
+            })
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)
+    }
+    /// Closes grant-reader connections before a managed dependency shutdown.
+    pub async fn close_grant_reader(&self) {
+        if let Some(reader) = &self.grant_reader {
+            reader.close().await;
+        }
     }
     /// Checks selected PostgreSQL identity/current binding and actual OpenFGA availability,
     /// independently of model/team setup. Missing records never initialize a replacement.
@@ -104,7 +145,41 @@ impl LiveAuthority {
             .await
     }
 }
+struct GrantInvalidation(ironloom_storage::grant_changes::GrantSubscription);
+impl ironloom_policy::live::AuthorityInvalidation for GrantInvalidation {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async move {
+            self.0
+                .next()
+                .await
+                .map(|_| ())
+                .map_err(|_| AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for LiveAuthority {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<Box<dyn ironloom_policy::live::AuthorityInvalidation>, AuthorizationError>,
+    > {
+        Box::pin(async move {
+            let subscription = self
+                .grant_reader
+                .as_ref()
+                .ok_or(AuthorizationError::Unavailable)?
+                .subscribe_current(
+                    ironloom_storage::grant_changes::GrantStoreId::new(self.binding.store.clone())
+                        .map_err(|_| AuthorizationError::Unavailable)?,
+                )
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+            Ok(Box::new(GrantInvalidation(subscription))
+                as Box<dyn ironloom_policy::live::AuthorityInvalidation>)
+        })
+    }
+
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
             if request.authorization_model.as_str() != self.binding.contract {

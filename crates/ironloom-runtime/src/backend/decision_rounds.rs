@@ -54,6 +54,13 @@ impl AssignmentDecisionRound {
     pub(super) fn is_source_commit(&self) -> bool {
         matches!(self.purpose, DecisionPurpose::SourceCommit)
     }
+    /// Exact materialization of the original implementor repair decision.
+    pub(super) fn repair_materialization(&self) -> Option<&AssignmentIntegrationMaterialization> {
+        match &self.purpose {
+            DecisionPurpose::IntegrationRepair(target) => Some(target),
+            _ => None,
+        }
+    }
     /// Whether this exact materialization-bound round permits current approved repair tools.
     pub(super) fn is_integration_repair(&self) -> bool {
         matches!(self.purpose, DecisionPurpose::IntegrationRepair(_))
@@ -425,6 +432,86 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         Ok(Some(round))
+    }
+    /// Tests the genuine new Complete of this exact original source-commit decision.
+    /// Historical task completion cannot skip a newly prepared round on replay.
+    pub(super) async fn source_commit_round_completed(
+        &self,
+        claim: &DispatchLease,
+        worker: &WorkerId,
+        review: &AssignmentReviewResult,
+    ) -> Result<bool, ServiceError> {
+        let Some(round) = self.assignment_commit_round(claim, worker).await? else {
+            return Ok(false);
+        };
+        if !round.is_source_commit() || round.review() != review {
+            return Ok(false);
+        }
+        self.delivery_round_completed(claim, &round).await
+    }
+    /// Requires a genuine correlated new Complete on this exact original decision.
+    pub(super) async fn delivery_round_completed(
+        &self,
+        claim: &DispatchLease,
+        round: &AssignmentDecisionRound,
+    ) -> Result<bool, ServiceError> {
+        let worker = round.worker();
+        let mut batch = self.commit_batch(claim, worker).await?;
+        let Some(saved) = batch
+            .get(ROUND_KIND, &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(false);
+        };
+        if read::<AssignmentDecisionRound>(saved.body)? != *round {
+            return Err(ServiceError::Conflict);
+        }
+        if self
+            .require_current_assignment_task(&mut batch, claim, worker)
+            .await?
+            != round.task
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let Some(outcome) = batch
+            .get("role_outcome", &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(false);
+        };
+        if outcome.revision <= round.prior_outcome_revision {
+            return Ok(false);
+        }
+        if outcome.project.as_ref() != Some(&claim.project_id)
+            || outcome.assignment.as_ref() != Some(&claim.assignment_id)
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let outcome: RoleOutcome =
+            serde_json::from_value(outcome.body).map_err(|_| ServiceError::Unavailable)?;
+        let saved = batch
+            .get("role_dialog", &actor(worker.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Conflict)?;
+        let dialog: RoleDialog = read(saved.body)?;
+        let run = assignments::stored_run(
+            batch
+                .get("assignment", &actor(claim.assignment_id.as_str())?)
+                .await
+                .map_err(database)?
+                .ok_or(ServiceError::Conflict)?,
+            &claim.assignment_id,
+        )?;
+        let call = self
+            .require_completed_role_call(&mut batch, &run, &dialog, &outcome.summary)
+            .await?;
+        Ok(dialog
+            .call_contexts
+            .get(&call)
+            .is_some_and(|context| context.commit_round.as_deref() == Some(round)))
     }
     /// Serialized exact-target admission; never excludes a pending source mutation journal.
     pub(super) async fn require_commit_round_record(

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use ironloom_core::RepositorySlug;
+/// Exact admitted branch/PR publication transport and reconciliation.
+pub mod publication;
+
+use ironloom_core::{ActorId, BranchName, RepositorySlug};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +14,7 @@ const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 const IRONLOOM_USER_AGENT: &str = "ironloom-runtime";
 const TRANSPORT_ERROR_STATUS: u16 = 599;
+const GITHUB_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// HTTP request emitted by the GitHub adapter.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,7 +57,11 @@ impl GitHubHttpTransport {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            client: reqwest::blocking::Client::new(),
+            client: reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(GITHUB_REQUEST_TIMEOUT)
+                .build()
+                .expect("fixed GitHub HTTP client configuration"),
         }
     }
 
@@ -118,10 +126,16 @@ pub enum GitHubApiError {
 }
 
 /// GitHub API client that reads source-of-truth state through an injected transport.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct GitHubApiClient<Transport> {
-    token: String,
+    token: Option<String>,
     transport: Transport,
+}
+
+impl<Transport> std::fmt::Debug for GitHubApiClient<Transport> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GitHubApiClient([redacted])")
+    }
 }
 
 impl<Transport> GitHubApiClient<Transport>
@@ -132,9 +146,96 @@ where
     #[must_use]
     pub fn new(token: impl Into<String>, transport: Transport) -> Self {
         Self {
-            token: token.into(),
+            token: Some(token.into()),
             transport,
         }
+    }
+
+    /// Creates an explicitly anonymous client for public source-of-truth reads.
+    #[must_use]
+    pub fn anonymous(transport: Transport) -> Self {
+        Self {
+            token: None,
+            transport,
+        }
+    }
+
+    /// Captures the canonical repository and exact default-branch commit for fixed local import.
+    /// This does not fetch source bytes or choose a caller-supplied ref or endpoint.
+    pub fn read_import_source(
+        &self,
+        repository: &RepositorySlug,
+    ) -> Result<RepositoryImportSource, GitHubApiError> {
+        let response = self.transport.send(GitHubHttpRequest {
+            method: "GET".to_owned(),
+            path: format!("/repos/{}", repository.as_str()),
+            headers: github_headers(&self.token),
+            body: String::new(),
+        });
+        let payload = parse_success_json(response)?;
+        let canonical = required_str(&payload, "full_name")?;
+        if !canonical.eq_ignore_ascii_case(repository.as_str()) {
+            return Err(GitHubApiError::MissingField {
+                field: "matching_repository",
+            });
+        }
+        let repository = RepositorySlug::new(canonical)
+            .map_err(|_| GitHubApiError::MissingField { field: "full_name" })?;
+        let branch = BranchName::new(required_str(&payload, "default_branch")?).map_err(|_| {
+            GitHubApiError::MissingField {
+                field: "default_branch",
+            }
+        })?;
+        let response = self.transport.send(GitHubHttpRequest {
+            method: "GET".to_owned(),
+            path: format!(
+                "/repos/{}/git/ref/heads/{}",
+                repository.as_str(),
+                path_segment(branch.as_str())
+            ),
+            headers: github_headers(&self.token),
+            body: String::new(),
+        });
+        if matches!(response.status, 404 | 409) {
+            // Neither status proves a missing ref or emptiness. Require a successful complete
+            // empty branch list first; native still must prove that no tag/other ref exists.
+            let branches = self.transport.send(GitHubHttpRequest {
+                method: "GET".to_owned(),
+                path: format!("/repos/{}/branches?per_page=1", repository.as_str()),
+                headers: github_headers(&self.token),
+                body: String::new(),
+            });
+            let branches = parse_success_json(branches)?;
+            if !branches.as_array().is_some_and(Vec::is_empty) {
+                return Err(GitHubApiError::MissingField {
+                    field: "missing_default_ref",
+                });
+            }
+            return Ok(RepositoryImportSource {
+                repository,
+                branch,
+                commit: None,
+            });
+        }
+        let payload = parse_success_json(response)?;
+        if required_nested_str(&payload, "object", "type")? != "commit" {
+            return Err(GitHubApiError::MissingField {
+                field: "commit_object",
+            });
+        }
+        let sha = required_nested_str(&payload, "object", "sha")?;
+        if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(GitHubApiError::MissingField {
+                field: "commit_sha",
+            });
+        }
+        Ok(RepositoryImportSource {
+            repository,
+            branch,
+            commit: Some(ActorId::new(sha).map_err(|_| GitHubApiError::MissingField {
+                field: "commit_sha",
+            })?),
+        })
     }
 
     /// Reads repository state directly from GitHub.
@@ -224,6 +325,25 @@ where
             .iter()
             .map(CheckRunProjection::from_source_of_truth)
             .collect()
+    }
+}
+
+/// Immutable GitHub source binding captured before the original native import is admitted.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryImportSource {
+    /// Canonical official GitHub repository, with no credentials or arbitrary URL.
+    pub repository: RepositorySlug,
+    /// Default branch observed from GitHub, never selected by a model.
+    pub branch: BranchName,
+    /// Exact source commit, or unresolved default ref requiring positive native empty-ref proof.
+    /// None alone never means empty and cannot select a different branch.
+    pub commit: Option<ActorId>,
+}
+
+impl<T: GitHubTransport + ?Sized> GitHubTransport for std::sync::Arc<T> {
+    fn send(&self, request: GitHubHttpRequest) -> GitHubHttpResponse {
+        (**self).send(request)
     }
 }
 
@@ -364,16 +484,19 @@ impl CheckRunProjection {
     }
 }
 
-fn github_headers(token: &str) -> Vec<(String, String)> {
-    vec![
-        ("Authorization".to_owned(), format!("Bearer {token}")),
+fn github_headers(token: &Option<String>) -> Vec<(String, String)> {
+    let mut headers = vec![
         ("Accept".to_owned(), GITHUB_ACCEPT_HEADER.to_owned()),
         (
             "X-GitHub-Api-Version".to_owned(),
             GITHUB_API_VERSION.to_owned(),
         ),
         ("User-Agent".to_owned(), IRONLOOM_USER_AGENT.to_owned()),
-    ]
+    ];
+    if let Some(token) = token {
+        headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+    }
+    headers
 }
 
 fn parse_success_json(response: GitHubHttpResponse) -> Result<Value, GitHubApiError> {

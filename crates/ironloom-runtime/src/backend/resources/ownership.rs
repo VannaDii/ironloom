@@ -3,6 +3,8 @@ use super::state::ProcessOwner;
 #[cfg(target_os = "linux")]
 use super::state::{HelperIdentity, ProcessDomain};
 use super::*;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod macos;
 
 /// Captures the original service before reservation admission, never a caller-supplied PID.
 pub(super) fn capture_owner() -> Result<ProcessOwner, ServiceError> {
@@ -19,7 +21,7 @@ pub(super) fn capture_owner() -> Result<ProcessOwner, ServiceError> {
         {
             return Err(ServiceError::Unavailable);
         }
-        Ok(ProcessOwner {
+        Ok(ProcessOwner::Linux {
             identity: HelperIdentity {
                 boot: identity.boot,
                 pid: Counter::new(u64::from(identity.pid)),
@@ -33,7 +35,11 @@ pub(super) fn capture_owner() -> Result<ProcessOwner, ServiceError> {
             },
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Err(ServiceError::Unavailable)
     }
@@ -75,23 +81,56 @@ async fn disappeared(original: &HelperIdentity, domain: &ProcessDomain) -> bool 
     process::verify_gone(&identity).is_ok() && same_domain(domain)
 }
 
+/// Retains unsupported platforms and foreign observation domains as unknown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn same_view(owner: &ProcessOwner) -> bool {
+    match owner {
+        #[cfg(target_os = "linux")]
+        ProcessOwner::Linux { domain, .. } => same_domain(domain),
+        #[cfg(target_os = "macos")]
+        ProcessOwner::MacSdk { boot_session, .. } => macos::same_boot(boot_session),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn original_disappeared(load: &super::state::LoadRecord) -> bool {
+    match &load.process_owner {
+        #[cfg(target_os = "linux")]
+        ProcessOwner::Linux { identity, domain } => match &load.helper {
+            Some(helper) => match &helper.child {
+                Some(child) => disappeared(child, domain).await,
+                None => false,
+            },
+            None => disappeared(identity, domain).await,
+        },
+        #[cfg(target_os = "macos")]
+        ProcessOwner::MacSdk {
+            boot_session,
+            pid,
+            birth_absolute,
+        } if load.helper.is_none() => macos::disappeared(boot_session, *pid, *birth_absolute),
+        _ => false,
+    }
+}
+
 impl FactoryBackend {
     /// Observes original local execution after service loss without signalling, adopting or
     /// relaunching it. Only exact same-domain disappearance releases claims. Unknown observations
     /// and unrecorded helper identities retain all capacity and original once-only dispatch facts.
     pub async fn reconcile_engine_residencies(&self) -> Result<(), ServiceError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.reconcile_local_engines().await
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             // There is no supported original observation domain on this platform.
             Ok(())
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn reconcile_local_engines(&self) -> Result<(), ServiceError> {
         use super::state::HelperPhase;
         use ironloom_policy::resources::ledger::ResidentState;
@@ -112,15 +151,7 @@ impl FactoryBackend {
                 .iter()
                 .find(|load| load.resident_id == resident.resident_id)
                 .ok_or(ServiceError::Unavailable)?;
-            let original = &load.process_owner;
-            let gone = match &load.helper {
-                Some(helper) => match &helper.child {
-                    Some(child) => disappeared(child, &original.domain).await,
-                    // A launch intent does not prove no process escaped its last observation.
-                    None => false,
-                },
-                None => disappeared(&original.identity, &original.domain).await,
-            };
+            let gone = original_disappeared(load).await;
             if gone {
                 stopped.insert(resident.resident_id.clone());
             }
@@ -141,7 +172,7 @@ impl FactoryBackend {
                 .find(|load| load.resident_id == id)
                 .ok_or(ServiceError::Unavailable)?;
             // Recheck the original domain after the awaited transaction acquisition too.
-            if !same_domain(&load.process_owner.domain) {
+            if !same_view(&load.process_owner) {
                 return Err(ServiceError::Conflict);
             }
             let resident = catalog
@@ -157,11 +188,8 @@ impl FactoryBackend {
             catalog.ledger = super::lifecycle::confirmed_stop(&catalog.ledger, &id, &owner)?;
         }
         let catalog = ResourceCatalog::new(catalog).map_err(ServiceError::Validation)?;
-        transaction
-            .save(current_revision, &value(&catalog)?)
+        self.commit_resource_catalog(transaction, current_revision, &catalog)
             .await
-            .map_err(database)?;
-        transaction.commit().await.map_err(database)
     }
 }
 
@@ -175,16 +203,24 @@ mod tests {
         require_current(&original).unwrap();
         for field in ["pid", "start", "namespace", "init", "boot"] {
             let mut forged = original.clone();
+            let ProcessOwner::Linux { identity, domain } = &mut forged else {
+                unreachable!()
+            };
+            let ProcessOwner::Linux {
+                identity: original_identity,
+                domain: original_domain,
+            } = &original
+            else {
+                unreachable!()
+            };
             match field {
-                "pid" => forged.identity.pid = Counter::new(original.identity.pid.get() + 1),
-                "start" => forged.identity.start = Counter::new(original.identity.start.get() + 1),
-                "namespace" => forged.domain.pid_namespace_inode += 1,
-                "init" => {
-                    forged.domain.init_start = Counter::new(original.domain.init_start.get() + 1)
-                }
+                "pid" => identity.pid = Counter::new(original_identity.pid.get() + 1),
+                "start" => identity.start = Counter::new(original_identity.start.get() + 1),
+                "namespace" => domain.pid_namespace_inode += 1,
+                "init" => domain.init_start = Counter::new(original_domain.init_start.get() + 1),
                 _ => {
-                    forged.identity.boot = ActorId::new("foreign-boot").unwrap();
-                    forged.domain.boot = forged.identity.boot.clone();
+                    identity.boot = ActorId::new("foreign-boot").unwrap();
+                    domain.boot = identity.boot.clone();
                 }
             }
             assert!(require_current(&forged).is_err(), "{field}");
@@ -195,6 +231,9 @@ mod tests {
     async fn only_reaped_original_process_in_the_same_view_confirms_disappearance() {
         use ironloom_workers::process;
         let owner = capture_owner().unwrap();
+        let ProcessOwner::Linux { domain, .. } = &owner else {
+            unreachable!()
+        };
         let mut child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
             .kill_on_drop(true)
@@ -206,16 +245,16 @@ mod tests {
             pid: Counter::new(u64::from(observed.pid)),
             start: observed.start,
         };
-        assert!(!disappeared(&identity, &owner.domain).await);
+        assert!(!disappeared(&identity, domain).await);
         let mut replaced = identity.clone();
         replaced.start = Counter::new(identity.start.get() + 1);
-        assert!(!disappeared(&replaced, &owner.domain).await);
+        assert!(!disappeared(&replaced, domain).await);
         assert!(child.try_wait().unwrap().is_none());
         child.start_kill().unwrap();
         child.wait().await.unwrap();
-        assert!(disappeared(&identity, &owner.domain).await);
+        assert!(disappeared(&identity, domain).await);
         for field in ["namespace", "init", "boot"] {
-            let mut other = owner.domain.clone();
+            let mut other = domain.clone();
             match field {
                 "namespace" => other.pid_namespace_inode += 1,
                 "init" => other.init_start = Counter::new(other.init_start.get() + 1),

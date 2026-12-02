@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validated",
+  "description": "A validated immutable model; no mutable dereference or unchecked constructor.",
+  "$ref": "#/$defs/PublicationRequestData",
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "BranchName": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Git branch reference.",
+      "type": "string",
+      "minLength": 1
+    },
+    "PublicationRequestData": {
+      "description": "Unchecked construction draft for `PublicationRequest`; validate before use.",
+      "type": "object",
+      "properties": {
+        "base_branch": {
+          "description": "Exact configured base branch; publication never mutates it.",
+          "$ref": "#/$defs/BranchName"
+        },
+        "body": {
+          "description": "Original role-authored description, without credentials.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Exact configured publication branch.",
+          "$ref": "#/$defs/BranchName"
+        },
+        "commit": {
+          "description": "Exact reviewed local commit expected at the publication branch.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "operation": {
+          "description": "Original durable operation identity, not supplied by a model.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "repository": {
+          "description": "Explicit configured destination.",
+          "$ref": "#/$defs/RepositorySlug"
+        },
+        "title": {
+          "description": "Original role-authored title.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "repository",
+        "branch",
+        "base_branch",
+        "commit",
+        "title",
+        "body"
+      ]
+    },
+    "RepositorySlug": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated `owner/repository` GitHub repository slug.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

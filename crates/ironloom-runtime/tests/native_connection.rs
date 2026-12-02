@@ -145,6 +145,73 @@ async fn native_import_refresh_commit_and_callbacks_obey_current_identity_genera
     let current = store.get("native_connection", &id).await.unwrap().unwrap();
     let reference: CredentialId =
         serde_json::from_value(current.body["registration_id"].clone()).unwrap();
+    // Only the original durable admission permits the initial enrollment effect.
+    assert!(
+        backend
+            .native_registration_commit(
+                reference.clone(),
+                Counter::new(1),
+                registration("server", "2099-01-01T00:00:00Z")
+            )
+            .await
+            .is_err()
+    );
+    let (first, second) = tokio::join!(
+        backend.admit_native_enrollment(reference.clone(), Counter::new(1)),
+        backend.admit_native_enrollment(reference.clone(), Counter::new(1)),
+    );
+    assert_eq!(
+        usize::from(first.is_ok()) + usize::from(second.is_ok()),
+        1,
+        "concurrent original starters must admit exactly one enrollment"
+    );
+    assert!(
+        backend
+            .admit_native_enrollment(reference.clone(), Counter::new(1))
+            .await
+            .is_err()
+    );
+    // A competing starter and a restart cannot adopt the admitted original or replace its account.
+    let competing = FactoryBackend::new(
+        store.clone(),
+        auth.clone(),
+        authority.clone(),
+        infrastructure.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        competing
+            .admit_native_enrollment(reference.clone(), Counter::new(1))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        competing
+            .configure_native(
+                session.clone(),
+                command(
+                    "replace-unknown",
+                    1,
+                    "import",
+                    json!({"protected_registration":import()}),
+                )
+            )
+            .await,
+        Err(ServiceError::Conflict)
+    ));
+    let original = store
+        .get(
+            "native_registration",
+            &ActorId::new(reference.as_str()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        original.body["admission"],
+        json!({"state":"admitted","generation":"1"})
+    );
     let private = store.get("native_private", &id).await.unwrap().unwrap();
     let bytes = private.body.to_string();
     assert!(!bytes.contains("fixture-account") && !bytes.contains("fixture-id-token"));
@@ -316,13 +383,102 @@ async fn native_import_refresh_commit_and_callbacks_obey_current_identity_genera
     assert!(restarted.native_control_headers(enabled).await.is_err());
     assert!(
         restarted
-            .native_account_request(reference, Counter::new(4), client.post(target), false)
+            .native_account_request(
+                reference.clone(),
+                Counter::new(4),
+                client.post(target),
+                false
+            )
             .await
             .is_err()
+    );
+    // Confirmed deletion permits an explicit new import, but an old response cannot confirm it.
+    restarted
+        .configure_native(
+            session.clone(),
+            command(
+                "new-import",
+                4,
+                "import",
+                json!({"protected_registration":import()}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        restarted
+            .native_registration_commit(
+                reference.clone(),
+                Counter::new(1),
+                registration("server", "2099-01-01T00:00:00Z")
+            )
+            .await
+            .is_err()
+    );
+    let current = store.get("native_connection", &id).await.unwrap().unwrap();
+    let next_reference: CredentialId =
+        serde_json::from_value(current.body["registration_id"].clone()).unwrap();
+    assert_ne!(next_reference, reference);
+    restarted
+        .admit_native_enrollment(next_reference.clone(), Counter::new(5))
+        .await
+        .unwrap();
+    // Lost-response uncertainty survives Delete and rejects reimport. Delete is not remote proof.
+    restarted
+        .configure_native(
+            session.clone(),
+            command("delete-unknown", 5, "delete", json!({})),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted
+            .configure_native(
+                session.clone(),
+                command(
+                    "reimport-unknown",
+                    6,
+                    "import",
+                    json!({"protected_registration":import()}),
+                )
+            )
+            .await,
+        Err(ServiceError::Conflict)
+    ));
+    assert!(
+        restarted
+            .native_registration_commit(
+                next_reference.clone(),
+                Counter::new(5),
+                registration("late-server", "2099-01-01T00:00:00Z")
+            )
+            .await
+            .is_err()
+    );
+    let retained = store
+        .get(
+            "native_registration",
+            &ActorId::new(next_reference.as_str()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retained.body["admission"],
+        json!({"state":"admitted","generation":"5"})
+    );
+    assert_eq!(
+        restarted
+            .native_connection(session.clone())
+            .await
+            .unwrap()
+            .status,
+        NativeConnectionStatus::Disconnected
     );
     store
         .revoke_session(&session.session_id, &session.operator_id)
         .await
         .unwrap();
     assert!(restarted.native_connection(session).await.is_err());
+    store.close().await;
 }

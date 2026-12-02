@@ -24,10 +24,14 @@ pub mod native;
 pub mod paths;
 /// Original process launch intents and confirmed kernel ownership facts.
 pub mod processes;
+/// Original project repository native admission and observation.
+pub mod project_native;
 /// Durable project discovery independent from workspace mounts.
 pub mod projects;
 /// Persisted inference identities and confirmed/uncertain execution observations.
 pub mod requests;
+/// Fenced readonly resource-observer ownership for one enrolled physical host.
+pub mod resource_observers;
 /// Atomic canonical resource ownership shared across nodes and engines.
 pub mod resources;
 /// Fixed source-commit metadata journal under an exact drained source freeze.
@@ -292,8 +296,18 @@ impl Store {
         method: &str,
         lifetime_seconds: i64,
     ) -> Result<u64, DatabaseError> {
+        let mut tx = self.pool.begin().await?;
         let expiry: i64 = sqlx::query_scalar("INSERT INTO ironloom.sessions (session_id,operator_id,token_hash,csrf_hash,method,expires_at) VALUES ($1,$2,$3,$4,$5,now()+make_interval(secs=>$6::double precision)) RETURNING (extract(epoch FROM expires_at)*1000)::bigint")
-            .bind(session.as_str()).bind(operator.as_str()).bind(digest(token)).bind(digest(csrf)).bind(method).bind(lifetime_seconds as f64).fetch_one(&self.pool).await?;
+            .bind(session.as_str()).bind(operator.as_str()).bind(digest(token)).bind(digest(csrf)).bind(method).bind(lifetime_seconds as f64).fetch_one(&mut *tx).await?;
+        changes::append(
+            &mut tx,
+            &[changes::ChangeInput {
+                scope: changes::ChangeScope::Operator(operator.clone()),
+                change: changes::Change::StateChanged {},
+            }],
+        )
+        .await?;
+        tx.commit().await?;
         u64::try_from(expiry).map_err(|_| DatabaseError::Corrupt)
     }
     /// Resolves an unexpired, unrevoked session with optional CSRF proof for mutations.
@@ -323,13 +337,25 @@ impl Store {
         session: &ActorId,
         operator: &OperatorId,
     ) -> Result<(), DatabaseError> {
-        sqlx::query(
-            "UPDATE ironloom.sessions SET revoked_at=now() WHERE session_id=$1 AND operator_id=$2",
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE ironloom.sessions SET revoked_at=clock_timestamp() WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL",
         )
         .bind(session.as_str())
         .bind(operator.as_str())
-        .execute(&self.pool)
-        .await?;
+        .execute(&mut *tx)
+        .await?.rows_affected();
+        if changed != 0 {
+            changes::append(
+                &mut tx,
+                &[changes::ChangeInput {
+                    scope: changes::ChangeScope::Operator(operator.clone()),
+                    change: changes::Change::StateChanged {},
+                }],
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     /// Atomically consumes bootstrap for one account and retains recoverable grant initialization.
@@ -517,6 +543,21 @@ impl Store {
             })
             .collect()
     }
+    /// Confirms every loaded lesson revision is current and has no unsettled visibility intent
+    /// in one snapshot. Call after all authority awaits before publishing a bounded body page;
+    /// an empty page is current. This grants no access.
+    pub async fn lesson_publication_current(
+        &self,
+        expected: &[(ironloom_core::LessonId, ironloom_core::Counter)],
+    ) -> Result<bool, DatabaseError> {
+        let ids: Vec<_> = expected.iter().map(|(id, _)| id.as_str()).collect();
+        let revisions: Vec<_> = expected
+            .iter()
+            .map(|(_, revision)| revision.get().to_string())
+            .collect();
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM unnest($1::text[],$2::text[]) AS expected(id,revision) WHERE NOT EXISTS(SELECT 1 FROM ironloom.records WHERE kind='lesson' AND record_id=expected.id AND revision=expected.revision::numeric) OR EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'='lesson' AND body->>'resource_id'=expected.id))")
+            .bind(ids).bind(revisions).fetch_one(&self.pool).await?)
+    }
     /// Lists records in a selected scope, using bounded stable identity pagination.
     pub async fn list(
         &self,
@@ -606,6 +647,18 @@ impl Store {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>now())")
             .bind(session.as_str()).bind(operator.as_str()).fetch_one(&self.pool).await?)
     }
+    /// Reads the actual session's remaining database lifetime once for a conservative local deadline.
+    /// Capture the local start instant before this query; elapsed I/O must consume this lifetime.
+    /// Revocation is separately pushed through the existing Operator scope; no renewal is implied.
+    pub async fn session_valid_for(
+        &self,
+        session: &ActorId,
+        operator: &OperatorId,
+    ) -> Result<Option<Duration>, DatabaseError> {
+        let remaining: Option<i64> = sqlx::query_scalar("SELECT floor(extract(epoch FROM (expires_at-clock_timestamp()))*1000)::bigint FROM ironloom.sessions WHERE session_id=$1 AND operator_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()")
+            .bind(session.as_str()).bind(operator.as_str()).fetch_optional(&self.pool).await?;
+        Ok(remaining.map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0))))
+    }
     /// Stores encrypted, expiring single-use OIDC state. No code, verifier or nonce is stored plaintext.
     pub async fn save_oidc_attempt(
         &self,
@@ -670,14 +723,25 @@ impl Store {
             })
             .collect()
     }
+    /// Reads only one unfinished original outbox operation. A returned body never grants retry
+    /// authority: the owning handler must inspect its exact persisted admission/receipt state.
+    pub async fn pending_grant_intent(
+        &self,
+        operation: &ActorId,
+    ) -> Result<Option<Value>, DatabaseError> {
+        sqlx::query_scalar("SELECT body FROM ironloom.authorization_outbox WHERE operation_id=$1 AND completed_at IS NULL")
+            .bind(operation.as_str()).fetch_optional(&self.pool).await.map_err(Into::into)
+    }
     /// Marks one applied grant intent complete, without assuming a distributed transaction.
     pub async fn grant_applied(&self, id: &ActorId) -> Result<(), DatabaseError> {
-        sqlx::query(
-            "UPDATE ironloom.authorization_outbox SET completed_at=now() WHERE operation_id=$1",
-        )
-        .bind(id.as_str())
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query("UPDATE ironloom.authorization_outbox SET completed_at=clock_timestamp() WHERE operation_id=$1 AND completed_at IS NULL")
+            .bind(id.as_str()).execute(&mut *tx).await?.rows_affected();
+        if changed != 0 {
+            let change = grant_change(&mut tx, id).await?;
+            changes::append(&mut tx, &[change]).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     /// Locks current resource metadata and its content-free deletion marker while applying
@@ -693,7 +757,7 @@ impl Store {
             .bind(kind).bind(id.as_str()).fetch_optional(&mut *tx).await?.map(record).transpose()?;
         let deleted=sqlx::query("SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2 FOR UPDATE")
             .bind(format!("{kind}_deleted")).bind(id.as_str()).fetch_optional(&mut *tx).await?.map(record).transpose()?;
-        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2)")
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND ((body->>'resource_kind'=$1 AND body->>'resource_id'=$2) OR (operation_id=$2 AND body->>'kind'=$1||'_parent' AND body->>$1=$2)))")
             .bind(kind).bind(id.as_str()).fetch_one(&mut *tx).await?;
         Ok(ResourceGrants {
             pending,
@@ -773,12 +837,123 @@ impl ResourceGrants {
     }
     /// Marks this resource's coalesced grant intents applied only while its current state is locked.
     pub async fn complete(mut self) -> Result<(), DatabaseError> {
-        sqlx::query("UPDATE ironloom.authorization_outbox SET completed_at=clock_timestamp() WHERE completed_at IS NULL AND ((body->>'resource_kind'=$1 AND body->>'resource_id'=$2) OR (operation_id=$2 AND body->>'kind'=$1||'_parent' AND body->>$1=$2))")
-            .bind(&self.kind).bind(self.id.as_str()).execute(&mut *self.tx).await?;
+        let operations: Vec<String> = sqlx::query_scalar("UPDATE ironloom.authorization_outbox SET completed_at=clock_timestamp() WHERE completed_at IS NULL AND ((body->>'resource_kind'=$1 AND body->>'resource_id'=$2) OR (operation_id=$2 AND body->>'kind'=$1||'_parent' AND body->>$1=$2)) RETURNING operation_id")
+            .bind(&self.kind).bind(self.id.as_str()).fetch_all(&mut *self.tx).await?;
+        let mut inputs = Vec::new();
+        for operation in operations {
+            inputs.push(
+                grant_change(
+                    &mut self.tx,
+                    &ActorId::new(operation).map_err(|_| DatabaseError::Corrupt)?,
+                )
+                .await?,
+            );
+        }
+        changes::append(&mut self.tx, &inputs).await?;
         self.tx.commit().await?;
         Ok(())
     }
 }
+/// Exact persisted disposition of one original external grant effect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantDisposition {
+    /// No transport admission was committed; this original effect may be admitted once.
+    Prepared,
+    /// Admission committed; no confirmed application receipt exists. Never blindly retry.
+    Admitted,
+    /// The original result was confirmed and its receipt committed; replay performs no write.
+    Applied,
+}
+/// One opaque owning-crate grant intent under its existing exact resource lock.
+pub struct GrantIntent {
+    /// Immutable original outbox identity.
+    pub operation: ActorId,
+    /// Immutable owning-crate payload, never reconstructed from current historical metadata.
+    pub body: Value,
+    /// Persisted original-effect disposition.
+    pub disposition: GrantDisposition,
+}
+fn grant_intent_record(row: sqlx::postgres::PgRow) -> Result<GrantIntent, DatabaseError> {
+    Ok(GrantIntent {
+        operation: ActorId::new(row.get::<String, _>("operation_id"))
+            .map_err(|_| DatabaseError::Corrupt)?,
+        body: row.get("body"),
+        disposition: if row.get::<bool, _>("applied") {
+            GrantDisposition::Applied
+        } else if row.get::<bool, _>("admitted") {
+            GrantDisposition::Admitted
+        } else {
+            GrantDisposition::Prepared
+        },
+    })
+}
+impl ResourceGrants {
+    /// Reads one exact original intent only for this locked resource, including its receipt.
+    pub async fn intent(
+        &mut self,
+        operation: &ActorId,
+    ) -> Result<Option<GrantIntent>, DatabaseError> {
+        sqlx::query("SELECT operation_id,body,admitted_at IS NOT NULL AS admitted,completed_at IS NOT NULL AS applied FROM ironloom.authorization_outbox WHERE operation_id=$1 AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
+            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).fetch_optional(&mut *self.tx).await?.map(grant_intent_record).transpose()
+    }
+    /// Reads only this locked resource's pending originals and their actual dispositions.
+    pub async fn pending_intents(&mut self) -> Result<Vec<GrantIntent>, DatabaseError> {
+        sqlx::query("SELECT operation_id,body,admitted_at IS NOT NULL AS admitted,completed_at IS NOT NULL AS applied FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2 ORDER BY operation_id COLLATE \"C\"")
+            .bind(&self.kind).bind(self.id.as_str()).fetch_all(&mut *self.tx).await?.into_iter().map(grant_intent_record).collect()
+    }
+    /// Prepares this exact original admission and its event in the same uncommitted transaction.
+    /// This may wait on the event head. After it returns, the owner must perform its final current
+    /// authorization and stop checks before `commit_admission`; dropping this guard rolls back both.
+    /// No external transport is permitted before the admission commit succeeds.
+    pub async fn prepare_admission(&mut self, operation: &ActorId) -> Result<(), DatabaseError> {
+        let changed = sqlx::query("UPDATE ironloom.authorization_outbox SET admitted_at=clock_timestamp() WHERE operation_id=$1 AND admitted_at IS NULL AND completed_at IS NULL AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
+            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).execute(&mut *self.tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(DatabaseError::Conflict);
+        }
+        let change = grant_change(&mut self.tx, operation).await?;
+        changes::append(&mut self.tx, &[change]).await?;
+        Ok(())
+    }
+    /// Commits the prepared admission after the owner's final checks, with no event-head wait.
+    /// Only success permits transport. Any error, including a lost commit response, forbids send;
+    /// retain and reconcile the exact original operation rather than retrying unknown effects.
+    pub async fn commit_admission(self) -> Result<(), DatabaseError> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+    /// Commits only this admitted original intent's confirmed-result receipt. Other intents are
+    /// untouched; caller loss before this commit leaves admitted uncertainty, never safe replay.
+    pub async fn complete_intent(mut self, operation: &ActorId) -> Result<(), DatabaseError> {
+        let changed = sqlx::query("UPDATE ironloom.authorization_outbox SET completed_at=clock_timestamp() WHERE operation_id=$1 AND admitted_at IS NOT NULL AND completed_at IS NULL AND body->>'resource_kind'=$2 AND body->>'resource_id'=$3")
+            .bind(operation.as_str()).bind(&self.kind).bind(self.id.as_str()).execute(&mut *self.tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(DatabaseError::Conflict);
+        }
+        let change = grant_change(&mut self.tx, operation).await?;
+        changes::append(&mut self.tx, &[change]).await?;
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+async fn grant_change(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: &ActorId,
+) -> Result<changes::ChangeInput, DatabaseError> {
+    let installation: String =
+        sqlx::query_scalar("SELECT installation_id FROM ironloom.installation WHERE singleton")
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(changes::ChangeInput {
+        scope: changes::ChangeScope::Installation(
+            ironloom_core::InstallationId::new(installation).map_err(|_| DatabaseError::Corrupt)?,
+        ),
+        change: changes::Change::GrantIntentChanged {
+            operation: operation.clone(),
+        },
+    })
+}
+
 /// One locked durable mutation; raw SQL and connection ownership remain in storage.
 pub struct Batch {
     tx: Transaction<'static, Postgres>,
@@ -851,6 +1026,29 @@ impl Batch {
                 .fetch_optional(&mut *self.tx)
                 .await?;
         decode_enrollment(body, node)
+    }
+    /// Enrolls one installation-bound node within the caller's existing authorized command.
+    /// Existing enrollment is immutable: only an exact replay may reuse its node identity.
+    pub async fn enroll_node(
+        &mut self,
+        enrollment: &crate::factory::NodeEnrollment,
+    ) -> Result<(), DatabaseError> {
+        let installation: String =
+            sqlx::query_scalar("SELECT installation_id FROM ironloom.installation WHERE singleton")
+                .fetch_one(&mut *self.tx)
+                .await?;
+        if installation != enrollment.installation_id.as_str() {
+            return Err(DatabaseError::Conflict);
+        }
+        let body = serde_json::to_value(enrollment).map_err(|_| DatabaseError::Corrupt)?;
+        let changed = sqlx::query("INSERT INTO ironloom.nodes(node_id,host_id,approved_by,enrollment) VALUES($1,$2,$3,$4) ON CONFLICT(node_id) DO UPDATE SET enrollment=EXCLUDED.enrollment WHERE ironloom.nodes.enrollment=EXCLUDED.enrollment")
+            .bind(enrollment.node_id.as_str()).bind(enrollment.host_id.as_str())
+            .bind(enrollment.approved_by.as_str()).bind(body)
+            .execute(&mut *self.tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(DatabaseError::Conflict);
+        }
+        Ok(())
     }
     /// Lists bounded current records inside this transaction, preserving one mutation's locks.
     pub async fn list(
@@ -1039,6 +1237,7 @@ impl Batch {
         .bind(sequence.to_string())
         .execute(&mut *self.tx)
         .await?;
+        changes::notify_conversation(&mut self.tx, conversation).await?;
         Ok(())
     }
     /// Persists one immutable item content version after this command has appended its event. Turn binding
@@ -1119,11 +1318,33 @@ impl Batch {
         }
         Ok(())
     }
-    /// Records a permission mutation for retry against OpenFGA without assuming cross-service atomicity.
-    pub async fn grant_intent(&mut self, id: &ActorId, body: &Value) -> Result<(), DatabaseError> {
-        sqlx::query("INSERT INTO ironloom.authorization_outbox(operation_id,body) VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(id.as_str()).bind(body).execute(&mut *self.tx).await?;
+    /// Rejects a newer conflicting grant effect while any original for this resource is unresolved.
+    /// The caller already holds the resource command scope; metadata-only changes need not call it.
+    pub async fn require_no_pending_grants(
+        &mut self,
+        kind: &str,
+        resource: &ActorId,
+    ) -> Result<(), DatabaseError> {
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.authorization_outbox WHERE completed_at IS NULL AND body->>'resource_kind'=$1 AND body->>'resource_id'=$2)")
+            .bind(kind).bind(resource.as_str()).fetch_one(&mut *self.tx).await?;
+        if pending {
+            return Err(DatabaseError::Conflict);
+        }
         Ok(())
+    }
+    /// Records an immutable original permission operation, returning its event only on insertion.
+    /// Combine this input with the complete scope set, append once, then run final guards/commit.
+    pub async fn grant_intent(
+        &mut self,
+        id: &ActorId,
+        body: &Value,
+    ) -> Result<Option<changes::ChangeInput>, DatabaseError> {
+        let changed = sqlx::query("INSERT INTO ironloom.authorization_outbox(operation_id,body) VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(id.as_str()).bind(body).execute(&mut *self.tx).await?.rows_affected();
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(grant_change(&mut self.tx, id).await?))
     }
     /// Adds a redacted resource operation audit record atomically with the state change.
     pub async fn audit(
@@ -1412,3 +1633,6 @@ fn decode_enrollment(
     })
     .transpose()
 }
+
+/// Exact original branch/PR publication continuation guards.
+pub mod publications;

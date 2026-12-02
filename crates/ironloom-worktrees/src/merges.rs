@@ -126,6 +126,7 @@ impl Workspace {
     /// The caller must bind service-approved source provenance and hold its existing project Git lock.
     pub async fn inspect_merge(
         &self,
+        selected_identity: &ironloom_core::git::GitIdentity,
         source: &ActorId,
         expected_destination: &ActorId,
         source_digest: &ActorId,
@@ -142,7 +143,9 @@ impl Workspace {
             .chain(&scope.write_directories)
             .cloned()
             .collect();
-        let original = self.inspect_commit(source_digest, &paths, message).await?;
+        let original = self
+            .inspect_commit(selected_identity, source_digest, &paths, message)
+            .await?;
         if original.parent != *expected_destination
             || self
                 .git_hash(&[
@@ -315,6 +318,7 @@ impl Workspace {
     /// are never inspected as a heuristic: only actual configured gates/review may authorize use.
     pub async fn inspect_merge_finalization(
         &self,
+        selected_identity: &ironloom_core::git::GitIdentity,
         materialized: &MaterializedMerge,
         reviewed_digest: &ActorId,
         requested_paths: &[String],
@@ -360,8 +364,8 @@ impl Workspace {
         original.source_digest = reviewed_digest.clone();
         original.paths = requested_paths.to_vec();
         original.message = message.into();
-        original.author = self.commit_identity("GIT_AUTHOR_IDENT").await?;
-        original.committer = self.commit_identity("GIT_COMMITTER_IDENT").await?;
+        original.author = self.commit_identity(selected_identity).await?;
+        original.committer = original.author.clone();
         Ok(MergeFinalization {
             original,
             source: merge.original.source.clone(),
@@ -538,6 +542,29 @@ impl Workspace {
         }
         Ok(())
     }
+    /// Confirms the exact original merge object remains an ancestor of the delivered HEAD.
+    /// This reads raw objects only; replacement refs never establish integration history.
+    pub async fn verify_merge_in_history(
+        &self,
+        original: &MergeFinalization,
+        staged: &StagedMerge,
+        expected: &MergeCommit,
+    ) -> Result<(), MergeError> {
+        self.verify_merge_commit_object(original, staged, expected)
+            .await?;
+        let result = self
+            .commit_git(&[
+                "merge-base",
+                "--is-ancestor",
+                expected.commit.as_str(),
+                "HEAD",
+            ])
+            .await?;
+        if !result.status.success() {
+            return Err(CommitError::Changed.into());
+        }
+        Ok(())
+    }
     async fn merge_changed_paths(
         &self,
         before: &ActorId,
@@ -632,6 +659,13 @@ fn paths<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<Vec<String>, Merg
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture_identity() -> ironloom_core::git::GitIdentity {
+        ironloom_core::git::GitIdentity::new(ironloom_core::git::GitIdentityData {
+            name: "Fixture Author".into(),
+            email: "fixture@example.invalid".into(),
+        })
+        .unwrap()
+    }
     use crate::{factory::WorkerPathsData, lifecycle::configured_command};
     use ironloom_core::{AssignmentId, ProjectId, WorkerId};
     async fn git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
@@ -744,6 +778,7 @@ mod tests {
         let digest = workspace.source_digest().await.unwrap();
         let original = workspace
             .inspect_merge(
+                &fixture_identity(),
                 &source,
                 &parent,
                 &digest,
@@ -775,6 +810,7 @@ mod tests {
         let reviewed = workspace.source_digest().await.unwrap();
         let finalization = workspace
             .inspect_merge_finalization(
+                &fixture_identity(),
                 &materialized,
                 &reviewed,
                 &["source.txt".into()],
@@ -815,6 +851,18 @@ mod tests {
             .verify_merge_commit_object(&finalization, &staged, &committed)
             .await
             .unwrap();
+        workspace
+            .verify_merge_in_history(&finalization, &staged, &committed)
+            .await
+            .unwrap();
+        git(workspace.root(), &["reset", "--soft", parent.as_str()]).await;
+        assert!(
+            workspace
+                .verify_merge_in_history(&finalization, &staged, &committed)
+                .await
+                .is_err(),
+            "an existing object removed from HEAD history is not delivered integration"
+        );
         let mut wrong = committed.clone();
         wrong.source = parent;
         assert!(
@@ -836,7 +884,14 @@ mod tests {
         let parent = oid(workspace.root()).await;
         let digest = workspace.source_digest().await.unwrap();
         let original = workspace
-            .inspect_merge(&source, &parent, &digest, &scope, "Merge exact scope")
+            .inspect_merge(
+                &fixture_identity(),
+                &source,
+                &parent,
+                &digest,
+                &scope,
+                "Merge exact scope",
+            )
             .await
             .unwrap();
         let computed = workspace.compute_merge(&original).await.unwrap();
@@ -860,7 +915,14 @@ mod tests {
         let parent = oid(workspace.root()).await;
         let digest = workspace.source_digest().await.unwrap();
         let original = workspace
-            .inspect_merge(&source, &parent, &digest, &scope, "Merge repaired source")
+            .inspect_merge(
+                &fixture_identity(),
+                &source,
+                &parent,
+                &digest,
+                &scope,
+                "Merge repaired source",
+            )
             .await
             .unwrap();
         let computed = workspace.compute_merge(&original).await.unwrap();
@@ -880,6 +942,7 @@ mod tests {
         assert_ne!(&repaired, materialized.source_digest());
         let finalization = workspace
             .inspect_merge_finalization(
+                &fixture_identity(),
                 &materialized,
                 &repaired,
                 &["shared.txt".into()],
@@ -909,7 +972,14 @@ mod tests {
             let parent = oid(workspace.root()).await;
             let digest = workspace.source_digest().await.unwrap();
             let original = workspace
-                .inspect_merge(&source, &parent, &digest, &scope, "Preserve source")
+                .inspect_merge(
+                    &fixture_identity(),
+                    &source,
+                    &parent,
+                    &digest,
+                    &scope,
+                    "Preserve source",
+                )
                 .await
                 .unwrap();
             let computed = workspace.compute_merge(&original).await.unwrap();
@@ -955,6 +1025,7 @@ mod tests {
         let digest = workspace.source_digest().await.unwrap();
         let original = workspace
             .inspect_merge(
+                &fixture_identity(),
                 &source,
                 &parent,
                 &digest,
@@ -994,6 +1065,7 @@ mod tests {
         assert_eq!(
             workspace
                 .inspect_merge(
+                    &fixture_identity(),
                     &source,
                     &parent,
                     &digest,

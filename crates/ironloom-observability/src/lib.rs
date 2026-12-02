@@ -27,3 +27,6 @@ pub mod factory;
 
 /// Pure optional budget editing independent from service-owned accounting.
 pub mod budget;
+
+/// Service-owned OpenTelemetry export and operation measurements.
+pub mod telemetry;

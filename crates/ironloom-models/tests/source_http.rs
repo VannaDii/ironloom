@@ -285,12 +285,19 @@ async fn exact_revision_metadata_never_substitutes_current_source_provenance() {
     let id = |value: &str| ActorId::new(value).unwrap();
     let metadata = json!({"id":"publisher/model","sha":"requested-commit",
         "cardData":{"license":"pinned-license"},"siblings":[]});
-    let (base, task) = serve(vec![metadata]).await;
+    let (base, task) = serve(vec![metadata.clone(), metadata]).await;
     let hub = HubHttp::new(Hub::HuggingFace, base.parse().unwrap(), Arc::new(Anonymous)).unwrap();
     let source = hub
         .metadata_at(id("huggingface:publisher/model"), id("requested-commit"))
         .await
         .unwrap();
+    let card = hub
+        .card_at(id("huggingface:publisher/model"), id("requested-commit"))
+        .await
+        .unwrap();
+    assert_eq!(card.source, source);
+    assert_eq!(card.repository_id.as_str(), "huggingface:publisher/model");
+    assert_eq!(card.context_tokens, None);
     assert_eq!(source.revision.as_str(), "requested-commit");
     assert_eq!(source.license.as_ref().unwrap().as_str(), "pinned-license");
     assert!(

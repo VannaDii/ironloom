@@ -3,6 +3,7 @@ use super::*;
 use assignments::{AssignmentRun, stored_run};
 use ironloom_models::{factory::*, providers::Provider};
 use ironloom_storage::postgres::{dispatch::DispatchLease, requests::InferenceState};
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const ROLE_DIALOG: &str = "role_dialog";
 
@@ -150,192 +151,200 @@ impl FactoryBackend {
     ) -> tokio::task::JoinHandle<
         Result<ironloom_supervisor::response::CompletedResponse, ServiceError>,
     > {
-        tokio::spawn(async move {
-            let (run, mut dialog) = self.role_dialog(&claim, &worker, &role, &brief).await?;
-            let mut providers = dispatch.adapters;
-            let needs_provider = match dialog.request.as_ref() {
-                Some(request) => self
+        tokio::spawn(
+            async move {
+                let (run, mut dialog) = self.role_dialog(&claim, &worker, &role, &brief).await?;
+                let providers = dispatch.adapters;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let mut providers = providers;
+                let needs_provider = match dialog.request.as_ref() {
+                    Some(request) => self
+                        .store
+                        .inference_record(&request.inference_id)
+                        .await
+                        .map_err(database)?
+                        .is_none(),
+                    None => true,
+                };
+                // Only an actual prepared reviewer acquires this boundary. A completed original
+                // response may still resolve its immutable historical Review call after drift.
+                #[cfg(target_os = "linux")]
+                if needs_provider
+                    && self
+                        .store
+                        .get(review::REVIEW_WORKER_KIND, &actor(worker.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .is_some()
+                {
+                    self.require_assignment_review_target(&claim, &worker)
+                        .await?;
+                }
+                if needs_provider
+                    && self
+                        .store
+                        .get(tasks::TASK_WORKER_KIND, &actor(worker.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .is_some()
+                {
+                    self.require_task_request(&claim, &run, &worker).await?;
+                }
+                #[cfg(target_os = "linux")]
+                if needs_provider {
+                    let repair = match &dialog.request_context {
+                        Some(context) => context.repair.clone(),
+                        None => self.assignment_repair_context(&claim, &worker).await?,
+                    };
+                    if let Some(repair) = &repair {
+                        let (mut batch, _) = self.finalization_batch(&claim, &worker).await?;
+                        self.require_repair_context(&mut batch, &claim, repair)
+                            .await?;
+                    }
+                    let original = match &dialog.request_context {
+                        Some(context) => context.commit_round.as_deref().cloned(),
+                        None => self.assignment_commit_round(&claim, &worker).await?,
+                    };
+                    if repair.is_none()
+                        && let Some(round) = original
+                    {
+                        self.require_assignment_commit_round(&claim, &round).await?;
+                    }
+                }
+                let (_, profile) =
+                    ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
+                        .map_err(ServiceError::Validation)?;
+                // Saved completed/uncertain requests never acquire or launch another physical load.
+                if dispatch.configured && needs_provider && profile.engine.is_some() {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        let owner = self
+                            .local_engines
+                            .upgrade()
+                            .ok_or(ServiceError::Unavailable)?;
+                        let preparation = owner
+                            .prepare_role_state(
+                                self.clone(),
+                                claim.clone(),
+                                worker.clone(),
+                                role.clone(),
+                                &brief,
+                            )
+                            .await?;
+                        let provider = match preparation {
+                            crate::local_engines::LocalPreparation::Ready(provider) => provider,
+                            crate::local_engines::LocalPreparation::Waiting(reason, capacity) => {
+                                self.wait_for_role_resources(
+                                    &claim, &worker, &role, reason, &capacity,
+                                )
+                                .await?;
+                                return Err(ServiceError::Unavailable);
+                            }
+                        };
+                        providers.insert(profile.provider.clone(), provider);
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    return Err(ServiceError::Unavailable);
+                }
+                let request = match dialog.request.clone() {
+                    Some(request) => request,
+                    None => {
+                        let (request, context) = self.role_request(&claim, &run, &dialog).await?;
+                        dialog.request = Some(request.clone());
+                        dialog.request_context = Some(context);
+                        self.save_role_dialog(&claim, &run, &mut dialog).await?;
+                        request
+                    }
+                };
+                let response = match self
                     .store
                     .inference_record(&request.inference_id)
                     .await
                     .map_err(database)?
-                    .is_none(),
-                None => true,
-            };
-            // Only an actual prepared reviewer acquires this boundary. A completed original
-            // response may still resolve its immutable historical Review call after drift.
-            #[cfg(target_os = "linux")]
-            if needs_provider
-                && self
-                    .store
-                    .get(review::REVIEW_WORKER_KIND, &actor(worker.as_str())?)
-                    .await
-                    .map_err(database)?
-                    .is_some()
-            {
-                self.require_assignment_review_target(&claim, &worker)
-                    .await?;
-            }
-            if needs_provider
-                && self
-                    .store
-                    .get(tasks::TASK_WORKER_KIND, &actor(worker.as_str())?)
-                    .await
-                    .map_err(database)?
-                    .is_some()
-            {
-                self.require_task_request(&claim, &run, &worker).await?;
-            }
-            #[cfg(target_os = "linux")]
-            if needs_provider {
-                let repair = match &dialog.request_context {
-                    Some(context) => context.repair.clone(),
-                    None => self.assignment_repair_context(&claim, &worker).await?,
-                };
-                if let Some(repair) = &repair {
-                    let (mut batch, _) = self.finalization_batch(&claim, &worker).await?;
-                    self.require_repair_context(&mut batch, &claim, repair)
-                        .await?;
-                }
-                let original = match &dialog.request_context {
-                    Some(context) => context.commit_round.as_deref().cloned(),
-                    None => self.assignment_commit_round(&claim, &worker).await?,
-                };
-                if repair.is_none()
-                    && let Some(round) = original
                 {
-                    self.require_assignment_commit_round(&claim, &round).await?;
-                }
-            }
-            let (_, profile) =
-                ironloom_supervisor::workflow::configured_role(&run.roles, &run.models, &role)
-                    .map_err(ServiceError::Validation)?;
-            // Saved completed/uncertain requests never acquire or launch another physical load.
-            if dispatch.configured && needs_provider && profile.engine.is_some() {
-                #[cfg(target_os = "linux")]
-                {
-                    let owner = self
-                        .local_engines
-                        .upgrade()
-                        .ok_or(ServiceError::Unavailable)?;
-                    let preparation = owner
-                        .prepare_role_state(
-                            self.clone(),
-                            claim.clone(),
-                            worker.clone(),
-                            role.clone(),
-                            &brief,
-                        )
-                        .await?;
-                    let provider = match preparation {
-                        crate::local_engines::LocalPreparation::Ready(provider) => provider,
-                        crate::local_engines::LocalPreparation::Waiting(reason, capacity) => {
-                            self.wait_for_role_resources(&claim, &worker, &role, reason, &capacity)
-                                .await?;
+                    None => {
+                        let result = self
+                            .clone()
+                            .start_response(claim.clone(), role, request.clone(), providers)
+                            .await
+                            .map_err(|_| ServiceError::Unavailable)?;
+                        match result {
+                            Ok(response) => response,
+                            Err(error) => {
+                                // An admission failure without a committed inference identity performed
+                                // no provider I/O. Rebuild fresh instructions at the next boundary.
+                                if self
+                                    .store
+                                    .inference_record(&request.inference_id)
+                                    .await
+                                    .map_err(database)?
+                                    .is_none()
+                                {
+                                    dialog.request = None;
+                                    dialog.request_context = None;
+                                    self.save_role_dialog(&claim, &run, &mut dialog).await?;
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Some(record) => {
+                        if record.assignment != run.assignment_id
+                            || record.worker != worker
+                            || record.request != value(&request)?
+                            || record.state != InferenceState::Completed
+                        {
+                            return Err(ServiceError::Conflict);
+                        }
+                        let snapshot = self.role_snapshot(&run).await?;
+                        let rows = self
+                            .store
+                            .history_items(
+                                &run.conversation_id,
+                                snapshot.cursor.sequence.get(),
+                                &run.turn_id,
+                                std::slice::from_ref(&request.item_id),
+                            )
+                            .await
+                            .map_err(database)?;
+                        let item: HistoryItem =
+                            read(rows.into_iter().next().ok_or(ServiceError::Unavailable)?)?;
+                        if item.message.role != MessageRole::Assistant {
                             return Err(ServiceError::Unavailable);
                         }
-                    };
-                    providers.insert(profile.provider.clone(), provider);
-                }
-                #[cfg(not(target_os = "linux"))]
-                return Err(ServiceError::Unavailable);
-            }
-            let request = match dialog.request.clone() {
-                Some(request) => request,
-                None => {
-                    let (request, context) = self.role_request(&claim, &run, &dialog).await?;
-                    dialog.request = Some(request.clone());
-                    dialog.request_context = Some(context);
-                    self.save_role_dialog(&claim, &run, &mut dialog).await?;
-                    request
-                }
-            };
-            let response = match self
-                .store
-                .inference_record(&request.inference_id)
-                .await
-                .map_err(database)?
-            {
-                None => {
-                    let result = self
-                        .clone()
-                        .start_response(claim.clone(), role, request.clone(), providers)
-                        .await
-                        .map_err(|_| ServiceError::Unavailable)?;
-                    match result {
-                        Ok(response) => response,
-                        Err(error) => {
-                            // An admission failure without a committed inference identity performed
-                            // no provider I/O. Rebuild fresh instructions at the next boundary.
-                            if self
-                                .store
-                                .inference_record(&request.inference_id)
-                                .await
-                                .map_err(database)?
-                                .is_none()
-                            {
-                                dialog.request = None;
-                                dialog.request_context = None;
-                                self.save_role_dialog(&claim, &run, &mut dialog).await?;
-                            }
-                            return Err(error);
+                        let usage = record
+                            .outcome
+                            .as_ref()
+                            .and_then(|outcome| outcome.get("usage"))
+                            .filter(|usage| !usage.is_null())
+                            .map(|usage| read(usage.clone()))
+                            .transpose()?;
+                        ironloom_supervisor::response::CompletedResponse {
+                            text: item.message.text.clone(),
+                            calls: item.message.tool_calls.clone(),
+                            usage,
                         }
                     }
-                }
-                Some(record) => {
-                    if record.assignment != run.assignment_id
-                        || record.worker != worker
-                        || record.request != value(&request)?
-                        || record.state != InferenceState::Completed
-                    {
-                        return Err(ServiceError::Conflict);
-                    }
-                    let snapshot = self.role_snapshot(&run).await?;
-                    let rows = self
-                        .store
-                        .history_items(
-                            &run.conversation_id,
-                            snapshot.cursor.sequence.get(),
-                            &run.turn_id,
-                            std::slice::from_ref(&request.item_id),
-                        )
-                        .await
-                        .map_err(database)?;
-                    let item: HistoryItem =
-                        read(rows.into_iter().next().ok_or(ServiceError::Unavailable)?)?;
-                    if item.message.role != MessageRole::Assistant {
-                        return Err(ServiceError::Unavailable);
-                    }
-                    let usage = record
-                        .outcome
-                        .as_ref()
-                        .and_then(|outcome| outcome.get("usage"))
-                        .filter(|usage| !usage.is_null())
-                        .map(|usage| read(usage.clone()))
-                        .transpose()?;
-                    ironloom_supervisor::response::CompletedResponse {
-                        text: item.message.text.clone(),
-                        calls: item.message.tool_calls.clone(),
-                        usage,
-                    }
-                }
-            };
-            bind_call_contexts(&mut dialog, &request.inference_id, &response.calls)?;
-            dialog.messages.push(
-                InferenceMessage::new(InferenceMessageData {
-                    role: MessageRole::Assistant,
-                    text: response.text.clone(),
-                    tool_calls: response.calls.clone(),
-                    tool_result: None,
-                })
-                .map_err(ServiceError::Validation)?,
-            );
-            dialog.request = None;
-            dialog.request_context = None;
-            dialog.last_item = Some(request.item_id.clone());
-            self.save_role_dialog(&claim, &run, &mut dialog).await?;
-            Ok(response)
-        })
+                };
+                bind_call_contexts(&mut dialog, &request.inference_id, &response.calls)?;
+                dialog.messages.push(
+                    InferenceMessage::new(InferenceMessageData {
+                        role: MessageRole::Assistant,
+                        text: response.text.clone(),
+                        tool_calls: response.calls.clone(),
+                        tool_result: None,
+                    })
+                    .map_err(ServiceError::Validation)?,
+                );
+                dialog.request = None;
+                dialog.request_context = None;
+                dialog.last_item = Some(request.item_id.clone());
+                self.save_role_dialog(&claim, &run, &mut dialog).await?;
+                Ok(response)
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        )
     }
     /// Reads the owning conversation snapshot for an already checked background assignment.
     pub(super) async fn role_snapshot(
@@ -369,6 +378,8 @@ impl FactoryBackend {
             &claim.assignment_id,
         )?;
         self.role_authority(claim, &run).await?;
+        #[cfg(target_os = "linux")]
+        self.prepare_repair_continuation(claim, worker).await?;
         if !run.next_roles.contains(role) {
             return Err(ServiceError::Conflict);
         }

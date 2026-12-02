@@ -111,6 +111,7 @@ void main() {
     expect(
       () => RoleConfiguration(
         roleId: ActorId('planner'),
+        name: 'Fixture planner',
         enabled: true,
         reasoningApplicable: true,
         instructionsId: InstructionId('i'),
@@ -126,6 +127,10 @@ void main() {
     );
     expect(
       () => FactorySetup(
+        gitIdentity: GitIdentity(
+          name: "Fixture Author",
+          email: "fixture@example.invalid",
+        ),
         lessonHandling: LessonHandling.projectOnly,
         deliveryConfirmed: false,
         publishBranch: true,

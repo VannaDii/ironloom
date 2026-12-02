@@ -12,6 +12,7 @@ use std::{
 };
 use tokio::process::{Child, Command};
 mod process;
+mod readiness;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POSTGRES_MAJOR: &str = "18";
@@ -47,6 +48,7 @@ pub struct DependencyServices {
     database_url: String,
     openfga_url: Option<String>,
     openfga_token: Option<String>,
+    grant_reader_url: Option<String>,
     state: Option<ManagedState>,
     consumer: Option<ManagedConsumer>,
     postgres: Option<Child>,
@@ -55,8 +57,29 @@ pub struct DependencyServices {
     postgres_bin: PathBuf,
     cluster: Option<ManagedCluster>,
     fga_application: String,
+    probes: Vec<ironloom_storage::managed::ManagedProbe>,
 }
 impl DependencyServices {
+    /// Current local managed bootstrap observation; never service lifecycle authority.
+    pub fn managed_observation(
+        &self,
+        service: ManagedService,
+    ) -> Option<ironloom_storage::managed::ManagedProbeSnapshot> {
+        self.probes
+            .iter()
+            .find(|probe| probe.service() == service)
+            .map(|probe| probe.current())
+    }
+    /// Shares persisted current bootstrap state without starting another probe loop.
+    pub fn subscribe_managed(
+        &self,
+        service: ManagedService,
+    ) -> Option<tokio::sync::watch::Receiver<ironloom_storage::managed::ManagedProbeSnapshot>> {
+        self.probes
+            .iter()
+            .find(|probe| probe.service() == service)
+            .map(|probe| probe.subscribe())
+    }
     /// Resolves explicit external endpoints or starts/attaches the designated native services.
     /// No configured external failure falls back to managed storage; no mode initializes Ironloom.
     pub async fn open(
@@ -149,6 +172,7 @@ impl DependencyServices {
             } else {
                 config.openfga_url.clone()
             },
+            grant_reader_url: config.openfga_grant_reader_url.clone(),
             openfga_token: if mode == DependencyMode::InitializeDatabase {
                 None
             } else {
@@ -162,6 +186,7 @@ impl DependencyServices {
             postgres_bin: binary(config, "pg_ctl"),
             cluster: None,
             fga_application: String::new(),
+            probes: Vec::new(),
         };
         if manage_pg {
             let material = material.as_ref().ok_or(DependencyError)?;
@@ -235,7 +260,10 @@ impl DependencyServices {
                 record_child(state_ref, ManagedService::Postgres, material, &child).await?;
                 result.postgres = Some(child);
             }
-            let database = wait_database(&admin).await?;
+            let (database, probe) = readiness::database(state_ref, material, &admin).await?;
+            if let Some(probe) = probe {
+                result.probes.push(probe);
+            }
             if !initialized {
                 database.provision(material).await?;
             }
@@ -251,7 +279,7 @@ impl DependencyServices {
             result.cluster = Some(cluster);
         }
         // External and managed selected application connections authenticate before returning.
-        let database = wait_database(&result.database_url).await?;
+        let database = connect_database(&result.database_url).await?;
         database.close().await;
         if manage_fga {
             let state_ref = state.as_ref().ok_or(DependencyError)?;
@@ -270,12 +298,26 @@ impl DependencyServices {
                 config.openfga_database_url.clone().ok_or(DependencyError)?
             };
             let datastore = normalize_datastore_selector(&datastore)?;
+            if manage_pg {
+                result.grant_reader_url = Some(database_url(
+                    material.postgres_port.ok_or(DependencyError)?,
+                    APPLICATION_ROLE,
+                    &material.application_password,
+                    FGA_ROLE,
+                    None,
+                )?);
+            }
+            let reader_url = result.grant_reader_url.as_deref().ok_or(DependencyError)?;
+
             let endpoint = format!("http://{LOOPBACK}:{port}/");
             version(&config.openfga_bin, OPENFGA_VERSION, false).await?;
             if !fresh {
-                let database = wait_database(&datastore).await?;
+                let database = connect_database(&datastore).await?;
                 database.require_initialized().await?;
                 database.close().await;
+                ironloom_storage::grant_changes::require_grant_hook(&datastore)
+                    .await
+                    .map_err(|_| DependencyError)?;
             }
             let already_ready = fga_ready(&endpoint, Some(&material.openfga_token)).await;
             if !already_ready
@@ -283,14 +325,14 @@ impl DependencyServices {
             {
                 // A live recovered FGA may need to reconnect after PostgreSQL restarts.
                 // Wait for the same authenticated service; never launch a second process.
-                wait_fga(&endpoint, Some(&material.openfga_token)).await?;
+                // The single shared bounded probe below waits for this original process.
             } else if !already_ready {
                 if !state_ref.is_owner() {
                     return Err(DependencyError);
                 }
                 require_previous_stopped(state_ref, ManagedService::OpenFga, material).await?;
                 if mode != DependencyMode::Serve && fresh {
-                    let database = wait_database(&datastore).await?;
+                    let database = connect_database(&datastore).await?;
                     database.require_empty().await?;
                     database.close().await;
                     run(Command::new(&config.openfga_bin)
@@ -301,9 +343,20 @@ impl DependencyServices {
                 } else if fresh {
                     return Err(DependencyError);
                 }
-                let database = wait_database(&datastore).await?;
+                let database = connect_database(&datastore).await?;
                 database.require_initialized().await?;
                 database.close().await;
+                if fresh {
+                    ironloom_storage::grant_changes::install_grant_hook(&datastore)
+                        .await
+                        .map_err(|_| DependencyError)?;
+                    ironloom_storage::grant_changes::grant_reader_access(&datastore, reader_url)
+                        .await
+                        .map_err(|_| DependencyError)?;
+                }
+                ironloom_storage::grant_changes::require_grant_hook(&datastore)
+                    .await
+                    .map_err(|_| DependencyError)?;
                 let child = spawn(
                     Command::new(&config.openfga_bin)
                         .arg("run")
@@ -320,11 +373,19 @@ impl DependencyServices {
                 record_child(state_ref, ManagedService::OpenFga, material, &child).await?;
                 result.openfga = Some(child);
             }
-            wait_fga(&endpoint, Some(&material.openfga_token)).await?;
+            ironloom_storage::grant_changes::require_grant_hook(&datastore)
+                .await
+                .map_err(|_| DependencyError)?;
+            let probe = readiness::openfga(state_ref, material, &endpoint, already_ready).await?;
+            if let Some(probe) = probe {
+                result.probes.push(probe);
+            }
             result.openfga_url = Some(endpoint);
             result.openfga_token = Some(material.openfga_token.clone());
-        } else if let Some(endpoint) = &result.openfga_url {
-            wait_fga(endpoint, result.openfga_token.as_deref()).await?;
+        } else if let Some(endpoint) = &result.openfga_url
+            && !fga_ready(endpoint, result.openfga_token.as_deref()).await
+        {
+            return Err(DependencyError);
         }
         result.consumer = Some(ManagedConsumer::open(&result.database_url).await?);
         if let Some(state) = &mut state {
@@ -340,6 +401,10 @@ impl DependencyServices {
     /// Selected authorization endpoint, absent only for explicit database-only initialization.
     pub fn openfga_url(&self) -> Option<&str> {
         self.openfga_url.as_deref()
+    }
+    /// Explicit selected grant metadata reader; absent only for database-only initialization.
+    pub fn grant_reader_url(&self) -> Option<&str> {
+        self.grant_reader_url.as_deref()
     }
     /// Selected service token, trusted composition only.
     pub fn openfga_token(&self) -> Option<&str> {
@@ -520,17 +585,12 @@ async fn version(binary: &Path, expected: &str, postgres: bool) -> Result<(), De
     let valid = version_matches(&version, expected, postgres);
     if valid { Ok(()) } else { Err(DependencyError) }
 }
-async fn wait_database(url: &str) -> Result<ManagedDatabase, DependencyError> {
-    tokio::time::timeout(START_TIMEOUT, async {
-        loop {
-            if let Ok(database) = ManagedDatabase::connect(url).await {
-                return database;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_| DependencyError)
+async fn connect_database(url: &str) -> Result<ManagedDatabase, DependencyError> {
+    Ok(
+        tokio::time::timeout(START_TIMEOUT, ManagedDatabase::connect_primary(url))
+            .await
+            .map_err(|_| DependencyError)??,
+    )
 }
 async fn fga_ready(endpoint: &str, token: Option<&str>) -> bool {
     let Ok(mut url) = url::Url::parse(endpoint) else {
@@ -559,18 +619,6 @@ async fn fga_ready(endpoint: &str, token: Option<&str>) -> bool {
         .send()
         .await
         .is_ok_and(|response| response.status().is_success())
-}
-async fn wait_fga(endpoint: &str, token: Option<&str>) -> Result<(), DependencyError> {
-    tokio::time::timeout(START_TIMEOUT, async {
-        loop {
-            if fga_ready(endpoint, token).await {
-                return;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_| DependencyError)
 }
 async fn previous_running(
     state: &ManagedState,

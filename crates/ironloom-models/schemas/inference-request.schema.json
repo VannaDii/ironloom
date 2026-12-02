@@ -118,7 +118,7 @@
           "$ref": "#/$defs/HostId"
         },
         "parent_id": {
-          "description": "Parent physical GPU for partition/virtual views.",
+          "description": "Parent physical capacity pool for partitioned GPUs or unified host memory.",
           "anyOf": [
             {
               "$ref": "#/$defs/DeviceId"
@@ -256,6 +256,17 @@
               "type": "null"
             }
           ]
+        },
+        "memory_allowance_bytes": {
+          "description": "Optional operator-selected total load reservation for this exact configuration.\nThis includes weights, draft, cache, concurrency and overhead; it is not a fit measurement.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -278,7 +289,7 @@
           "$ref": "#/$defs/Counter"
         },
         "repetition_window": {
-          "description": "Incremental monitoring window; unavailable on nonstreaming engines.",
+          "description": "Unicode text characters per window; two equal adjacent windows signal cancellation.\nIncremental monitoring is unavailable on nonstreaming engines.",
           "$ref": "#/$defs/Counter"
         }
       },

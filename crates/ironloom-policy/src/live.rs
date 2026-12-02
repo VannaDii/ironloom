@@ -71,8 +71,21 @@ impl Relationship {
         Ok(value)
     }
 }
+/// Internal pushed invalidation of a bound authority; this carries no grants or public payload.
+/// Consumers recheck current authorization before exposing content or admitting effects.
+pub trait AuthorityInvalidation: Send {
+    /// Awaits committed authority changes or explicit resync; unavailable delivery fails closed.
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>>;
+}
 /// Trusted authorization port. Implementations resolve the installation's coordinated model binding.
 pub trait Authority: Send + Sync {
+    /// Registers committed grant invalidation before a projection snapshots/replays.
+    /// Missing support is unavailable, never a periodic permission-check fallback.
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn AuthorityInvalidation>, AuthorizationError>> {
+        Box::pin(async { Err(AuthorizationError::Unavailable) })
+    }
     /// Checks current human grants and worker delegation with higher consistency at dispatch.
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome>;
     /// Applies already-authorized/audited relationship intents; callers cannot supply arbitrary grants.
@@ -423,7 +436,16 @@ fn delegated_scope(request: &AuthorityCheck) -> Result<DelegatedScope, Authoriza
             )?);
             match request.resource.kind {
                 ResourceKind::Assignment if request.resource.id.as_str() != assignment.as_str() => {
-                    return Err(invalid);
+                    // Source View is distinct from destination operation/delegation. Both actual
+                    // assignment parents must match the same trusted project; mutations stay local.
+                    if request.permission != Permission::View {
+                        return Err(invalid);
+                    }
+                    scope.required.push(Relationship::new(
+                        format!("project:{}", project.as_str()),
+                        "project",
+                        object,
+                    )?);
                 }
                 ResourceKind::Conversation => scope.parents.push(Relationship::new(
                     format!("project:{}", project.as_str()),
@@ -507,6 +529,39 @@ fn url_check(base: &str) -> Result<String, AuthorizationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cross_assignment_read_requires_both_project_parents_and_original_delegation() {
+        let request = |permission| {
+            AuthorityCheck::new(
+                serde_json::from_value(json!({
+                    "operator_id":"human", "worker_id":"worker", "assignment_id":"destination",
+                    "resource":{"kind":"assignment", "id":"source", "project_id":"project"},
+                    "permission":permission, "authorization_model":"model"
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let scope = delegated_scope(&request(Permission::View)).unwrap();
+        assert!(scope.parents.is_empty());
+        assert_eq!(
+            serde_json::to_value(scope.required).unwrap(),
+            json!([
+                {"user":"worker:worker", "relation":"delegated", "object":"assignment:destination"},
+                {"user":"operator:human", "relation":"operate", "object":"assignment:destination"},
+                {"user":"project:project", "relation":"project", "object":"assignment:destination"},
+                {"user":"project:project", "relation":"project", "object":"assignment:source"}
+            ])
+        );
+        for permission in [
+            Permission::Operate,
+            Permission::Manage,
+            Permission::Approve,
+            Permission::SelfGrant,
+        ] {
+            assert!(delegated_scope(&request(permission)).is_err());
+        }
+    }
     #[test]
     fn relationship_validation_rejects_subject_injection_and_keeps_credential_authority_distinct() {
         assert!(Relationship::new("operator:human", "use_credential", "credential:key").is_ok());

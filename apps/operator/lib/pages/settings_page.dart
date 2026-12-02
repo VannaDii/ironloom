@@ -7,6 +7,8 @@ import 'instructions.dart';
 import 'endpoint_editors.dart';
 import 'local_binding_editor.dart';
 import 'validation_settings.dart';
+import 'publication_settings.dart';
+import 'pool_policy_editor.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -31,6 +33,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool confirmed = false, publish = false, merge = false, deploy = false;
   String? saved;
   final token = TextEditingController();
+  final gitName = TextEditingController(), gitEmail = TextEditingController();
   @override
   void initState() {
     super.initState();
@@ -45,6 +48,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _read() {
     final setup = widget.settings?.setup;
+    gitName.text = setup?.gitIdentity.name ?? '';
+    gitEmail.text = setup?.gitIdentity.email ?? '';
     handling = setup?.lessonHandling;
     confirmed = setup?.deliveryConfirmed ?? false;
     publish = setup?.publishBranch ?? false;
@@ -55,6 +60,8 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     token.dispose();
+    gitName.dispose();
+    gitEmail.dispose();
     super.dispose();
   }
 
@@ -131,8 +138,23 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         if (widget.project == null)
           Section(
-            'Lessons & delivery',
+            'Git identity, lessons & delivery',
             children: [
+              const Text(
+                'Provide the author and committer identity for product Git operations. Imported history keeps its original attribution.',
+              ),
+              TextField(
+                controller: gitName,
+                decoration: const InputDecoration(
+                  labelText: 'Required Git name',
+                ),
+              ),
+              TextField(
+                controller: gitEmail,
+                decoration: const InputDecoration(
+                  labelText: 'Required Git email',
+                ),
+              ),
               const Text(
                 'Choose how new lessons are shared. Every choice applies lessons immediately in their originating project and assignment.',
               ),
@@ -187,6 +209,10 @@ class _SettingsPageState extends State<SettingsPage> {
                     : () => save(
                         ConfigurationChange(
                           setup: FactorySetup(
+                            gitIdentity: GitIdentity(
+                              name: gitName.text,
+                              email: gitEmail.text,
+                            ),
                             lessonHandling: handling!,
                             deliveryConfirmed: confirmed,
                             publishBranch: publish,
@@ -200,6 +226,14 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         if (widget.project == null) ProjectConfiguration(client: widget.client),
         Instructions(client: widget.client, project: widget.project),
+        if (widget.project != null && settings != null)
+          PublicationSettings(
+            key: ValueKey(
+              'publication:${widget.project!.value}:${settings.revision}',
+            ),
+            value: settings.publication,
+            onSave: (value) => save(ConfigurationChange(publication: value)),
+          ),
         if (widget.project != null && settings != null)
           ValidationSettings(
             key: ValueKey(
@@ -390,6 +424,50 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
         ),
         Section(
+          'Shared physical pool policy',
+          children: [
+            if (widget.project != null)
+              const Text(
+                'Installation-wide settings are read-only in a project.',
+              ),
+            if (settings != null && widget.project != null)
+              for (final policy in settings.poolPolicies)
+                Text(
+                  'Pool ${policy.poolId.value}: headroom ${policy.headroomBytes} bytes; shared concurrency ${policy.concurrency}; observation maximum age ${policy.observationMaxAgeMs} ms',
+                ),
+            if (settings != null && widget.project == null)
+              for (final pool in <String, DeviceId>{
+                for (final device in settings.discoveredDevices.where(
+                  (device) => device.reconciled && device.parentId == null,
+                ))
+                  device.deviceId.value: device.deviceId,
+                for (final policy in settings.poolPolicies)
+                  policy.poolId.value: policy.poolId,
+              }.values)
+                PoolPolicyEditor(
+                  key: ValueKey('pool:${pool.value}:${settings.revision}'),
+                  pool: pool,
+                  value: settings.poolPolicies
+                      .where((policy) => policy.poolId.value == pool.value)
+                      .firstOrNull,
+                  onSave: (policy) => save(
+                    ConfigurationChange(
+                      poolPolicies: [
+                        ...settings.poolPolicies.where(
+                          (current) => current.poolId.value != pool.value,
+                        ),
+                        ?policy,
+                      ],
+                    ),
+                  ),
+                ),
+            if (settings?.poolPolicies.isEmpty ?? true)
+              const Text(
+                'No shared pool policy is saved. No capacity or policy is inferred.',
+              ),
+          ],
+        ),
+        Section(
           'Devices',
           children: [
             const Text(
@@ -450,7 +528,7 @@ class RoleEditor extends StatefulWidget {
 class _RoleEditorState extends State<RoleEditor> {
   late bool enabled;
   bool? reasoningApplicable;
-  late TextEditingController roleId;
+  late TextEditingController roleId, name;
   ModelProfileId? model;
   late TextEditingController effort, devices, instructions;
   @override
@@ -459,6 +537,7 @@ class _RoleEditorState extends State<RoleEditor> {
     enabled = widget.role?.enabled ?? false;
     reasoningApplicable = widget.role?.reasoningApplicable;
     roleId = TextEditingController(text: widget.role?.roleId.value);
+    name = TextEditingController(text: widget.role?.name);
     model = widget.role?.modelProfileId;
     instructions = TextEditingController(
       text: widget.role?.instructionsId.value,
@@ -472,6 +551,7 @@ class _RoleEditorState extends State<RoleEditor> {
   @override
   void dispose() {
     roleId.dispose();
+    name.dispose();
     instructions.dispose();
     effort.dispose();
     devices.dispose();
@@ -490,6 +570,11 @@ class _RoleEditorState extends State<RoleEditor> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            TextField(
+              controller: name,
+              decoration: const InputDecoration(labelText: 'Worker name'),
+            ),
+            const SizedBox(height: 12),
             if (widget.role == null)
               TextField(
                 controller: roleId,
@@ -569,6 +654,7 @@ class _RoleEditorState extends State<RoleEditor> {
               action: () => widget.onSave(
                 RoleConfiguration(
                   roleId: widget.role?.roleId ?? ActorId(roleId.text.trim()),
+                  name: name.text.trim(),
                   enabled: enabled,
                   modelProfileId: model,
                   reasoningApplicable:

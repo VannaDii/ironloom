@@ -1,4 +1,4 @@
-//! Private credential management. Secrets remain protected and grants converge to locked current state.
+//! Private credential management. Current FGA grants are authoritative; external effects retain exact original deltas.
 use super::*;
 use ironloom_policy::live::Relationship;
 
@@ -21,8 +21,32 @@ struct CredentialState {
     material_kind: CredentialMaterialKind,
     revision: Counter,
     deleted: bool,
-    // Retain empty entries to remove previously projected grants during delayed recovery.
+    // Historical explicit shares support deletion cleanup only; never authority or regrant input.
     grants: BTreeMap<OperatorId, Vec<Permission>>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialGrantIntent {
+    resource_kind: String,
+    resource_id: CredentialId,
+    revision: Counter,
+    delta: CredentialGrantDelta,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum CredentialGrantDelta {
+    Owner {
+        owner: OperatorId,
+    },
+    Share {
+        grantee: OperatorId,
+        permissions: Vec<Permission>,
+        revoke: bool,
+    },
+    Delete {
+        owner: OperatorId,
+        grantees: Vec<OperatorId>,
+    },
 }
 struct AccountRefresh {
     guard: ironloom_storage::postgres::requests::InferenceCredentials,
@@ -169,6 +193,49 @@ impl FactoryBackend {
             credential_material::Material::token_bytes(&secret, state.material_kind)?,
         ))
     }
+    /// Resolves exact current publication material on its owning locked connection, without refresh.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn publication_credential_material(
+        &self,
+        batch: &mut Batch,
+        operator: &OperatorId,
+        credential: &CredentialId,
+    ) -> Result<(Counter, Vec<u8>), ServiceError> {
+        batch
+            .lock_publication_credential(credential)
+            .await
+            .map_err(database)?;
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        let record = batch
+            .get(KIND, &actor(credential.as_str())?)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        let state = stored(&record, credential)?;
+        let protected = batch
+            .publication_credential(credential)
+            .await
+            .map_err(database)?
+            .ok_or_else(forbidden)?;
+        if state.deleted
+            || protected.owner != state.owner
+            || protected.revision != state.revision.get()
+        {
+            return Err(ServiceError::Conflict);
+        }
+        let secret = self
+            .authentication
+            .open_credential(&state.owner, credential, &protected.ciphertext)
+            .map_err(ServiceError::Authentication)?;
+        self.require(operator, resource(credential)?, Permission::UseCredential)
+            .await?;
+        Ok((
+            state.revision,
+            credential_material::Material::token_bytes(&secret, state.material_kind)?,
+        ))
+    }
+
     /// Resolves typed inference material under the existing execution and credential locks.
     pub(super) async fn inference_credential_material(
         &self,
@@ -507,7 +574,16 @@ impl FactoryBackend {
                         .ok_or(ServiceError::Unavailable)?,
                 )
                 .map_err(|_| ServiceError::Unavailable)?;
-                self.synchronize_credential(&id).await?;
+                let intent: Option<ActorId> = serde_json::from_value(
+                    outcome
+                        .get("grant_intent")
+                        .cloned()
+                        .ok_or(ServiceError::Unavailable)?,
+                )
+                .map_err(|_| ServiceError::Unavailable)?;
+                if let Some(intent) = intent {
+                    self.synchronize_credential(&id, &intent).await?;
+                }
                 let record = self
                     .store
                     .get(KIND, &actor(id.as_str())?)
@@ -539,6 +615,15 @@ impl FactoryBackend {
                     return Err(ServiceError::Authentication(
                         AuthenticationError::Unauthenticated,
                     ));
+                }
+                if matches!(
+                    request.operation,
+                    CredentialOperation::Share | CredentialOperation::Delete
+                ) {
+                    batch
+                        .require_no_pending_grants(KIND, &key)
+                        .await
+                        .map_err(database)?;
                 }
                 let prior = batch.get(KIND, &key).await.map_err(database)?;
                 let mut state = if request.operation == CredentialOperation::Create {
@@ -663,73 +748,183 @@ impl FactoryBackend {
                         .await
                         .map_err(database)?;
                 }
-                batch
-                    .grant_intent(
-                        &actor(&format!(
-                            "credential:{}:{}",
-                            id.as_str(),
-                            state.revision.get()
-                        ))?,
-                        &serde_json::json!({"resource_kind":KIND,"resource_id":id}),
-                    )
-                    .await
-                    .map_err(database)?;
+                let delta = match request.operation {
+                    CredentialOperation::Create => Some(CredentialGrantDelta::Owner {
+                        owner: state.owner.clone(),
+                    }),
+                    CredentialOperation::Replace => None,
+                    CredentialOperation::Share => Some(CredentialGrantDelta::Share {
+                        grantee: request.grantee.clone().ok_or(ServiceError::Conflict)?,
+                        permissions: request.permissions.clone(),
+                        revoke: request.revoke,
+                    }),
+                    CredentialOperation::Delete => Some(CredentialGrantDelta::Delete {
+                        owner: state.owner.clone(),
+                        grantees: state.grants.keys().cloned().collect(),
+                    }),
+                };
+                let mut changes = vec![ChangeInput {
+                    scope: self.configuration_change_scope(None)?,
+                    change: Change::StateChanged {},
+                }];
+                let grant_intent = if let Some(delta) = delta {
+                    let operation = actor(&format!(
+                        "credential:{}:{}",
+                        id.as_str(),
+                        state.revision.get()
+                    ))?;
+                    changes.extend(
+                        batch
+                            .grant_intent(
+                                &operation,
+                                &value(&CredentialGrantIntent {
+                                    resource_kind: KIND.into(),
+                                    resource_id: id.clone(),
+                                    revision: state.revision,
+                                    delta,
+                                })?,
+                            )
+                            .await
+                            .map_err(database)?,
+                    );
+                    Some(operation)
+                } else {
+                    None
+                };
                 batch.audit(None,"credential.changed",&serde_json::json!({"credential_id":id,"revision":state.revision,"operation":request.operation,"grantee":request.grantee,"permissions":request.permissions,"revoke":request.revoke})).await.map_err(database)?;
+                batch.append_changes(&changes).await.map_err(database)?;
+                if request.operation != CredentialOperation::Create {
+                    self.require(
+                        &session.operator_id,
+                        resource(&id)?,
+                        required_operation(&request.operation),
+                    )
+                    .await?;
+                }
+                if !batch
+                    .session_active(&session.session_id)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Authentication(
+                        AuthenticationError::Unauthenticated,
+                    ));
+                }
                 (*batch)
-                    .commit(&serde_json::json!({"credential_id":id}))
+                    .commit(&serde_json::json!({"credential_id":id,"grant_intent":grant_intent}))
                     .await
                     .map_err(database)?;
                 state
             }
         };
-        self.synchronize_credential(&id).await?;
+        if request.operation != CredentialOperation::Replace {
+            self.synchronize_credential(
+                &id,
+                &actor(&format!(
+                    "credential:{}:{}",
+                    id.as_str(),
+                    state.revision.get()
+                ))?,
+            )
+            .await?;
+        }
         self.credential_summary(&session.operator_id, &state).await
     }
-    /// Projects the latest locked desired grants; delayed recovery cannot restore revoked shares.
+    /// Applies only one original prepared delta; a confirmed receipt is a no-write replay.
+    /// An admitted effect with no receipt is uncertain, regardless of current tuple equality.
     pub(super) async fn synchronize_credential(
         &self,
         id: &CredentialId,
+        operation: &ActorId,
     ) -> Result<(), ServiceError> {
-        let guard = self
+        use ironloom_storage::postgres::GrantDisposition;
+        let mut guard = self
             .store
             .resource_grants(KIND, &actor(id.as_str())?)
             .await
             .map_err(database)?;
         let state = stored(guard.current().ok_or_else(forbidden)?, id)?;
-        if !guard.pending() {
-            return Ok(());
+        let saved = guard
+            .intent(operation)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let intent: CredentialGrantIntent =
+            serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+        if intent.resource_kind != KIND
+            || intent.resource_id != *id
+            || intent.revision.get() == 0
+            || intent.revision > state.revision
+            || operation.as_str() != format!("credential:{}:{}", id.as_str(), intent.revision.get())
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        match saved.disposition {
+            GrantDisposition::Applied => return Ok(()),
+            GrantDisposition::Admitted => return Err(ServiceError::Unavailable),
+            GrantDisposition::Prepared => {}
         }
         let object = format!("credential:{}", id.as_str());
-        let mut writes = Vec::new();
-        let mut deletes = Vec::new();
-        let owner = Relationship::new(
-            format!("operator:{}", state.owner.as_str()),
-            "owner",
-            object.clone(),
-        )
-        .map_err(|_| ServiceError::Unavailable)?;
-        if state.deleted {
-            deletes.push(owner);
-        } else {
-            writes.push(owner);
-        }
-        for (operator, permissions) in &state.grants {
-            for permission in PERMISSIONS {
-                let tuple = Relationship::new(
-                    format!("operator:{}", operator.as_str()),
-                    relation(&permission)?,
-                    object.clone(),
-                )
-                .map_err(|_| ServiceError::Unavailable)?;
-                if !state.deleted && permissions.contains(&permission) {
-                    writes.push(tuple);
-                } else {
-                    deletes.push(tuple);
+        let tuple = |operator: &OperatorId, relation: &str| {
+            Relationship::new(
+                format!("operator:{}", operator.as_str()),
+                relation,
+                object.clone(),
+            )
+            .map_err(|_| ServiceError::Unavailable)
+        };
+        let (mut writes, mut deletes) = (Vec::new(), Vec::new());
+        match intent.delta {
+            CredentialGrantDelta::Owner { owner } => {
+                if owner != state.owner || state.deleted {
+                    return Err(ServiceError::Unavailable);
+                }
+                writes.push(tuple(&owner, "owner")?);
+            }
+            CredentialGrantDelta::Share {
+                grantee,
+                permissions,
+                revoke,
+            } => {
+                if grantee == state.owner
+                    || state.deleted
+                    || permissions.is_empty()
+                    || permissions
+                        .iter()
+                        .any(|permission| !PERMISSIONS.contains(permission))
+                {
+                    return Err(ServiceError::Unavailable);
+                }
+                for permission in permissions {
+                    let tuple = tuple(&grantee, relation(&permission)?)?;
+                    if revoke {
+                        deletes.push(tuple);
+                    } else {
+                        writes.push(tuple);
+                    }
+                }
+            }
+            CredentialGrantDelta::Delete { owner, grantees } => {
+                if owner != state.owner || !state.deleted {
+                    return Err(ServiceError::Unavailable);
+                }
+                deletes.push(tuple(&owner, "owner")?);
+                for grantee in grantees {
+                    for permission in PERMISSIONS {
+                        deletes.push(tuple(&grantee, relation(&permission)?)?);
+                    }
                 }
             }
         }
+        // Admission commits on the owning connection before transport; pending original intent
+        // excludes conflicting mutations even after this resource lock is released.
+        // Its uncertainty can never be interpreted as permission to send the same effect again.
+        guard.prepare_admission(operation).await.map_err(database)?;
+        if *self.reader_shutdown.borrow() {
+            return Err(ServiceError::Unavailable);
+        }
+        guard.commit_admission().await.map_err(database)?;
         const GRANT_BATCH: usize = 100;
-        // Restrictions take effect first. A partial API failure leaves the intent pending.
         for chunk in deletes.chunks(GRANT_BATCH) {
             self.authority
                 .write(vec![], chunk.to_vec())
@@ -742,7 +937,13 @@ impl FactoryBackend {
                 .await
                 .map_err(|_| ServiceError::Unavailable)?;
         }
-        guard.complete().await.map_err(database)
+        self.store
+            .resource_grants(KIND, &actor(id.as_str())?)
+            .await
+            .map_err(database)?
+            .complete_intent(operation)
+            .await
+            .map_err(database)
     }
 }
 
