@@ -2913,7 +2913,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
         .await
         .unwrap();
     assert!(
-        matches!(&interrupted, Err(ServiceError::Authentication(_))),
+        matches!(&interrupted, Err(error) if matches!(error.source_error(),ServiceError::Authentication(_))),
         "fixture must interrupt result delivery after confirmed file persistence; actual error: {:?}",
         interrupted.as_ref().err()
     );
@@ -2947,7 +2947,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
         .await
         .unwrap();
     assert!(
-        matches!(interrupted, Err(ServiceError::Authentication(_))),
+        matches!(interrupted, Err(error) if matches!(error.source_error(),ServiceError::Authentication(_))),
         "later write must still exercise lost result delivery independently"
     );
     let repaired_requests = protocol_requests.lock().unwrap().clone();

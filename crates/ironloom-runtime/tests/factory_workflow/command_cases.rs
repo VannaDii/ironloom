@@ -403,7 +403,7 @@ impl CommandFixture {
             } else if matches!(mode, "replay" | "revoked") {
                 let interrupted = running.await.unwrap();
                 assert!(
-                    matches!(interrupted, Err(ServiceError::Authentication(_))),
+                    matches!(interrupted, Err(error) if matches!(error.source_error(),ServiceError::Authentication(_))),
                     "result delivery must fail after the durable command outcome"
                 );
                 let (worker, call) = pending_call(&requests).unwrap();

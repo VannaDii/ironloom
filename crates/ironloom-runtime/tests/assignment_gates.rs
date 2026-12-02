@@ -3050,7 +3050,7 @@ async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutof
         if lost {
             assert!(matches!(
                 delivery.await.unwrap(),
-                Err(ServiceError::Conflict)
+                Err(error) if matches!(error.source_error(),ServiceError::Conflict)
             ));
         } else {
             assert!(matches!(delivery.await, Err(error) if error.is_cancelled()));
