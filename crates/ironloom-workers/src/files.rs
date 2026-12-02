@@ -14,6 +14,19 @@ use std::{
     path::Path,
 };
 
+// Darwin search-only directory handles do not require directory read permission.
+// Final metadata uses fstatat without following symlinks or opening file data.
+fn metadata_access() -> OFlag {
+    #[cfg(target_os = "linux")]
+    {
+        OFlag::O_PATH
+    }
+    #[cfg(target_os = "macos")]
+    {
+        OFlag::O_SEARCH
+    }
+}
+
 /// Pinned workspace root; no symlink component is followed during any operation.
 pub struct Files {
     root: OwnedFd,
@@ -27,7 +40,7 @@ impl Files {
         Ok(Self {
             root: open(
                 root,
-                OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                metadata_access() | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
             .map_err(|_| SandboxError)?,
@@ -41,26 +54,35 @@ impl Files {
             parent = openat(
                 &parent,
                 part,
-                OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                metadata_access() | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
             .map_err(|_| SandboxError)?;
         }
         Ok((parent, name))
     }
+    fn metadata(
+        parent: &OwnedFd,
+        name: &str,
+    ) -> Result<nix::sys::stat::FileStat, nix::errno::Errno> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = openat(
+                parent,
+                name,
+                OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )?;
+            fstat(&fd)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            nix::sys::stat::fstatat(parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+        }
+    }
     fn regular(parent: &OwnedFd, name: &str, missing: bool) -> Result<(), SandboxError> {
-        match openat(
-            parent,
-            name,
-            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd)
-                if SFlag::from_bits_truncate(fstat(&fd).map_err(|_| SandboxError)?.st_mode)
-                    == SFlag::S_IFREG =>
-            {
-                Ok(())
-            }
+        match Self::metadata(parent, name) {
+            Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFREG => Ok(()),
             Err(nix::errno::Errno::ENOENT) if missing => Ok(()),
             _ => Err(SandboxError),
         }
@@ -100,17 +122,7 @@ impl Files {
             FileAction::Write { path, contents } => {
                 let (parent, name) = self.parent(path)?;
                 Self::regular(&parent, &name, true)?;
-                let permissions = openat(
-                    &parent,
-                    name.as_str(),
-                    OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                    Mode::empty(),
-                )
-                .ok()
-                .map(|fd| fstat(&fd))
-                .transpose()
-                .map_err(|_| SandboxError)?
-                .map(|stat| {
+                let permissions = Self::metadata(&parent, name.as_str()).ok().map(|stat| {
                     Mode::from_bits_truncate(stat.st_mode)
                         & (Mode::S_IRWXU | Mode::S_IRWXG | Mode::S_IRWXO)
                 });
