@@ -47,7 +47,12 @@ impl Provider for CommandProvider {
             let (name, arguments) = if child && results == 0 {
                 let script = match self.mode {
                     "success" => {
-                        "printf output; printf error >&2; printf once >> command-owned/executions; sleep 0.2; head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2"
+                        #[cfg(target_os = "linux")]
+                        let script = "printf output; printf error >&2; printf once >> command-owned/executions; sleep 0.2; head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2";
+                        // Match the same byte/truncation assertions without granting a new device.
+                        #[cfg(target_os = "macos")]
+                        let script = "printf output; printf error >&2; printf once >> command-owned/executions; sleep 0.2; printf '%131072s' ''; printf '%131072s' '' >&2";
+                        script
                     }
                     "replay" | "revoked" => {
                         "printf protected-output; printf once >> command-owned/executions"
@@ -119,10 +124,18 @@ impl CommandFixture {
     }
     pub fn exercise(self) -> BoxFuture<'static, ()> {
         Box::pin(async move {
+            #[cfg(target_os = "linux")]
             let temporary = tempfile::tempdir().unwrap();
+            #[cfg(target_os = "linux")]
             let helper = temporary.path().join("scripted-contained-child");
+            #[cfg(target_os = "linux")]
             prepare_scripted_helper(&helper).await;
-            for mode in [
+            #[cfg(target_os = "macos")]
+            let helper = PathBuf::from(env!("CARGO_BIN_EXE_ironloom"));
+            #[cfg(target_os = "macos")]
+            let modes = ["denied", "success", "timeout", "cancel"];
+            #[cfg(target_os = "linux")]
+            let modes = [
                 "denied",
                 "unavailable",
                 "release-failure",
@@ -132,7 +145,8 @@ impl CommandFixture {
                 "replay",
                 "revoked",
                 "uncertain",
-            ] {
+            ];
+            for mode in modes {
                 self.case(mode, &helper).await;
             }
         })
@@ -145,7 +159,7 @@ impl CommandFixture {
                 } else {
                     helper.into()
                 },
-                PathBuf::from("/usr/bin/bwrap"),
+                platform_sandbox(),
             )
             .unwrap();
             let backend = Arc::new(self.backend.clone().with_command_runner(Arc::new(runner)));
@@ -368,11 +382,8 @@ impl CommandFixture {
                 .await
                 .unwrap()
                 .with_command_runner(Arc::new(
-                    ironloom_workers::sandbox::Runner::new(
-                        helper.into(),
-                        PathBuf::from("/usr/bin/bwrap"),
-                    )
-                    .unwrap(),
+                    ironloom_workers::sandbox::Runner::new(helper.into(), platform_sandbox())
+                        .unwrap(),
                 ));
                 assert!(matches!(
                     Arc::new(reconstructed)
@@ -587,6 +598,7 @@ fn result(
 }
 
 /// Creates only the deterministic process helper shared by public command/gate scenarios.
+#[cfg(target_os = "linux")]
 pub(super) async fn prepare_scripted_helper(helper: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     // This trusted fixture runs only the supplied deterministic shell snippets.
@@ -624,4 +636,15 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
     tokio::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700))
         .await
         .unwrap();
+}
+
+fn platform_sandbox() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from("/usr/bin/bwrap")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/usr/bin/sandbox-exec")
+    }
 }

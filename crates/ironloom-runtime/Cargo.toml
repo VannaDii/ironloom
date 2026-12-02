@@ -13,6 +13,7 @@ name = "ironloom"
 path = "src/main.rs"
 
 [dependencies]
+tempfile.workspace = true
 tracing.workspace = true
 time.workspace = true
 ironloom-native = { path = "../ironloom-native", version = "0.1.0" }
@@ -64,7 +65,6 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 ed25519-dalek.workspace = true
 sqlx.workspace = true
 ironloom-artifacts = { path = "../ironloom-artifacts", version = "0.1.0" }
-tempfile.workspace = true
 
 [lints]
 workspace = true

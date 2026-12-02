@@ -59,7 +59,7 @@ fn task_key(
 }
 impl FactoryBackend {
     /// Resolves only the already-created actual worker of one exact approved task.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn existing_delivery_task(
         &self,
         claim: &DispatchLease,

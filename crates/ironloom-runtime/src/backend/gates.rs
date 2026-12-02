@@ -681,8 +681,8 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
-        let namespace = match owned_process::stage_namespace(&mut pending, &identity).await {
-            Ok(namespace) => namespace,
+        let stage = match owned_process::stage_command(&mut pending, &identity).await {
+            Ok(stage) => stage,
             Err(error) => {
                 let _ = process::stop(pending.child(), &identity).await;
                 self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None)
@@ -693,7 +693,7 @@ impl FactoryBackend {
         };
         let mut batch = self.gate_observation_batch(&run).await?;
         batch
-            .process_stage(claim, &key, &owned_process::durable_identity(&namespace))
+            .process_stage(claim, &key, &owned_process::durable_identity(&stage))
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
@@ -710,7 +710,7 @@ impl FactoryBackend {
         };
         let release = tokio::select! { biased; _=owner.lost()=>Err(ServiceError::Conflict),result=release=>result };
         if let Err(error) = release {
-            let stopped = owned_process::stop_namespace(&mut pending, &identity, &namespace).await;
+            let stopped = owned_process::stop_staged(pending, &identity, &stage).await;
             self.observe_gate(
                 claim,
                 &run,
@@ -733,13 +733,11 @@ impl FactoryBackend {
         drop(chunks);
         let (cancel, cancelled) = watch::channel(false);
         let (done, completed) = watch::channel(false);
-        let namespace_exit = pending
-            .take_namespace_exit(&namespace)
-            .map_err(|_| ServiceError::Unavailable)?;
+        let process_observation = owned_process::take_observation(&mut pending, &stage)?;
         let monitor = tokio::spawn(output::monitor(
             pending.into_child(),
             identity,
-            namespace_exit,
+            process_observation,
             Duration::from_millis(spec.timeout_ms.get()),
             cancelled,
             sink,
@@ -769,6 +767,7 @@ impl FactoryBackend {
                 return Err(ServiceError::Unavailable);
             }
         };
+        let cleanup = outcome.cleanup;
         let observation = GateObservation {
             result: GateResult {
                 status: if outcome.status.success() && !outcome.cancelled && !outcome.timed_out {
@@ -788,8 +787,12 @@ impl FactoryBackend {
             stderr_truncated: outcome.stderr.truncated,
         };
         let result = observation.result.clone();
-        self.observe_gate(claim, &run, &key, ProcessState::Stopped, Some(observation), Some((CommandCleanupReceipt::LinuxNamespaceGone, owner)))
-            .await?;
+        let recorded = self.observe_gate(claim, &run, &key, ProcessState::Stopped, Some(observation), Some((cleanup, owner))).await;
+        if recorded.is_err() && cleanup == CommandCleanupReceipt::MacBestEffortObserved {
+            let _ = self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None).await;
+            let _ = self.store.uncertain_claim(claim).await;
+        }
+        recorded?;
         if source_changed {
             self.invalidate_observed_source(claim, &binding.worker, &binding.content())
                 .await?;

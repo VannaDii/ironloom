@@ -42,24 +42,24 @@ enum Effect {
         brief: String,
         paths: ironloom_worktrees::factory::WorkerPaths,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Review {
         target: Box<AssignmentReview>,
         decision: ironloom_gates::factory::ReviewDecision,
         summary: String,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     CommitSource {
         round: Box<AssignmentDecisionRound>,
         paths: Vec<String>,
         message: String,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     IntegrateSource {
         round: Box<AssignmentDecisionRound>,
         message: String,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     FinalizeIntegration {
         round: Box<AssignmentDecisionRound>,
         paths: Vec<String>,
@@ -90,7 +90,7 @@ impl validation::Validate for CallIntent {
             Effect::Delegate { worker, paths, .. } => {
                 paths.worker_id == *worker && paths.assignment_id == self.assignment
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Effect::Review { target, decision, summary } => {
                 target.worker() == &self.worker
                     && target.content().content.assignment_id == self.assignment
@@ -98,20 +98,20 @@ impl validation::Validate for CallIntent {
                         matches!(&*action, WorkflowAction::Review {decision: original, summary: explanation} if original == decision && explanation == summary)
                     })
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Effect::CommitSource {round, paths, message} => {
                 validation::Validate::validate(round.as_ref())?;
                 round.is_source_commit() && round.worker() == &self.worker && round.review().target().content().content.assignment_id == self.assignment
                     && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| matches!(&*action,WorkflowAction::CommitSource {paths: original,message: text} if original == paths && text == message))
             }
-            #[cfg(target_os="linux")]
+            #[cfg(any(target_os="linux", target_os="macos"))]
             Effect::IntegrateSource {round,message} => {
                 validation::Validate::validate(round.as_ref())?;
                 round.worker()==&self.worker && round.integration_target().is_some()
                     && round.review().target().content().content.assignment_id==self.assignment
                     && ironloom_supervisor::tools::action(&self.invocation).is_ok_and(|action| matches!(&*action,WorkflowAction::IntegrateSource {message:text} if text==message))
             },
-            #[cfg(target_os="linux")]
+            #[cfg(any(target_os="linux", target_os="macos"))]
             Effect::FinalizeIntegration {round,paths,message} => {
                 validation::Validate::validate(round.as_ref())?;
                 round.worker()==&self.worker && round.integration_materialization().is_some()
@@ -141,7 +141,7 @@ impl Wire for CallIntent {
 }
 impl FactoryBackend {
     /// Proves a real successful original Complete and no unfinished request or tool call.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn require_completed_role_call(
         &self,
         batch: &mut Batch,
@@ -201,7 +201,7 @@ impl FactoryBackend {
     }
 
     /// Validates the saved repair Question and its immutable focused decision before yield.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn repair_question_context(
         &self,
         batch: &mut Batch,
@@ -249,7 +249,7 @@ impl FactoryBackend {
             .ok_or(ServiceError::Conflict)
     }
     /// A yielded repair may deliver its saved Questions/delegations, never reopen old native calls.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn require_repair_resume_dialog(
         &self,
         batch: &mut Batch,
@@ -500,7 +500,7 @@ impl FactoryBackend {
             let (run, dialog) = self
                 .role_dialog(&claim, &worker, &existing.role_id, brief)
                 .await?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let mut dialog = dialog;
             if let Some(record) = self
                 .store
@@ -519,7 +519,7 @@ impl FactoryBackend {
                     .and_then(Value::as_str)
                     .ok_or(ServiceError::Unavailable)?
                     .to_owned();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if roles::pending_role_calls(&dialog).iter().any(|call| {
                     dialog
                         .call_contexts
@@ -537,7 +537,7 @@ impl FactoryBackend {
                 } else {
                     return Ok(RoleStep::Completed(summary));
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 return Ok(RoleStep::Completed(summary));
             }
             let pending = roles::pending_role_calls(&dialog);
@@ -578,7 +578,7 @@ impl FactoryBackend {
                 &run.project_id,
             )
             .await?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if call.name.as_str() == ironloom_supervisor::workspace_tools::FILE_TOOL
                 && dialog
                     .call_contexts
@@ -606,7 +606,7 @@ impl FactoryBackend {
                     .map_err(|_| ServiceError::Unavailable)??;
                 return Ok(RoleStep::Progress);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if call.name.as_str() == ironloom_supervisor::commands::COMMAND_TOOL
                 && dialog
                     .call_contexts
@@ -635,7 +635,7 @@ impl FactoryBackend {
                 .await?;
                 return Ok(RoleStep::Progress);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if call.name.as_str() == ironloom_supervisor::commands::COMMAND_TOOL {
                 self.clone()
                     .start_role_command(claim, run, dialog, call)
@@ -644,7 +644,7 @@ impl FactoryBackend {
                 return Ok(RoleStep::Progress);
             }
             let intent = Box::pin(self.role_call_intent(&claim, &run, &dialog, &call)).await?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if matches!(
                 &intent.effect,
                 Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. }
@@ -653,7 +653,7 @@ impl FactoryBackend {
                     .apply_integration_effect(claim, run, dialog, call, intent)
                     .await;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if matches!(&intent.effect, Effect::Review { .. }) {
                 return self
                     .apply_review_effect(claim, run, dialog, call, intent)
@@ -885,7 +885,7 @@ impl FactoryBackend {
                     {
                         return Err(ServiceError::Conflict);
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if self
                         .assignment_repair_context(&claim, &context.worker)
                         .await?
@@ -936,9 +936,9 @@ impl FactoryBackend {
                     )
                     .await?;
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Effect::Review { .. } => return Err(ServiceError::Conflict),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Effect::CommitSource {
                     round,
                     paths,
@@ -980,7 +980,7 @@ impl FactoryBackend {
                     )
                     .await?;
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Effect::IntegrateSource { .. } | Effect::FinalizeIntegration { .. } => {
                     return Err(ServiceError::Conflict);
                 }
@@ -1016,7 +1016,7 @@ impl FactoryBackend {
         }.instrument(span).with_current_subscriber())
     }
     // Review observation has its own frame rather than the large sibling workflow match.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn apply_review_effect(
         self: Arc<Self>,
         claim: DispatchLease,
@@ -1092,7 +1092,7 @@ impl FactoryBackend {
         )
     }
     // Git execution has an owned poll frame separate from role request/intent preparation.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn apply_integration_effect(
         self: Arc<Self>,
         claim: DispatchLease,
@@ -1218,7 +1218,7 @@ impl FactoryBackend {
         )
     }
     /// Requires the immutable actual integration call to remain unresolved under admission locks.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn require_unresolved_integration_call(
         &self,
         batch: &mut ironloom_storage::postgres::Batch,
@@ -1262,7 +1262,7 @@ impl FactoryBackend {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn require_integration_rejection(
         &self,
         batch: &mut ironloom_storage::postgres::Batch,
@@ -1343,7 +1343,7 @@ impl FactoryBackend {
         }
         Ok(())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn reject_original_integration(
         &self,
         claim: &DispatchLease,
@@ -1358,7 +1358,7 @@ impl FactoryBackend {
     }
     /// Requires the exact actual original Review call and its immutable service-bound target.
     /// Historical target capture never grants current review eligibility or retargets this call.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn require_original_review_intent(
         &self,
         run: &AssignmentRun,
@@ -1583,7 +1583,7 @@ impl FactoryBackend {
                 context: None,
             },
             WorkflowAction::Review { decision, summary } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     Effect::Review {
                         target: Box::new(
@@ -1594,49 +1594,49 @@ impl FactoryBackend {
                         summary,
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     let _ = (decision, summary);
                     return Err(ServiceError::Unavailable);
                 }
             }
             WorkflowAction::CommitSource { paths, message } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     match dialog.call_contexts.get(&call.tool_call_id).and_then(|context|context.commit_round.clone()) {
                     Some(round) if round.is_source_commit() => Effect::CommitSource { round, paths, message },
                     _ => Effect::Denied("A controlled source commit requires an explicit original reviewed decision round.".into()),
                 }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     let _ = (paths, message);
                     return Err(ServiceError::Unavailable);
                 }
             }
             WorkflowAction::IntegrateSource { message } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     match dialog.call_contexts.get(&call.tool_call_id).and_then(|context|context.commit_round.clone()) {
                     Some(round) if round.integration_target().is_some()=>Effect::IntegrateSource {round,message},
                     _=>Effect::Denied("Ordered source integration requires its exact original prepared integration round.".into()),
                 }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     let _ = message;
                     return Err(ServiceError::Unavailable);
                 }
             }
             WorkflowAction::FinalizeIntegration { paths, message } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     match dialog.call_contexts.get(&call.tool_call_id).and_then(|context|context.commit_round.clone()) {
                     Some(round) if round.integration_materialization().is_some()=>Effect::FinalizeIntegration {round,paths,message},
                     _=>Effect::Denied("Integration finalization requires its exact original materialization and fresh reviewed round.".into()),
                 }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     let _ = (paths, message);
                     return Err(ServiceError::Unavailable);
@@ -1644,7 +1644,7 @@ impl FactoryBackend {
             }
             WorkflowAction::Complete { summary } => Effect::Complete(summary),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let effect = if dialog
             .call_contexts
             .get(&call.tool_call_id)
@@ -1662,7 +1662,7 @@ impl FactoryBackend {
         } else {
             effect
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let effect = if let Effect::CommitSource { round, .. }
         | Effect::IntegrateSource { round, .. }
         | Effect::FinalizeIntegration { round, .. } = &effect
@@ -1703,7 +1703,7 @@ impl FactoryBackend {
                 batch.lock_configuration().await.map_err(database)?;
                 batch.require_dispatch(claim).await.map_err(database)?;
                 self.role_authority(claim, run).await?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Some(repair) = dialog
                     .call_contexts
                     .get(&call.tool_call_id)
@@ -1742,7 +1742,7 @@ impl FactoryBackend {
                         Err(error) => return Err(error),
                     }
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Effect::CommitSource { round, .. }
                 | Effect::IntegrateSource { round, .. }
                 | Effect::FinalizeIntegration { round, .. } = &intent.effect
@@ -2028,7 +2028,7 @@ impl FactoryBackend {
         integration_rejection: bool,
     ) -> Result<(), ServiceError> {
         let (result, summary) = outcome;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut summary = summary;
         if result.tool_call_id != call.tool_call_id {
             return Err(ServiceError::Conflict);
@@ -2040,7 +2040,7 @@ impl FactoryBackend {
             tool_result: Some(result),
         })
         .map_err(ServiceError::Validation)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut message = message;
         let command = CommandId::new(format!(
             "role-result-{}-{}",
@@ -2071,7 +2071,7 @@ impl FactoryBackend {
         batch.lock_configuration().await.map_err(database)?;
         batch.require_dispatch(claim).await.map_err(database)?;
         self.role_authority(claim, run).await?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if dialog
             .call_contexts
             .get(&call.tool_call_id)
@@ -2118,7 +2118,7 @@ impl FactoryBackend {
             )
             .await?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(explanation) = summary
             && let Some(repair) = dialog
                 .call_contexts
@@ -2168,12 +2168,12 @@ impl FactoryBackend {
                 Err(error) => return Err(error),
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if integration_rejection {
             self.require_integration_rejection(&mut batch, claim, run, dialog, call)
                 .await?;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         if integration_rejection {
             return Err(ServiceError::Unavailable);
         }
@@ -2245,7 +2245,7 @@ impl FactoryBackend {
                 .get("role_outcome", &outcome_key)
                 .await
                 .map_err(database)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(previous) = &previous {
                 let context = dialog
                     .call_contexts
@@ -2268,7 +2268,7 @@ impl FactoryBackend {
                     return Err(ServiceError::Conflict);
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             if previous.is_some() {
                 return Err(ServiceError::Conflict);
             }

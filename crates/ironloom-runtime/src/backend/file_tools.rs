@@ -9,7 +9,7 @@ use ironloom_storage::postgres::{
     paths::{PathAccess, PathArea, PathOperation},
 };
 use ironloom_supervisor::workspace_tools::FileProposal;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_supervisor::workspace_tools::FileProposalData;
 use roles::RoleDialog;
 use tracing::{Instrument, instrument::WithSubscriber};
@@ -350,7 +350,7 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(repair) = dialog
             .call_contexts
             .get(&call.tool_call_id)
@@ -402,7 +402,7 @@ impl FactoryBackend {
         if pending.first().copied() != Some(call) {
             return Err(ServiceError::Conflict);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(round) = current
             .call_contexts
             .get(&call.tool_call_id)
@@ -650,7 +650,7 @@ async fn native_file(
     proposal: &FileProposal,
     scoped: Option<ironloom_worktrees::files::ScopedAction>,
 ) -> Result<String, ServiceError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let root = root.to_path_buf();
         let proposal = proposal.clone();
@@ -672,7 +672,7 @@ async fn native_file(
         .await
         .map_err(|_| ServiceError::Unavailable)?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (root, proposal, scoped);
         Err(ServiceError::Unavailable)

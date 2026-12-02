@@ -18,6 +18,8 @@ const OIDC_ENV: &str = "IRONLOOM_OIDC_CONNECTIONS";
 // Selecting the adapter does not establish namespace/seccomp availability.
 #[cfg(target_os = "linux")]
 const PACKAGED_BUBBLEWRAP: &str = "/usr/bin/bwrap";
+#[cfg(target_os = "macos")]
+const SYSTEM_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// Redacted configuration/dependency failure. Never print connection strings, keys or issuer responses.
 #[derive(Debug, thiserror::Error)]
 #[error("factory service configuration or dependency unavailable")]
@@ -240,13 +242,25 @@ async fn serve_selected(
     .map_err(|_| StartupError)?
     .with_remote_http();
     #[cfg(target_os = "linux")]
-    let backend = backend.with_command_runner(Arc::new(
-        ironloom_workers::sandbox::Runner::new(
-            std::env::current_exe().map_err(|_| StartupError)?,
-            PACKAGED_BUBBLEWRAP.into(),
-        )
-        .map_err(|_| StartupError)?,
-    ));
+    let backend = backend
+        .with_qualified_command_runner(Arc::new(
+            ironloom_workers::sandbox::Runner::new(
+                std::env::current_exe().map_err(|_| StartupError)?,
+                PACKAGED_BUBBLEWRAP.into(),
+            )
+            .map_err(|_| StartupError)?,
+        ))
+        .await;
+    #[cfg(target_os = "macos")]
+    let backend = backend
+        .with_qualified_command_runner(Arc::new(
+            ironloom_workers::sandbox::Runner::new(
+                std::env::current_exe().map_err(|_| StartupError)?,
+                SYSTEM_SANDBOX_EXEC.into(),
+            )
+            .map_err(|_| StartupError)?,
+        ))
+        .await;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let local = match packaged_device_factory(_state_root) {
         Some(factory) => {
@@ -321,21 +335,21 @@ async fn serve_selected(
         let listener = tokio::net::TcpListener::bind(bind)
             .await
             .map_err(|_| StartupError)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let dispatch = backend
             .start_node_dispatch()
             .await
             .map_err(|_| StartupError)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let dispatch_stop = dispatch.stop_signal();
         let maintenance = backend.start_maintenance().await;
         if maintenance.is_err() {
             backend.close_subscriptions();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (maintenance, dispatch) =
             settle_maintenance_registration(maintenance, dispatch).await?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let maintenance = maintenance.map_err(|_| StartupError)?;
         let native = backend
             .clone()
@@ -343,7 +357,7 @@ async fn serve_selected(
             .await;
         if native.is_err() {
             backend.close_subscriptions();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let _ = dispatch.finish().await;
             let _ = maintenance.await;
             return Err(StartupError);
@@ -353,7 +367,7 @@ async fn serve_selected(
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 shutdown().await;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 dispatch_stop.send_replace(true);
                 transport_backend.close_subscriptions();
             })
@@ -364,14 +378,14 @@ async fn serve_selected(
         backend.close_subscriptions();
         // Keep the backend and store alive until the same admitted enrollment/socket work settles.
         let native_result = native.finish().await.map_err(|_| StartupError);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let dispatch_result = dispatch.finish().await.map_err(|_| StartupError);
         let maintenance_result = maintenance
             .await
             .map_err(|_| StartupError)?
             .map_err(|_| StartupError);
         let result = result.and(native_result).and(maintenance_result);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let result = result.and(dispatch_result);
         result
     }
@@ -460,12 +474,12 @@ fn compiled_local_installations()
     }
     Ok(installations)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type MaintenanceTask = tokio::task::JoinHandle<Result<(), ironloom_service::factory::ServiceError>>;
 
 /// Retains and joins original dispatch work before a failed maintenance registration can trigger
 /// dependency teardown. Success returns the same owned handles for the normal shutdown sequence.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn settle_maintenance_registration(
     maintenance: Result<MaintenanceTask, ironloom_service::factory::ServiceError>,
     dispatch: crate::backend::NodeDispatch,

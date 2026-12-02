@@ -196,7 +196,7 @@ impl FactoryBackend {
     }
     /// Attaches only the already recorded original worktree while the caller holds the project
     /// Git lock and original mutation-observer fence. This never creates or repairs native state.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn observe_assignment_workspace(
         &self,
         batch: &mut Batch,
@@ -216,7 +216,7 @@ impl FactoryBackend {
 
     /// Attaches immutable existing workspace provenance only after the caller establishes current
     /// View authority. The caller holds the project Git lock; no old source lease is adopted.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn attach_recorded_workspace(
         &self,
         batch: &mut Batch,

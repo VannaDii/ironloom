@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "factory_workflow/command_cases.rs"]
 mod command_cases;
 #[path = "factory_workflow/dispatch_cases.rs"]
@@ -595,6 +595,8 @@ async fn permission_recovery_uses_committed_events_and_settles_original_write_on
 
 enum WorkflowCases {
     All,
+    #[cfg(target_os = "macos")]
+    NativeCommands,
     #[cfg(target_os = "linux")]
     Publication,
     #[cfg(target_os = "linux")]
@@ -629,6 +631,13 @@ async fn finite_repair_preserves_budget_and_original_obsolete_intents() {
 #[ignore = "requires fresh PostgreSQL and OpenFGA; scripted local HTTP only"]
 async fn node_dispatch_runs_public_question_answer_under_new_fence() {
     Box::pin(workflow_fixture(WorkflowCases::NodeDispatch)).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL and stock OpenFGA; real native command helper with deterministic providers"]
+async fn native_commands_preserve_public_approval_output_cancel_and_receipts() {
+    Box::pin(workflow_fixture(WorkflowCases::NativeCommands)).await;
 }
 
 async fn workflow_fixture(cases: WorkflowCases) {
@@ -808,6 +817,25 @@ async fn workflow_fixture(cases: WorkflowCases) {
         .await
         .unwrap();
     assert!(config.execution_ready, "{:?}", config.unmet_prerequisites);
+    #[cfg(target_os = "macos")]
+    if matches!(cases, WorkflowCases::NativeCommands) {
+        command_cases::CommandFixture {
+            backend: backend.clone(),
+            store: store.clone(),
+            session: alice.session.clone(),
+            project: project.clone(),
+            node: node.clone(),
+            authentication: auth.clone(),
+            authority: authority.clone(),
+            projects_root: root.path().into(),
+            failure: file_failure.clone(),
+            completed_effect: completed_effect.clone(),
+        }
+        .exercise()
+        .await;
+        store.close().await;
+        return;
+    }
     #[cfg(target_os = "linux")]
     if !matches!(cases, WorkflowCases::All) {
         let restart =

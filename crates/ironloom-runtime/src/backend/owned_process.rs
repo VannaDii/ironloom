@@ -5,7 +5,7 @@ use ironloom_workers::{process, sandbox::PendingLaunch};
 use std::time::Duration;
 
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
-const NAMESPACE_TIMEOUT: Duration = Duration::from_secs(5);
+const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Captures only the actual newly prepared child on the previously recorded kernel boot.
 pub(super) fn original_identity(
@@ -20,13 +20,13 @@ pub(super) fn original_identity(
         .ok_or(ServiceError::Unavailable)
 }
 
-/// Observes the blocked namespace within the existing bound, before payload release.
-/// Failure cannot prove that namespace setup never started; the caller retains uncertainty.
-pub(super) async fn stage_namespace(
+/// Observes the original blocked payload or namespace within the existing bound, before release.
+/// A setup failure cannot prove that no process exists; the caller retains uncertainty.
+pub(super) async fn stage_command(
     pending: &mut PendingLaunch,
     original: &process::Identity,
 ) -> Result<process::Identity, ServiceError> {
-    tokio::time::timeout(NAMESPACE_TIMEOUT, pending.stage(original))
+    tokio::time::timeout(OBSERVATION_TIMEOUT, pending.stage(original))
         .await
         .map_err(|_| ServiceError::Unavailable)?
         .map_err(|_| ServiceError::Unavailable)
@@ -41,19 +41,56 @@ pub(super) async fn release_payload(pending: &mut PendingLaunch) -> Result<(), S
         .map_err(|_| ServiceError::Unavailable)
 }
 
-/// Confirms both original outer-process stop and namespace disappearance; neither a stop request
-/// nor outer reap alone releases durable ownership. A replacement identity remains uncertain.
-pub(super) async fn stop_namespace(
+/// Original platform observation captured while the exact payload remains blocked.
+#[cfg(target_os = "linux")]
+pub(super) type Observation = process::ExitObservation;
+/// Original Mac anchor/control observation, distinct from Linux namespace disappearance.
+#[cfg(target_os = "macos")]
+pub(super) type Observation = ironloom_workers::sandbox::MacObservation;
+
+/// Takes the already registered original observation, without reconstructing another owner.
+pub(super) fn take_observation(
     pending: &mut PendingLaunch,
+    stage: &process::Identity,
+) -> Result<Observation, ServiceError> {
+    #[cfg(target_os = "linux")]
+    let observation = pending.take_namespace_exit(stage);
+    #[cfg(target_os = "macos")]
+    let observation = pending.take_observation(stage);
+    observation.map_err(|_| ServiceError::Unavailable)
+}
+
+/// Cleans up the original staged launch after denial through its platform's actual observation.
+/// Failure retains uncertainty; Linux physical facts and Mac owner-policy facts remain distinct.
+pub(super) async fn stop_staged(
+    mut pending: PendingLaunch,
     original: &process::Identity,
-    namespace: &process::Identity,
+    stage: &process::Identity,
 ) -> Option<CommandCleanupReceipt> {
-    let Ok(observation) = pending.take_namespace_exit(namespace) else {
-        return None;
-    };
-    (process::stop(pending.child(), original).await.is_ok()
-        && observation.wait_gone(NAMESPACE_TIMEOUT).await.is_ok())
-    .then_some(CommandCleanupReceipt::LinuxNamespaceGone)
+    let observation = take_observation(&mut pending, stage).ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        (process::stop(pending.child(), original).await.is_ok()
+            && observation.wait_gone(OBSERVATION_TIMEOUT).await.is_ok())
+        .then_some(CommandCleanupReceipt::LinuxNamespaceGone)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (cancel, cancelled) = tokio::sync::watch::channel(true);
+        let (sink, chunks) = ironloom_workers::output::channel();
+        drop(chunks);
+        let result = ironloom_workers::output::monitor(
+            pending.into_child(),
+            original.clone(),
+            observation,
+            OBSERVATION_TIMEOUT,
+            cancelled,
+            sink,
+        )
+        .await;
+        drop(cancel);
+        result.ok().map(|outcome| outcome.cleanup)
+    }
 }
 
 /// Converts only an actually captured worker identity into its explicit durable platform tag.

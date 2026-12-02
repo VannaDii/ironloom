@@ -479,8 +479,8 @@ CommandObservation { outcome: None, cleanup: None })
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
-        let namespace = match owned_process::stage_namespace(&mut pending, &identity).await {
-            Ok(namespace) => namespace,
+        let stage = match owned_process::stage_command(&mut pending, &identity).await {
+            Ok(stage) => stage,
             _ => {
                 // Namespace setup may already exist. Outer reap alone cannot prove it stopped.
                 let _ = process::stop(pending.child(), &identity).await;
@@ -497,10 +497,10 @@ CommandObservation { outcome: None, cleanup: None })
         };
         let mut batch = self.file_batch(run, call).await?;
         batch
-            .process_stage(claim, &key, &owned_process::durable_identity(&namespace))
+            .process_stage(claim, &key, &owned_process::durable_identity(&stage))
             .await
             .map_err(database)?;
-        // Both original helper and namespace identities are durable while the payload is blocked.
+        // Both original helper and platform-stage identities are durable while the payload is blocked.
         (*batch).commit(&body).await.map_err(database)?;
         let released = {
             let mut batch = self.file_batch(run, call).await?;
@@ -518,7 +518,7 @@ CommandObservation { outcome: None, cleanup: None })
         };
         if let Err(error) = released {
             let quiescent =
-                owned_process::stop_namespace(&mut pending, &identity, &namespace).await;
+                owned_process::stop_staged(pending, &identity, &stage).await;
             let state = if quiescent.is_some() {
                 ProcessState::Stopped
             } else {
@@ -538,9 +538,7 @@ CommandObservation { outcome: state.terminal().then_some(&failed), cleanup: quie
                 Err(ServiceError::Unavailable)
             };
         }
-        let namespace_exit = pending
-            .take_namespace_exit(&namespace)
-            .map_err(|_| ServiceError::Unavailable)?;
+        let process_observation = owned_process::take_observation(&mut pending, &stage)?;
         self.monitor_role_command(
             CommandExecution {
                 claim: claim.clone(),
@@ -552,7 +550,7 @@ CommandObservation { outcome: state.terminal().then_some(&failed), cleanup: quie
             },
             pending.into_child(),
             identity,
-            namespace_exit,
+            process_observation,
             proposal,
             control,
         )
@@ -662,7 +660,7 @@ impl FactoryBackend {
         execution: CommandExecution,
         child: tokio::process::Child,
         identity: process::Identity,
-        namespace: process::ExitObservation,
+        observation: owned_process::Observation,
         proposal: CommandProposal,
         control: owner_control::OwnedControl,
     ) -> Result<CommandOutcome, ServiceError> {
@@ -674,7 +672,7 @@ impl FactoryBackend {
         let monitor = tokio::spawn(output::monitor(
             child,
             identity,
-            namespace,
+            observation,
             Duration::from_millis(proposal.timeout_ms.get()),
             cancelled,
             sink,
@@ -722,6 +720,7 @@ impl FactoryBackend {
                 return Err(ServiceError::Unavailable);
             }
         };
+        let cleanup = outcome.cleanup;
         let result = CommandOutcome {
             assignment: run.assignment_id.clone(), worker: dialog.worker_id.clone(), invocation: call.clone(),
             status: if outcome.status.success() && !outcome.cancelled && !outcome.timed_out { ToolResultStatus::Succeeded } else { ToolResultStatus::Failed },
@@ -731,18 +730,37 @@ impl FactoryBackend {
                 "stderr":{"text":outcome.stderr.text,"bytes":Counter::new(outcome.stderr.bytes),"truncated":outcome.stderr.truncated},
             }).to_string(),
         };
-        self.finish_command(
-            &claim,
-            &run,
-            &call,
-            &key,
-            ProcessState::Stopped,
-            CommandObservation {
-                outcome: Some(&result),
-                cleanup: Some((CommandCleanupReceipt::LinuxNamespaceGone, &owner)),
-            },
-        )
-        .await?;
+        let recorded = self
+            .finish_command(
+                &claim,
+                &run,
+                &call,
+                &key,
+                ProcessState::Stopped,
+                CommandObservation {
+                    outcome: Some(&result),
+                    cleanup: Some((cleanup, &owner)),
+                },
+            )
+            .await;
+        if recorded.is_err() && cleanup == CommandCleanupReceipt::MacBestEffortObserved {
+            // A successful physical monitor cannot restore a lost original execution owner.
+            let _ = self
+                .finish_command(
+                    &claim,
+                    &run,
+                    &call,
+                    &key,
+                    ProcessState::Uncertain,
+                    CommandObservation {
+                        outcome: None,
+                        cleanup: None,
+                    },
+                )
+                .await;
+            let _ = self.store.uncertain_claim(&claim).await;
+        }
+        recorded?;
         Ok(result)
     }
     async fn maintain_command(

@@ -60,39 +60,41 @@ mod remote_providers;
 mod source_access;
 mod source_queries;
 pub use source_access::SourceAccessBinding;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod command_readiness;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command_tools;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod finalization;
 mod owner_control;
 mod owner_lease;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use finalization::{AssignmentFinalization, FinalizationFeedback};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod decision_rounds;
 mod execution;
 mod file_tools;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod gates;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use decision_rounds::AssignmentDecisionRound;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod integration;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use integration::AssignmentSourceCommit;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod integration_order;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use integration_order::{
     AssignmentIntegrationMaterialization, AssignmentIntegrationResult, AssignmentIntegrationTarget,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod review;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use review::{AssignmentReview, AssignmentReviewResult};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod owned_process;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use gates::{AssignmentGateResults, RequiredGateResult};
 mod resource_observer;
 pub use resource_observer::SharedResourceObserver;
@@ -117,13 +119,13 @@ pub use resources::ResourceObserverOwner;
 pub use resources::{
     EngineCallbacks, EngineLoadAdmission, EngineRequestBinding, LocalResources, PoolPolicy,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod node_dispatch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use node_dispatch::NodeDispatch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod publication;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use publication::{AssignmentPublication, PublicationWriter};
 mod plan_sources;
 mod role_frontier;
@@ -168,7 +170,7 @@ pub struct FactoryBackend {
     #[cfg(test)]
     native_test_reconnect_delay: Option<std::time::Duration>,
     project_github: Option<Arc<dyn ironloom_github::GitHubTransport + Send + Sync>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     publication_writer: Option<Arc<dyn PublicationWriter>>,
     reader_shutdown: tokio::sync::watch::Sender<bool>,
     owner_leases: owner_lease::OwnerLeases,
@@ -177,7 +179,7 @@ pub struct FactoryBackend {
     deferred_resource_source: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -265,7 +267,7 @@ impl FactoryBackend {
             #[cfg(test)]
             native_test_reconnect_delay: None,
             project_github: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             publication_writer: None,
             reader_shutdown: tokio::sync::watch::channel(false).0,
             owner_leases: owner_lease::OwnerLeases::default(),
@@ -274,7 +276,7 @@ impl FactoryBackend {
             deferred_resource_source: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_engines: std::sync::Weak::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             command_runner: None,
         })
     }
@@ -307,7 +309,7 @@ impl FactoryBackend {
         self
     }
     /// Binds trusted containment executables; construction performs no capability probe or launch.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_command_runner(mut self, runner: Arc<ironloom_workers::sandbox::Runner>) -> Self {
         self.command_runner = Some(runner);
         self

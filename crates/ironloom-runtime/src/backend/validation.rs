@@ -290,7 +290,7 @@ impl FactoryBackend {
 
     /// Invalidates only the exact original frozen content after a native source notification.
     /// Restoring bytes cannot turn an already observed mutation into a valid historical token.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn invalidate_observed_source(
         &self,
         claim: &DispatchLease,
@@ -343,7 +343,7 @@ impl FactoryBackend {
 
     /// Checks the exact persisted content token and drained freeze under the caller's existing
     /// dispatch serialization. This does not scan source, authorize a caller or grant result use.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn require_validation_record(
         &self,
         batch: &mut Batch,
@@ -364,7 +364,7 @@ impl FactoryBackend {
 
     /// Checks the same durable content record for the fixed original commit continuation.
     /// The caller must first validate its exact pending frozen Git journal, not an ordinary bypass.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn require_source_commit_content(
         &self,
         batch: &mut Batch,
@@ -381,7 +381,7 @@ impl FactoryBackend {
     }
 
     /// Rechecks the original publication journal and unchanged frozen content, without allowing replay.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn require_publication_content(
         &self,
         batch: &mut Batch,
@@ -400,7 +400,7 @@ impl FactoryBackend {
 
     /// Rechecks only the exact typed ordered-integration finalization journal; ordinary guards
     /// retain their complete source-drain requirement and accept no caller-selected exclusion.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn require_integration_commit_content(
         &self,
         batch: &mut Batch,
@@ -416,7 +416,7 @@ impl FactoryBackend {
         self.require_content_record(batch, claim, expected).await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn require_content_record(
         &self,
         batch: &mut Batch,

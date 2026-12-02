@@ -192,7 +192,7 @@ impl FactoryBackend {
             return Err(ServiceError::Conflict);
         }
         let mut next = (*snapshot).clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let repair_question = match &wait {
             HumanWait::Question(question) => Some(question.clone()),
             _ => None,
@@ -302,7 +302,7 @@ impl FactoryBackend {
             .await
             .map_err(database)?;
         let released = batch.yield_suspended_claim(claim).await.map_err(database)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let repair_yield = if let Some(question) = &repair_question {
             self.record_repair_question_yield(
                 &mut batch,
@@ -343,7 +343,7 @@ impl FactoryBackend {
             .map_err(database)?;
         changes
             .push(released.change(ironloom_storage::postgres::changes::LeaseTransition::Released));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(context) = repair_yield {
             batch.append_changes(&changes).await.map_err(database)?;
             changes.clear();
@@ -592,7 +592,7 @@ impl FactoryBackend {
                 }
                 let mut resolved = (**question).clone();
                 resolved.resolved_by = Some(remembered.answer_id.clone());
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 self.record_repair_answer(
                     &mut batch,
                     &run,

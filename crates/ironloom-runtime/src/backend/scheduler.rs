@@ -19,10 +19,10 @@ pub enum AssignmentProgress {
     /// The root role reported its result. Final gates and delivery still require their own authority.
     RoleWorkFinished(String),
     /// Bounded current-claim validation handoff; renewal stops here and delivery remains separate.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Finalization(Box<AssignmentFinalization>),
     /// Exact configured branch and PR were positively observed; no base merge or deployment.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Delivered(Box<AssignmentPublication>),
 }
 #[derive(Serialize, Deserialize)]
@@ -63,7 +63,7 @@ impl FactoryBackend {
 
     /// Runs actual configured work through a bounded same-owner frozen validation/review handoff.
     /// Background launch remains separate; this does not complete or deliver the assignment.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn start_configured_assignment_finalization(
         self: Arc<Self>,
         claim: DispatchLease,
@@ -79,7 +79,7 @@ impl FactoryBackend {
     }
     /// Runs the same bounded continuation with explicitly injected adapters for deterministic hosts.
     /// Actual requests, ownership, configured gates and reviewer authority are still required.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn start_assignment_finalization(
         self: Arc<Self>,
         claim: DispatchLease,
@@ -140,7 +140,7 @@ impl FactoryBackend {
                         role_frontier::FrontierResult::Boundary(progress) => Ok(progress),
                         role_frontier::FrontierResult::Completed(summary) => {
                             if finalize {
-                                #[cfg(target_os = "linux")]
+                                #[cfg(any(target_os = "linux", target_os = "macos"))]
                                 return self
                                     .finalize_assignment_handoff(
                                         &claim,
@@ -150,7 +150,7 @@ impl FactoryBackend {
                                         &owner,
                                     )
                                     .await;
-                                #[cfg(not(target_os = "linux"))]
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                                 return Err(ServiceError::Unavailable);
                             }
                             Ok(AssignmentProgress::RoleWorkFinished(summary))

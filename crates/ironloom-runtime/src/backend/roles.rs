@@ -23,9 +23,9 @@ pub(super) struct RoleDecisionContext {
     pub(super) integration_sources: Vec<super::plan_sources::PlanSource>,
     pub(super) plan: Option<ironloom_process_graph::factory::PlanRevision>,
     pub(super) approval: Option<ironloom_process_graph::factory::PlanApproval>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) commit_round: Option<Box<AssignmentDecisionRound>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) repair: Option<Box<finalization::RepairContext>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -168,7 +168,7 @@ impl FactoryBackend {
                 };
                 // Only an actual prepared reviewer acquires this boundary. A completed original
                 // response may still resolve its immutable historical Review call after drift.
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if needs_provider
                     && self
                         .store
@@ -190,7 +190,7 @@ impl FactoryBackend {
                 {
                     self.require_task_request(&claim, &run, &worker).await?;
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if needs_provider {
                     let repair = match &dialog.request_context {
                         Some(context) => context.repair.clone(),
@@ -378,7 +378,7 @@ impl FactoryBackend {
             &claim.assignment_id,
         )?;
         self.role_authority(claim, &run).await?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.prepare_repair_continuation(claim, worker).await?;
         if !run.next_roles.contains(role) {
             return Err(ServiceError::Conflict);
@@ -679,11 +679,11 @@ impl FactoryBackend {
         let original_plan = snapshot.plan.clone();
         let original_approval = snapshot.approval.clone();
         let integration_sources = Box::pin(self.plan_sources(run, &dialog.worker_id)).await?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let repair = self
             .assignment_repair_context(claim, &dialog.worker_id)
             .await?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let commit_round = if repair.is_some() {
             None
         } else {
@@ -691,12 +691,12 @@ impl FactoryBackend {
                 .await?
                 .map(Box::new)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(round) = &commit_round {
             self.require_assignment_commit_round(claim, round).await?;
         }
         let context = serde_json::json!({"applicable_lessons":lessons,"assignment_answers":answers,"plan":original_plan,"approval":original_approval,"integration_sources":integration_sources});
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let context = {
             let mut context = context;
             if let Some(repair) = &repair {
@@ -775,9 +775,9 @@ impl FactoryBackend {
             inference: request.inference_id.clone(),
             plan: original_plan,
             approval: original_approval,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             commit_round,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             repair,
         });
         Ok((request, context))
@@ -814,9 +814,9 @@ mod decision_context_tests {
             inference: InferenceId::new(inference).unwrap(),
             plan: None,
             approval: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             commit_round: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             repair: None,
         }
     }

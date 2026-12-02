@@ -427,6 +427,16 @@ os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
             ironloom_workers::sandbox::Runner::new(helper.clone(), "/usr/bin/bwrap".into())
                 .unwrap(),
         ));
+        #[cfg(target_os = "macos")]
+        let backend = backend
+            .with_qualified_command_runner(Arc::new(
+                ironloom_workers::sandbox::Runner::new(
+                    std::path::PathBuf::from(env!("CARGO_BIN_EXE_ironloom")),
+                    "/usr/bin/sandbox-exec".into(),
+                )
+                .unwrap(),
+            ))
+            .await;
         let backend = Arc::new(backend);
         let credential=backend.credential(session.clone(),decode(json!({"command_id":"credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture","secret":{"type":"token","value":"inert fixture material"},"grantee":null,"permissions":[],"revoke":false}))).await.unwrap().unwrap().credential_id.clone();
         backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
@@ -4386,4 +4396,130 @@ async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
         prompt,
         "quiet logout must stop/reap the original command without releasing its old output permission read"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual native command helper, never model I/O"]
+async fn native_gate_uses_original_payload_status_and_observational_cleanup_receipt() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let case = Box::pin(fixture.case(
+        "native-observed",
+        "(printf child-ok)& wait; printf gate-ok; printf gate-error >&2",
+        10_000,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let result = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(
+            case.claim.clone(),
+            case.worker.clone(),
+            case.content.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.passed(),
+        "payload success must not become the anchor's cleanup SIGKILL status"
+    );
+    assert_eq!(result.gates()[0].result().stdout, "child-okgate-ok");
+    assert_eq!(result.gates()[0].result().stderr, "gate-error");
+    let records = fixture
+        .store
+        .assignment_records("gate_execution", &case.claim.assignment_id, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let process = fixture.store.process(&records[0].0).await.unwrap().unwrap();
+    assert!(matches!(
+        process.identity.as_ref(),
+        Some(CommandProcessIdentity::Mac { .. })
+    ));
+    assert!(matches!(
+        process.stage.as_ref(),
+        Some(CommandProcessIdentity::Mac { .. })
+    ));
+    assert_ne!(
+        process.pid,
+        process.stage.as_ref().map(CommandProcessIdentity::pid)
+    );
+    assert_eq!(
+        process.cleanup,
+        Some(CommandCleanupReceipt::MacBestEffortObserved)
+    );
+    assert_eq!(
+        process.state,
+        ironloom_storage::postgres::processes::ProcessState::Stopped
+    );
+    fixture
+        .backend
+        .require_assignment_gate_results(&case.claim, &case.worker, &result)
+        .await
+        .unwrap();
+    let replay = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(
+            case.claim.clone(),
+            case.worker.clone(),
+            case.content.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(replay.passed());
+    let saved = fixture.store.process(&records[0].0).await.unwrap().unwrap();
+    assert_eq!(saved.identity, process.identity);
+    assert_eq!(saved.stage, process.stage);
+    assert_eq!(saved.cleanup, process.cleanup);
+    assert!(
+        fixture
+            .store
+            .assignment_records("gate_execution", &case.claim.assignment_id, None, 10)
+            .await
+            .unwrap()
+            .len()
+            == 1
+    );
+    Box::pin(fixture.close()).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual startup failure leaves admin/config usable"]
+async fn failed_native_qualification_disables_execution_without_disabling_configuration() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let unavailable = fixture
+        .backend
+        .as_ref()
+        .clone()
+        .with_qualified_command_runner(Arc::new(
+            ironloom_workers::sandbox::Runner::new(
+                std::path::PathBuf::from(env!("CARGO_BIN_EXE_ironloom")),
+                fixture.root.path().join("missing-sandbox-exec"),
+            )
+            .unwrap(),
+        ))
+        .await;
+    let configuration = unavailable
+        .configuration(fixture.session.clone(), Some(fixture.project.clone()))
+        .await
+        .unwrap();
+    assert!(!configuration.execution_ready);
+    assert!(!configuration.unmet_prerequisites.is_empty());
+    let conversation = unavailable
+        .create_conversation(
+            fixture.session.clone(),
+            decode(json!({
+                "command_id":"qualification-failed-admin", "project_id":fixture.project
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        conversation.session.project_id.as_ref(),
+        Some(&fixture.project)
+    );
+    Box::pin(fixture.close()).await;
 }
