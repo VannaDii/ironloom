@@ -6,6 +6,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const PRIVATE_METADATA_RULE: &str =
+    "(deny file-read* file-write* (regex #\"(^|/)(\\.git|\\.ironloom)(/|$)\"))\n";
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 256;
 const SYSTEM_READ: [&str; 6] = [
@@ -151,7 +153,7 @@ fn compile(launch: &Launch) -> Result<String, SandboxError> {
     profile.push_str("(allow file-read* file-write-data (literal \"/dev/null\"))\n");
     // No granted subtree may expose repository metadata or private service records,
     // including nested repositories created inside otherwise writable source paths.
-    profile.push_str("(deny file-read* file-write* (regex #\"(^|/)(\\.git|\\.ironloom)(/|$)\"))\n");
+    profile.push_str(PRIVATE_METADATA_RULE);
     Ok(profile)
 }
 
@@ -209,6 +211,30 @@ mod tests {
     }
 
     #[test]
+    fn actual_descendants_inherit_policy_and_late_symlinks_do_not_expand_it() {
+        let (root, launch) = launch();
+        let profile = Profile::for_launch(&launch).unwrap();
+        let outside = root.path().join("outside");
+        fs::write(&outside, "retain").unwrap();
+        let alias = launch.worktree.join("source/late-alias");
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+        let allowed = launch.worktree.join("source/child-output");
+        let result = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", profile.as_str(), "/bin/sh", "-c",
+                "/bin/sh -c 'printf child > \"$1\"; if printf corrupt > \"$2\"; then exit 9; fi' fixture \"$1\" \"$2\" & wait"])
+            .arg("fixture").arg(&allowed).arg(&alias)
+            .current_dir(fs::canonicalize(&launch.worktree).unwrap())
+            .env_clear().output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read_to_string(allowed).unwrap(), "child");
+        assert_eq!(fs::read_to_string(outside).unwrap(), "retain");
+    }
+
+    #[test]
     fn actual_seatbelt_denies_new_hardlink_alias_to_read_only_source() {
         let (_root, launch) = launch();
         let original = launch.worktree.join("read-only");
@@ -234,6 +260,7 @@ mod tests {
         fs::create_dir(launch.worktree.join("source/.ironloom")).unwrap();
         let allowed = launch.worktree.join("source/allowed");
         let artifact = launch.artifact_root.join("role/output");
+        let ordinary_dotfile = launch.worktree.join("source/.gitignore");
         let denied = [
             root.path().join("outside"),
             launch.worktree.join("exact-only"),
@@ -241,7 +268,10 @@ mod tests {
             launch.worktree.join("source/.ironloom/private"),
             launch.artifact_root.join("other-role"),
         ];
-        for path in [&allowed, &artifact].into_iter().chain(denied.iter()) {
+        for path in [&allowed, &artifact, &ordinary_dotfile]
+            .into_iter()
+            .chain(denied.iter())
+        {
             let result = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args([
                     "-p",
@@ -256,7 +286,7 @@ mod tests {
                 .env_clear()
                 .output()
                 .unwrap();
-            if path == &allowed || path == &artifact {
+            if path == &allowed || path == &artifact || path == &ordinary_dotfile {
                 assert!(
                     result.status.success(),
                     "path {} status {} stderr {}",
