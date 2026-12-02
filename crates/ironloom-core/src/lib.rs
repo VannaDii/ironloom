@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod command_process;
+pub use command_process::{CommandCleanupReceipt, CommandProcessIdentity};
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
