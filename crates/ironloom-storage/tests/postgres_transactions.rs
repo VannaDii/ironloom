@@ -1,4 +1,7 @@
-use ironloom_core::{ActorId, CommandId, ConversationId, OperatorId, ProjectId};
+use ironloom_core::{
+    ActorId, CommandCleanupReceipt, CommandId, CommandProcessIdentity, ConversationId, OperatorId,
+    ProjectId,
+};
 use ironloom_storage::factory::{CommandClaim, FactoryStore, StoredCommand, StoredCommandData};
 use ironloom_storage::postgres::{DatabaseError, Operation, Store};
 use serde_json::json;
@@ -702,6 +705,110 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     let owned_process = ActorId::new("owned-blocked-command").unwrap();
     let boot = ActorId::new("original-kernel-boot").unwrap();
     let launch = json!({"tool_call_id":"original-call","argv":["/bin/true"]});
+    let mac_process = ActorId::new("owned-mac-observation").unwrap();
+    let mac_root = CommandProcessIdentity::Mac {
+        boot: boot.clone(),
+        pid: 5000,
+        birth_absolute: ironloom_core::Counter::new(10000),
+    };
+    let mac_payload = CommandProcessIdentity::Mac {
+        boot: boot.clone(),
+        pid: 5001,
+        birth_absolute: ironloom_core::Counter::new(10001),
+    };
+    for commit in [false, true] {
+        let Operation::Write(mut batch) = store
+            .begin(
+                &alice,
+                &CommandId::new(if commit {
+                    "mac-cleanup-commit"
+                } else {
+                    "mac-cleanup-rollback"
+                })
+                .unwrap(),
+                &launch,
+                &scope,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh Mac observation")
+        };
+        assert!(
+            batch
+                .prepare_process(&claim, &mac_process, &worker, &boot, &launch)
+                .await
+                .unwrap()
+        );
+        batch
+            .process_started(&claim, &mac_process, &mac_root)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                batch.process_stage(&claim, &mac_process, &mac_root).await,
+                Err(DatabaseError::Conflict)
+            ),
+            "helper is not the distinct blocked payload"
+        );
+        batch
+            .process_stage(&claim, &mac_process, &mac_payload)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                batch
+                    .process_cleanup(
+                        &claim,
+                        &mac_process,
+                        CommandCleanupReceipt::LinuxNamespaceGone
+                    )
+                    .await,
+                Err(DatabaseError::Conflict)
+            ),
+            "Mac cleanup must not claim a Linux namespace"
+        );
+        assert!(
+            batch
+                .process_cleanup(
+                    &claim,
+                    &mac_process,
+                    CommandCleanupReceipt::MacBestEffortObserved
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !batch
+                .process_cleanup(
+                    &claim,
+                    &mac_process,
+                    CommandCleanupReceipt::MacBestEffortObserved
+                )
+                .await
+                .unwrap()
+        );
+        if commit {
+            (*batch)
+                .commit(&json!({"mac_observed":true}))
+                .await
+                .unwrap();
+            let saved = store.process(&mac_process).await.unwrap().unwrap();
+            assert_eq!(saved.identity, Some(mac_root.clone()));
+            assert_eq!(saved.stage, Some(mac_payload.clone()));
+            assert_eq!(
+                saved.cleanup,
+                Some(CommandCleanupReceipt::MacBestEffortObserved)
+            );
+            assert_eq!(saved.state, ProcessState::Stopped);
+        } else {
+            drop(batch);
+            assert!(
+                store.process(&mac_process).await.unwrap().is_none(),
+                "rolled back cleanup cannot publish a terminal fact"
+            );
+        }
+    }
     for (name, fresh) in [("process-intent", true), ("process-intent-replay", false)] {
         let Operation::Write(mut batch) = store
             .begin(
@@ -762,47 +869,62 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         .process_started(
             &claim,
             &owned_process,
-            4242,
-            ironloom_core::Counter::new(9876),
+            &CommandProcessIdentity::Linux {
+                boot: boot.clone(),
+                pid: 4242,
+                start: ironloom_core::Counter::new(9876),
+            },
         )
         .await
         .unwrap();
     assert!(matches!(
         observed
-            .process_namespace(
+            .process_stage(
                 &forged,
                 &owned_process,
-                4243,
-                ironloom_core::Counter::new(9880)
+                &CommandProcessIdentity::Linux {
+                    boot: boot.clone(),
+                    pid: 4243,
+                    start: ironloom_core::Counter::new(9880)
+                }
             )
             .await,
         Err(DatabaseError::Conflict)
     ));
     observed
-        .process_namespace(
+        .process_stage(
             &claim,
             &owned_process,
-            4243,
-            ironloom_core::Counter::new(9880),
+            &CommandProcessIdentity::Linux {
+                boot: boot.clone(),
+                pid: 4243,
+                start: ironloom_core::Counter::new(9880),
+            },
         )
         .await
         .unwrap();
     observed
-        .process_namespace(
+        .process_stage(
             &claim,
             &owned_process,
-            4243,
-            ironloom_core::Counter::new(9880),
+            &CommandProcessIdentity::Linux {
+                boot: boot.clone(),
+                pid: 4243,
+                start: ironloom_core::Counter::new(9880),
+            },
         )
         .await
         .unwrap();
     assert!(matches!(
         observed
-            .process_namespace(
+            .process_stage(
                 &claim,
                 &owned_process,
-                4244,
-                ironloom_core::Counter::new(9881)
+                &CommandProcessIdentity::Linux {
+                    boot: boot.clone(),
+                    pid: 4244,
+                    start: ironloom_core::Counter::new(9881)
+                }
             )
             .await,
         Err(DatabaseError::Conflict)
@@ -814,9 +936,22 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     (*observed).commit(&json!({"observed":true})).await.unwrap();
     let saved = store.process(&owned_process).await.unwrap().unwrap();
     assert_eq!(saved.pid, Some(4242));
-    assert_eq!(saved.start.unwrap().get(), 9876);
-    assert_eq!(saved.namespace_pid, Some(4243));
-    assert_eq!(saved.namespace_start.unwrap().get(), 9880);
+    assert_eq!(
+        saved.identity,
+        Some(CommandProcessIdentity::Linux {
+            boot: boot.clone(),
+            pid: 4242,
+            start: ironloom_core::Counter::new(9876)
+        })
+    );
+    assert_eq!(
+        saved.stage,
+        Some(CommandProcessIdentity::Linux {
+            boot: boot.clone(),
+            pid: 4243,
+            start: ironloom_core::Counter::new(9880)
+        })
+    );
     assert_eq!(saved.boot, boot);
     assert_eq!(saved.instance, claim.instance);
     let Operation::Write(mut stopped) = store
@@ -831,9 +966,24 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     else {
         panic!("fresh stop")
     };
+    assert!(
+        !stopped
+            .process_cleanup(
+                &claim,
+                &mac_process,
+                CommandCleanupReceipt::MacBestEffortObserved
+            )
+            .await
+            .unwrap(),
+        "durable original Mac success remains valid after expiry"
+    );
     assert!(matches!(
         stopped
-            .observe_process(&forged, &owned_process, ProcessState::Stopped)
+            .process_cleanup(
+                &forged,
+                &owned_process,
+                CommandCleanupReceipt::LinuxNamespaceGone
+            )
             .await,
         Err(DatabaseError::Conflict)
     ));
@@ -847,10 +997,49 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         .observe_process(&claim, &owned_process, ProcessState::Uncertain)
         .await
         .unwrap();
-    stopped
-        .observe_process(&claim, &owned_process, ProcessState::Stopped)
-        .await
-        .unwrap();
+    assert!(
+        matches!(
+            stopped
+                .process_cleanup(
+                    &claim,
+                    &owned_process,
+                    CommandCleanupReceipt::MacBestEffortObserved
+                )
+                .await,
+            Err(DatabaseError::Conflict)
+        ),
+        "Mac observational settlement cannot replace Linux namespace proof"
+    );
+    assert!(
+        matches!(
+            stopped
+                .observe_process(&claim, &owned_process, ProcessState::Stopped)
+                .await,
+            Err(DatabaseError::Conflict)
+        ),
+        "a state name cannot fabricate a cleanup receipt"
+    );
+    assert!(
+        stopped
+            .process_cleanup(
+                &claim,
+                &owned_process,
+                CommandCleanupReceipt::LinuxNamespaceGone
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !stopped
+            .process_cleanup(
+                &claim,
+                &owned_process,
+                CommandCleanupReceipt::LinuxNamespaceGone
+            )
+            .await
+            .unwrap(),
+        "exact original receipt replay is silent"
+    );
     assert!(matches!(
         stopped
             .observe_process(&claim, &owned_process, ProcessState::Running)
@@ -1157,12 +1346,160 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
             .unwrap()
             .is_none()
     );
+    assert_mac_cleanup_owner_fencing(&store, &pool, &alice, &project, &node, &instance_a).await;
     store.close().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
         .execute(&admin)
         .await
         .unwrap();
     admin.close().await;
+}
+
+// Mac settlement is a live original-owner observation; durable unknown work must stay protected.
+async fn assert_mac_cleanup_owner_fencing(
+    store: &Store,
+    pool: &sqlx::PgPool,
+    operator: &OperatorId,
+    project: &ProjectId,
+    node: &ironloom_core::NodeId,
+    instance: &ActorId,
+) {
+    use ironloom_storage::postgres::{
+        paths::{PathAccess, PathArea, PathOperation},
+        processes::ProcessState,
+    };
+    let worker = ironloom_core::WorkerId::new("mac-owner-worker").unwrap();
+    let boot = ActorId::new("mac-owner-boot").unwrap();
+    let root = CommandProcessIdentity::Mac {
+        boot: boot.clone(),
+        pid: 6000,
+        birth_absolute: ironloom_core::Counter::new(11000),
+    };
+    let payload = CommandProcessIdentity::Mac {
+        boot: boot.clone(),
+        pid: 6001,
+        birth_absolute: ironloom_core::Counter::new(11001),
+    };
+    for loss in ["expired", "lost"] {
+        let assignment = ironloom_core::AssignmentId::new(format!("mac-owner-{loss}")).unwrap();
+        let key = ActorId::new(format!("mac-process-{loss}")).unwrap();
+        let body = json!({"fixture":loss});
+        let Operation::Write(mut queued) = store
+            .begin(
+                operator,
+                &CommandId::new(format!("mac-queue-{loss}")).unwrap(),
+                &body,
+                &key,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh queue")
+        };
+        queued
+            .enqueue_dispatch(&assignment, project, node, &body)
+            .await
+            .unwrap();
+        (*queued).commit(&body).await.unwrap();
+        let claim = store
+            .claim_next(node, instance, std::time::Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.assignment_id, assignment);
+        let Operation::Write(mut launched) = store
+            .begin(
+                operator,
+                &CommandId::new(format!("mac-stage-{loss}")).unwrap(),
+                &body,
+                &key,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh stage")
+        };
+        assert!(
+            launched
+                .prepare_process(&claim, &key, &worker, &boot, &body)
+                .await
+                .unwrap()
+        );
+        launched.process_started(&claim, &key, &root).await.unwrap();
+        launched
+            .process_stage(&claim, &key, &payload)
+            .await
+            .unwrap();
+        launched
+            .acquire_paths(
+                &claim,
+                &worker,
+                &PathOperation::Process(key.clone()),
+                &[PathAccess::new(PathArea::Workspace, "mac-owned".into(), true).unwrap()],
+            )
+            .await
+            .unwrap();
+        (*launched).commit(&body).await.unwrap();
+        if loss == "expired" {
+            sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1").bind(assignment.as_str()).execute(pool).await.unwrap();
+        } else {
+            store.uncertain_claim(&claim).await.unwrap();
+        }
+        let Operation::Write(mut observed) = store
+            .begin(
+                operator,
+                &CommandId::new(format!("mac-observe-{loss}")).unwrap(),
+                &body,
+                &key,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh observation")
+        };
+        assert!(
+            matches!(
+                observed
+                    .process_cleanup(&claim, &key, CommandCleanupReceipt::MacBestEffortObserved)
+                    .await,
+                Err(DatabaseError::Conflict)
+            ),
+            "{loss} owner cannot create a new Mac settlement"
+        );
+        assert!(matches!(
+            observed
+                .release_paths(&claim, &PathOperation::Process(key.clone()))
+                .await,
+            Err(DatabaseError::Conflict)
+        ));
+        observed
+            .observe_process(&claim, &key, ProcessState::Uncertain)
+            .await
+            .unwrap();
+        (*observed).commit(&body).await.unwrap();
+        let saved = store.process(&key).await.unwrap().unwrap();
+        assert_eq!(saved.state, ProcessState::Uncertain);
+        assert_eq!(saved.cleanup, None);
+        assert_eq!(saved.identity, Some(root.clone()));
+        assert_eq!(saved.stage, Some(payload.clone()));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM ironloom.file_owners WHERE assignment_id=$1"
+            )
+            .bind(assignment.as_str())
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .claim_next(node, instance, std::time::Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 // Cancellation is an intent, not a replacement for an already persisted execution fact.

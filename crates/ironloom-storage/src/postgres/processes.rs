@@ -1,6 +1,8 @@
 //! Original process launch intents and observed kernel ownership; expiry never proves termination.
 use super::{dispatch::DispatchLease, *};
-use ironloom_core::{AssignmentId, Counter, NodeId, WorkerId};
+use ironloom_core::{
+    AssignmentId, CommandCleanupReceipt, CommandProcessIdentity, Counter, NodeId, WorkerId,
+};
 use serde::{Deserialize, Serialize};
 
 /// Durable process facts, separate from assignment intent or a transport connection.
@@ -14,7 +16,7 @@ pub enum ProcessState {
     CancellationRequested,
     /// Ownership or completion cannot currently be confirmed.
     Uncertain,
-    /// Original owned process and its descendants are confirmed stopped.
+    /// Original command cleanup settled under its explicitly recorded platform policy.
     Stopped,
     /// The owning launcher confirmed no process was created.
     NotStarted,
@@ -52,9 +54,9 @@ impl ProcessState {
 struct Body {
     worker: WorkerId,
     instance: ActorId,
-    start: Option<Counter>,
-    namespace_pid: Option<u32>,
-    namespace_start: Option<Counter>,
+    identity: Option<CommandProcessIdentity>,
+    stage: Option<CommandProcessIdentity>,
+    cleanup: Option<CommandCleanupReceipt>,
     launch: Value,
 }
 /// Persisted original process identity. Reading this record never authorizes a new launch.
@@ -75,12 +77,12 @@ pub struct ProcessRecord {
     pub boot: ActorId,
     /// Actual OS PID, absent before spawn.
     pub pid: Option<u32>,
-    /// Kernel process start ticks, distinguishing PID reuse within one boot.
-    pub start: Option<Counter>,
-    /// Original blocked containment namespace init, captured before payload release.
-    pub namespace_pid: Option<u32>,
-    /// Exact namespace-init start ticks on the same recorded boot.
-    pub namespace_start: Option<Counter>,
+    /// Exact platform-tagged original process identity, absent before creation.
+    pub identity: Option<CommandProcessIdentity>,
+    /// Exact staged Linux namespace init or blocked Mac payload, before payload release.
+    pub stage: Option<CommandProcessIdentity>,
+    /// Original owner's platform-specific cleanup settlement, independent from exit status.
+    pub cleanup: Option<CommandCleanupReceipt>,
     /// Latest confirmed process observation.
     pub state: ProcessState,
     /// Exact owning-runtime validated launch request containing no secrets.
@@ -93,14 +95,37 @@ fn row(row: sqlx::postgres::PgRow) -> Result<ProcessRecord, DatabaseError> {
         .map(u32::try_from)
         .transpose()
         .map_err(|_| DatabaseError::Corrupt)?;
-    if pid.is_some() != body.start.is_some()
-        || pid == Some(0)
-        || body.namespace_pid.is_some() != body.namespace_start.is_some()
-        || body.namespace_pid.is_some_and(|namespace| {
-            namespace == 0 || namespace > i32::MAX as u32 || Some(namespace) == pid
+    let boot =
+        ActorId::new(row.get::<String, _>("boot_identity")).map_err(|_| DatabaseError::Corrupt)?;
+    let state = ProcessState::decode(&row.get::<String, _>("state"))?;
+    if pid != body.identity.as_ref().map(CommandProcessIdentity::pid)
+        || body
+            .identity
+            .as_ref()
+            .is_some_and(|identity| !identity.is_valid() || identity.boot() != &boot)
+        || body.stage.as_ref().is_some_and(|stage| {
+            !stage.is_valid()
+                || stage.boot() != &boot
+                || Some(stage.pid()) == pid
+                || !matches!(
+                    (&body.identity, stage),
+                    (
+                        Some(CommandProcessIdentity::Linux { .. }),
+                        CommandProcessIdentity::Linux { .. }
+                    ) | (
+                        Some(CommandProcessIdentity::Mac { .. }),
+                        CommandProcessIdentity::Mac { .. }
+                    )
+                )
         })
-        || body.namespace_start.is_some_and(|start| start.get() == 0)
-        || body.namespace_pid.is_some() && pid.is_none()
+        || (state == ProcessState::Stopped) != body.cleanup.is_some()
+        || body.cleanup.is_some_and(|receipt| {
+            !body
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.accepts(receipt))
+                || body.stage.is_none()
+        })
     {
         return Err(DatabaseError::Corrupt);
     }
@@ -114,13 +139,12 @@ fn row(row: sqlx::postgres::PgRow) -> Result<ProcessRecord, DatabaseError> {
         fence: Counter::new(
             u64::try_from(row.get::<i64, _>("fence")).map_err(|_| DatabaseError::Corrupt)?,
         ),
-        boot: ActorId::new(row.get::<String, _>("boot_identity"))
-            .map_err(|_| DatabaseError::Corrupt)?,
+        boot,
         pid,
-        start: body.start,
-        namespace_pid: body.namespace_pid,
-        namespace_start: body.namespace_start,
-        state: ProcessState::decode(&row.get::<String, _>("state"))?,
+        identity: body.identity,
+        stage: body.stage,
+        cleanup: body.cleanup,
+        state,
         launch: body.launch,
     })
 }
@@ -152,9 +176,9 @@ impl Batch {
         let body = serde_json::to_value(Body {
             worker: worker.clone(),
             instance: claim.instance.clone(),
-            start: None,
-            namespace_pid: None,
-            namespace_start: None,
+            identity: None,
+            stage: None,
+            cleanup: None,
             launch: launch.clone(),
         })
         .map_err(|_| DatabaseError::Corrupt)?;
@@ -203,12 +227,11 @@ impl Batch {
         &mut self,
         claim: &DispatchLease,
         id: &ActorId,
-        pid: u32,
-        start: Counter,
+        identity: &CommandProcessIdentity,
     ) -> Result<(), DatabaseError> {
         let previous = self.process_owned(claim, id).await?;
-        if pid == 0
-            || start.get() == 0
+        if !identity.is_valid()
+            || identity.boot() != &previous.boot
             || previous.state != ProcessState::Prepared
             || previous.pid.is_some()
         {
@@ -217,9 +240,9 @@ impl Batch {
         let body = serde_json::to_value(Body {
             worker: previous.worker,
             instance: previous.instance,
-            start: Some(start),
-            namespace_pid: None,
-            namespace_start: None,
+            identity: Some(identity.clone()),
+            stage: None,
+            cleanup: None,
             launch: previous.launch,
         })
         .map_err(|_| DatabaseError::Corrupt)?;
@@ -227,39 +250,46 @@ impl Batch {
             "UPDATE ironloom.processes SET os_pid=$2,state='running',body=$3 WHERE process_id=$1",
         )
         .bind(id.as_str())
-        .bind(i64::from(pid))
+        .bind(i64::from(identity.pid()))
         .bind(body)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
     }
-    /// Records original namespace-init identity while the payload remains blocked.
+    /// Records the exact original Linux namespace init or Mac payload while release is blocked.
     /// Observation retains the original process fence; it never authorizes payload release.
-    pub async fn process_namespace(
+    pub async fn process_stage(
         &mut self,
         claim: &DispatchLease,
         id: &ActorId,
-        pid: u32,
-        start: Counter,
+        stage: &CommandProcessIdentity,
     ) -> Result<(), DatabaseError> {
         let previous = self.process_owned(claim, id).await?;
-        if pid == 0
-            || pid > i32::MAX as u32
-            || start.get() == 0
-            || previous.pid == Some(pid)
+        let same_platform = matches!(
+            (&previous.identity, stage),
+            (
+                Some(CommandProcessIdentity::Linux { .. }),
+                CommandProcessIdentity::Linux { .. }
+            ) | (
+                Some(CommandProcessIdentity::Mac { .. }),
+                CommandProcessIdentity::Mac { .. }
+            )
+        );
+        if !stage.is_valid()
+            || stage.boot() != &previous.boot
+            || previous.pid == Some(stage.pid())
             || previous.state != ProcessState::Running
-            || previous.pid.is_none()
-            || previous.namespace_pid.is_some_and(|old| old != pid)
-            || previous.namespace_start.is_some_and(|old| old != start)
+            || !same_platform
+            || previous.stage.as_ref().is_some_and(|old| old != stage)
         {
             return Err(DatabaseError::Conflict);
         }
         let body = serde_json::to_value(Body {
             worker: previous.worker,
             instance: previous.instance,
-            start: previous.start,
-            namespace_pid: Some(pid),
-            namespace_start: Some(start),
+            identity: previous.identity,
+            stage: Some(stage.clone()),
+            cleanup: None,
             launch: previous.launch,
         })
         .map_err(|_| DatabaseError::Corrupt)?;
@@ -270,8 +300,53 @@ impl Batch {
             .await?;
         Ok(())
     }
+    /// Settles original command cleanup atomically with its platform-tagged receipt, including
+    /// after expiry for Linux namespace disappearance. Mac settlement requires the live original
+    /// dispatch under these same transaction locks and never becomes Linux proof. A repeated
+    /// exact receipt is silent; conflicting platform, terminal outcome or original owner fails.
+    pub async fn process_cleanup(
+        &mut self,
+        claim: &DispatchLease,
+        id: &ActorId,
+        receipt: CommandCleanupReceipt,
+    ) -> Result<bool, DatabaseError> {
+        let previous = self.process_owned(claim, id).await?;
+        if !previous
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.accepts(receipt))
+            || previous.stage.is_none()
+            || previous.state.terminal()
+                && (previous.state != ProcessState::Stopped || previous.cleanup != Some(receipt))
+        {
+            return Err(DatabaseError::Conflict);
+        }
+        if previous.cleanup == Some(receipt) {
+            return Ok(false);
+        }
+        // Mac observation is valid only for the still-live original execution owner.
+        // Linux namespace disappearance remains a historical physical fact after expiry.
+        if receipt == CommandCleanupReceipt::MacBestEffortObserved {
+            self.require_claim(claim).await?;
+        }
+        let body = serde_json::to_value(Body {
+            worker: previous.worker,
+            instance: previous.instance,
+            identity: previous.identity,
+            stage: previous.stage,
+            cleanup: Some(receipt),
+            launch: previous.launch,
+        })
+        .map_err(|_| DatabaseError::Corrupt)?;
+        sqlx::query("UPDATE ironloom.processes SET state='stopped',body=$2 WHERE process_id=$1")
+            .bind(id.as_str())
+            .bind(body)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(true)
+    }
     /// Records only original-owner facts, including after expiry; never authorizes another process.
-    /// Stopped requires owning runtime confirmation for the entire contained process tree.
+    /// Stopped is written only by process_cleanup with an explicit platform receipt.
     /// Returns whether the locked original observation actually changed.
     pub async fn observe_process(
         &mut self,
@@ -288,7 +363,7 @@ impl Batch {
                 ProcessState::NotStarted => {
                     previous.state == ProcessState::Prepared && previous.pid.is_none()
                 }
-                ProcessState::Stopped => previous.pid.is_some(),
+                ProcessState::Stopped => false,
                 ProcessState::CancellationRequested | ProcessState::Uncertain => true,
             }
         };

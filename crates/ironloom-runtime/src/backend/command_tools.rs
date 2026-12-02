@@ -1,6 +1,7 @@
 //! Owned contained commands: durable original process identity, continuously drained output and live control.
 use super::*;
 use assignments::AssignmentRun;
+use ironloom_core::CommandCleanupReceipt;
 use ironloom_models::factory::{ToolInvocation, ToolResult, ToolResultData, ToolResultStatus};
 use ironloom_storage::postgres::{
     dispatch::DispatchLease,
@@ -15,6 +16,12 @@ use tokio::sync::{mpsc, watch};
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const COMMAND_OUTCOME: &str = "command_outcome";
+
+// Result and physical cleanup belong to the same original process observation.
+struct CommandObservation<'a> {
+    outcome: Option<&'a CommandOutcome>,
+    cleanup: Option<(CommandCleanupReceipt, &'a owner_lease::LeaseWatch)>,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -429,7 +436,12 @@ impl FactoryBackend {
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
         if let Err(error) = owner.require_active() {
-            self.finish_command(claim, run, call, &key, ProcessState::NotStarted, None)
+            self.finish_command(claim,
+run,
+call,
+&key,
+ProcessState::NotStarted,
+CommandObservation { outcome: None, cleanup: None })
                 .await?;
             return Err(error);
         }
@@ -437,14 +449,12 @@ impl FactoryBackend {
             Ok(pending) => pending,
             Err(_) => {
                 let failed = command_failure(run, dialog, call, "unavailable");
-                self.finish_command(
-                    claim,
-                    run,
-                    call,
-                    &key,
-                    ProcessState::NotStarted,
-                    Some(&failed),
-                )
+                self.finish_command(claim,
+run,
+call,
+&key,
+ProcessState::NotStarted,
+CommandObservation { outcome: Some(&failed), cleanup: None })
                 .await?;
                 return Ok(failed);
             }
@@ -453,14 +463,19 @@ impl FactoryBackend {
             Ok(identity) => identity,
             _ => {
                 // A created child with unconfirmed identity is never reported as not started.
-                self.finish_command(claim, run, call, &key, ProcessState::Uncertain, None)
+                self.finish_command(claim,
+run,
+call,
+&key,
+ProcessState::Uncertain,
+CommandObservation { outcome: None, cleanup: None })
                     .await?;
                 return Err(ServiceError::Unavailable);
             }
         };
         let mut batch = self.file_batch(run, call).await?;
         batch
-            .process_started(claim, &key, identity.pid, identity.start)
+            .process_started(claim, &key, &owned_process::durable_identity(&identity))
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
@@ -469,7 +484,12 @@ impl FactoryBackend {
             _ => {
                 // Namespace setup may already exist. Outer reap alone cannot prove it stopped.
                 let _ = process::stop(pending.child(), &identity).await;
-                self.finish_command(claim, run, call, &key, ProcessState::Uncertain, None)
+                self.finish_command(claim,
+run,
+call,
+&key,
+ProcessState::Uncertain,
+CommandObservation { outcome: None, cleanup: None })
                     .await?;
                 let _ = self.store.uncertain_claim(claim).await;
                 return Err(ServiceError::Unavailable);
@@ -477,7 +497,7 @@ impl FactoryBackend {
         };
         let mut batch = self.file_batch(run, call).await?;
         batch
-            .process_namespace(claim, &key, namespace.pid, namespace.start)
+            .process_stage(claim, &key, &owned_process::durable_identity(&namespace))
             .await
             .map_err(database)?;
         // Both original helper and namespace identities are durable while the payload is blocked.
@@ -499,20 +519,18 @@ impl FactoryBackend {
         if let Err(error) = released {
             let quiescent =
                 owned_process::stop_namespace(&mut pending, &identity, &namespace).await;
-            let state = if quiescent {
+            let state = if quiescent.is_some() {
                 ProcessState::Stopped
             } else {
                 ProcessState::Uncertain
             };
             let failed = command_failure(run, dialog, call, file_tools::failure_kind(&error));
-            self.finish_command(
-                claim,
-                run,
-                call,
-                &key,
-                state,
-                state.terminal().then_some(&failed),
-            )
+            self.finish_command(claim,
+run,
+call,
+&key,
+state,
+CommandObservation { outcome: state.terminal().then_some(&failed), cleanup: quiescent.map(|receipt| (receipt, owner)) })
             .await?;
             return if state.terminal() {
                 Ok(failed)
@@ -551,13 +569,18 @@ impl FactoryBackend {
         call: &ToolInvocation,
         key: &ActorId,
         state: ProcessState,
-        outcome: Option<&CommandOutcome>,
+        observation: CommandObservation<'_>,
     ) -> Result<(), ServiceError> {
+        let CommandObservation { outcome, cleanup } = observation;
         let mut batch = self.file_batch(run, call).await?;
-        let mut changed = batch
-            .observe_process(claim, key, state)
-            .await
-            .map_err(database)?;
+        let mut changed = match (state, cleanup) {
+            (ProcessState::Stopped, Some((receipt, _))) => {
+                batch.process_cleanup(claim, key, receipt).await
+            }
+            (ProcessState::Stopped, None) | (_, Some(_)) => return Err(ServiceError::Conflict),
+            (_, None) => batch.observe_process(claim, key, state).await,
+        }
+        .map_err(database)?;
         if state.terminal() {
             changed |= batch
                 .release_paths(claim, &PathOperation::Process(key.clone()))
@@ -584,6 +607,12 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
             batch.append_changes(&changes).await.map_err(database)?;
+        }
+        // Mac settlement is an uninterrupted original-owner observation, not a historical
+        // namespace fact. Recheck after every awaited write/head lock before committing it.
+        if let Some((CommandCleanupReceipt::MacBestEffortObserved, owner)) = cleanup {
+            batch.require_claim(claim).await.map_err(database)?;
+            owner.require_active()?;
         }
         (*batch)
             .commit(&serde_json::json!({"process":key,"state":state.name()}))
@@ -672,13 +701,23 @@ impl FactoryBackend {
             dialog,
             call,
             key,
-            owner: _,
+            owner,
         } = execution;
         let outcome = match observed {
             Ok(Ok(outcome)) => outcome,
             _ => {
-                self.finish_command(&claim, &run, &call, &key, ProcessState::Uncertain, None)
-                    .await?;
+                self.finish_command(
+                    &claim,
+                    &run,
+                    &call,
+                    &key,
+                    ProcessState::Uncertain,
+                    CommandObservation {
+                        outcome: None,
+                        cleanup: None,
+                    },
+                )
+                .await?;
                 let _ = self.store.uncertain_claim(&claim).await;
                 return Err(ServiceError::Unavailable);
             }
@@ -698,7 +737,10 @@ impl FactoryBackend {
             &call,
             &key,
             ProcessState::Stopped,
-            Some(&result),
+            CommandObservation {
+                outcome: Some(&result),
+                cleanup: Some((CommandCleanupReceipt::LinuxNamespaceGone, &owner)),
+            },
         )
         .await?;
         Ok(result)
@@ -762,7 +804,10 @@ impl FactoryBackend {
                                 &execution.call,
                                 &execution.key,
                                 ProcessState::CancellationRequested,
-                                None,
+                                CommandObservation {
+                                    outcome: None,
+                                    cleanup: None,
+                                },
                             )
                             .await;
                         Work::Recorded

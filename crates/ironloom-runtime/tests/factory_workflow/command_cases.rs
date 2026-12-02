@@ -272,8 +272,8 @@ impl CommandFixture {
                 assert_eq!(original.fence, claim.fence);
                 assert_eq!(original.instance, claim.instance);
                 assert_eq!(original.node, claim.node_id);
-                assert!(original.pid.is_some() && original.start.is_some());
-                assert!(original.namespace_pid.is_some() && original.namespace_start.is_some());
+                assert!(original.pid.is_some() && original.identity.is_some());
+                assert!(original.stage.is_some());
                 assert!(
                     self.store
                         .get("command_outcome", &key)
@@ -312,7 +312,8 @@ impl CommandFixture {
                 assert_eq!(current.state, original.state);
                 assert_eq!(current.pid, original.pid);
                 assert_eq!(current.boot, original.boot);
-                assert_eq!(current.start, original.start);
+                assert_eq!(current.identity, original.identity);
+                assert_eq!(current.stage, original.stage);
                 assert_eq!(current.fence, original.fence);
                 assert_eq!(
                     tokio::fs::read(workspace.root().join("command-owned/executions"))
@@ -484,9 +485,15 @@ impl CommandFixture {
                         process.state,
                         ironloom_storage::postgres::processes::ProcessState::Stopped
                     );
-                    assert!(process.pid.is_some() && process.start.is_some());
-                    assert!(process.namespace_pid.is_some() && process.namespace_start.is_some());
-                    assert_ne!(process.namespace_pid, process.pid);
+                    assert!(process.pid.is_some() && process.identity.is_some());
+                    assert!(process.stage.is_some());
+                    assert_ne!(
+                        process
+                            .stage
+                            .as_ref()
+                            .map(ironloom_core::CommandProcessIdentity::pid),
+                        process.pid
+                    );
                     let content: serde_json::Value =
                         serde_json::from_value(outcome.body["content"].clone())
                             .and_then(|text: String| serde_json::from_str(&text))

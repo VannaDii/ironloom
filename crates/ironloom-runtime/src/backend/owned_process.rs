@@ -1,6 +1,6 @@
 //! Shared bounded physical launch phases; callers retain admission, durable ownership and results.
 use super::ServiceError;
-use ironloom_core::ActorId;
+use ironloom_core::{ActorId, CommandCleanupReceipt, CommandProcessIdentity};
 use ironloom_workers::{process, sandbox::PendingLaunch};
 use std::time::Duration;
 
@@ -47,10 +47,31 @@ pub(super) async fn stop_namespace(
     pending: &mut PendingLaunch,
     original: &process::Identity,
     namespace: &process::Identity,
-) -> bool {
+) -> Option<CommandCleanupReceipt> {
     let Ok(observation) = pending.take_namespace_exit(namespace) else {
-        return false;
+        return None;
     };
-    process::stop(pending.child(), original).await.is_ok()
-        && observation.wait_gone(NAMESPACE_TIMEOUT).await.is_ok()
+    (process::stop(pending.child(), original).await.is_ok()
+        && observation.wait_gone(NAMESPACE_TIMEOUT).await.is_ok())
+    .then_some(CommandCleanupReceipt::LinuxNamespaceGone)
+}
+
+/// Converts only an actually captured worker identity into its explicit durable platform tag.
+pub(super) fn durable_identity(identity: &process::Identity) -> CommandProcessIdentity {
+    #[cfg(target_os = "linux")]
+    {
+        CommandProcessIdentity::Linux {
+            boot: identity.boot.clone(),
+            pid: identity.pid,
+            start: identity.start,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        CommandProcessIdentity::Mac {
+            boot: identity.boot.clone(),
+            pid: identity.pid,
+            birth_absolute: identity.start,
+        }
+    }
 }

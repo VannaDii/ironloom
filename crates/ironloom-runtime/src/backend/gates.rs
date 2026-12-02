@@ -1,6 +1,7 @@
 //! Required gates on exact frozen source, with durable original process ownership and bounded drains.
 use super::*;
 use assignments::{AssignmentRun, stored_run};
+use ironloom_core::CommandCleanupReceipt;
 use ironloom_gates::{GateResult, GateStatus, factory::GateSpec};
 use ironloom_process_graph::factory::{PlanApproval, PlanRevision};
 use ironloom_storage::postgres::{
@@ -648,7 +649,7 @@ impl FactoryBackend {
                 &key,
                 ProcessState::NotStarted,
                 Some(unavailable_gate()),
-            )
+             None)
             .await?;
             return Err(error);
         }
@@ -661,7 +662,7 @@ impl FactoryBackend {
                     &key,
                     ProcessState::NotStarted,
                     Some(unavailable_gate()),
-                )
+                 None)
                 .await?;
                 return Err(ServiceError::Unavailable);
             }
@@ -669,14 +670,14 @@ impl FactoryBackend {
         let identity = match owned_process::original_identity(&mut pending, &boot) {
             Ok(identity) => identity,
             Err(error) => {
-                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None)
+                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None)
                     .await?;
                 return Err(error);
             }
         };
         let mut batch = self.gate_observation_batch(&run).await?;
         batch
-            .process_started(claim, &key, identity.pid, identity.start)
+            .process_started(claim, &key, &owned_process::durable_identity(&identity))
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
@@ -684,7 +685,7 @@ impl FactoryBackend {
             Ok(namespace) => namespace,
             Err(error) => {
                 let _ = process::stop(pending.child(), &identity).await;
-                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None)
+                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None)
                     .await?;
                 let _ = self.store.uncertain_claim(claim).await;
                 return Err(error);
@@ -692,7 +693,7 @@ impl FactoryBackend {
         };
         let mut batch = self.gate_observation_batch(&run).await?;
         batch
-            .process_namespace(claim, &key, namespace.pid, namespace.start)
+            .process_stage(claim, &key, &owned_process::durable_identity(&namespace))
             .await
             .map_err(database)?;
         (*batch).commit(&body).await.map_err(database)?;
@@ -714,15 +715,16 @@ impl FactoryBackend {
                 claim,
                 &run,
                 &key,
-                if stopped {
+                if stopped.is_some() {
                     ProcessState::Stopped
                 } else {
                     ProcessState::Uncertain
                 },
-                stopped.then(unavailable_gate),
+                stopped.map(|_| unavailable_gate()),
+                stopped.map(|receipt| (receipt, owner)),
             )
             .await?;
-            if !stopped {
+            if stopped.is_none() {
                 let _ = self.store.uncertain_claim(claim).await;
             }
             return Err(error);
@@ -761,7 +763,7 @@ impl FactoryBackend {
         let outcome = match observed {
             Ok(Ok(outcome)) => outcome,
             _ => {
-                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None)
+                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None)
                     .await?;
                 let _ = self.store.uncertain_claim(claim).await;
                 return Err(ServiceError::Unavailable);
@@ -786,7 +788,7 @@ impl FactoryBackend {
             stderr_truncated: outcome.stderr.truncated,
         };
         let result = observation.result.clone();
-        self.observe_gate(claim, &run, &key, ProcessState::Stopped, Some(observation))
+        self.observe_gate(claim, &run, &key, ProcessState::Stopped, Some(observation), Some((CommandCleanupReceipt::LinuxNamespaceGone, owner)))
             .await?;
         if source_changed {
             self.invalidate_observed_source(claim, &binding.worker, &binding.content())
@@ -808,12 +810,17 @@ impl FactoryBackend {
         key: &ActorId,
         state: ProcessState,
         outcome: Option<GateObservation>,
+        cleanup: Option<(CommandCleanupReceipt, &owner_lease::LeaseWatch)>,
     ) -> Result<(), ServiceError> {
         let mut batch = self.gate_observation_batch(run).await?;
-        let mut changed = batch
-            .observe_process(claim, key, state)
-            .await
-            .map_err(database)?;
+        let mut changed = match (state, cleanup) {
+            (ProcessState::Stopped, Some((receipt, _))) => {
+                batch.process_cleanup(claim, key, receipt).await
+            }
+            (ProcessState::Stopped, None) | (_, Some(_)) => return Err(ServiceError::Conflict),
+            (_, None) => batch.observe_process(claim, key, state).await,
+        }
+        .map_err(database)?;
         if state.terminal() {
             let saved = batch
                 .get(GATE_KIND, key)
@@ -855,6 +862,12 @@ impl FactoryBackend {
                 .await
                 .map_err(database)?;
             batch.append_changes(&changes).await.map_err(database)?;
+        }
+        // Mac settlement is an uninterrupted original-owner observation, not a historical
+        // namespace fact. Recheck after every awaited write/head lock before committing it.
+        if let Some((CommandCleanupReceipt::MacBestEffortObserved, owner)) = cleanup {
+            batch.require_claim(claim).await.map_err(database)?;
+            owner.require_active()?;
         }
         (*batch)
             .commit(&serde_json::json!({"process":key,"state":state.name()}))
@@ -1012,6 +1025,7 @@ impl FactoryBackend {
                                 &run,
                                 &key,
                                 ProcessState::CancellationRequested,
+                                None,
                                 None,
                             )
                             .await;
