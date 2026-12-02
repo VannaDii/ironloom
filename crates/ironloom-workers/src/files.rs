@@ -14,6 +14,19 @@ use std::{
     path::Path,
 };
 
+// Darwin lacks O_PATH; nonblocking read-only descriptors preserve no-follow and
+// inode/type validation without opening FIFOs or devices for blocking I/O.
+fn metadata_access() -> OFlag {
+    #[cfg(target_os = "linux")]
+    {
+        OFlag::O_PATH
+    }
+    #[cfg(target_os = "macos")]
+    {
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK
+    }
+}
+
 /// Pinned workspace root; no symlink component is followed during any operation.
 pub struct Files {
     root: OwnedFd,
@@ -27,7 +40,7 @@ impl Files {
         Ok(Self {
             root: open(
                 root,
-                OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                metadata_access() | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
             .map_err(|_| SandboxError)?,
@@ -41,7 +54,7 @@ impl Files {
             parent = openat(
                 &parent,
                 part,
-                OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                metadata_access() | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
             .map_err(|_| SandboxError)?;
@@ -52,7 +65,7 @@ impl Files {
         match openat(
             parent,
             name,
-            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            metadata_access() | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         ) {
             Ok(fd)
@@ -103,7 +116,7 @@ impl Files {
                 let permissions = openat(
                     &parent,
                     name.as_str(),
-                    OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    metadata_access() | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                     Mode::empty(),
                 )
                 .ok()

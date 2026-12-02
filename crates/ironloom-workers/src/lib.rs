@@ -1,7 +1,15 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod launch;
+
 /// Native Linux command containment. No worker executes when required enforcement fails.
 #[cfg(target_os = "linux")]
+pub mod sandbox;
+
+/// Native macOS custom-Seatbelt command containment.
+#[cfg(target_os = "macos")]
+#[path = "sandbox/macos.rs"]
 pub mod sandbox;
 
 /// Exact Linux kernel identity for owned command cancellation and recovery.
@@ -121,5 +129,5 @@ pub struct WorkerResponse {
 pub mod factory;
 
 /// Descriptor-relative native filesystem tools for scope-checked gateway requests.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod files;

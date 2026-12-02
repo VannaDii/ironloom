@@ -1,5 +1,5 @@
-//! Linux descriptor-relative file operations, without command namespaces or model execution.
-#![cfg(target_os = "linux")]
+//! Native descriptor-relative file operations, without command namespaces or model execution.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_core::{AssignmentId, MAX_WORKSPACE_FILE_BYTES, WorkerId};
 use ironloom_workers::files::Files;
 use ironloom_worktrees::{
