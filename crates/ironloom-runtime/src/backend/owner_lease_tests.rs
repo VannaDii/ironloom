@@ -683,6 +683,222 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL; controlled original facts and actual listener reconnect"]
+async fn transient_write_failure_retains_original_and_reconnect_persists_final_facts_once() {
+    use ironloom_core::{
+        CommandCleanupReceipt, CommandExecutionFacts, CommandStopCause, CommandStopTrigger,
+        CommandStreamState,
+    };
+    use ironloom_storage::postgres::paths::{PathAccess, PathArea, PathOperation};
+    let fixture = Fixture::open().await;
+    let (backend, run, _scratch) = command_context(&fixture).await;
+    let original = ironloom_workers::process::Identity {
+        pid: 11,
+        boot: actor("original-boot").unwrap(),
+        start: Counter::new(3),
+    };
+    let namespace = ironloom_workers::process::Identity {
+        pid: 12,
+        boot: original.boot.clone(),
+        start: Counter::new(4),
+    };
+    let key = actor("reconnecting-original").unwrap();
+    let worker = WorkerId::new("original-worker").unwrap();
+    let mut initial = Fixture::write(&fixture.store, &fixture.operator).await;
+    initial
+        .prepare_process(
+            &fixture.claim,
+            &key,
+            &worker,
+            &original.boot,
+            &serde_json::json!({"command":["controlled-original"]}),
+        )
+        .await
+        .unwrap();
+    initial
+        .process_started(
+            &fixture.claim,
+            &key,
+            &super::super::owned_process::durable_identity(&original),
+        )
+        .await
+        .unwrap();
+    initial
+        .process_stage(
+            &fixture.claim,
+            &key,
+            &super::super::owned_process::durable_identity(&namespace),
+        )
+        .await
+        .unwrap();
+    assert!(
+        initial
+            .request_process_release(&fixture.claim, &key)
+            .await
+            .unwrap()
+    );
+    initial
+        .acquire_paths(
+            &fixture.claim,
+            &worker,
+            &PathOperation::Process(key.clone()),
+            &[PathAccess::new(PathArea::Artifacts, "reconnect/output".into(), true).unwrap()],
+        )
+        .await
+        .unwrap();
+    initial
+        .commit(&serde_json::json!({"process":key}))
+        .await
+        .unwrap();
+    let scope = ChangeScope::Assignment(fixture.claim.assignment_id.clone());
+    let events = fixture
+        .store
+        .subscribe_current_changes(scope.clone())
+        .await
+        .unwrap();
+    // Only this newly created database is faulted. The failed transaction emits no durable wake.
+    sqlx::raw_sql("CREATE FUNCTION public.fail_original_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture unavailable' USING ERRCODE='08006'; END $$; CREATE TRIGGER fail_original_write BEFORE UPDATE ON ironloom.processes FOR EACH ROW EXECUTE FUNCTION public.fail_original_write()")
+        .execute(&fixture.pool).await.unwrap();
+    let mut prefix = CommandExecutionFacts::empty();
+    prefix.stdout.captured = b"original prefix".to_vec();
+    prefix.stdout.total_bytes = Counter::new(prefix.stdout.captured.len() as u64);
+    let (facts_send, facts_receive) = watch::channel(prefix.clone());
+    let (stop_send, mut stop_receive) = watch::channel(None);
+    let (stopped_send, stopped_receive) = tokio::sync::oneshot::channel();
+    let (finish_send, finish_receive) = tokio::sync::oneshot::channel();
+    let expected_namespace = super::super::owned_process::durable_identity(&namespace);
+    let mut expected = prefix;
+    expected.stdout.state = CommandStreamState::Complete;
+    expected.stderr.state = CommandStreamState::Complete;
+    expected.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
+        namespace: expected_namespace,
+    });
+    expected.physical_stop = Some(CommandStopTrigger {
+        cause: CommandStopCause::PersistenceFailure,
+        order: Counter::new(1),
+    });
+    let final_owner_facts = expected.clone();
+    let owner = tokio::spawn(async move {
+        stop_receive.changed().await.unwrap();
+        assert_eq!(
+            *stop_receive.borrow(),
+            Some(CommandStopCause::PersistenceFailure)
+        );
+        stopped_send.send(()).unwrap();
+        finish_receive.await.unwrap();
+        facts_send.send_replace(final_owner_facts.clone());
+        final_owner_facts
+    });
+    let task_backend = backend.clone();
+    let task_claim = fixture.claim.clone();
+    let task_run = run.clone();
+    let task_key = key.clone();
+    let task_root = original.clone();
+    let task_stage = namespace.clone();
+    let retention = tokio::spawn(async move {
+        task_backend
+            .retain_command_observation_parts(
+                &task_claim,
+                &task_run,
+                &task_key,
+                (Some(&task_root), Some(&task_stage), true),
+                Some((facts_receive, owner, stop_send)),
+                events,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), stopped_receive)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !retention.is_finished(),
+        "the failed writer still owns the original continuation"
+    );
+    let blocked = fixture.store.process(&key).await.unwrap().unwrap();
+    assert_eq!(
+        blocked.release,
+        ironloom_storage::postgres::processes::ProcessRelease::Requested,
+        "the observed ACK cannot escape the failed transaction"
+    );
+    assert_eq!(blocked.facts, CommandExecutionFacts::empty());
+    let held: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ironloom.file_owners WHERE assignment_id=$1")
+            .bind(fixture.claim.assignment_id.as_str())
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(held, 1);
+    sqlx::raw_sql("DROP TRIGGER fail_original_write ON ironloom.processes; DROP FUNCTION public.fail_original_write()")
+        .execute(&fixture.pool).await.unwrap();
+    finish_send.send(()).unwrap();
+    // Disconnect only this UUID database's actual shared listener. Its real reconnect/resync
+    // wakes the retained writer without a fabricated change, status poll, or retry timer.
+    let disconnected: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'")
+        .fetch_all(&fixture.pool).await.unwrap();
+    assert_eq!(disconnected, vec![true]);
+    let actual = tokio::time::timeout(Duration::from_secs(5), retention)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, expected);
+    let saved = fixture.store.process(&key).await.unwrap().unwrap();
+    assert!(saved.settled());
+    assert_eq!(saved.facts, expected);
+    assert_eq!(
+        saved.identity,
+        Some(super::super::owned_process::durable_identity(&original))
+    );
+    assert_eq!(
+        saved.stage,
+        Some(super::super::owned_process::durable_identity(&namespace))
+    );
+    assert_eq!(
+        saved.release,
+        ironloom_storage::postgres::processes::ProcessRelease::Acknowledged
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ironloom.file_owners WHERE assignment_id=$1")
+            .bind(fixture.claim.assignment_id.as_str())
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    let revision = fixture
+        .store
+        .subscribe_current_changes(scope.clone())
+        .await
+        .unwrap()
+        .cursor()
+        .sequence;
+    backend
+        .record_original_command_facts(
+            &fixture.claim,
+            &run,
+            &key,
+            (saved.identity.as_ref(), saved.stage.as_ref(), true),
+            &expected,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .subscribe_current_changes(scope)
+            .await
+            .unwrap()
+            .cursor()
+            .sequence,
+        revision,
+        "replaying the same original final observation creates no second settlement"
+    );
+    fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "requires disposable PostgreSQL; actual no-child retention, no namespace execution"]
 async fn original_no_spawn_retention_settles_committed_intent_and_replays_but_never_creates_missing_intent()
  {
