@@ -94,3 +94,79 @@ fn exact_write_move_remove_preserve_unrelated_files_and_detach_hard_links() {
         "retain"
     );
 }
+
+#[test]
+fn atomic_mutations_do_not_require_read_access_to_existing_files_or_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    struct SearchDirectory(std::path::PathBuf);
+    impl Drop for SearchDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let directory = SearchDirectory(root.path().to_owned());
+    let grants = WorkerPaths::new(WorkerPathsData {
+        assignment_id: AssignmentId::new("assignment").unwrap(),
+        worker_id: WorkerId::new("worker").unwrap(),
+        write_files: vec!["original".into(), "moved".into()],
+        write_directories: vec![],
+        artifact_area: "role".into(),
+    })
+    .unwrap();
+    std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let files = Files::open(&directory.0).unwrap();
+    for mode in [0o000, 0o200] {
+        let original = directory.0.join("original");
+        std::fs::write(&original, "old").unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(files.read("original").is_err());
+        files
+            .apply(
+                &FileAction::Write {
+                    path: "original".into(),
+                    contents: b"replacement".to_vec(),
+                }
+                .scope(&grants)
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert!(files.read("original").is_err());
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(files.read("original").unwrap(), "replacement");
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(mode)).unwrap();
+        files
+            .apply(
+                &FileAction::Move {
+                    from: "original".into(),
+                    to: "moved".into(),
+                }
+                .scope(&grants)
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(!original.exists());
+        assert_eq!(
+            std::fs::metadata(directory.0.join("moved"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            mode
+        );
+        files
+            .apply(
+                &FileAction::Remove {
+                    path: "moved".into(),
+                }
+                .scope(&grants)
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(!directory.0.join("moved").exists());
+    }
+}

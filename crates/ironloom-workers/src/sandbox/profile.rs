@@ -66,7 +66,7 @@ fn beneath(root: &Path, relative: &str) -> Result<PathBuf, SandboxError> {
 fn private_inodes(path: &Path, depth: usize, remaining: &mut usize) -> Result<(), SandboxError> {
     *remaining = remaining.checked_sub(1).ok_or(SandboxError)?;
     let metadata = fs::symlink_metadata(path).map_err(|_| SandboxError)?;
-    if metadata.is_file() {
+    if metadata.is_file() || metadata.file_type().is_symlink() {
         return if metadata.nlink() == 1 {
             Ok(())
         } else {
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn writable_grants_reject_symlinks_hardlinks_and_private_inodes() {
+    fn writable_grants_allow_internal_symlinks_but_reject_root_aliases_and_hardlinks() {
         let (root, launch) = launch();
         assert!(compile(&launch).is_ok());
         fs::write(root.path().join("outside"), "retain").unwrap();
@@ -203,7 +203,7 @@ mod tests {
             launch.worktree.join("source/alias"),
         )
         .unwrap();
-        assert!(compile(&launch).is_err());
+        assert!(compile(&launch).is_ok());
         fs::remove_file(launch.worktree.join("source/alias")).unwrap();
         fs::remove_dir(launch.worktree.join("source")).unwrap();
         std::os::unix::fs::symlink(root.path(), launch.worktree.join("source")).unwrap();
@@ -213,6 +213,10 @@ mod tests {
     #[test]
     fn actual_descendants_inherit_policy_and_late_symlinks_do_not_expand_it() {
         let (root, launch) = launch();
+        let internal_target = launch.worktree.join("source/target");
+        fs::write(&internal_target, "initial").unwrap();
+        let internal_alias = launch.worktree.join("source/build-link");
+        std::os::unix::fs::symlink(&internal_target, &internal_alias).unwrap();
         let profile = Profile::for_launch(&launch).unwrap();
         let outside = root.path().join("outside");
         fs::write(&outside, "retain").unwrap();
@@ -221,8 +225,9 @@ mod tests {
         let allowed = launch.worktree.join("source/child-output");
         let result = std::process::Command::new("/usr/bin/sandbox-exec")
             .args(["-p", profile.as_str(), "/bin/sh", "-c",
-                "/bin/sh -c 'printf child > \"$1\"; if printf corrupt > \"$2\"; then exit 9; fi' fixture \"$1\" \"$2\" & wait"])
+                "/bin/sh -c 'printf child > \"$1\"; printf linked > \"$3\"; if printf corrupt > \"$2\"; then exit 9; fi' fixture \"$1\" \"$2\" \"$3\" & wait"])
             .arg("fixture").arg(&allowed).arg(&alias)
+            .arg(&internal_alias)
             .current_dir(fs::canonicalize(&launch.worktree).unwrap())
             .env_clear().output().unwrap();
         assert!(
@@ -232,6 +237,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(allowed).unwrap(), "child");
         assert_eq!(fs::read_to_string(outside).unwrap(), "retain");
+        assert_eq!(fs::read_to_string(internal_target).unwrap(), "linked");
     }
 
     #[test]
