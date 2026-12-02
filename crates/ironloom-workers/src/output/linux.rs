@@ -434,8 +434,13 @@ pub(crate) fn abort(
         error(&facts, CommandScopeError::Observation);
         // A begun/ambiguous request is never reissued or relabelled "scope not created".
         // Stop only this original Child; absent its namespace handle, retain nonterminal ownership.
+        // Its original pipes still carry independent facts even when closure cannot be established.
+        let out = pending_launch.child().stdout.take().map(|pipe| tokio::spawn(capture::drain(pipe, false, sink.clone(), facts.clone())));
+        let err = pending_launch.child().stderr.take().map(|pipe| tokio::spawn(capture::drain(pipe, true, sink.clone(), facts.clone())));
         if pending_launch.child().start_kill().is_err() { error(&facts, CommandScopeError::Termination); }
         if pending_launch.child().wait().await.is_err() { error(&facts, CommandScopeError::Control); }
+        finish_stream(out, false, &facts).await;
+        finish_stream(err, true, &facts).await;
         let _original = pending_launch;
         pending().await
     }.in_current_span().with_current_subscriber());

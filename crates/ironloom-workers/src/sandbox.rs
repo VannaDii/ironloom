@@ -838,7 +838,7 @@ mod control_tests {
             .unwrap();
         let original = pending.original_identity().unwrap().clone();
         let pinned = crate::process::observe_exit(&original).unwrap();
-        // Cat echoes the actual request, which is not an authenticated namespace ACK.
+        // This real utility rejects the helper argument; its exit is not a namespace ACK.
         assert!(pending.stage(&original).await.is_err());
         assert!(pending.request_started());
         let mut execution = pending.abort(
@@ -851,6 +851,25 @@ mod control_tests {
             .unwrap();
         assert!(execution.facts.borrow().closure.is_none());
         assert!(execution.facts.borrow().payload.is_none());
+        tokio::time::timeout(
+            OWNED_ABORT_DEADLINE,
+            execution.facts.wait_for(|facts| {
+                facts.stdout.state != ironloom_core::CommandStreamState::Pending
+                    && facts.stderr.state != ironloom_core::CommandStreamState::Pending
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            execution.facts.borrow().stdout.state,
+            ironloom_core::CommandStreamState::Complete
+        );
+        assert_eq!(
+            execution.facts.borrow().stderr.state,
+            ironloom_core::CommandStreamState::Complete
+        );
+        assert!(!execution.facts.borrow().stderr.captured.is_empty());
         assert!(
             tokio::time::timeout(PARTIAL_FRAME_WINDOW, &mut execution.finished)
                 .await
