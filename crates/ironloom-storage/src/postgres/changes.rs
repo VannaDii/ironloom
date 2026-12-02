@@ -688,8 +688,12 @@ mod tests {
                 "fence" => invalid["claim"]["fence"] = json!("0"),
                 "expiry" => invalid["claim"]["expires_at_ms"] = json!("0"),
                 "empty" => invalid["claim"]["binding"]["target"]["pools"] = json!([]),
-                "duplicate" => invalid["claim"]["binding"]["target"]["pools"] = json!(["pool-a", "pool-a"]),
-                "unsorted" => invalid["claim"]["binding"]["target"]["pools"] = json!(["pool-b", "pool-a"]),
+                "duplicate" => {
+                    invalid["claim"]["binding"]["target"]["pools"] = json!(["pool-a", "pool-a"])
+                }
+                "unsorted" => {
+                    invalid["claim"]["binding"]["target"]["pools"] = json!(["pool-b", "pool-a"])
+                }
                 "unknown" => invalid["claim"]["private"] = json!("not accepted"),
                 _ => unreachable!(),
             }
