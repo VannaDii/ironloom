@@ -27,6 +27,11 @@ const BOOT_SESSION: &str = "kern.bootsessionuuid";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROCESSES: usize = 1_000_000;
 const MICROS_PER_SECOND: u64 = 1_000_000;
+const VANISHED_PROCESS: &str = "No process found with pid ";
+fn vanished_entry(pid: u32, error: &str, absence: Result<(), nix::errno::Errno>) -> bool {
+    error == format!("{VANISHED_PROCESS}{pid}") && absence == Err(nix::errno::Errno::ESRCH)
+}
+
 /// Exact original child identity. `start` is Darwin absolute birth time, not Linux start ticks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,42 +126,49 @@ impl ExitObservation {
         Ok(Self { queue })
     }
     pub(crate) async fn wait(self, deadline: Duration) -> Result<i32, SandboxError> {
-        tokio::task::spawn_blocking(move || {
-            let expires = std::time::Instant::now()
-                .checked_add(deadline)
-                .ok_or(SandboxError)?;
-            loop {
-                let remaining = expires
-                    .checked_duration_since(std::time::Instant::now())
-                    .ok_or(SandboxError)?;
-                let mut events = [KEvent::new(
-                    0,
-                    EventFilter::EVFILT_PROC,
-                    EvFlags::empty(),
-                    FilterFlag::empty(),
-                    0,
-                    0,
-                )];
-                let count = self
-                    .queue
-                    .kevent(
-                        &[],
-                        &mut events,
-                        Some(*TimeSpec::from_duration(remaining).as_ref()),
-                    )
-                    .map_err(|_| SandboxError)?;
-                if count != 1 || events[0].flags().contains(EvFlags::EV_ERROR) {
-                    return Err(SandboxError);
-                }
-                // Fork is an observation trigger, never permanent failure. Exit and fork may
-                // coalesce; the final finite system observation still checks surviving work.
-                if events[0].fflags().contains(FilterFlag::NOTE_EXIT) {
-                    return i32::try_from(events[0].data()).map_err(|_| SandboxError);
-                }
+        tokio::task::spawn_blocking(move || self.wait_blocking(Some(deadline)))
+            .await
+            .map_err(|_| SandboxError)?
+    }
+    pub(crate) fn wait_blocking(self, deadline: Option<Duration>) -> Result<i32, SandboxError> {
+        let expires = deadline
+            .map(|value| {
+                std::time::Instant::now()
+                    .checked_add(value)
+                    .ok_or(SandboxError)
+            })
+            .transpose()?;
+        loop {
+            let remaining = expires
+                .map(|value| {
+                    value
+                        .checked_duration_since(std::time::Instant::now())
+                        .ok_or(SandboxError)
+                })
+                .transpose()?;
+            let mut events = [KEvent::new(
+                0,
+                EventFilter::EVFILT_PROC,
+                EvFlags::empty(),
+                FilterFlag::empty(),
+                0,
+                0,
+            )];
+            let count = self
+                .queue
+                .kevent(
+                    &[],
+                    &mut events,
+                    remaining.map(|value| *TimeSpec::from_duration(value).as_ref()),
+                )
+                .map_err(|_| SandboxError)?;
+            if count != 1 || events[0].flags().contains(EvFlags::EV_ERROR) {
+                return Err(SandboxError);
             }
-        })
-        .await
-        .map_err(|_| SandboxError)?
+            if events[0].fflags().contains(FilterFlag::NOTE_EXIT) {
+                return i32::try_from(events[0].data()).map_err(|_| SandboxError);
+            }
+        }
     }
 }
 
@@ -183,8 +195,23 @@ impl Snapshot {
             // The public safe KERN_PROC_PID wrapper supplies the same system-view
             // birth/parent facts for protected system processes that deny BSDInfo.
             // p_un is the SDK's p_starttime timeval, not the absolute-clock identity.
-            let info = kproc_info_raw(i32::try_from(pid).map_err(|_| SandboxError)?)
-                .map_err(|_| SandboxError)?;
+            let native = i32::try_from(pid).map_err(|_| SandboxError)?;
+            let info = match kproc_info_raw(native) {
+                Ok(info) => info,
+                // A finite inventory can include a process reaped before this lookup.
+                // Skip only the library's explicit no-entry result AND current ESRCH;
+                // permission, malformed metadata and all other errors remain uncertainty.
+                Err(error)
+                    if vanished_entry(
+                        pid,
+                        &error,
+                        nix::sys::signal::kill(Pid::from_raw(native), None),
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(SandboxError),
+            };
             let seconds = u64::try_from(info.kp_proc.p_un.tv_sec).map_err(|_| SandboxError)?;
             let micros = u64::try_from(info.kp_proc.p_un.tv_usec).map_err(|_| SandboxError)?;
             let parent = u32::try_from(info.kp_eproc.e_ppid).map_err(|_| SandboxError)?;
@@ -277,22 +304,6 @@ pub async fn stop(
         .map_err(|_| SandboxError)
 }
 
-pub(crate) fn stop_payload(original: &Identity) -> Result<(), SandboxError> {
-    let pid = Pid::from_raw(i32::try_from(original.pid).map_err(|_| SandboxError)?);
-    match identity(original.pid) {
-        Ok(current) if current == *original => {
-            nix::sys::signal::kill(pid, Signal::SIGKILL).map_err(|_| SandboxError)
-        }
-        Err(_)
-            if nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH)
-                && boot_identity()? == original.boot =>
-        {
-            Ok(())
-        }
-        _ => Err(SandboxError),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +340,22 @@ mod tests {
         assert_eq!(status.code(), Some(7));
         assert_eq!(exit.wait(TEST_DEADLINE).await.unwrap(), status.into_raw());
     }
+    #[test]
+    fn vanished_entry_requires_exact_requested_pid_and_current_typed_absence() {
+        use nix::errno::Errno;
+        let message = format!("{VANISHED_PROCESS}42");
+        assert!(vanished_entry(42, &message, Err(Errno::ESRCH)));
+        assert!(!vanished_entry(43, &message, Err(Errno::ESRCH)));
+        assert!(!vanished_entry(42, "permission denied", Err(Errno::ESRCH)));
+        assert!(!vanished_entry(
+            42,
+            "other metadata error",
+            Err(Errno::ESRCH)
+        ));
+        assert!(!vanished_entry(42, &message, Err(Errno::EPERM)));
+        assert!(!vanished_entry(42, &message, Ok(())));
+    }
+
     #[test]
     fn actual_system_snapshot_uses_real_birth_and_parent_facts() {
         let observed = Snapshot::capture().expect("actual finite system observation unavailable");

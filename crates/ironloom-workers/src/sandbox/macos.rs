@@ -22,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_STATUS_BYTES: usize = 4096;
 const RELEASE: u8 = b'r';
+const STOP: u8 = b's';
 const READY: &str = "ready";
 
 #[derive(Serialize, Deserialize)]
@@ -173,6 +174,7 @@ impl PendingLaunch {
             baseline,
             control: None,
             released: false,
+            status_bytes: Vec::new(),
         });
         Ok(stage.payload)
     }
@@ -214,13 +216,36 @@ pub struct MacObservation {
     pub(crate) baseline: Snapshot,
     control: Option<tokio::net::UnixStream>,
     pub(crate) released: bool,
+    status_bytes: Vec<u8>,
 }
 impl MacObservation {
+    pub(crate) async fn request_stop(&mut self) -> Result<(), SandboxError> {
+        self.control
+            .as_mut()
+            .ok_or(SandboxError)?
+            .write_all(&[STOP])
+            .await
+            .map_err(|_| SandboxError)
+    }
     pub(crate) async fn completion(&mut self) -> Result<Completion, SandboxError> {
-        if !self.released {
-            return Err(SandboxError);
+        while self.status_bytes.len() < MAX_STATUS_BYTES {
+            let mut byte = [0];
+            let count = self
+                .control
+                .as_mut()
+                .ok_or(SandboxError)?
+                .read(&mut byte)
+                .await
+                .map_err(|_| SandboxError)?;
+            if count != 1 {
+                return Err(SandboxError);
+            }
+            if byte[0] == b'\n' {
+                return serde_json::from_slice(&self.status_bytes).map_err(|_| SandboxError);
+            }
+            self.status_bytes.push(byte[0]);
         }
-        message(self.control.as_mut().ok_or(SandboxError)?).await
+        Err(SandboxError)
     }
 }
 
@@ -287,36 +312,80 @@ fn anchor() -> Result<(), SandboxError> {
     send(
         &mut control,
         &Stage {
-            payload: payload_identity,
+            payload: payload_identity.clone(),
         },
     )?;
     let mut release = [0];
     control.read_exact(&mut release).map_err(|_| SandboxError)?;
-    if release != [RELEASE] || nix::unistd::getppid().as_raw() as u32 != request.parent_pid {
+    if nix::unistd::getppid().as_raw() as u32 != request.parent_pid {
         return Err(SandboxError);
     }
-    child_control
-        .write_all(&release)
-        .map_err(|_| SandboxError)?;
-    child_control
-        .shutdown(std::net::Shutdown::Write)
-        .map_err(|_| SandboxError)?;
-    // Only this trusted anchor reads parent control. It remains owned while the payload runs;
-    // channel loss interrupts the group even while the main helper waits for its exact child.
-    let mut loss_control = control.try_clone().map_err(|_| SandboxError)?;
-    let loss = std::thread::spawn(move || {
+    let exit = ExitObservation::new(&payload_identity)?;
+    let status = if release == [STOP] {
+        // Sole owner: the child cannot be reaped/reused concurrently with this signal.
+        payload.kill().map_err(|_| SandboxError)?;
+        payload.wait().map_err(|_| SandboxError)?
+    } else if release == [RELEASE] {
+        child_control
+            .write_all(&release)
+            .map_err(|_| SandboxError)?;
+        child_control
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|_| SandboxError)?;
+        enum Event {
+            Control(bool),
+            Exit(Result<i32, SandboxError>),
+        }
+        let (events, incoming) = std::sync::mpsc::channel();
+        let mut loss_control = control.try_clone().map_err(|_| SandboxError)?;
+        let commands = events.clone();
+        let control_task = std::thread::spawn(move || {
+            let mut byte = [0];
+            let stop = loss_control.read_exact(&mut byte).is_ok() && byte == [STOP];
+            let _ = commands.send(Event::Control(stop));
+        });
+        let exit_task = std::thread::spawn(move || {
+            let _ = events.send(Event::Exit(exit.wait_blocking(None)));
+        });
+        let event = incoming.recv().map_err(|_| SandboxError)?;
+        let stop = matches!(event, Event::Control(_));
+        if stop {
+            payload.kill().map_err(|_| SandboxError)?;
+        }
+        let status = payload.wait().map_err(|_| SandboxError)?;
+        exit_task.join().map_err(|_| SandboxError)?;
+        match event {
+            Event::Exit(Ok(raw)) if raw == status.into_raw() => {}
+            Event::Control(true) => {}
+            _ => return Err(SandboxError),
+        }
+        send(
+            &mut control,
+            &Completion {
+                status: status.into_raw(),
+            },
+        )?;
+        // Stay the original group anchor after exact payload reap. No further PID signal.
+        if !stop {
+            let _ = incoming.recv().map_err(|_| SandboxError)?;
+        }
+        control_task.join().map_err(|_| SandboxError)?;
+        // The service still owns this anchor and performs the final group kill/reap.
         let mut byte = [0];
-        let _ = loss_control.read_exact(&mut byte);
-        kill_original_group();
-    });
-    let status = payload.wait().map_err(|_| SandboxError)?;
+        let _ = control.read_exact(&mut byte);
+        return Err(SandboxError);
+    } else {
+        return Err(SandboxError);
+    };
+    // Blocked cancellation never launched untrusted argv; its exact child was still owned.
     send(
         &mut control,
         &Completion {
             status: status.into_raw(),
         },
     )?;
-    loss.join().map_err(|_| SandboxError)?;
+    let mut byte = [0];
+    let _ = control.read_exact(&mut byte);
     Err(SandboxError)
 }
 /// Existing private release entrypoint after Seatbelt is installed, before untrusted argv executes.
