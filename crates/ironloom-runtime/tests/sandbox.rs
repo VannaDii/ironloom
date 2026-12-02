@@ -1,9 +1,13 @@
 #![cfg(target_os = "linux")]
-use ironloom_core::{AssignmentId, WorkerId};
+use ironloom_core::{
+    AssignmentId, CommandExecutionFacts, CommandPayloadExit, CommandStopCause, WorkerId,
+};
 use ironloom_workers::sandbox::{Launch, Runner};
+use ironloom_workers::{output, process};
 use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 fn paths() -> WorkerPaths {
     WorkerPaths::new(WorkerPathsData {
@@ -24,6 +28,97 @@ fn runner() -> Runner {
         "/usr/bin/bwrap".into(),
     )
     .unwrap()
+}
+const STOP_GRACE: Duration = Duration::from_millis(20);
+const COMMAND_LIMIT: Duration = Duration::from_secs(10);
+async fn staged(
+    launch: Launch,
+) -> (
+    output::Execution,
+    process::Identity,
+    tokio::sync::mpsc::Receiver<output::Chunk>,
+) {
+    let mut pending = runner().prepare(launch, STOP_GRACE).await.unwrap();
+    let Some(original) = pending.original_identity().cloned() else {
+        let _ = pending
+            .abort(None, CommandStopCause::ControlFailure)
+            .finished
+            .await;
+        panic!("original helper identity was unavailable");
+    };
+    assert!(pending.take_namespace_exit(&original).is_err());
+    let namespace = match pending.stage(&original).await {
+        Ok(namespace) => namespace,
+        Err(_) => {
+            // A real post-request identity failure remains owned and cannot be relabelled clean.
+            let _ = pending
+                .abort(Some(original), CommandStopCause::ControlFailure)
+                .finished
+                .await;
+            panic!("original namespace staging failed");
+        }
+    };
+    assert_eq!(pending.stage(&original).await.unwrap(), namespace);
+    assert_ne!(namespace.pid, original.pid);
+    assert!(pending.take_namespace_exit(&original).is_err());
+    let observation = pending.take_namespace_exit(&namespace).unwrap();
+    assert!(pending.take_namespace_exit(&namespace).is_err());
+    let (sink, chunks) = output::channel();
+    (
+        output::monitor(
+            pending.into_child(),
+            original.clone(),
+            observation,
+            COMMAND_LIMIT,
+            sink,
+        ),
+        original,
+        chunks,
+    )
+}
+async fn run(launch: Launch) -> CommandExecutionFacts {
+    let (mut execution, _, chunks) = staged(launch).await;
+    drop(chunks);
+    assert!(execution.release.release().await.unwrap());
+    assert!(
+        execution.release.release().await.is_err(),
+        "the original payload release is once-only"
+    );
+    let facts = tokio::time::timeout(COMMAND_LIMIT, execution.finished)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        facts.closure.is_some(),
+        "only actual original namespace closure completes the command"
+    );
+    facts
+}
+// Negative preflight coverage only: these exact invalid inputs fail before any bwrap payload.
+// This direct original-helper join does not qualify application missing-stage recovery.
+async fn rejected(bwrap: &str, launch: Launch) {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ironloom"))
+        .arg("sandbox-child")
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut request = serde_json::to_vec(&serde_json::json!({"parent_pid":std::process::id(),"bwrap":bwrap,"launch":launch,"stop_grace":STOP_GRACE})).unwrap();
+    request.push(b'\n');
+    input.write_all(&request).await.unwrap();
+    drop(input);
+    let output = tokio::time::timeout(COMMAND_LIMIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "invalid grants/enforcement must reject before execution"
+    );
 }
 fn roots(root: &Path) {
     std::fs::create_dir_all(root.join("workspace/src")).unwrap();
@@ -48,20 +143,14 @@ async fn actual_namespace_seccomp_mounts_confine_writes_and_hide_host_paths_and_
         args,
     )
     .unwrap();
-    let output = runner()
-        .spawn(launch)
-        .await
-        .unwrap()
-        .wait_with_output()
-        .await
-        .unwrap();
+    let output = run(launch).await;
     assert!(
-        output.status.success(),
+        output.payload == Some(CommandPayloadExit::Code { code: 0 }),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr.captured)
     );
     assert!(
-        !String::from_utf8_lossy(&output.stdout).contains(root.path().to_str().unwrap()),
+        !String::from_utf8_lossy(&output.stdout.captured).contains(root.path().to_str().unwrap()),
         "mount setup descriptors must not reach the worker"
     );
     assert_eq!(
@@ -94,12 +183,7 @@ async fn missing_enforcement_or_symlinked_mount_never_runs_the_command() {
         )
         .unwrap()
     };
-    let missing = Runner::new(
-        env!("CARGO_BIN_EXE_ironloom").into(),
-        "/missing/required-bubblewrap".into(),
-    )
-    .unwrap();
-    assert!(missing.spawn(launch()).await.is_err());
+    rejected("/missing/required-bubblewrap", launch()).await;
     assert!(!root.path().join("workspace/src/uncontained").exists());
     std::fs::remove_dir(root.path().join("workspace/src")).unwrap();
     std::os::unix::fs::symlink(
@@ -107,7 +191,7 @@ async fn missing_enforcement_or_symlinked_mount_never_runs_the_command() {
         root.path().join("workspace/src"),
     )
     .unwrap();
-    assert!(runner().spawn(launch()).await.is_err());
+    rejected("/usr/bin/bwrap", launch()).await;
     assert!(!root.path().join("artifacts/worker/uncontained").exists());
     let mut forbidden = (*paths()).clone();
     forbidden.write_directories = vec![".git".into()];
@@ -151,7 +235,7 @@ async fn orphan_helper_rejects_a_parent_identity_that_changed_before_containment
     input
         .write_all(
             &serde_json::to_vec(
-                &serde_json::json!({"parent_pid":0,"bwrap":"/usr/bin/bwrap","launch":launch}),
+                &serde_json::json!({"parent_pid":0,"bwrap":"/usr/bin/bwrap","launch":launch,"stop_grace":STOP_GRACE}),
             )
             .unwrap(),
         )
@@ -175,18 +259,14 @@ async fn killing_owned_sandbox_stops_background_descendants_in_its_pid_namespace
         command("sleep 120 & echo ready; wait"),
     )
     .unwrap();
-    let mut child = runner().spawn(launch).await.unwrap();
-    let outer = child.id().unwrap();
-    let mut line = String::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(line, "ready\n");
-    let mut descendants = children(outer);
+    let (mut execution, original, mut chunks) = staged(launch).await;
+    assert!(execution.release.release().await.unwrap());
+    let ready = tokio::time::timeout(COMMAND_LIMIT, chunks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.text, "ready\n");
+    let mut descendants = children(original.pid);
     for pid in descendants.clone() {
         descendants.extend(children(pid));
     }
@@ -194,15 +274,22 @@ async fn killing_owned_sandbox_stops_background_descendants_in_its_pid_namespace
         descendants.extend(children(pid));
     }
     assert!(!descendants.is_empty());
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while descendants.iter().any(|pid| !stopped(*pid)) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    execution
+        .stop
+        .send_replace(Some(CommandStopCause::Cancellation));
+    let facts = tokio::time::timeout(COMMAND_LIMIT, execution.finished)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        facts.closure.is_some(),
+        "the original namespace handle must actually close"
+    );
+    assert_eq!(
+        facts.physical_stop.unwrap().cause,
+        CommandStopCause::Cancellation
+    );
+    assert!(descendants.iter().all(|pid| stopped(*pid)));
 }
 
 #[tokio::test]
@@ -216,10 +303,19 @@ async fn hard_link_aliases_in_workspace_and_artifacts_fail_before_execution() {
         roots(root.path());
         std::fs::write(root.path().join("external"), "external-original").unwrap();
         std::fs::hard_link(root.path().join(source), root.path().join(destination)).unwrap();
-        assert!(runner().spawn(Launch::new(
-            root.path().join("workspace"), root.path().join("artifacts"), paths(),
-            command("echo escaped > src/alias; echo escaped > /artifacts/alias; echo ran > src/ran"),
-        ).unwrap()).await.is_err());
+        rejected(
+            "/usr/bin/bwrap",
+            Launch::new(
+                root.path().join("workspace"),
+                root.path().join("artifacts"),
+                paths(),
+                command(
+                    "echo escaped > src/alias; echo escaped > /artifacts/alias; echo ran > src/ran",
+                ),
+            )
+            .unwrap(),
+        )
+        .await;
         assert!(!root.path().join("workspace/src/ran").exists());
         assert_eq!(
             std::fs::read_to_string(root.path().join("workspace/readonly")).unwrap(),
@@ -236,14 +332,14 @@ async fn hard_link_aliases_in_workspace_and_artifacts_fail_before_execution() {
 async fn running_worker_cannot_introduce_a_new_hard_link_alias() {
     let root = tempfile::tempdir().unwrap();
     roots(root.path());
-    let output = runner().spawn(Launch::new(
+    let output = run(Launch::new(
         root.path().join("workspace"), root.path().join("artifacts"), paths(),
         command("set -eu; echo private > src/private; if ln src/private src/alias 2>/dev/null; then exit 21; fi; if ln readonly src/escape 2>/dev/null; then exit 22; fi; echo finished > src/ran"),
-    ).unwrap()).await.unwrap().wait_with_output().await.unwrap();
+    ).unwrap()).await;
     assert!(
-        output.status.success(),
+        output.payload == Some(CommandPayloadExit::Code { code: 0 }),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr.captured)
     );
     assert!(!root.path().join("workspace/src/alias").exists());
     assert!(!root.path().join("workspace/src/escape").exists());
@@ -263,11 +359,11 @@ async fn exact_file_tools_create_replace_move_remove_without_writable_siblings()
     let files = Files::open(&root.path().join("workspace")).unwrap();
     let apply = |action: FileAction| files.apply(&action.scope(&grant).unwrap());
     // Neither an absent file nor a file-level grant expands the shell's writable mounts.
-    let output=runner().spawn(Launch::new(root.path().join("workspace"),root.path().join("artifacts"),grant.clone(),command("if echo denied > src/new 2>/dev/null; then exit 31; fi; if echo denied > src/sibling 2>/dev/null; then exit 32; fi")).unwrap()).await.unwrap().wait_with_output().await.unwrap();
+    let output=run(Launch::new(root.path().join("workspace"),root.path().join("artifacts"),grant.clone(),command("if echo denied > src/new 2>/dev/null; then exit 31; fi; if echo denied > src/sibling 2>/dev/null; then exit 32; fi")).unwrap()).await;
     assert!(
-        output.status.success(),
+        output.payload == Some(CommandPayloadExit::Code { code: 0 }),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr.captured)
     );
     apply(FileAction::Write {
         path: "src/new".into(),
@@ -343,4 +439,69 @@ async fn exact_file_tools_create_replace_move_remove_without_writable_siblings()
         std::fs::read(root.path().join("outside-alias")).unwrap(),
         b"created"
     );
+}
+
+#[tokio::test]
+async fn staged_command_is_blocked_until_its_once_only_release() {
+    let root = tempfile::tempdir().unwrap();
+    roots(root.path());
+    let marker = root.path().join("workspace/src/released");
+    let launch = Launch::new(
+        root.path().join("workspace"),
+        root.path().join("artifacts"),
+        paths(),
+        command("printf released > src/released"),
+    )
+    .unwrap();
+    let (mut execution, _, chunks) = staged(launch).await;
+    drop(chunks);
+    assert!(
+        !marker.exists(),
+        "actual staging must leave the original payload blocked"
+    );
+    assert!(execution.release.release().await.unwrap());
+    assert!(
+        execution.release.release().await.is_err(),
+        "a lost or consumed release never permits resending"
+    );
+    let facts = tokio::time::timeout(COMMAND_LIMIT, execution.finished)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts.payload, Some(CommandPayloadExit::Code { code: 0 }));
+    assert!(facts.closure.is_some());
+    assert_eq!(std::fs::read(marker).unwrap(), b"released");
+}
+#[tokio::test]
+async fn stop_before_release_prevents_the_original_payload_effect() {
+    let root = tempfile::tempdir().unwrap();
+    roots(root.path());
+    let marker = root.path().join("workspace/src/stopped");
+    let launch = Launch::new(
+        root.path().join("workspace"),
+        root.path().join("artifacts"),
+        paths(),
+        command("printf escaped > src/stopped"),
+    )
+    .unwrap();
+    let (mut execution, _, chunks) = staged(launch).await;
+    drop(chunks);
+    execution
+        .stop
+        .send_replace(Some(CommandStopCause::Cancellation));
+    assert!(!execution.release.release().await.unwrap());
+    let facts = tokio::time::timeout(COMMAND_LIMIT, execution.finished)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(facts.closure.is_some());
+    assert!(
+        facts.payload.is_none(),
+        "blocked payload must never have been spawned"
+    );
+    assert_eq!(
+        facts.physical_stop.unwrap().cause,
+        CommandStopCause::Cancellation
+    );
+    assert!(!marker.exists());
 }
