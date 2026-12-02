@@ -4,6 +4,8 @@
 
 Ironloom develops on stable Rust with Cargo. Install the Rust toolchain described by `rust-toolchain.toml`, plus Node.js/npm for VitePress docs, `cargo-deny`, `cargo-audit`, Docker, and Helm for full local validation.
 
+Rust follows the supported `1.96` release line in both `rust-toolchain.toml` and the Docker builder, allowing patch updates rather than freezing one compiler patch. Run `rustup update 1.96` and record `rustc --version` when validating a candidate. Weekly Dependabot updates cover Cargo, runtime base images, documentation packages and GitHub Actions; keep hosted workflows disabled until explicitly restored. Review related compiler, image and library changes together, run the existing applicable gates, and commit the tested lockfiles. Update the Rust release line and Docker builder together when moving to a newer supported compiler. Exact SDK revisions and their scoped policy exceptions remain unchanged until their replacement graph is reviewed; neither an update proposal nor compilation alone qualifies a backend.
+
 Use [`PLATFORM.md`](./PLATFORM.md) as the authoritative foundation-scope document for required crates, workflows, delivery surfaces, and acceptance criteria.
 
 ## Workflow Contract

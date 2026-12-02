@@ -1,5 +1,7 @@
 # Contribuir
 
+Rust sigue la serie compatible `1.96` tanto en `rust-toolchain.toml` como en el constructor Docker, permitiendo actualizaciones de parche sin fijar un único parche del compilador. Ejecuta `rustup update 1.96` y registra `rustc --version` al validar un candidato. Dependabot revisa semanalmente Cargo, las imágenes base, los paquetes de documentación y GitHub Actions; mantén desactivados los flujos alojados hasta su restauración explícita. Revisa juntos los cambios relacionados del compilador, las imágenes y las bibliotecas, ejecuta los controles existentes pertinentes y conserva los archivos de bloqueo probados. Actualiza juntos la serie de Rust y el constructor Docker al pasar a un compilador compatible más reciente. Las revisiones exactas del SDK y sus excepciones de política limitadas no cambian hasta revisar el nuevo conjunto de dependencias; una propuesta de actualización o una compilación correcta no califican por sí solas un backend.
+
 Ejecuta los controles de validación de Rust y documentación antes de publicar cambios.
 
 ```sh
