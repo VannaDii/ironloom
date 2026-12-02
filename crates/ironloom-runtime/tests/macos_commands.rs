@@ -1,74 +1,13 @@
 #![cfg(target_os = "macos")]
 //! Physical native command controls through the shipped runtime helper entrypoints.
-use ironloom_core::{AssignmentId, CommandCleanupReceipt, WorkerId};
-use ironloom_workers::{
-    output, process,
-    sandbox::{Launch, PendingLaunch, Runner},
-};
-use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
-use std::{fs, os::unix::process::ExitStatusExt, path::PathBuf, time::Duration};
+use ironloom_core::CommandCleanupReceipt;
+use ironloom_workers::{output, process};
+use std::{fs, os::unix::process::ExitStatusExt, time::Duration};
 use tokio::sync::watch;
 
-const LIFETIME: Duration = Duration::from_secs(10);
-
-struct Fixture {
-    _root: tempfile::TempDir,
-    workspace: PathBuf,
-    artifacts: PathBuf,
-    paths: WorkerPaths,
-}
-impl Fixture {
-    fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        let artifacts = root.path().join("project/.ironloom/artifacts/assignment");
-        fs::create_dir_all(workspace.join("source")).unwrap();
-        fs::create_dir_all(artifacts.join("role")).unwrap();
-        Self {
-            _root: root,
-            workspace,
-            artifacts,
-            paths: WorkerPaths::new(WorkerPathsData {
-                assignment_id: AssignmentId::new("assignment").unwrap(),
-                worker_id: WorkerId::new("worker").unwrap(),
-                write_files: vec![],
-                write_directories: vec!["source".into()],
-                artifact_area: "role".into(),
-            })
-            .unwrap(),
-        }
-    }
-    async fn stage(
-        &self,
-        command: Vec<String>,
-    ) -> (PendingLaunch, process::Identity, process::Identity) {
-        let runner = Runner::new(
-            PathBuf::from(env!("CARGO_BIN_EXE_ironloom")),
-            PathBuf::from("/usr/bin/sandbox-exec"),
-        )
-        .unwrap();
-        let mut pending = runner
-            .prepare(
-                Launch::new(
-                    self.workspace.clone(),
-                    self.artifacts.clone(),
-                    self.paths.clone(),
-                    command,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let root = process::identity(pending.child().id().unwrap()).unwrap();
-        let payload = tokio::time::timeout(LIFETIME, pending.stage(&root))
-            .await
-            .expect("stage deadline")
-            .expect("actual blocked payload");
-        assert_ne!(root.pid, payload.pid);
-        assert_eq!(root.boot, payload.boot);
-        (pending, root, payload)
-    }
-}
+#[path = "macos_commands/fixture.rs"]
+mod fixture;
+use fixture::{Fixture, LIFETIME};
 
 #[tokio::test]
 async fn ordinary_shell_forks_settle_actual_status_and_artifacts_through_original_anchor() {
@@ -179,11 +118,16 @@ async fn cancellation_timeout_and_lost_awaiter_join_the_same_original_commands()
 #[tokio::test]
 async fn payload_output_cannot_forge_trusted_completion() {
     let fixture = Fixture::new();
+    const MAX_FIXTURE_FD: u32 = 4096;
+    let script = r#"my $n=sysread(STDIN,my $data,1); defined($n) && $n==0 or exit 98;
+for my $fd (3..$ARGV[0]) { if(open(my $f,"<&=$fd")) {print "inherited descriptor $fd";exit 99;} }
+print "{\"status\":0}\n";exit 9;"#;
     let (mut pending, root, payload) = fixture
         .stage(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "printf '{\"status\":0}\\n'; test ! -r /dev/fd/3 || exit 99; exit 9".into(),
+            "/usr/bin/perl".into(),
+            "-e".into(),
+            script.into(),
+            MAX_FIXTURE_FD.to_string(),
         ])
         .await;
     pending.release().await.unwrap();
@@ -259,4 +203,124 @@ async fn payload_exit_at_cancel_boundary_never_signals_an_unrelated_child() {
     }
     unrelated.kill().await.unwrap();
     assert!(!unrelated.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn lost_private_owner_channel_stops_the_same_original_payload() {
+    use tokio::io::AsyncReadExt;
+    let fixture = Fixture::new();
+    let (mut pending, root, payload) = fixture
+        .stage(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf ready; /bin/sleep 30".into(),
+        ])
+        .await;
+    pending.release().await.unwrap();
+    let mut ready = [0; 5];
+    tokio::time::timeout(
+        LIFETIME,
+        pending
+            .child()
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&ready, b"ready");
+    // Consuming pending without transferring the observation closes only the original
+    // private owner channel. The helper must request cleanup rather than keep running.
+    let mut child = pending.into_child();
+    let status = tokio::time::timeout(LIFETIME, child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    assert!(process::identity(root.pid).is_err());
+    assert!(process::identity(payload.pid).is_err());
+}
+
+#[tokio::test]
+async fn ordinary_make_build_keeps_real_tool_forks_and_artifacts_usable() {
+    let fixture = Fixture::new();
+    fs::write(fixture.workspace.join("source/input"), "native build\n").unwrap();
+    fs::write(
+        fixture.workspace.join("source/Makefile"),
+        "all:\n\t/bin/cat source/input | /usr/bin/tr a-z A-Z > source/output\n",
+    )
+    .unwrap();
+    let (mut pending, root, payload) = fixture
+        .stage(vec![
+            "/usr/bin/make".into(),
+            "-f".into(),
+            "source/Makefile".into(),
+        ])
+        .await;
+    pending.release().await.unwrap();
+    let observation = pending.take_observation(&payload).unwrap();
+    let (_cancel, receiver) = watch::channel(false);
+    let (sink, _display) = output::channel();
+    let result = tokio::time::timeout(
+        LIFETIME,
+        output::monitor(
+            pending.into_child(),
+            root,
+            observation,
+            LIFETIME,
+            receiver,
+            sink,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.status.success(), "{}", result.stderr.text);
+    assert_eq!(result.cleanup, CommandCleanupReceipt::MacBestEffortObserved);
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("source/output")).unwrap(),
+        "NATIVE BUILD\n"
+    );
+}
+
+#[tokio::test]
+async fn stalled_display_does_not_block_owned_bounded_output_or_cleanup() {
+    const OUTPUT_BYTES: u64 = 128 * 1024;
+    const CAPTURE_BYTES: usize = 64 * 1024;
+    let fixture = Fixture::new();
+    let (mut pending, root, payload) = fixture
+        .stage(vec![
+            "/usr/bin/perl".into(),
+            "-e".into(),
+            "print 'x' x $ARGV[0]; print STDERR 'e' x $ARGV[0]; exit 0".into(),
+            OUTPUT_BYTES.to_string(),
+        ])
+        .await;
+    pending.release().await.unwrap();
+    let observation = pending.take_observation(&payload).unwrap();
+    let (_cancel, receiver) = watch::channel(false);
+    let (sink, _stalled_display) = output::channel();
+    let result = tokio::time::timeout(
+        LIFETIME,
+        output::monitor(
+            pending.into_child(),
+            root,
+            observation,
+            LIFETIME,
+            receiver,
+            sink,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.cleanup, CommandCleanupReceipt::MacBestEffortObserved);
+    assert_eq!(result.stdout.bytes, OUTPUT_BYTES);
+    assert_eq!(result.stderr.bytes, OUTPUT_BYTES);
+    assert_eq!(result.stdout.text.len(), CAPTURE_BYTES);
+    assert_eq!(result.stderr.text.len(), CAPTURE_BYTES);
+    assert!(result.stdout.truncated && result.stderr.truncated);
 }

@@ -10,6 +10,8 @@ const GIT_METADATA_RULE: &str = "(deny file-read* file-write* (regex #\"(^|/)\\.
 const PRIVATE_COMPONENT_PATTERN: &str = "(^|/)\\.ironloom(/|$)";
 const NESTED_PRIVATE_SUFFIX: &str = "/(.*/)?\\.ironloom(/|$)";
 const REGEX_META: &str = ".^$*+?()[]{}|\\";
+const DEVELOPER_SELECTOR: &str = "/private/var/db/xcode_select_link";
+const DEFAULT_DEVELOPER_ROOT: &str = "/Library/Developer/CommandLineTools";
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 256;
 const SYSTEM_READ: [&str; 6] = [
@@ -45,6 +47,39 @@ fn directory(path: &Path) -> Result<PathBuf, SandboxError> {
         return Err(SandboxError);
     }
     Ok(canonical)
+}
+
+fn developer_root() -> Result<Option<PathBuf>, SandboxError> {
+    developer_root_from(
+        Path::new(DEVELOPER_SELECTOR),
+        Path::new(DEFAULT_DEVELOPER_ROOT),
+    )
+}
+fn developer_root_from(selector: &Path, fallback: &Path) -> Result<Option<PathBuf>, SandboxError> {
+    let path = match fs::symlink_metadata(selector) {
+        Ok(metadata) if metadata.file_type().is_symlink() && metadata.uid() == 0 => selector,
+        Ok(_) => return Err(SandboxError),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(fallback) {
+                Ok(_) => fallback,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(SandboxError),
+            }
+        }
+        Err(_) => return Err(SandboxError),
+    };
+    let selected = directory(path)?;
+    // Only the existing OS developer-tree capability is added, never a worker path,
+    // home root or entire system root. No installation or global selection is changed.
+    if !selected.join("usr/bin").is_dir()
+        || !(selected.join("SDKs").is_dir()
+            || selected
+                .join("Platforms/MacOSX.platform/Developer/SDKs")
+                .is_dir())
+    {
+        return Err(SandboxError);
+    }
+    Ok(Some(selected))
 }
 
 fn beneath(root: &Path, relative: &str) -> Result<PathBuf, SandboxError> {
@@ -129,6 +164,14 @@ fn compile(launch: &Launch) -> Result<String, SandboxError> {
     if workspace.starts_with(&artifacts) || artifacts.starts_with(&workspace) {
         return Err(SandboxError);
     }
+    let developer = developer_root()?;
+    if developer.as_ref().is_some_and(|root| {
+        [&workspace, &artifacts]
+            .iter()
+            .any(|grant| root.starts_with(grant) || grant.starts_with(root))
+    }) {
+        return Err(SandboxError);
+    }
     let artifact = beneath(&artifacts, &launch.paths.artifact_area)?;
     let mut writable = vec![artifact.clone()];
     for path in &launch.paths.write_directories {
@@ -150,6 +193,12 @@ fn compile(launch: &Launch) -> Result<String, SandboxError> {
         profile.push_str(&format!(
             "(allow file-read-metadata (path-ancestors {}))\n",
             literal(path)?
+        ));
+    }
+    if let Some(root) = &developer {
+        profile.push_str(&format!(
+            "(allow file-read* file-map-executable (subpath {}))\n(allow file-read-metadata (path-ancestors {}))\n(allow file-read-metadata (literal {}))\n",
+            literal(root)?, literal(root)?, literal(Path::new(DEVELOPER_SELECTOR))?
         ));
     }
     for path in SYSTEM_READ
@@ -229,6 +278,22 @@ mod tests {
         )
         .unwrap();
         (root, launch)
+    }
+
+    #[test]
+    fn missing_developer_tools_add_no_capability_and_untrusted_selection_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let selector = root.path().join("selector");
+        let fallback = root.path().join("tools");
+        assert_eq!(developer_root_from(&selector, &fallback).unwrap(), None);
+        fs::create_dir_all(fallback.join("usr/bin")).unwrap();
+        fs::create_dir(fallback.join("SDKs")).unwrap();
+        assert_eq!(
+            developer_root_from(&selector, &fallback).unwrap(),
+            Some(fs::canonicalize(&fallback).unwrap())
+        );
+        fs::write(&selector, "not an OS-owned selection link").unwrap();
+        assert!(developer_root_from(&selector, &fallback).is_err());
     }
 
     #[test]
