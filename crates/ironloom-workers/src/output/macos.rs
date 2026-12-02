@@ -52,7 +52,9 @@ async fn owned(
     let stdout = child.stdout.take().ok_or(SandboxError)?;
     let stderr = child.stderr.take().ok_or(SandboxError)?;
     let mut out = tokio::spawn(drain(stdout, false, sink.clone()));
-    let mut err = tokio::spawn(drain(stderr, true, sink));
+    let mut err = tokio::spawn(drain(stderr, true, sink.clone()));
+    // Keep display closure ordered after the same original monitor has settled.
+    let _output_lifetime = sink;
     let mut timed_out = false;
     let mut cancelled = false;
     let mut failed = false;
@@ -73,10 +75,16 @@ async fn owned(
             changed=cancel.changed()=>{if changed.is_err(){cancelled=true;break;}},
         }
     }
-    // The trusted original helper remains the session/group anchor until this point.
-    // A separately detached exact payload is also owned; no unattributed PID is signalled.
-    if process::stop_payload(&observation.payload).is_err() {
+    // Stop signalling is serialized by the trusted helper's sole unreaped Child owner.
+    // A normal completion already reaped the payload; it is never signalled by raw PID.
+    if observation.request_stop().await.is_err() {
         failed = true;
+    }
+    if expected_status.is_none() && !failed {
+        match tokio::time::timeout(DRAIN_TIMEOUT, observation.completion()).await {
+            Ok(Ok(value)) => expected_status = Some(value.status),
+            _ => failed = true,
+        }
     }
     if process::stop(&mut child, &original).await.is_err() {
         failed = true;
