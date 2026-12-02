@@ -211,7 +211,10 @@ async fn owned(
         if stopping && force_at.is_none() {
             force_at = Some(tokio::time::Instant::now() + stop_grace);
         }
-        if stopping && !stop_sent {
+        if stopping && !stop_sent && facts.borrow().payload.is_none() {
+            // A reported payload exit already starts descendant TERM/grace in the same trusted
+            // supervisor. It may have reaped every child and closed control; do not send a
+            // redundant STOP. The host grace/force and exact namespace wait remain independent.
             // Arm escalation BEFORE the control write: no acknowledgement can delay force.
             stop_sent = true;
             tokio::select! {
