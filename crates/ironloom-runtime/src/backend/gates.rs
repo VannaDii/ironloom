@@ -1,16 +1,15 @@
 //! Required gates on exact frozen source, with durable original process ownership and bounded drains.
 use super::*;
 use assignments::{AssignmentRun, stored_run};
-#[cfg(target_os = "linux")]
-use ironloom_core::CommandCleanupReceipt;
+#[cfg(any(target_os = "linux", test))]
+use ironloom_core::{
+    CommandExecutionFacts, CommandPayloadExit, CommandStopCause, CommandStreamState,
+};
 use ironloom_gates::{GateResult, GateStatus, factory::GateSpec};
 use ironloom_process_graph::factory::{PlanApproval, PlanRevision};
 use ironloom_storage::postgres::dispatch::DispatchLease;
 #[cfg(target_os = "linux")]
-use ironloom_storage::postgres::{
-    paths::{PathAccess, PathArea, PathOperation},
-    processes::ProcessState,
-};
+use ironloom_storage::postgres::paths::{PathAccess, PathArea, PathOperation};
 #[cfg(target_os = "linux")]
 use ironloom_workers::{output, process, sandbox::Launch};
 #[cfg(target_os = "linux")]
@@ -23,7 +22,7 @@ use tokio::sync::watch;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const GATE_KIND: &str = "gate_execution";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const NO_EXIT_CODE: i32 = -1;
 
 /// One exact configured required check and its confirmed, bounded observed result.
@@ -560,348 +559,425 @@ impl FactoryBackend {
     ) -> OwnedTaskResult<GateResult> {
         let span = telemetry::assignment(claim);
         async {
-
             let measurement = ironloom_observability::telemetry::Operation::start(telemetry::GATE);
-            let result = async {
-        let run = stored_run(
-            self.store
-                .get("assignment", &actor(claim.assignment_id.as_str())?)
-                .await
-                .map_err(database)?
-                .ok_or(ServiceError::Unavailable)?,
-            &claim.assignment_id,
-        )?;
-        self.record_project_name(&run).await;
-        self.record_existing_worker(&run, &binding.worker).await;
-        let control = owner_control::OwnedControl::register(&self, claim, &run).await?;
-        let workspace = self.assignment_workspace(claim, &binding.worker).await?;
-        // Register native observation before the initial consuming digest check. Its action
-        // deadline is fixed; lease renewals never prolong source-observation capability.
-        let deadline = std::time::Instant::now()
-            .checked_add(Duration::from_millis(spec.timeout_ms.get()))
-            .ok_or(ServiceError::Unavailable)?;
-        let source = workspace
-            .observe_source(deadline)
-            .await
-            .map_err(|_| ServiceError::Unavailable)?;
-        self.require_gate_binding(claim, &binding.worker, binding)
-            .await?;
-        let runner = self
-            .command_runner
-            .as_ref()
-            .ok_or(ServiceError::Unavailable)?;
-        let key = gate_key(binding, spec)?;
-        let paths = WorkerPaths::new(WorkerPathsData {
-            assignment_id: claim.assignment_id.clone(),
-            worker_id: binding.worker.clone(),
-            write_files: vec![],
-            write_directories: vec![],
-            artifact_area: format!("validation/{}", key.as_str()),
-        })
-        .map_err(ServiceError::Validation)?;
-        let artifacts = ironloom_storage::command_artifacts::CommandArtifacts::open(
-            &self.infrastructure.projects_root,
-            &claim.project_id,
-            &claim.assignment_id,
-            &paths,
-        )
-        .map_err(|_| ServiceError::Unavailable)?;
-        let launch = Launch::new(
-            workspace.root().into(),
-            artifacts.root().into(),
-            paths.clone(),
-            spec.argv.clone(),
-        )
-        .map_err(|_| ServiceError::Unavailable)?;
-        let body = value(&launch)?;
-        let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
-        let (mut batch, _, run) = self
-            .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
-            .await?;
-        if let Some(saved) = batch.get(GATE_KIND, &key).await.map_err(database)? {
-            let record = gate_record(saved, binding, spec)?;
-            return record
-                .outcome
-                .map(|outcome| outcome.result)
-                .ok_or(ServiceError::Conflict);
-        }
-        if !batch
-            .prepare_process(claim, &key, &binding.worker, &boot, &body)
-            .await
-            .map_err(database)?
-        {
-            return Err(ServiceError::Conflict);
-        }
-        batch
-            .acquire_paths(
-                claim,
-                &binding.worker,
-                &PathOperation::Process(key.clone()),
-                &[
-                    PathAccess::new(PathArea::Artifacts, paths.artifact_area.clone(), true)
-                        .map_err(database)?,
-                ],
-            )
-            .await
-            .map_err(database)?;
-        let record = GateRecord {
-            binding: binding.clone(),
-            spec: spec.clone(),
-            outcome: None,
-        };
-        batch
-            .put(
-                GATE_KIND,
-                &key,
-                Some(&claim.project_id),
-                Some(&actor(claim.assignment_id.as_str())?),
-                None,
-                &value(&record)?,
-            )
-            .await
-            .map_err(database)?;
-        (*batch).commit(&body).await.map_err(database)?;
-        if let Err(error) = owner.require_active() {
-            self.observe_gate(
-                claim,
-                &run,
-                &key,
-                ProcessState::NotStarted,
-                Some(unavailable_gate()),
-             None)
-            .await?;
-            return Err(error);
-        }
-        let mut pending = match runner.prepare(launch).await {
-            Ok(pending) => pending,
-            Err(_) => {
-                self.observe_gate(
-                    claim,
-                    &run,
-                    &key,
-                    ProcessState::NotStarted,
-                    Some(unavailable_gate()),
-                 None)
-                .await?;
-                return Err(ServiceError::Unavailable);
-            }
-        };
-        let identity = match owned_process::original_identity(&mut pending, &boot) {
-            Ok(identity) => identity,
-            Err(error) => {
-                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None)
+            let result: OwnedTaskResult<GateResult> = async {
+                let run = stored_run(
+                    self.store
+                        .get("assignment", &actor(claim.assignment_id.as_str())?)
+                        .await
+                        .map_err(database)?
+                        .ok_or(ServiceError::Unavailable)?,
+                    &claim.assignment_id,
+                )?;
+                self.record_project_name(&run).await;
+                self.record_existing_worker(&run, &binding.worker).await;
+                let control = owner_control::OwnedControl::register(&self, claim, &run).await?;
+                let workspace = self.assignment_workspace(claim, &binding.worker).await?;
+                // Register native observation before the initial consuming digest check. Its action
+                // deadline is fixed; lease renewals never prolong source-observation capability.
+                let deadline = std::time::Instant::now()
+                    .checked_add(Duration::from_millis(spec.timeout_ms.get()))
+                    .ok_or(ServiceError::Unavailable)?;
+                let source = workspace
+                    .observe_source(deadline)
+                    .await
+                    .map_err(|_| ServiceError::Unavailable)?;
+                self.require_gate_binding(claim, &binding.worker, binding)
                     .await?;
-                return Err(error);
-            }
-        };
-        let mut batch = self.gate_observation_batch(&run).await?;
-        batch
-            .process_started(claim, &key, &owned_process::durable_identity(&identity))
-            .await
-            .map_err(database)?;
-        (*batch).commit(&body).await.map_err(database)?;
-        let stage = match owned_process::stage_command(&mut pending, &identity).await {
-            Ok(stage) => stage,
-            Err(error) => {
-                let _ = process::stop(pending.child(), &identity).await;
-                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None)
+                let runner = self
+                    .command_runner
+                    .as_ref()
+                    .ok_or(ServiceError::Unavailable)?;
+                let key = gate_key(binding, spec)?;
+                let paths = WorkerPaths::new(WorkerPathsData {
+                    assignment_id: claim.assignment_id.clone(),
+                    worker_id: binding.worker.clone(),
+                    write_files: vec![],
+                    write_directories: vec![],
+                    artifact_area: format!("validation/{}", key.as_str()),
+                })
+                .map_err(ServiceError::Validation)?;
+                let artifacts = ironloom_storage::command_artifacts::CommandArtifacts::open(
+                    &self.infrastructure.projects_root,
+                    &claim.project_id,
+                    &claim.assignment_id,
+                    &paths,
+                )
+                .map_err(|_| ServiceError::Unavailable)?;
+                let launch = Launch::new(
+                    workspace.root().into(),
+                    artifacts.root().into(),
+                    paths.clone(),
+                    spec.argv.clone(),
+                )
+                .map_err(|_| ServiceError::Unavailable)?;
+                let body = value(&launch)?;
+                let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
+                let events = self
+                    .store
+                    .subscribe_current_changes(
+                        ironloom_storage::postgres::changes::ChangeScope::Assignment(
+                            claim.assignment_id.clone(),
+                        ),
+                    )
+                    .await
+                    .map_err(database)?;
+                let (mut batch, _, run) = self
+                    .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
                     .await?;
-                let _ = self.store.uncertain_claim(claim).await;
-                return Err(error);
-            }
-        };
-        let mut batch = self.gate_observation_batch(&run).await?;
-        batch
-            .process_stage(claim, &key, &owned_process::durable_identity(&stage))
-            .await
-            .map_err(database)?;
-        (*batch).commit(&body).await.map_err(database)?;
-        let release = async {
-            self.require_gate_binding(claim, &binding.worker, binding)
-                .await?;
-            let (batch, _, _) = self
-                .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
-                .await?;
-            owner.require_active()?;
-            let result = owned_process::release_payload(&mut pending).await;
-            drop(batch);
-            result
-        };
-        let release = tokio::select! { biased; _=owner.lost()=>Err(ServiceError::Conflict),result=release=>result };
-        if let Err(error) = release {
-            let stopped = owned_process::stop_staged(pending, &identity, &stage).await;
-            let recorded = self.observe_gate(
-                claim,
-                &run,
-                &key,
-                if stopped.is_some() {
-                    ProcessState::Stopped
-                } else {
-                    ProcessState::Uncertain
-                },
-                stopped.map(|_| unavailable_gate()),
-                stopped.map(|receipt| (receipt, owner)),
-            )
-            .await;
-            if recorded.is_err() && stopped == Some(CommandCleanupReceipt::MacBestEffortObserved) {
-                let _ = self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None).await;
-                let _ = self.store.uncertain_claim(claim).await;
-            }
-            recorded?;
-            if stopped.is_none() {
-                let _ = self.store.uncertain_claim(claim).await;
-            }
-            return Err(error);
-        }
-        let (sink, chunks) = output::channel();
-        drop(chunks);
-        let (cancel, cancelled) = watch::channel(false);
-        let (done, completed) = watch::channel(false);
-        let process_observation = owned_process::take_observation(&mut pending, &stage)?;
-        let monitor = tokio::spawn(output::monitor(
-            pending.into_child(),
-            identity,
-            process_observation,
-            Duration::from_millis(spec.timeout_ms.get()),
-            cancelled,
-            sink,
-        ));
-        let maintain = tokio::spawn(self.clone().maintain_gate(
-            GateExecution {
-                claim: claim.clone(),
-                binding: binding.clone(),
-                run: run.clone(),
-                key: key.clone(),
-                owner: owner.clone(),
-            },
-            control,
-            source,
-            cancel,
-            completed,
-        ));
-        let observed = monitor.await;
-        done.send_replace(true);
-        let source_changed = maintain.await.unwrap_or(true);
-        let outcome = match observed {
-            Ok(Ok(outcome)) => outcome,
-            _ => {
-                self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None)
-                    .await?;
-                let _ = self.store.uncertain_claim(claim).await;
-                return Err(ServiceError::Unavailable);
-            }
-        };
-        let cleanup = outcome.cleanup;
-        let observation = GateObservation {
-            result: GateResult {
-                status: if outcome.status.success() && !outcome.cancelled && !outcome.timed_out {
-                    GateStatus::Passed
-                } else {
-                    GateStatus::Failed
-                },
-                exit_code: outcome.status.code().unwrap_or(NO_EXIT_CODE),
-                stdout: outcome.stdout.text,
-                stderr: outcome.stderr.text,
-            },
-            cancelled: outcome.cancelled,
-            timed_out: outcome.timed_out,
-            stdout_bytes: Counter::new(outcome.stdout.bytes),
-            stderr_bytes: Counter::new(outcome.stderr.bytes),
-            stdout_truncated: outcome.stdout.truncated,
-            stderr_truncated: outcome.stderr.truncated,
-        };
-        let result = observation.result.clone();
-        let recorded = self.observe_gate(claim, &run, &key, ProcessState::Stopped, Some(observation), Some((cleanup, owner))).await;
-        if recorded.is_err() && cleanup == CommandCleanupReceipt::MacBestEffortObserved {
-            let _ = self.observe_gate(claim, &run, &key, ProcessState::Uncertain, None, None).await;
-            let _ = self.store.uncertain_claim(claim).await;
-        }
-        recorded?;
-        if source_changed {
-            self.invalidate_observed_source(claim, &binding.worker, &binding.content())
-                .await?;
-            return Err(ServiceError::Conflict);
-        }
-        self.require_gate_binding(claim, &binding.worker, binding)
-            .await?;
-        Ok(result)
-            }.await;
-            match &result { Ok(gate) if gate.status != GateStatus::Passed => measurement.failed("gate_failed"), _ => telemetry::finish_owned(measurement, &result) }
-            result
-        }.instrument(span).await
-    }
-    #[cfg(target_os = "linux")]
-    async fn observe_gate(
-        &self,
-        claim: &DispatchLease,
-        run: &AssignmentRun,
-        key: &ActorId,
-        state: ProcessState,
-        outcome: Option<GateObservation>,
-        cleanup: Option<(CommandCleanupReceipt, &owner_lease::LeaseWatch)>,
-    ) -> Result<(), ServiceError> {
-        let mut batch = self.gate_observation_batch(run).await?;
-        let mut changed = match (state, cleanup) {
-            (ProcessState::Stopped, Some((receipt, _))) => {
-                batch.process_cleanup(claim, key, receipt).await
-            }
-            (ProcessState::Stopped, None) | (_, Some(_)) => return Err(ServiceError::Conflict),
-            (_, None) => batch.observe_process(claim, key, state).await,
-        }
-        .map_err(database)?;
-        if state.terminal() {
-            let saved = batch
-                .get(GATE_KIND, key)
-                .await
-                .map_err(database)?
-                .ok_or(ServiceError::Unavailable)?;
-            let mut record: GateRecord =
-                serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
-            if record.binding.assignment != claim.assignment_id
-                || record.binding.fence != claim.fence
-                || record.binding.instance != claim.instance
-                || record.outcome.is_some()
-            {
-                return Err(ServiceError::Conflict);
-            }
-            if outcome.is_some() {
-                record.outcome = outcome;
+                if let Some(saved) = batch.get(GATE_KIND, &key).await.map_err(database)? {
+                    let record = gate_record(saved, binding, spec)?;
+                    drop(batch);
+                    source
+                        .close()
+                        .await
+                        .map_err(|_| ServiceError::Unavailable)?;
+                    if let Some(outcome) = record.outcome {
+                        return Ok(outcome.result);
+                    }
+                    // Recover only immutable final facts of this exact original, never launch again.
+                    let process = self
+                        .store
+                        .process(&key)
+                        .await
+                        .map_err(database)?
+                        .filter(|record| record.settled())
+                        .ok_or(ServiceError::Conflict)?;
+                    return Ok(self
+                        .observe_gate_result(claim, &run, &key, &process.facts)
+                        .await?
+                        .result);
+                }
+                if !batch
+                    .prepare_process(claim, &key, &binding.worker, &boot, &body)
+                    .await
+                    .map_err(database)?
+                {
+                    return Err(ServiceError::Conflict.into());
+                }
+                batch
+                    .acquire_paths(
+                        claim,
+                        &binding.worker,
+                        &PathOperation::Process(key.clone()),
+                        &[
+                            PathAccess::new(PathArea::Artifacts, paths.artifact_area.clone(), true)
+                                .map_err(database)?,
+                        ],
+                    )
+                    .await
+                    .map_err(database)?;
+                let record = GateRecord {
+                    binding: binding.clone(),
+                    spec: spec.clone(),
+                    outcome: None,
+                };
                 batch
                     .put(
                         GATE_KIND,
-                        key,
+                        &key,
                         Some(&claim.project_id),
                         Some(&actor(claim.assignment_id.as_str())?),
-                        Some(saved.revision),
+                        None,
                         &value(&record)?,
                     )
                     .await
                     .map_err(database)?;
-                changed = true;
+                if let Err(error) = (*batch).commit(&body).await {
+                    // No Child was created, even if the original commit response was lost.
+                    let observed = self
+                        .retain_command_observations(
+                            claim,
+                            &run,
+                            &key,
+                            (None, None, false),
+                            None,
+                            events,
+                        )
+                        .await;
+                    let closed = source.close().await;
+                    observed?;
+                    closed.map_err(|_| ServiceError::Unavailable)?;
+                    return Err(database(error).into());
+                }
+
+                if let Err(error) = owner.require_active() {
+                    let observed = self
+                        .retain_command_observations(
+                            claim,
+                            &run,
+                            &key,
+                            (None, None, false),
+                            None,
+                            events,
+                        )
+                        .await;
+                    let closed = source.close().await;
+                    observed?;
+                    closed.map_err(|_| ServiceError::Unavailable)?;
+                    return Err(error.into());
+                }
+                let mut pending = match runner
+                    .prepare(launch, owned_process::COMMAND_STOP_GRACE)
+                    .await
+                {
+                    Ok(pending) => pending,
+                    Err(_) => {
+                        let observed = self
+                            .retain_command_observations(
+                                claim,
+                                &run,
+                                &key,
+                                (None, None, false),
+                                None,
+                                events,
+                            )
+                            .await;
+                        let closed = source.close().await;
+                        observed?;
+                        closed.map_err(|_| ServiceError::Unavailable)?;
+                        return Err(ServiceError::Unavailable.into());
+                    }
+                };
+                let identity = match owned_process::original_identity(&mut pending, &boot) {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        let execution = pending.abort(None, CommandStopCause::ControlFailure);
+                        let observed = self
+                            .retain_command_observations(
+                                claim,
+                                &run,
+                                &key,
+                                (None, None, false),
+                                Some(execution),
+                                events,
+                            )
+                            .await;
+                        let closed = source.close().await;
+                        observed?;
+                        closed.map_err(|_| ServiceError::Unavailable)?;
+                        return Err(error.into());
+                    }
+                };
+                let stage = match owned_process::stage_command(&mut pending, &identity).await {
+                    Ok(stage) => stage,
+                    Err(error) => {
+                        let execution =
+                            pending.abort(Some(identity.clone()), CommandStopCause::ControlFailure);
+                        let observed = self
+                            .retain_command_observations(
+                                claim,
+                                &run,
+                                &key,
+                                (Some(&identity), None, false),
+                                Some(execution),
+                                events,
+                            )
+                            .await;
+                        let closed = source.close().await;
+                        observed?;
+                        closed.map_err(|_| ServiceError::Unavailable)?;
+                        return Err(error.into());
+                    }
+                };
+                let process_observation =
+                    match owned_process::take_observation(&mut pending, &stage) {
+                        Ok(observation) => observation,
+                        Err(error) => {
+                            let execution = pending
+                                .abort(Some(identity.clone()), CommandStopCause::ControlFailure);
+                            let observed = self
+                                .retain_command_observations(
+                                    claim,
+                                    &run,
+                                    &key,
+                                    (Some(&identity), Some(&stage), false),
+                                    Some(execution),
+                                    events,
+                                )
+                                .await;
+                            let closed = source.close().await;
+                            observed?;
+                            closed.map_err(|_| ServiceError::Unavailable)?;
+                            return Err(error.into());
+                        }
+                    };
+                let (sink, chunks) = output::channel();
+                drop(chunks);
+                let mut execution = output::monitor(
+                    pending.into_child(),
+                    identity.clone(),
+                    process_observation,
+                    Duration::from_millis(spec.timeout_ms.get()),
+                    sink,
+                );
+                let (done, completed) = watch::channel(false);
+                let maintain = tokio::spawn(
+                    self.clone()
+                        .maintain_gate(
+                            GateExecution {
+                                claim: claim.clone(),
+                                binding: binding.clone(),
+                                run: run.clone(),
+                                key: key.clone(),
+                                owner: owner.clone(),
+                            },
+                            control,
+                            source,
+                            execution.stop.clone(),
+                            execution.facts.clone(),
+                            completed,
+                        )
+                        .with_current_subscriber(),
+                );
+                // The physical original owner is already retained and responsive while these writes wait.
+                let release = async {
+                    let mut batch = self.gate_observation_batch(&run).await?;
+                    batch
+                        .process_started(claim, &key, &owned_process::durable_identity(&identity))
+                        .await
+                        .map_err(database)?;
+                    batch
+                        .process_stage(claim, &key, &owned_process::durable_identity(&stage))
+                        .await
+                        .map_err(database)?;
+                    (*batch).commit(&body).await.map_err(database)?;
+                    self.require_gate_binding(claim, &binding.worker, binding)
+                        .await?;
+                    let (mut batch, _, current_run) = self
+                        .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
+                        .await?;
+                    if !batch
+                        .request_process_release(claim, &key)
+                        .await
+                        .map_err(database)?
+                    {
+                        return Err(ServiceError::Conflict);
+                    }
+                    // Revalidate current business authority after the awaited process/event-head writes.
+                    self.gate_authority_in_batch(
+                        &mut batch,
+                        claim,
+                        &binding.worker,
+                        &binding.content(),
+                        Some(binding),
+                        &current_run,
+                    )
+                    .await?;
+                    batch.require_dispatch(claim).await.map_err(database)?;
+                    if !batch
+                        .session_active(&current_run.origin_session.session_id)
+                        .await
+                        .map_err(database)?
+                    {
+                        return Err(forbidden());
+                    }
+                    owner.require_active()?;
+                    (*batch).commit(&body).await.map_err(database)?;
+                    owner.require_active()?;
+                    owned_process::release_payload(&mut execution.release).await
+                }
+                .await;
+                let acknowledged = matches!(release, Ok(true));
+                if !acknowledged {
+                    owned_process::request_stop(&execution.stop, CommandStopCause::AuthorityLoss);
+                }
+                let observed = self
+                    .retain_command_observations(
+                        claim,
+                        &run,
+                        &key,
+                        (Some(&identity), Some(&stage), acknowledged),
+                        Some(execution),
+                        events,
+                    )
+                    .await;
+                done.send_replace(true);
+                let source_changed = maintain.await.unwrap_or(true);
+                let facts = observed?;
+                match release {
+                    Ok(true) => {}
+                    Ok(false) => return Err(ServiceError::Conflict.into()),
+                    Err(error) => return Err(error.into()),
+                }
+                if source_changed {
+                    self.invalidate_observed_source(claim, &binding.worker, &binding.content())
+                        .await?;
+                    return Err(ServiceError::Conflict.into());
+                }
+                self.require_gate_binding(claim, &binding.worker, binding)
+                    .await?;
+                let observation = self.observe_gate_result(claim, &run, &key, &facts).await?;
+                Ok(observation.result)
             }
-            changed |= batch
-                .release_paths(claim, &PathOperation::Process(key.clone()))
-                .await
-                .map_err(database)?;
+            .await;
+            match &result {
+                Ok(gate) if gate.status != GateStatus::Passed => measurement.failed("gate_failed"),
+                _ => telemetry::finish_owned(measurement, &result),
+            }
+            result
         }
-        if changed {
-            let changes = batch
-                .dispatch_changes(&claim.assignment_id)
-                .await
-                .map_err(database)?;
-            batch.append_changes(&changes).await.map_err(database)?;
+        .instrument(span)
+        .await
+    }
+    #[cfg(target_os = "linux")]
+    async fn observe_gate_result(
+        &self,
+        claim: &DispatchLease,
+        run: &AssignmentRun,
+        key: &ActorId,
+        facts: &CommandExecutionFacts,
+    ) -> Result<GateObservation, ServiceError> {
+        // Settled final facts and accepted stops are immutable; this read grants no effect authority.
+        let process = self
+            .store
+            .process(key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        if !process.settled()
+            || &process.facts != facts
+            || process.assignment != claim.assignment_id
+            || process.node != claim.node_id
+            || process.instance != claim.instance
+            || process.fence != claim.fence
+        {
+            return Err(ServiceError::Conflict);
         }
-        // Mac settlement is an uninterrupted original-owner observation, not a historical
-        // namespace fact. Recheck after every awaited write/head lock before committing it.
-        if let Some((CommandCleanupReceipt::MacBestEffortObserved, owner)) = cleanup {
-            batch.require_claim(claim).await.map_err(database)?;
-            owner.require_active()?;
+        let observation = gate_observation(facts, &process.accepted_stops)?;
+        let mut batch = self.gate_observation_batch(run).await?;
+        let saved = batch
+            .get(GATE_KIND, key)
+            .await
+            .map_err(database)?
+            .ok_or(ServiceError::Unavailable)?;
+        let mut record: GateRecord =
+            serde_json::from_value(saved.body).map_err(|_| ServiceError::Unavailable)?;
+        if record.binding.assignment != claim.assignment_id
+            || record.binding.fence != claim.fence
+            || record.binding.instance != claim.instance
+            || record.outcome.is_some()
+        {
+            return Err(ServiceError::Conflict);
         }
-        (*batch)
-            .commit(&serde_json::json!({"process":key,"state":state.name()}))
+        batch.require_dispatch(claim).await.map_err(database)?;
+        record.outcome = Some(observation.clone());
+        batch
+            .put(
+                GATE_KIND,
+                key,
+                Some(&claim.project_id),
+                Some(&actor(claim.assignment_id.as_str())?),
+                Some(saved.revision),
+                &value(&record)?,
+            )
             .await
             .map_err(database)?;
-        Ok(())
+        (*batch)
+            .commit(&serde_json::json!({"gate":key}))
+            .await
+            .map_err(database)?;
+        Ok(observation)
     }
     // Control observations admit no effect. Capture exact metadata under the existing locks, then
     // release them before external permission I/O so the original owner's renewal can progress.
@@ -985,7 +1061,8 @@ impl FactoryBackend {
         execution: GateExecution,
         mut control: owner_control::OwnedControl,
         mut source: ironloom_worktrees::observation::SourceObservation,
-        cancel: watch::Sender<bool>,
+        cancel: watch::Sender<Option<CommandStopCause>>,
+        mut facts: watch::Receiver<CommandExecutionFacts>,
         mut done: watch::Receiver<bool>,
     ) -> bool {
         use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -1007,8 +1084,9 @@ impl FactoryBackend {
         let mut dirty = true;
         let mut stopping = false;
         let mut source_changed = false;
+        let mut physically_closed = facts.borrow().closure.is_some();
         loop {
-            if dirty && !stopping {
+            if dirty && !stopping && !physically_closed {
                 dirty = false;
                 // Only a superseded read-only observation is cancelled. Admitted cancellation,
                 // content invalidation and other durable effects remain in their owned work set.
@@ -1021,7 +1099,14 @@ impl FactoryBackend {
                 );
             }
             let stop = tokio::select! {
-                changed=done.changed()=>{if changed.is_err(){cancel.send_replace(true);}break;},
+                changed=facts.changed(), if !physically_closed => {
+                    if changed.is_err() || facts.borrow().closure.is_some() {
+                        physically_closed=true;
+                        drop(guard.take());
+                    }
+                    false
+                },
+                changed=done.changed()=>{if changed.is_err(){owned_process::request_stop(&cancel, CommandStopCause::AuthorityLoss);}break;},
                 _=owner.lost(), if !stopping=>true,
                 _=source.changed(), if !source_changed => {
                     source_changed=true;
@@ -1042,23 +1127,19 @@ impl FactoryBackend {
             if stop && !stopping {
                 stopping = true;
                 drop(guard.take());
-                cancel.send_replace(true);
+                owned_process::request_stop(&cancel, CommandStopCause::AuthorityLoss);
                 let service = self.clone();
                 let original = claim.clone();
                 let run = run.clone();
                 let key = key.clone();
                 work.push(
                     async move {
-                        let _ = service
-                            .observe_gate(
-                                &original,
-                                &run,
-                                &key,
-                                ProcessState::CancellationRequested,
-                                None,
-                                None,
-                            )
-                            .await;
+                        let _ = async {
+                            let mut batch=service.gate_observation_batch(&run).await?;
+                            batch.request_process_stop(&original,&key,CommandStopCause::AuthorityLoss).await.map_err(database)?;
+                            (*batch).commit(&serde_json::json!({"process":key,"stop":CommandStopCause::AuthorityLoss})).await.map_err(database)?;
+                            Ok::<_,ServiceError>(())
+                        }.await;
                         Work::Recorded
                     }
                     .boxed(),
@@ -1098,15 +1179,87 @@ fn gate_record(
     }
     Ok(record)
 }
-#[cfg(target_os = "linux")]
-fn unavailable_gate() -> GateObservation {
-    GateObservation {
-        result: GateResult::failed(NO_EXIT_CODE, "gate launch unavailable"),
-        cancelled: false,
-        timed_out: false,
-        stdout_bytes: Counter::new(0),
-        stderr_bytes: Counter::new(0),
-        stdout_truncated: false,
-        stderr_truncated: false,
+
+// Presentation never supplies missing payload or collection facts to a workflow gate.
+#[cfg(any(target_os = "linux", test))]
+fn gate_observation(
+    facts: &CommandExecutionFacts,
+    accepted_stops: &[CommandStopCause],
+) -> Result<GateObservation, ServiceError> {
+    if !facts.is_valid() || facts.closure.is_none() {
+        return Err(ServiceError::Unavailable);
+    }
+    let exit_code = match facts.payload {
+        Some(CommandPayloadExit::Code { code }) => code,
+        Some(CommandPayloadExit::Signal { .. }) => NO_EXIT_CODE,
+        None => return Err(ServiceError::Unavailable),
+    };
+    if facts.stdout.state != CommandStreamState::Complete
+        || facts.stderr.state != CommandStreamState::Complete
+    {
+        return Err(ServiceError::Unavailable);
+    }
+    Ok(GateObservation {
+        result: GateResult {
+            status: if owned_process::command_succeeded(facts, accepted_stops) {
+                GateStatus::Passed
+            } else {
+                GateStatus::Failed
+            },
+            exit_code,
+            stdout: String::from_utf8_lossy(&facts.stdout.captured).into_owned(),
+            stderr: String::from_utf8_lossy(&facts.stderr.captured).into_owned(),
+        },
+        cancelled: accepted_stops
+            .iter()
+            .any(|cause| *cause != CommandStopCause::Timeout)
+            || facts
+                .physical_stop
+                .as_ref()
+                .is_some_and(|stop| stop.cause != CommandStopCause::Timeout),
+        timed_out: accepted_stops.contains(&CommandStopCause::Timeout)
+            || facts
+                .physical_stop
+                .as_ref()
+                .is_some_and(|stop| stop.cause == CommandStopCause::Timeout),
+        stdout_bytes: facts.stdout.total_bytes,
+        stderr_bytes: facts.stderr.total_bytes,
+        stdout_truncated: facts.stdout.truncated(),
+        stderr_truncated: facts.stderr.truncated(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironloom_core::{CommandCleanupReceipt, CommandProcessIdentity, CommandStreamError};
+    #[test]
+    fn gate_result_keeps_missing_exit_failed_output_and_accepted_stop_distinct() {
+        let mut facts = CommandExecutionFacts::empty();
+        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
+            namespace: CommandProcessIdentity::Linux {
+                boot: actor("original-boot").unwrap(),
+                pid: 7,
+                start: Counter::new(3),
+            },
+        });
+        facts.stdout.state = CommandStreamState::Complete;
+        facts.stderr.state = CommandStreamState::Complete;
+        assert!(gate_observation(&facts, &[]).is_err());
+        facts.payload = Some(CommandPayloadExit::Code { code: 0 });
+        assert_eq!(
+            gate_observation(&facts, &[]).unwrap().result.status,
+            GateStatus::Passed
+        );
+        let stopped = gate_observation(&facts, &[CommandStopCause::Cancellation]).unwrap();
+        assert_eq!(stopped.result.status, GateStatus::Failed);
+        assert_eq!(stopped.result.exit_code, 0);
+        assert!(stopped.cancelled);
+        facts.stderr.state = CommandStreamState::Failed {
+            error: CommandStreamError::Read,
+        };
+        assert!(gate_observation(&facts, &[]).is_err());
+        assert_eq!(facts.payload, Some(CommandPayloadExit::Code { code: 0 }));
+        assert!(facts.closure.is_some());
     }
 }

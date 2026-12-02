@@ -385,14 +385,20 @@ impl FactoryBackend {
         };
         // Root/stage and cumulative facts settle together even when an earlier write failed.
         if not_started {
-            batch
+            match batch
                 .observe_process(
                     claim,
                     key,
                     ironloom_storage::postgres::processes::ProcessState::NotStarted,
                 )
                 .await
-                .map_err(database)?;
+            {
+                Ok(_) => {}
+                // The same conversation lock serializes this with the original intent commit.
+                // An absent original means rollback: no record or paths are manufactured/released.
+                Err(ironloom_storage::postgres::DatabaseError::NotFound) => return Ok(()),
+                Err(error) => return Err(database(error)),
+            }
         }
         if let Some(root) = identities.0 {
             batch
