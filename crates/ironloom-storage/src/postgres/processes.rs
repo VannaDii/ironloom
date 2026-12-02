@@ -301,7 +301,8 @@ impl Batch {
         Ok(())
     }
     /// Settles original command cleanup atomically with its platform-tagged receipt, including
-    /// after expiry. Mac best-effort observation never becomes Linux namespace proof. A repeated
+    /// after expiry for Linux namespace disappearance. Mac settlement requires the live original
+    /// dispatch under these same transaction locks and never becomes Linux proof. A repeated
     /// exact receipt is silent; conflicting platform, terminal outcome or original owner fails.
     pub async fn process_cleanup(
         &mut self,
@@ -322,6 +323,11 @@ impl Batch {
         }
         if previous.cleanup == Some(receipt) {
             return Ok(false);
+        }
+        // Mac observation is valid only for the still-live original execution owner.
+        // Linux namespace disappearance remains a historical physical fact after expiry.
+        if receipt == CommandCleanupReceipt::MacBestEffortObserved {
+            self.require_claim(claim).await?;
         }
         let body = serde_json::to_value(Body {
             worker: previous.worker,
