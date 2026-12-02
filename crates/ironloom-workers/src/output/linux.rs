@@ -383,8 +383,9 @@ pub(crate) fn abort(
     let (sink, viewer) = super::channel();
     drop(viewer);
     let finished = tokio::spawn(async move {
-        let actual = pending_launch.original_identity().cloned().or_else(|| pending_launch.child().id().and_then(|pid| crate::process::identity(pid).ok()));
-        let original = actual.filter(|actual| expected.as_ref().is_none_or(|expected| expected == actual));
+        let captured = pending_launch.original_identity().cloned();
+        let matches_original = expected.as_ref().is_none_or(|expected| captured.as_ref() == Some(expected));
+        let original = captured.filter(|_| matches_original);
         if !pending_launch.request_started() {
             let grace = pending_launch.stop_grace();
             let observation = original.as_ref().and_then(|original| crate::process::observe_exit(original).ok());
@@ -406,13 +407,13 @@ pub(crate) fn abort(
                 if child.start_kill().is_err() { error(&facts, CommandScopeError::Termination); }
                 child.wait().await.is_ok()
             };
-            if reaped && let Some(helper) = original {
-                    facts.send_modify(|latest| latest.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
-                        helper: CommandProcessIdentity::Linux { boot: helper.boot, pid: helper.pid, start: helper.start },
-                    }));
-                    finish_stream(out, false, &facts).await;
-                    finish_stream(err, true, &facts).await;
-                    return facts.borrow().clone();
+            if reaped && matches_original {
+                facts.send_modify(|latest| latest.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
+                    helper: original.map(|helper| CommandProcessIdentity::Linux { boot: helper.boot, pid: helper.pid, start: helper.start }),
+                }));
+                finish_stream(out, false, &facts).await;
+                finish_stream(err, true, &facts).await;
+                return facts.borrow().clone();
             }
             error(&facts, CommandScopeError::Observation);
             finish_stream(out, false, &facts).await;

@@ -770,11 +770,11 @@ mod control_tests {
         assert_eq!(
             facts.closure,
             Some(ironloom_core::CommandCleanupReceipt::ScopeNotCreated {
-                helper: ironloom_core::CommandProcessIdentity::Linux {
+                helper: Some(ironloom_core::CommandProcessIdentity::Linux {
                     boot: original.boot,
                     pid: original.pid,
                     start: original.start
-                },
+                }),
             })
         );
         assert!(
@@ -789,6 +789,43 @@ mod control_tests {
             facts.stderr.state,
             ironloom_core::CommandStreamState::Complete
         ));
+    }
+
+    #[tokio::test]
+    async fn missing_capture_before_request_still_requires_reaping_same_owned_child() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = Runner::new("/bin/cat".into(), "/usr/bin/bwrap".into()).unwrap();
+        let mut pending = runner
+            .prepare(blocked_fixture(root.path()), SETUP_GRACE)
+            .await
+            .unwrap();
+        let actual = pending.original_identity().unwrap().clone();
+        let pinned = crate::process::observe_exit(&actual).unwrap();
+        // Inject metadata capture failure while retaining the actual original Child.
+        pending.original = None;
+        assert!(!pending.request_started());
+        let execution = pending.abort(None, ironloom_core::CommandStopCause::Cancellation);
+        let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(OWNED_ABORT_DEADLINE, pinned.wait_closed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            facts.closure,
+            Some(ironloom_core::CommandCleanupReceipt::ScopeNotCreated { helper: None })
+        );
+        assert!(facts.payload.is_none());
+        assert_eq!(
+            facts.stdout.state,
+            ironloom_core::CommandStreamState::Complete
+        );
+        assert_eq!(
+            facts.stderr.state,
+            ironloom_core::CommandStreamState::Complete
+        );
     }
 
     #[tokio::test]
