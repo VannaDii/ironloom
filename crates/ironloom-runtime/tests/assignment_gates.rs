@@ -4644,3 +4644,288 @@ async fn native_gate_owner_loss_never_commits_observational_cleanup_or_releases_
     }
     Box::pin(fixture.close()).await;
 }
+
+// Uses existing plan approval/delegation ports and the actual production helper. The wrapper
+// counts execs only; it does not implement or replace the private launch/control protocol.
+#[cfg(target_os = "linux")]
+async fn prepared_command_recovery_case(fixture: &Fixture) -> (Case, WorkerId, ActorId) {
+    let task = decode(
+        json!({"task_id":"quiet-command","role_id":"product-manager","brief":"Run only the scoped command","write_files":["inspected.txt"],"write_directories":["command-owned"],"depends_on":[]}),
+    );
+    let mut case = Box::pin(fixture.case_with_tasks(
+        "quiet-command",
+        &["printf gate"],
+        10000,
+        CONFIRMED_OWNER_TTL,
+        vec![task],
+    ))
+    .await;
+    fixture
+        .backend
+        .resume_assignment_source(&case.claim, &case.worker, case.content.freeze_revision)
+        .await
+        .unwrap();
+    let run = fixture
+        .store
+        .get("assignment", &id(case.claim.assignment_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let conversation = ConversationId::new(run.body["conversation_id"].as_str().unwrap()).unwrap();
+    let snapshot = fixture
+        .backend
+        .snapshot(fixture.session.clone(), conversation.clone())
+        .await
+        .unwrap();
+    let conversation = snapshot.session.conversation_id.clone();
+    let mut proposal = serde_json::to_value(snapshot.plan.as_ref().unwrap()).unwrap();
+    proposal["revision"] = json!("2");
+    proposal["allowed_permissions"] = json!(["workspace.write", "command.execute"]);
+    fixture
+        .backend
+        .publish_plan(&case.claim, decode(proposal))
+        .await
+        .unwrap();
+    let snapshot = fixture
+        .backend
+        .snapshot(fixture.session.clone(), conversation.clone())
+        .await
+        .unwrap();
+    let plan = snapshot.plan.as_ref().unwrap();
+    fixture.backend.command(fixture.session.clone(), decode(json!({"command_id":"approve-command-permission","project_id":fixture.project,"expected_revision":snapshot.revision,"action":{"type":"approve","data":{"plan":{"plan_id":plan.plan_id,"revision":plan.revision,"content_hash":plan.content_hash,"approved_by":fixture.session.operator_id}}}}))).await.unwrap();
+    case.claim = fixture
+        .store
+        .claim_next(
+            &fixture.node,
+            &id("quiet-command-approved-owner"),
+            CONFIRMED_OWNER_TTL,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed = fixture
+        .backend
+        .freeze_assignment_source(&case.claim, &case.worker)
+        .await
+        .unwrap();
+    fixture
+        .backend
+        .resume_assignment_source(&case.claim, &case.worker, refreshed.revision)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            case.worker.clone(),
+            workflow_provider(json!({"action":"delegate_task","task_id":"quiet-command"}))
+        ))
+        .await
+        .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    let ironloom_runtime::backend::RoleStep::Delegated(worker) =
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            case.worker.clone(),
+            BTreeMap::new(),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("genuine approved child required");
+    };
+    let workspace = fixture
+        .backend
+        .assignment_workspace(&case.claim, &worker)
+        .await
+        .unwrap();
+    std::fs::create_dir(workspace.root().join("command-owned")).unwrap();
+    // Preserve the exact launch counter while delegating all request/control/status behavior
+    // to the existing production binary. Exec retains this actual original Child identity.
+    let helper = format!(
+        "#!/usr/bin/python3\nimport os,sys\nwith open(sys.argv[0]+'.launches','a') as f: f.write('launch\\n')\nhelper={}\nos.execv(helper,[helper]+sys.argv[1:])\n",
+        serde_json::to_string(env!("CARGO_BIN_EXE_ironloom")).unwrap(),
+    );
+    std::fs::write(&fixture.helper, helper).unwrap();
+    let providers = BTreeMap::from([(
+        id("fixture"),
+        Arc::new(WorkflowResponse {
+            name: "command",
+            arguments: json!({"argv":["/bin/sh","-c","printf cached-result; printf once >> command-owned/invocations"],"timeout_ms":"40000"}),
+        }) as Arc<dyn ironloom_models::providers::Provider>,
+    )]);
+    assert!(matches!(
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            worker.clone(),
+            providers
+        ))
+        .await
+        .unwrap(),
+        ironloom_runtime::backend::RoleStep::Response(_)
+    ));
+    let dialog = fixture
+        .store
+        .get("role_dialog", &id(worker.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    let call = dialog.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .next_back()
+        .unwrap()["tool_call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let key = id(&format!("command-{}-{call}", worker.as_str()));
+    (case, worker, key)
+}
+
+#[cfg(target_os = "linux")]
+async fn command_fixture_pool(fixture: &Fixture) -> sqlx::PgPool {
+    let mut url = url::Url::parse(&std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap()).unwrap();
+    url.set_path(&fixture.name);
+    sqlx::PgPool::connect(url.as_str()).await.unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and approved actual Linux command containment"]
+async fn settled_original_command_reconstructs_result_after_cache_write_failure_without_relaunch() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let (case, worker, key) = Box::pin(prepared_command_recovery_case(&fixture)).await;
+    let pool = command_fixture_pool(&fixture).await;
+    sqlx::raw_sql("CREATE FUNCTION ironloom.reject_command_cache_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture command cache write rejected'; END $$; CREATE TRIGGER reject_command_cache_fixture BEFORE INSERT OR UPDATE ON ironloom.records FOR EACH ROW WHEN (NEW.kind = 'command_outcome') EXECUTE FUNCTION ironloom.reject_command_cache_fixture()")
+        .execute(&pool).await.unwrap();
+    assert!(
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            worker.clone(),
+            BTreeMap::new()
+        ))
+        .await
+        .is_err()
+    );
+    let original = fixture.store.process(&key).await.unwrap().unwrap();
+    assert!(original.settled());
+    assert_eq!(
+        original.facts.payload,
+        Some(ironloom_core::CommandPayloadExit::Code { code: 0 })
+    );
+    assert!(
+        fixture
+            .store
+            .get("command_outcome", &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fixture.launches(), 1);
+    sqlx::raw_sql("DROP TRIGGER reject_command_cache_fixture ON ironloom.records; DROP FUNCTION ironloom.reject_command_cache_fixture()")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        Box::pin(
+            fixture
+                .backend
+                .clone()
+                .advance_role(case.claim.clone(), worker, BTreeMap::new())
+        )
+        .await
+        .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    let retained = fixture.store.process(&key).await.unwrap().unwrap();
+    assert_eq!(retained.identity, original.identity);
+    assert_eq!(retained.stage, original.stage);
+    assert_eq!(retained.facts, original.facts);
+    let saved = fixture
+        .store
+        .get("command_outcome", &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let content: Value = serde_json::from_str(saved.body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(saved.body["status"], "succeeded");
+    assert_eq!(content["exit_code"], 0);
+    assert_eq!(content["stdout"]["text"], "cached-result");
+    assert_eq!(
+        fixture.launches(),
+        1,
+        "result replay must not start a second helper"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            case.source
+                .parent()
+                .unwrap()
+                .join("command-owned/invocations")
+        )
+        .unwrap(),
+        "once"
+    );
+    pool.close().await;
+    fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual deferred commit failure with no child"]
+async fn failed_initial_command_commit_retains_no_spawn_and_replays_without_launch() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let (case, worker, key) = Box::pin(prepared_command_recovery_case(&fixture)).await;
+    let pool = command_fixture_pool(&fixture).await;
+    // Existing deferred-trigger fixture technique fails the actual COMMIT after intent/path
+    // writes. This proves rollback recovery; it does not pretend to inject a lost response.
+    sqlx::raw_sql("CREATE FUNCTION ironloom.reject_command_intent_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture command intent commit rejected'; END $$; CREATE CONSTRAINT TRIGGER reject_command_intent_fixture AFTER INSERT ON ironloom.processes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ironloom.reject_command_intent_fixture()")
+        .execute(&pool).await.unwrap();
+    assert!(
+        Box::pin(fixture.backend.clone().advance_role(
+            case.claim.clone(),
+            worker.clone(),
+            BTreeMap::new()
+        ))
+        .await
+        .is_err()
+    );
+    assert!(fixture.store.process(&key).await.unwrap().is_none());
+    let saved = fixture
+        .store
+        .get("command_outcome", &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let content: Value = serde_json::from_str(saved.body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["not_started"], true);
+    assert!(content["payload"].is_null());
+    assert_eq!(fixture.launches(), 0);
+    let owned: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ironloom.file_owners WHERE operation_id=$1")
+            .bind(key.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(owned, 0);
+    sqlx::raw_sql("DROP TRIGGER reject_command_intent_fixture ON ironloom.processes; DROP FUNCTION ironloom.reject_command_intent_fixture()")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        Box::pin(
+            fixture
+                .backend
+                .clone()
+                .advance_role(case.claim.clone(), worker, BTreeMap::new())
+        )
+        .await
+        .unwrap(),
+        ironloom_runtime::backend::RoleStep::Progress
+    ));
+    assert_eq!(
+        fixture.launches(),
+        0,
+        "confirmed no-spawn replay must not launch a replacement"
+    );
+    pool.close().await;
+    fixture.close().await;
+}
