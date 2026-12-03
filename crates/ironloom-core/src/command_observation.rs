@@ -201,8 +201,11 @@ impl CommandExecutionFacts {
                 .all(|(index, error)| !self.scope_errors[..index].contains(error))
             && self.closure.as_ref().is_none_or(|receipt| {
                 receipt.is_valid()
-                    && (!matches!(receipt, CommandCleanupReceipt::ScopeNotCreated { .. })
-                        || self.payload.is_none())
+                    && (!matches!(
+                        receipt,
+                        CommandCleanupReceipt::ScopeNotCreated { .. }
+                            | CommandCleanupReceipt::MacBestEffortObserved { payload: None, .. }
+                    ) || self.payload.is_none())
             })
     }
     /// Rejects lost/conflicting facts while allowing closure with absent exit or failed output.
@@ -259,6 +262,34 @@ mod tests {
         conflicting = after.clone();
         conflicting.closure = None;
         assert!(!conflicting.extends(&after));
+    }
+    #[test]
+    fn mac_exit_requires_a_staged_payload_but_staging_does_not_invent_exit() {
+        let helper = crate::CommandProcessIdentity::Mac {
+            boot: crate::ActorId::new("boot").unwrap(),
+            pid: 10,
+            birth_absolute: Counter::new(1),
+        };
+        let payload = crate::CommandProcessIdentity::Mac {
+            boot: crate::ActorId::new("boot").unwrap(),
+            pid: 11,
+            birth_absolute: Counter::new(2),
+        };
+        let mut facts = CommandExecutionFacts::empty();
+        facts.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+            helper: helper.clone(),
+            payload: None,
+        });
+        assert!(facts.is_valid());
+        facts.payload = Some(CommandPayloadExit::Code { code: 0 });
+        assert!(!facts.is_valid());
+        facts.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+            helper,
+            payload: Some(payload),
+        });
+        assert!(facts.is_valid());
+        facts.payload = None;
+        assert!(facts.is_valid());
     }
     #[test]
     fn actual_exit_and_stop_order_are_immutable_despite_later_errors() {
