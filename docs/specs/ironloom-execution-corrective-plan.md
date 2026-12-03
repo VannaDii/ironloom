@@ -1,18 +1,18 @@
 # Ironloom Execution Corrective Plan
 
-Status: corrective plan recorded and implementation authorized by Vanna on 2026-12-01. Shared correction proceeds after contract alignment; dependent Mac execution remains held until its conforming execution boundary is decided. This document does not authorize the original delivery plan's step 5, real inference, or an unapproved platform substitution.
+Status: implementation authorized by Vanna on 2026-12-01. On 2026-12-02 Vanna accepted the proposed Linux delegated cgroup v2 boundary with OS-managed owner-death cleanup, and explicitly accepted Mac cleanup as best effort for now. Implementation proceeds under those platform contracts after shared interface alignment. This document does not authorize the original delivery plan's step 5, real inference, or an unapproved platform substitution.
 
 This plan refines the execution architecture in [the Software Factory Plan](ironloom-software-factory.md). [PLATFORM.md](../../PLATFORM.md) remains the authoritative foundation-scope document. Current implementation work is preserved; statements below are requirements, not claims of implemented behavior.
 
 ## Governing requirement
 
-For work Ironloom admits, ownership and termination must be designed into the execution path. An orphaned process is a failed implementation, not an acceptable lifecycle endpoint. A process started must finish naturally or be terminated through its owned lifecycle.
+For work Ironloom admits, ownership and termination must be designed into the execution path. Linux must prevent abandoned execution through an inherited OS boundary. Mac must retain and clean up its original child, process group and discovered descendants on a best-effort basis, with the limitations below explicitly represented. The Mac exception permits missed or escaped descendants and loss of cleanup on supervisor death; it does not permit deliberately dropping known live children, discarding known results, or claiming authoritative containment.
 
 **Must** means an implementation requirement. Changing one of these rules requires an explicit architectural decision; passing tests for a weaker behavior does not qualify it.
 
 ## 1. Establish the execution contract
 
-Every admitted execution must have:
+Every admitted execution must have the following contract. Requirements for complete inherited membership, authoritative closure and owner-death enforcement apply strictly to Linux; section 9 defines the approved Mac best-effort counterpart:
 
 - A stable operation identity and immutable launch request.
 - One lifecycle owner.
@@ -21,13 +21,13 @@ Every admitted execution must have:
 - A defined way to stop the entire execution boundary.
 - An authoritative completion signal.
 - A defined owner-death behavior.
-- Resource ownership retained until execution has actually ended.
+- Resource ownership retained until the platform-specific cleanup condition in section 9 is established: actual Linux scope closure, or completed Mac cleanup of known tracked execution.
 
 An execution may finish naturally or be terminated. Neither caller disconnection nor assignment-lease expiry may abandon it.
 
-For internal asynchronous tasks, the lifecycle owner retains task handles and joins them. For subprocesses, the operating system must enforce inherited membership. Ordinary compilers and build tools cannot be required to register each fork with Ironloom, and membership must not be inferred afterward by scanning the machine.
+For internal asynchronous tasks, the lifecycle owner retains task handles and joins them. For Linux subprocesses, the operating system must enforce inherited membership. Mac tracks its original process group and discovered descendants as described in section 9. Ordinary compilers and build tools cannot be required to register each fork with Ironloom. A machine scan must not be presented as authoritative membership or closure.
 
-Owner death is part of the launch contract. Before release, the implementation must establish what closes admission and terminates that same execution scope if Ironloom is forcibly killed. A Rust destructor or best-effort shutdown handler is insufficient for that case.
+Owner death is part of the launch contract. Linux must establish OS-managed termination of the execution boundary before release; a Rust destructor or best-effort shutdown handler is insufficient. Mac must perform cleanup when its surviving owner observes loss of its caller or control connection, while documenting that death of the cleanup supervisor can leave descendants running.
 
 ## 2. Keep facts separate without competing lifecycle managers
 
@@ -38,7 +38,7 @@ Use the existing operation and process records. Represent these concerns indepen
 | Launch | Request identity, original owner, scope identity, release progress | Whether this exact execution may start |
 | Payload result | Actual exit code or signal, when observed | What the command itself did |
 | Output | Captured bytes, truncation, collection completion or error | What output can accurately be reported |
-| Execution scope | Active, stopping, confirmed closed | Whether any owned execution can still act |
+| Execution scope | Active, stopping, Linux confirmed closure or Mac best-effort cleanup observation | What cleanup was established and whether the platform policy permits resource release |
 | Assignment authority | Current owner, fence and confirmed lease deadline | Whether new effects may be admitted |
 | Workflow disposition | Success, command failure, cancellation, timeout or interruption | How the assignment proceeds |
 
@@ -49,8 +49,8 @@ Mandatory consequences:
 - Cleanup failure must not discard a known exit status.
 - Output failure must not discard a known exit status or confirmed scope closure.
 - Lease loss must not rewrite historical facts.
-- A successful payload exit must not imply that descendants have stopped.
-- A failed command must not automatically release its paths while descendants remain active.
+- A successful payload exit must not imply that descendants have stopped. A Mac cleanup observation must not be promoted to proof that all descendants were discovered or stopped.
+- A failed command must not automatically release its paths while Linux execution remains active or known tracked Mac descendants remain active. Mac release otherwise follows the explicitly limited criterion in section 9.
 - Recording completion must not implicitly authorize the next operation.
 
 ## 3. Define launch as an owned sequence
@@ -67,7 +67,7 @@ The launch path must follow this order:
 8. Release that payload once.
 9. Retain ownership until scope closure and durable settlement.
 
-Each failure point has a specified consequence:
+Each failure point has a specified consequence, using the explicit platform cleanup criteria in section 9:
 
 | Failure point | Required behavior |
 | --- | --- |
@@ -77,11 +77,11 @@ Each failure point has a specified consequence:
 | Persistence fails after execution starts | Keep physical ownership and stop according to the failure policy. Do not depend on database availability to initiate termination. |
 | Caller disappears | Continue under the lifecycle owner and existing assignment policy. The caller does not own the process. |
 
-The create-before-persist window must be covered by the boundary's owner-death behavior. Otherwise a crash between those steps can leave an unrecorded process, and the launch design is incomplete.
+On Linux, the create-before-persist window must be covered by OS-managed owner-death cleanup, including the interval before helper enrollment in its per-command cgroup. On Mac, record and retain the original execution as early as the existing launch protocol permits; the approved best-effort contract explicitly does not guarantee complete cleanup after supervisor death.
 
 ## 4. Specify completion, cancellation and timeout
 
-Normal completion consists of:
+Normal completion consists of the following steps. For Mac, references to scope closure mean the explicitly limited cleanup observation in section 9, not an assertion of complete descendant containment:
 
 - Observe and preserve the actual payload result.
 - Close admission to additional work in that execution scope.
@@ -91,7 +91,7 @@ Normal completion consists of:
 - Persist the resulting facts and workflow disposition.
 - Release resources through the existing serialized transaction.
 
-A shell exiting while a background child remains is not completed execution. Commands must not create unmanaged services. Any future support for long-lived services would require an explicit owned lifecycle.
+A shell exiting while a background child remains does not establish Linux completion, or Mac completion while that child is known and tracked. The Mac exception does not claim that undiscovered descendants are absent. Commands must not create unmanaged services. Any future support for long-lived services would require an explicit owned lifecycle.
 
 Cancellation and timeout use the same termination path:
 
@@ -120,7 +120,7 @@ Use the original operation's serialization and durable event ordering. Do not re
 | Lost release response | Stop the original scope; never redispatch the same launch. |
 | Unrelated process starts or exits | No effect on this operation's result, ownership or cleanup. |
 
-Signals must target retained, identity-safe handles or the established execution scope. A PID check followed by a signal to a reusable numeric PID is not sufficient.
+Linux signals must target retained, identity-safe handles or the established execution scope; a PID check followed by a signal to a reusable numeric PID is insufficient for that guarantee. Mac must retain original child/group ownership where available and validate the identities of discovered descendants before acting. It must reject stale or mismatched identities and document the limitations of its best-effort discovery and signaling. Unrelated host processes are never cleanup targets.
 
 ## 6. Preserve the approved lease design and correct its responsibilities
 
@@ -145,7 +145,7 @@ On loss of authority:
 
 The current Mac-specific rule that requires a live lease to record cleanup must be replaced with the correct observation-authority check. This must not become permission for stale workers to perform new mutations.
 
-Database fencing cannot revoke an existing file descriptor. Physical execution closure remains a separate prerequisite for resource reuse.
+Database fencing cannot revoke an existing file descriptor. Resource reuse requires the platform-specific cleanup condition in section 9, independently of lease expiry; the Mac condition carries the accepted risk of undiscovered surviving descendants.
 
 ## 7. Keep resource release atomic with its justifying facts
 
@@ -154,7 +154,7 @@ The existing storage layer remains responsible for process records, path ownersh
 Release must:
 
 - Refer to the exact original operation and execution scope.
-- Require that scope's confirmed closure.
+- Require Linux confirmed scope closure, or the original operation's explicitly typed Mac best-effort cleanup observation under section 9.
 - Serialize with conflicting admission.
 - Persist the relevant state change and durable event together.
 - Be idempotent.
@@ -184,35 +184,37 @@ The existing exception for one shared, durable poller per external system remain
 
 ## 9. Resolve the platform boundary before claiming native completion
 
-The shared contract must be the same on each supported platform. Platform adapters may implement it differently.
+Shared result, output, authority, event and transaction semantics remain the same. The cleanup guarantee differs explicitly by platform under Vanna's 2026-12-02 decision; adapters and storage must preserve that distinction.
 
 ### Linux
 
-Retain the existing namespace approach and validate its complete lifetime behavior, including owner death, detached children, namespace closure and safe resource release. Do not replace working enforcement merely to make implementations look alike.
+Retain bubblewrap, namespaces and seccomp, and add one delegated cgroup v2 scope per command. Persist its original-operation binding before creating and enrolling the blocked helper. Untrusted execution must not run before enrollment and must not have access to cgroup management or migration controls.
+
+The external service manager or container runtime must enforce cleanup when Ironloom dies, including the pre-enrollment startup window. A cgroup alone does not terminate its members on manager death. Native Linux deployment must provide a narrowly delegated subtree and whole-service cleanup; container deployments require an explicitly supported runtime delegation and owner-death route. Current read-only cgroup mounts and Docker init alone do not qualify that route.
+
+Stop only the selected command scope during ordinary cancellation. On service death or service restart, the service manager may stop all execution in that service boundary. Persistent dependencies intended to survive must remain outside it. Align graceful-stop deadlines with the external manager; a deadline or accepted kill request must never stand in for observed closure.
+
+Use kernel events to observe emptiness after closing admission, and retain the exact operation/scope identity through durable settlement and safe removal. An initially empty cgroup cannot settle while original helper creation or enrollment is still in flight. Close enrollment, resolve or abort that exact launch, and join the original helper before accepting emptiness as the final cleanup observation. Validate actual delegation, cleanup and restart behavior before admitting commands. Missing prerequisites leave configuration and administration usable while command admission is unavailable.
+
+This approval does not authorize privileged containers, a writable mount of the entire host cgroup tree, unrelated host configuration changes, or a custom service fork. Implement and review narrow deployment configuration; qualify it in an explicitly suitable environment.
 
 ### Mac
 
-Retain the useful filesystem confinement and identity work, but reject the current process-group-plus-machine-snapshot approach as satisfying the lifetime contract.
+Vanna explicitly accepts native Mac process cleanup as best effort for now. Retain Seatbelt filesystem confinement and the existing process identity work. Implement tracking and cleanup of the original process group and discovered descendants without requiring an Apple entitlement, privileged tracker, VM or modified incorporated service.
 
-Specifically:
+- Establish the original owner, blocked launch, group identity and event observation before payload release. Retain the owner through normal completion, cancellation and lease loss.
+- Use process events and bounded discovery tied to that execution. Do not introduce recurring internal status polling or let unrelated machine activity determine completion.
+- After parent completion or an accepted stop, terminate the original group and known surviving descendants, allow the configured grace period, force termination where needed, and await the actual exits and output drains that the owner can observe. Preserve independent payload, output and cleanup errors.
+- Record a distinct best-effort cleanup observation bound to the original operation. It must identify the limited assurance and must not be interchangeable with Linux authoritative closure.
+- The observation may permit transactional release of that operation's paths after the original child has been reaped, known tracked execution has been cleaned up, and collection has finished or recorded its specific failure. This explicitly accepts the residual risk of missed or escaped descendants. Known live tracked execution or failed cleanup must not be relabeled successful merely to release resources.
+- Preserve the identity of each process targeted for cleanup; do not signal a stale or mismatched identity. Use retained child/group ownership where available and accurately document remaining signaling limitations.
+- A surviving cleanup owner must react to control loss. Complete cleanup after death of the supervisor itself is not guaranteed by this approved Mac policy.
 
-- Remove whole-machine ancestry inference from completion decisions.
-- Do not treat "no survivor observed" as equivalent to confirmed scope closure.
-- Do not admit arbitrary native commands under a claim of complete descendant ownership until the implementation establishes it.
-- Do not silently weaken the requirement, forbid ordinary builds, introduce privileged tracking, or substitute a VM.
-
-The unresolved decision is precise: which supported mechanism establishes inherited descendant membership, owner-death termination and authoritative closure on Mac?
-
-That requires a bounded feasibility decision before dependent implementation. Its result must be either:
-
-- A concrete mechanism with those semantics and its operational requirements; or
-- A clear statement that the current native execution choice cannot meet the contract, followed by a specific architecture proposal for Vanna's decision.
-
-Another observational heuristic is not an acceptable result. Native Mac support remains a required deliverable; holding its admission during correction is not permission to drop it.
+The implementation and operator documentation must make the limitations clear: descendant discovery may miss fast forks or detached processes, and supervisor death may leave survivors. These are accepted platform limitations, not proof of authoritative closure. Native Mac command execution remains required under this policy; administration-only unavailability is no longer the completed Mac deliverable.
 
 ## 10. Replace tests that certify the wrong behavior
 
-Tests must derive from the contract above.
+Tests must derive from the contract above. The complete-containment assertions below apply to Linux. Mac tests must verify the actual best-effort tracking, cleanup, identity checks, output preservation and resource-release policy, and must preserve explicit limitations instead of asserting complete containment. The Mac exception changes that guarantee only; it does not waive tests or the remaining shared contract.
 
 | Test | Required assertion |
 | --- | --- |
@@ -262,7 +264,7 @@ Align domain types, storage and worker interfaces first. Then implement the shar
 
 ### Platform stage
 
-Implement and test each adapter against the settled contract. The Mac work proceeds only once its boundary is concrete. Parallel work may continue where it does not depend on that choice.
+Implement and test each adapter against the settled contract. Mac work proceeds under the approved best-effort contract after its interfaces and cleanup criteria are aligned. Linux proceeds under its approved delegated cgroup and OS-managed cleanup contract. Parallel work may continue where interfaces are settled.
 
 ### Integration stage
 
@@ -274,8 +276,8 @@ Review the combined integration branch against the architecture, not merely the 
 
 These are corrective work stages, not authorization to enter the original delivery plan's prohibited step 5. Real inference remains separately controlled. Disabled workflows and deferred Sonar/GitHub checks are not silently re-enabled.
 
-## Completion and current hold
+## Completion under the approved platform contracts
 
-Completion means the implementation demonstrates the contract end to end. A known command result survives ancillary failures; every admitted execution retains ownership through closure; resources are released only on authoritative facts; unrelated activity cannot affect settlement; and no routine path ends by abandoning a live process.
+Completion means the implementation demonstrates the shared contract and each approved platform guarantee end to end. Known results survive ancillary failures; original lifecycle owners retain their handles and facts through cleanup; storage releases only the original operation's resources under the correct platform policy; unrelated activity does not determine settlement. Linux must demonstrate inherited containment and OS-managed owner-death cleanup. Mac must demonstrate its best-effort cleanup and accurately expose its limitations.
 
-Implementation of the shared correction is authorized, with contract review before dependent changes. The unresolved Mac execution boundary remains a specific hold. Current source and useful tests are preserved. Nothing in this plan authorizes a cosmetic state rename or another fallback that leaves the ownership gap intact.
+The previous architecture-decision holds are resolved by Vanna's 2026-12-02 acceptance. Implementation, meaningful functional tests and cohesive review remain required before integration or main approval. There is no authorization for a cosmetic state rename, a fabricated closure fact, real inference or step 5.
