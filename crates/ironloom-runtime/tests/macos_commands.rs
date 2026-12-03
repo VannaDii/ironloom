@@ -169,12 +169,13 @@ async fn graceful_stop_and_timeout_retain_actual_payload_status_and_original_own
         assert_eq!(facts.payload, Some(CommandPayloadExit::Code { code: 23 }));
         assert_eq!(facts.stdout.captured, b"ready");
         assert_eq!(
-            facts.physical_stop.unwrap().cause,
-            if timeout {
+            facts.physical_stop.as_ref().map(|stop| stop.cause),
+            Some(if timeout {
                 CommandStopCause::Timeout
             } else {
                 CommandStopCause::Cancellation
-            }
+            }),
+            "actual retained facts: {facts:?}"
         );
     }
 }

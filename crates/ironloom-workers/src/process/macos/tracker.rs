@@ -123,6 +123,9 @@ impl Tracker {
                 Err(_) if gone(parent) => continue,
                 _ => return Err(SandboxError),
             }
+            // libproc uses errno to distinguish an empty list from failure,
+            // but does not reset stale errno itself. Keep genuine call errors intact.
+            Errno::clear();
             let children = pids_by_type(ProcFilter::ByParentProcess { ppid: parent })
                 .map_err(|_| SandboxError)?;
             match identity(parent) {
@@ -201,13 +204,11 @@ impl Tracker {
                 Ok(events[..count].to_vec())
             }));
         }
-        let events = self
-            .pending
-            .as_mut()
-            .ok_or(SandboxError)?
-            .await
-            .map_err(|_| SandboxError)??;
-        self.pending = None;
+        let result = self.pending.as_mut().ok_or(SandboxError)?.await;
+        // Keep the original live handle across cancelled select polls, but never
+        // poll a completed JoinHandle again after either kind of failure.
+        self.pending.take();
+        let events = result.map_err(|_| SandboxError)??;
         let mut failed = false;
         for event in events {
             if event.flags().contains(EvFlags::EV_ERROR) {
@@ -266,7 +267,9 @@ fn attributed_child(pid: u32, parent: &Identity) -> Result<Option<Identity>, San
     let observed = match identity(pid) {
         Ok(value) => value,
         Err(_) if gone(pid) => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => {
+            return Err(error);
+        }
     };
     let info = match pidinfo::<BSDInfo>(i32::try_from(pid).map_err(|_| SandboxError)?, 0) {
         Ok(info) => info,
@@ -310,6 +313,78 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+    #[tokio::test]
+    async fn completed_wait_error_and_cancelled_wait_preserve_the_next_known_exit() {
+        let mut original = Owned(
+            Command::new("/bin/sh")
+                .args(["-c", "read release"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let root = identity(original.0.id()).unwrap();
+        let mut tracker = Tracker::new(std::slice::from_ref(&root)).unwrap();
+        tracker.pending = Some(tokio::spawn(async { Err(SandboxError) }));
+        assert!(tracker.next().await.is_err());
+        assert!(
+            tracker.pending.is_none(),
+            "a completed failed handle must never be polled twice"
+        );
+        tokio::select! {
+            biased;
+            result = tracker.next() => panic!("live original has no exit event: {result:?}"),
+            () = std::future::ready(()) => {},
+        }
+        assert!(
+            tracker.pending.is_some(),
+            "cancelling a select poll retains the original live wait"
+        );
+        original
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"done\n")
+            .unwrap();
+        original.0.wait().unwrap();
+        tokio::time::timeout(LIMIT, async {
+            while !tracker.is_empty() {
+                tracker.next().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(tracker.is_empty());
+        tracker.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn childless_original_discovery_does_not_inherit_unrelated_stale_errno() {
+        let mut original = Owned(
+            Command::new("/bin/sh")
+                .args(["-c", "read release"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let root = identity(original.0.id()).unwrap();
+        let mut tracker = Tracker::new(std::slice::from_ref(&root)).unwrap();
+        Errno::EAGAIN.set();
+        tracker.discover(root.pid).unwrap();
+        assert_eq!(tracker.live.len(), 1);
+        original
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"done\n")
+            .unwrap();
+        original.0.wait().unwrap();
+        tokio::time::timeout(LIMIT, tracker.next())
+            .await
+            .unwrap()
+            .unwrap();
+        tracker.close().await.unwrap();
     }
     #[tokio::test]
     async fn owned_exit_events_do_not_adopt_an_unrelated_live_child() {
