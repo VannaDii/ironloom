@@ -36,13 +36,6 @@ impl FactoryBackend {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn qualify(_: Arc<Runner>) -> bool {
-    // A native command adapter cannot be selected without conforming inherited scope closure.
-    false
-}
-
-#[cfg(target_os = "linux")]
 async fn qualify(runner: Arc<Runner>) -> bool {
     let Ok(scratch) = tempfile::Builder::new()
         .prefix("ironloom-command-readiness-")
@@ -140,10 +133,14 @@ async fn qualify(runner: Arc<Runner>) -> bool {
     };
     released
         && owned_process::command_succeeded(&facts, &[])
-        && facts.closure
-            == Some(CommandCleanupReceipt::LinuxNamespaceGone {
-                namespace: owned_process::durable_identity(&stage),
-            })
+        && match &facts.closure {
+            Some(CommandCleanupReceipt::MacBestEffortObserved { helper, payload }) => {
+                helper == &owned_process::durable_identity(&original)
+                    && payload.as_ref() == Some(&owned_process::durable_identity(&stage))
+            }
+            Some(CommandCleanupReceipt::LinuxCgroupEmpty { .. }) => cfg!(target_os = "linux"),
+            _ => false,
+        }
         && facts.stdout.captured == QUALIFIED_OUTPUT.as_bytes()
         && exact_content(
             &workspace.join(ALLOWED_DIRECTORY).join("inside"),
@@ -158,7 +155,7 @@ fn exact_content(path: &Path, expected: &str) -> bool {
 
 // No payload is intentionally released on this path. Still join the original helper cleanup;
 // neither failure nor helper reap can produce a qualified receipt/readiness fact.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn stop_unreleased(pending: PendingLaunch, original: &process::Identity) {
     let execution = pending.abort(Some(original.clone()), CommandStopCause::ControlFailure);
     let _ = execution.finished.await;

@@ -1,33 +1,33 @@
 //! Shared bounded physical launch phases; callers retain admission, durable ownership and results.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use super::ServiceError;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::{FactoryBackend, actor, assignments::AssignmentRun, database};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use ironloom_core::CommandCleanupReceipt;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_core::CommandId;
-#[cfg(any(target_os = "linux", test))]
-use ironloom_core::{ActorId, CommandProcessIdentity};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use ironloom_core::{ActorId, CommandProcessIdentity, LinuxCommandScope};
 use ironloom_core::{
     CommandExecutionFacts, CommandPayloadExit, CommandStopCause, CommandStreamState,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_storage::postgres::{Operation, dispatch::DispatchLease, paths::PathOperation};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_workers::{process, sandbox::PendingLaunch};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
 /// Grace before forcing the same owned command scope; never a closure or ownership deadline.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) const COMMAND_STOP_GRACE: Duration = Duration::from_secs(5);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Captures only the actual newly prepared child on the previously recorded kernel boot.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn original_identity(
     pending: &mut PendingLaunch,
     boot: &ActorId,
@@ -41,7 +41,7 @@ pub(super) fn original_identity(
 
 /// Observes the original blocked payload or namespace within the existing bound, before release.
 /// A setup failure cannot prove that no process exists; the caller retains uncertainty.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) async fn stage_command(
     pending: &mut PendingLaunch,
     original: &process::Identity,
@@ -54,7 +54,7 @@ pub(super) async fn stage_command(
 
 /// Requests the existing owner's once-only release and preserves its actual acknowledgement.
 /// An error never permits a resend or replacement launch.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) async fn release_payload(
     release: &mut ironloom_workers::output::ReleaseHandle,
 ) -> Result<bool, ServiceError> {
@@ -65,11 +65,11 @@ pub(super) async fn release_payload(
 }
 
 /// Original namespace and private control captured while the same payload is blocked.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) type Observation = ironloom_workers::sandbox::CommandObservation;
 
 /// Transfers only the already registered original namespace/control observation.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn take_observation(
     pending: &mut PendingLaunch,
     stage: &process::Identity,
@@ -81,7 +81,7 @@ pub(super) fn take_observation(
 
 /// Sends the first physical stop request without awaiting a database lock or transaction.
 /// The original owner independently latches its actual physical trigger and order.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn request_stop(
     stop: &tokio::sync::watch::Sender<Option<CommandStopCause>>,
     cause: CommandStopCause,
@@ -97,7 +97,7 @@ pub(super) fn request_stop(
 }
 
 /// Converts only an actually captured worker identity into its explicit durable platform tag.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn durable_identity(identity: &process::Identity) -> CommandProcessIdentity {
     #[cfg(target_os = "linux")]
     {
@@ -118,10 +118,11 @@ pub(super) fn durable_identity(identity: &process::Identity) -> CommandProcessId
 }
 
 /// Completes only exact metadata observed by the same original owner, without rewriting identity.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn complete_original_observation(
     root: &mut Option<CommandProcessIdentity>,
     stage: &mut Option<CommandProcessIdentity>,
+    scope: &mut Option<LinuxCommandScope>,
     acknowledged: bool,
     not_started: bool,
     facts: &CommandExecutionFacts,
@@ -133,7 +134,8 @@ fn complete_original_observation(
     let mut observed_root = root.clone();
     let mut observed_stage = stage.clone();
     if not_started {
-        if observed_root.is_some()
+        if scope.is_some()
+            || observed_root.is_some()
             || observed_stage.is_some()
             || acknowledged
             || facts.closure.is_some()
@@ -150,7 +152,7 @@ fn complete_original_observation(
     } else {
         match &facts.closure {
             Some(CommandCleanupReceipt::ScopeNotCreated { helper }) => {
-                if observed_stage.is_some() || acknowledged {
+                if scope.is_some() || observed_stage.is_some() || acknowledged {
                     return Err(ServiceError::Conflict);
                 }
                 if observed_root.is_none() {
@@ -160,19 +162,24 @@ fn complete_original_observation(
                     return Err(ServiceError::Conflict);
                 }
             }
-            Some(receipt @ CommandCleanupReceipt::LinuxNamespaceGone { namespace }) => {
-                if !observed_root
-                    .as_ref()
-                    .is_some_and(|root| root.accepts(receipt))
+            Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope: observed }) => {
+                if scope.as_ref().is_some_and(|scope| scope != observed)
+                    || observed_root.as_ref().is_some_and(|root| !matches!(root, CommandProcessIdentity::Linux { boot, .. } if boot == &observed.boot))
+                    || observed_stage.as_ref().is_some_and(|stage| !matches!(stage, CommandProcessIdentity::Linux { boot, .. } if boot == &observed.boot))
+                { return Err(ServiceError::Conflict); }
+                *scope = Some(observed.clone());
+            }
+            Some(CommandCleanupReceipt::MacBestEffortObserved { helper, payload }) => {
+                if scope.is_some()
+                    || observed_root.as_ref().is_some_and(|root| root != helper)
+                    || observed_stage
+                        .as_ref()
+                        .is_some_and(|stage| Some(stage) != payload.as_ref())
                 {
                     return Err(ServiceError::Conflict);
                 }
-                if observed_stage.is_none() {
-                    observed_stage = Some(namespace.clone());
-                }
-                if observed_stage.as_ref() != Some(namespace) {
-                    return Err(ServiceError::Conflict);
-                }
+                observed_root = Some(helper.clone());
+                observed_stage = payload.clone();
             }
             None if final_report => return Err(ServiceError::Conflict),
             None => {}
@@ -193,14 +200,14 @@ fn complete_original_observation(
 }
 
 // Exact handles destructured from the same retained Execution, never a replacement owner.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type OriginalCommandObservationParts = (
     tokio::sync::watch::Receiver<CommandExecutionFacts>,
     tokio::task::JoinHandle<CommandExecutionFacts>,
     tokio::sync::watch::Sender<Option<CommandStopCause>>,
 );
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FactoryBackend {
     /// Persists cumulative facts from the same retained physical owner, independently of effects.
     /// Only actual subscription wakes retry a failed read/write. Permanent feed failure joins
@@ -210,7 +217,12 @@ impl FactoryBackend {
         claim: &DispatchLease,
         run: &AssignmentRun,
         key: &ActorId,
-        identities: (Option<&process::Identity>, Option<&process::Identity>, bool),
+        identities: (
+            Option<&process::Identity>,
+            Option<&process::Identity>,
+            bool,
+            Option<&LinuxCommandScope>,
+        ),
         execution: Option<ironloom_workers::output::Execution>,
         events: ironloom_storage::postgres::changes::ChangeSubscription,
     ) -> super::OwnedTaskResult<CommandExecutionFacts> {
@@ -232,14 +244,20 @@ impl FactoryBackend {
         claim: &DispatchLease,
         run: &AssignmentRun,
         key: &ActorId,
-        identities: (Option<&process::Identity>, Option<&process::Identity>, bool),
+        identities: (
+            Option<&process::Identity>,
+            Option<&process::Identity>,
+            bool,
+            Option<&LinuxCommandScope>,
+        ),
         execution: Option<OriginalCommandObservationParts>,
         mut events: ironloom_storage::postgres::changes::ChangeSubscription,
     ) -> super::OwnedTaskResult<CommandExecutionFacts> {
         let mut root = identities.0.map(durable_identity);
         let mut stage = identities.1.map(durable_identity);
+        let mut scope = identities.3.cloned();
         let not_started = execution.is_none();
-        if not_started && (root.is_some() || stage.is_some() || identities.2) {
+        if not_started && (scope.is_some() || root.is_some() || stage.is_some() || identities.2) {
             return Err(ServiceError::Conflict.into());
         }
         let (mut latest, mut finished, stop) = match execution {
@@ -255,7 +273,15 @@ impl FactoryBackend {
         let mut dirty = true;
         let mut can_write = true;
         let mut watching = true;
-        let mut irrecoverable = None;
+        let mut irrecoverable = scope
+            .as_ref()
+            .is_some_and(|scope| !scope.is_valid() || scope.operation != *key)
+            .then_some(ServiceError::Conflict);
+        if irrecoverable.is_some()
+            && let Some(stop) = &stop
+        {
+            request_stop(stop, CommandStopCause::PersistenceFailure);
+        }
         loop {
             if dirty && can_write {
                 let facts = match &final_facts {
@@ -269,6 +295,7 @@ impl FactoryBackend {
                 let validation = complete_original_observation(
                     &mut root,
                     &mut stage,
+                    &mut scope,
                     identities.2,
                     not_started,
                     &facts,
@@ -281,7 +308,7 @@ impl FactoryBackend {
                             claim,
                             run,
                             key,
-                            (root.as_ref(), stage.as_ref(), identities.2),
+                            (root.as_ref(), stage.as_ref(), identities.2, scope.as_ref()),
                             &facts,
                             not_started,
                         )
@@ -313,6 +340,7 @@ impl FactoryBackend {
                 complete_original_observation(
                     &mut root,
                     &mut stage,
+                    &mut scope,
                     identities.2,
                     not_started,
                     &facts,
@@ -326,6 +354,7 @@ impl FactoryBackend {
                         claim: claim.clone(),
                         root,
                         stage,
+                        scope,
                         release_acknowledged: identities.2,
                         facts,
                     },
@@ -354,9 +383,9 @@ impl FactoryBackend {
                                 Some(facts) => facts,
                                 None => finished.take().ok_or(ServiceError::Unavailable)?.await.map_err(|_| ServiceError::Unavailable)?,
                             };
-                            complete_original_observation(&mut root, &mut stage, identities.2, not_started, &facts, true)?;
+                            complete_original_observation(&mut root, &mut stage, &mut scope, identities.2, not_started, &facts, true)?;
                             return Err(super::OwnedTaskFailure::pending(ServiceError::Unavailable, super::PendingCommandReport {
-                                operation: key.clone(), not_started, claim: claim.clone(), root, stage, release_acknowledged: identities.2, facts,
+                                operation: key.clone(), not_started, claim: claim.clone(), root, stage, scope, release_acknowledged: identities.2, facts,
                             }));
                         }
                     }
@@ -376,12 +405,14 @@ impl FactoryBackend {
             Option<&CommandProcessIdentity>,
             Option<&CommandProcessIdentity>,
             bool,
+            Option<&LinuxCommandScope>,
         ),
         facts: &CommandExecutionFacts,
         not_started: bool,
     ) -> Result<(), ServiceError> {
         if not_started
-            && (identities.0.is_some()
+            && (identities.3.is_some()
+                || identities.0.is_some()
                 || identities.1.is_some()
                 || identities.2
                 || facts.closure.is_some()
@@ -425,6 +456,12 @@ impl FactoryBackend {
                 Err(ironloom_storage::postgres::DatabaseError::NotFound) => return Ok(()),
                 Err(error) => return Err(database(error)),
             }
+        }
+        if let Some(scope) = identities.3 {
+            batch
+                .process_scope(claim, key, scope)
+                .await
+                .map_err(database)?;
         }
         if let Some(root) = identities.0 {
             batch
@@ -479,75 +516,126 @@ mod tests {
     use ironloom_core::{CommandStreamError, Counter};
 
     #[test]
-    fn final_joined_report_completes_original_metadata_without_rewriting_conflicts() {
-        let root_identity = CommandProcessIdentity::Linux {
+    fn final_report_retains_prechild_scope_and_rejects_conflicting_kernel_identity() {
+        let original = LinuxCommandScope {
             boot: ActorId::new("boot").unwrap(),
-            pid: 7,
-            start: Counter::new(3),
+            operation: ActorId::new("operation").unwrap(),
+            kernel_id: Counter::new(9),
         };
-        let namespace = CommandProcessIdentity::Linux {
-            boot: ActorId::new("boot").unwrap(),
-            pid: 8,
-            start: Counter::new(4),
-        };
-        let mut root = Some(root_identity.clone());
+        let mut scope = Some(original.clone());
+        let mut root = None;
         let mut stage = None;
         let mut facts = CommandExecutionFacts::empty();
-        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: namespace.clone(),
+        facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: original.clone(),
         });
         facts.stdout.state = CommandStreamState::Failed {
             error: CommandStreamError::Read,
         };
         facts.stderr.state = CommandStreamState::Complete;
-        complete_original_observation(&mut root, &mut stage, false, false, &facts, true).unwrap();
-        assert_eq!(root, Some(root_identity));
-        assert_eq!(stage, Some(namespace.clone()));
-        let foreign = CommandProcessIdentity::Linux {
-            boot: ActorId::new("boot").unwrap(),
-            pid: 9,
-            start: Counter::new(5),
-        };
-        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone { namespace: foreign });
+        complete_original_observation(
+            &mut root, &mut stage, &mut scope, false, false, &facts, true,
+        )
+        .unwrap();
+        assert_eq!(scope, Some(original.clone()));
+        assert!(root.is_none() && stage.is_none());
+        facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: LinuxCommandScope {
+                kernel_id: Counter::new(10),
+                ..original.clone()
+            },
+        });
         assert!(
-            complete_original_observation(&mut root, &mut stage, false, false, &facts, true)
-                .is_err()
+            complete_original_observation(
+                &mut root, &mut stage, &mut scope, false, false, &facts, true
+            )
+            .is_err()
         );
-        assert_eq!(stage, Some(namespace));
+        assert_eq!(scope, Some(original));
     }
-
+    #[test]
+    fn final_mac_report_completes_exact_originals_without_linux_scope() {
+        let helper = CommandProcessIdentity::Mac {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 7,
+            birth_absolute: Counter::new(3),
+        };
+        let payload = CommandProcessIdentity::Mac {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 8,
+            birth_absolute: Counter::new(4),
+        };
+        let mut root = Some(helper.clone());
+        let mut stage = None;
+        let mut scope = None;
+        let mut facts = CommandExecutionFacts::empty();
+        facts.stdout.state = CommandStreamState::Complete;
+        facts.stderr.state = CommandStreamState::Complete;
+        facts.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+            helper: helper.clone(),
+            payload: Some(payload.clone()),
+        });
+        complete_original_observation(
+            &mut root, &mut stage, &mut scope, false, false, &facts, true,
+        )
+        .unwrap();
+        assert_eq!(stage, Some(payload));
+        assert_eq!(root, Some(helper));
+        assert!(scope.is_none());
+        facts.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+            helper: root.clone().unwrap(),
+            payload: None,
+        });
+        assert!(
+            complete_original_observation(
+                &mut root, &mut stage, &mut scope, false, false, &facts, true
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn no_spawn_and_identityless_reap_remain_distinct_original_observations() {
         let mut root = None;
         let mut stage = None;
+        let mut scope = None;
         let mut facts = CommandExecutionFacts::empty();
         facts.stdout.state = CommandStreamState::Complete;
         facts.stderr.state = CommandStreamState::Complete;
-        complete_original_observation(&mut root, &mut stage, false, true, &facts, true).unwrap();
+        complete_original_observation(&mut root, &mut stage, &mut scope, false, true, &facts, true)
+            .unwrap();
         assert!(
-            complete_original_observation(&mut root, &mut stage, false, false, &facts, true)
-                .is_err()
+            complete_original_observation(
+                &mut root, &mut stage, &mut scope, false, false, &facts, true
+            )
+            .is_err()
         );
         facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated { helper: None });
         assert!(
-            complete_original_observation(&mut root, &mut stage, false, true, &facts, true)
-                .is_err()
+            complete_original_observation(
+                &mut root, &mut stage, &mut scope, false, true, &facts, true
+            )
+            .is_err()
         );
-        complete_original_observation(&mut root, &mut stage, false, false, &facts, true).unwrap();
+        complete_original_observation(
+            &mut root, &mut stage, &mut scope, false, false, &facts, true,
+        )
+        .unwrap();
         assert!(
-            complete_original_observation(&mut root, &mut stage, true, false, &facts, true)
-                .is_err()
+            complete_original_observation(
+                &mut root, &mut stage, &mut scope, true, false, &facts, true
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn closed_scope_without_usable_result_never_passes_workflow() {
         let mut facts = CommandExecutionFacts::empty();
-        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: CommandProcessIdentity::Linux {
+        facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: LinuxCommandScope {
                 boot: ActorId::new("original-boot").unwrap(),
-                pid: 21,
-                start: Counter::new(9),
+                operation: ActorId::new("operation").unwrap(),
+                kernel_id: Counter::new(9),
             },
         });
         assert!(!command_succeeded(&facts, &[]));
@@ -569,7 +657,7 @@ mod tests {
 }
 
 /// Result of the original pre-spawn intent commit, retaining the registered observation feed.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) enum ProcessIntentCommit {
     /// The original intent committed; no child has been created yet.
     Ready(ironloom_storage::postgres::changes::ChangeSubscription),
@@ -581,7 +669,7 @@ pub(super) enum ProcessIntentCommit {
         error: ServiceError,
     },
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FactoryBackend {
     /// Retains the original no-child fact on an intent-commit failure before any prepare call.
     /// The same conversation serialization resolves committed-row versus rollback absence.
@@ -599,7 +687,7 @@ impl FactoryBackend {
                         original.0,
                         original.1,
                         original.2,
-                        (None, None, false),
+                        (None, None, false, None),
                         None,
                         events,
                     )

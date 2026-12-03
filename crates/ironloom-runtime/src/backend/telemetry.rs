@@ -10,7 +10,7 @@ pub(crate) const ASSIGNMENT: &str = "assignment";
 pub(crate) const INFERENCE: &str = "inference";
 /// Stable code-owned operation name; never derived from a request.
 pub(crate) const FILE: &str = "tool.file";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Stable code-owned operation name; never derived from a request.
 pub(crate) const COMMAND: &str = "tool.command";
 /// Stable code-owned operation name; never derived from a request.
@@ -31,7 +31,7 @@ pub(crate) const ENGINE_EVICTION: &str = "engine.evict";
 pub(crate) const ENGINE_STOP: &str = "engine.stop";
 /// Stable code-owned operation name; never derived from a request.
 pub(crate) const ENGINE_CLEANUP: &str = "engine.cleanup";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Stable code-owned operation name; never derived from a request.
 pub(crate) const GATE: &str = "gate";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -299,7 +299,7 @@ pub(crate) fn finish_adapter<T>(
 
 impl FactoryBackend {
     /// Reads only this existing worker dialog to identify its configured role.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn record_existing_worker(&self, run: &AssignmentRun, worker: &WorkerId) {
         if let Ok(id) = actor(worker.as_str())
             && let Ok(Some(record)) = self.store.get("role_dialog", &id).await

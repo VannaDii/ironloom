@@ -348,14 +348,19 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                         pid: 42,
                         start: Counter::new(8),
                     };
-                    facts.closure =
-                        Some(ironloom_core::CommandCleanupReceipt::LinuxNamespaceGone {
-                            namespace: stage.clone(),
-                        });
+                    let scope = ironloom_core::LinuxCommandScope {
+                        boot: actor("original-boot").unwrap(),
+                        operation: actor("uncommitted-original").unwrap(),
+                        kernel_id: Counter::new(9),
+                    };
+                    facts.closure = Some(ironloom_core::CommandCleanupReceipt::LinuxCgroupEmpty {
+                        scope: scope.clone(),
+                    });
                     Err(OwnedTaskFailure::from_parts(
                         ServiceError::Unavailable,
                         vec![PendingCommandReport {
                             operation: actor("uncommitted-original").unwrap(),
+                            scope: Some(scope),
                             claim,
                             not_started: false,
                             root: Some(root),
@@ -427,8 +432,8 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
             );
             assert_eq!(
                 report.facts.closure,
-                Some(ironloom_core::CommandCleanupReceipt::LinuxNamespaceGone {
-                    namespace: report.stage.clone().unwrap(),
+                Some(ironloom_core::CommandCleanupReceipt::LinuxCgroupEmpty {
+                    scope: report.scope.clone().unwrap(),
                 })
             );
             assert!(

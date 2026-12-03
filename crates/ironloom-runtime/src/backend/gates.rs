@@ -1,28 +1,28 @@
 //! Required gates on exact frozen source, with durable original process ownership and bounded drains.
 use super::*;
 use assignments::{AssignmentRun, stored_run};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use ironloom_core::{
     CommandExecutionFacts, CommandPayloadExit, CommandStopCause, CommandStreamState,
 };
 use ironloom_gates::{GateResult, GateStatus, factory::GateSpec};
 use ironloom_process_graph::factory::{PlanApproval, PlanRevision};
 use ironloom_storage::postgres::dispatch::DispatchLease;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_storage::postgres::paths::{PathAccess, PathArea, PathOperation};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_workers::{output, process, sandbox::Launch};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use sha2::{Digest, Sha256};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::sync::watch;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const GATE_KIND: &str = "gate_execution";
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const NO_EXIT_CODE: i32 = -1;
 
 /// One exact configured required check and its confirmed, bounded observed result.
@@ -95,7 +95,7 @@ struct GateBinding {
     plan: PlanRevision,
     approval: PlanApproval,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct GateExecution {
     claim: DispatchLease,
     binding: GateBinding,
@@ -539,17 +539,7 @@ impl FactoryBackend {
             Operation::Replay(_) => Err(ServiceError::Unavailable),
         }
     }
-    #[cfg(target_os = "macos")]
-    async fn run_required_gate(
-        self: Arc<Self>,
-        _claim: &DispatchLease,
-        _binding: &GateBinding,
-        _spec: &GateSpec,
-        _owner: &owner_lease::LeaseWatch,
-    ) -> OwnedTaskResult<GateResult> {
-        Err(ServiceError::Unavailable.into())
-    }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn run_required_gate(
         self: Arc<Self>,
         claim: &DispatchLease,
@@ -702,7 +692,7 @@ impl FactoryBackend {
                                 claim,
                                 &run,
                                 &key,
-                                (None, None, false),
+                                (None, None, false, None),
                                 None,
                                 events,
                             )
@@ -721,7 +711,7 @@ impl FactoryBackend {
                                     claim,
                                     &run,
                                     &key,
-                                    (None, None, false),
+                                    (None, None, false, None),
                                     None,
                                     events,
                                 )
@@ -739,7 +729,7 @@ impl FactoryBackend {
                                     claim,
                                     &run,
                                     &key,
-                                    (None, None, false),
+                                    (None, None, false, None),
                                     Some(execution),
                                     events,
                                 )
@@ -758,7 +748,7 @@ impl FactoryBackend {
                                     claim,
                                     &run,
                                     &key,
-                                    (Some(&identity), None, false),
+                                    (Some(&identity), None, false, None),
                                     Some(execution),
                                     events,
                                 )
@@ -780,7 +770,7 @@ impl FactoryBackend {
                                         claim,
                                         &run,
                                         &key,
-                                        (Some(&identity), Some(&stage), false),
+                                        (Some(&identity), Some(&stage), false, None),
                                         Some(execution),
                                         events,
                                     )
@@ -881,7 +871,7 @@ impl FactoryBackend {
                             claim,
                             &run,
                             &key,
-                            (Some(&identity), Some(&stage), acknowledged),
+                            (Some(&identity), Some(&stage), acknowledged, None),
                             Some(execution),
                             events,
                         )
@@ -928,7 +918,7 @@ impl FactoryBackend {
         .instrument(span)
         .await
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn observe_gate_result(
         &self,
         claim: &DispatchLease,
@@ -1001,7 +991,7 @@ impl FactoryBackend {
     }
     // Control observations admit no effect. Capture exact metadata under the existing locks, then
     // release them before external permission I/O so the original owner's renewal can progress.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn observe_gate_control(
         &self,
         claim: &DispatchLease,
@@ -1075,7 +1065,7 @@ impl FactoryBackend {
         self.store.observe_claim(claim).await.map_err(database)?;
         Ok(())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn maintain_gate(
         self: Arc<Self>,
         execution: GateExecution,
@@ -1201,7 +1191,7 @@ fn gate_record(
 }
 
 // Presentation never supplies missing payload or collection facts to a workflow gate.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn gate_observation(
     facts: &CommandExecutionFacts,
     accepted_stops: &[CommandStopCause],
@@ -1252,15 +1242,15 @@ fn gate_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironloom_core::{CommandCleanupReceipt, CommandProcessIdentity, CommandStreamError};
+    use ironloom_core::{CommandCleanupReceipt, CommandStreamError, LinuxCommandScope};
     #[test]
     fn gate_result_keeps_missing_exit_failed_output_and_accepted_stop_distinct() {
         let mut facts = CommandExecutionFacts::empty();
-        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: CommandProcessIdentity::Linux {
+        facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: LinuxCommandScope {
                 boot: actor("original-boot").unwrap(),
-                pid: 7,
-                start: Counter::new(3),
+                operation: actor("operation").unwrap(),
+                kernel_id: Counter::new(3),
             },
         });
         facts.stdout.state = CommandStreamState::Complete;

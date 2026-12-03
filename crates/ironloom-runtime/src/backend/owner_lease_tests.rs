@@ -631,7 +631,7 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
                 &claim,
                 &run,
                 &key,
-                (Some(&original_for_task), None, false),
+                (Some(&original_for_task), None, false, None),
                 Some((facts_receive, owner, stop_send)),
                 events,
             )
@@ -801,7 +801,7 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
                 &task_claim,
                 &task_run,
                 &task_key,
-                (Some(&task_root), Some(&task_stage), true),
+                (Some(&task_root), Some(&task_stage), true, None),
                 Some((facts_receive, owner, stop_send)),
                 events,
             )
@@ -877,7 +877,7 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
             &fixture.claim,
             &run,
             &key,
-            (saved.identity.as_ref(), saved.stage.as_ref(), true),
+            (saved.identity.as_ref(), saved.stage.as_ref(), true, None),
             &expected,
             false,
         )
@@ -999,7 +999,7 @@ async fn original_no_spawn_retention_settles_committed_intent_and_replays_but_ne
             &fixture.claim,
             &run,
             &key,
-            (None, None, false),
+            (None, None, false, None),
             None,
             fixture
                 .store
@@ -1027,7 +1027,7 @@ async fn original_no_spawn_retention_settles_committed_intent_and_replays_but_ne
             &fixture.claim,
             &run,
             &missing,
-            (None, None, false),
+            (None, None, false, None),
             None,
             fixture
                 .store

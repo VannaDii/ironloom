@@ -60,9 +60,9 @@ mod remote_providers;
 mod source_access;
 mod source_queries;
 pub use source_access::SourceAccessBinding;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command_readiness;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command_tools;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod finalization;
@@ -181,7 +181,7 @@ pub struct FactoryBackend {
     deferred_resource_source: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_engines: std::sync::Weak<crate::local_engines::LocalEngineOwners>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     command_runner: Option<Arc<ironloom_workers::sandbox::Runner>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -278,7 +278,7 @@ impl FactoryBackend {
             deferred_resource_source: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_engines: std::sync::Weak::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             command_runner: None,
         })
     }
@@ -311,21 +311,10 @@ impl FactoryBackend {
         self
     }
     /// Binds trusted containment executables; construction performs no capability probe or launch.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_command_runner(mut self, runner: Arc<ironloom_workers::sandbox::Runner>) -> Self {
         self.command_runner = Some(runner);
         self
-    }
-    #[cfg(target_os = "macos")]
-    fn start_role_command(
-        self: Arc<Self>,
-        _claim: ironloom_storage::postgres::dispatch::DispatchLease,
-        _run: assignments::AssignmentRun,
-        _dialog: roles::RoleDialog,
-        _call: ironloom_models::factory::ToolInvocation,
-    ) -> tokio::task::JoinHandle<OwnedTaskResult<()>> {
-        // Filesystem confinement alone cannot supply authoritative command-scope closure.
-        tokio::spawn(async { Err(ServiceError::Unavailable.into()) })
     }
     /// Closes transport readers during service shutdown so graceful HTTP draining can finish.
     /// Stops new permission-recovery admission; the owned maintenance task still settles its

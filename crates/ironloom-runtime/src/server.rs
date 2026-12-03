@@ -18,6 +18,8 @@ const OIDC_ENV: &str = "IRONLOOM_OIDC_CONNECTIONS";
 // Selecting the adapter does not establish namespace/seccomp availability.
 #[cfg(target_os = "linux")]
 const PACKAGED_BUBBLEWRAP: &str = "/usr/bin/bwrap";
+#[cfg(target_os = "macos")]
+const SYSTEM_SEATBELT: &str = "/usr/bin/sandbox-exec";
 /// Redacted configuration/dependency failure. Never print connection strings, keys or issuer responses.
 #[derive(Debug, thiserror::Error)]
 #[error("factory service configuration or dependency unavailable")]
@@ -312,6 +314,16 @@ async fn serve_selected(
             ironloom_workers::sandbox::Runner::new(
                 std::env::current_exe().map_err(|_| StartupError)?,
                 PACKAGED_BUBBLEWRAP.into(),
+            )
+            .map_err(|_| StartupError)?,
+        ))
+        .await;
+    #[cfg(target_os = "macos")]
+    let backend = backend
+        .with_qualified_command_runner(Arc::new(
+            ironloom_workers::sandbox::Runner::new(
+                std::env::current_exe().map_err(|_| StartupError)?,
+                SYSTEM_SEATBELT.into(),
             )
             .map_err(|_| StartupError)?,
         ))
@@ -621,8 +633,13 @@ mod tests {
             body: serde_json::json!({}),
         };
         let mut facts = CommandExecutionFacts::empty();
-        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: stage.clone(),
+        let scope = ironloom_core::LinuxCommandScope {
+            boot: ActorId::new("test-boot").unwrap(),
+            operation: ActorId::new("original-operation").unwrap(),
+            kernel_id: Counter::new(9),
+        };
+        facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: scope.clone(),
         });
         facts.stdout.captured = PRIVATE_OUTPUT.to_vec();
         facts.stdout.total_bytes = Counter::new(PRIVATE_OUTPUT.len() as u64);
@@ -633,6 +650,7 @@ mod tests {
         let operation = ActorId::new("original-operation").unwrap();
         let report = PendingCommandReport {
             operation: operation.clone(),
+            scope: Some(scope),
             not_started: false,
             claim: claim.clone(),
             root: Some(root.clone()),

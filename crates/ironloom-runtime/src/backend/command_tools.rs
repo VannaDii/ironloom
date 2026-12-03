@@ -272,7 +272,7 @@ impl FactoryBackend {
         {
             return Err(ServiceError::Conflict);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(context) = current.call_contexts.get(&call.tool_call_id) {
             if let Some(repair) = context.repair.as_deref() {
                 self.require_repair_context(&mut batch, claim, repair)
@@ -548,7 +548,7 @@ impl FactoryBackend {
                 &execution.claim,
                 &execution.run,
                 &execution.key,
-                (None, None, false),
+                (None, None, false, None),
                 None,
                 events,
             )
@@ -687,7 +687,12 @@ impl FactoryBackend {
                 &execution.claim,
                 &execution.run,
                 &execution.key,
-                (original.as_ref(), stage.as_ref(), release_acknowledged),
+                (
+                    original.as_ref(),
+                    stage.as_ref(),
+                    release_acknowledged,
+                    None,
+                ),
                 Some(physical),
                 events,
             )

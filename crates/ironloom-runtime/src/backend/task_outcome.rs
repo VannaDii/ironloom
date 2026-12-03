@@ -1,6 +1,6 @@
 //! Owned task failures retain unpersisted original observations through service teardown.
 use super::ServiceError;
-use ironloom_core::{ActorId, CommandExecutionFacts, CommandProcessIdentity};
+use ironloom_core::{ActorId, CommandExecutionFacts, CommandProcessIdentity, LinuxCommandScope};
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use std::fmt;
 
@@ -14,10 +14,12 @@ pub struct PendingCommandReport {
     /// True only when the original launch never created a Child or execution scope.
     /// This is not a no-scope-after-helper-reap receipt.
     pub not_started: bool,
-    /// Actual original helper identity. None means actual pre-spawn NotStarted, or verified
-    /// same-Child reap before any scope request when identity capture failed; never a live owner.
+    /// Original Linux cgroup retained even when helper creation never occurred.
+    pub scope: Option<LinuxCommandScope>,
+    /// Captured original helper identity, independently absent when capture failed or no helper
+    /// was created. Final cleanup still requires its exact retained platform receipt; never a live owner.
     pub root: Option<CommandProcessIdentity>,
-    /// Actual original execution scope, absent only before spawn or in a proven never-requested case.
+    /// Captured original blocked payload/namespace, independently absent when capture failed.
     pub stage: Option<CommandProcessIdentity>,
     /// Actual trusted original release acknowledgement not yet committed; never resend permission.
     pub release_acknowledged: bool,
@@ -38,7 +40,7 @@ pub struct OwnedTaskFailure {
 }
 impl OwnedTaskFailure {
     /// Retains one final original report without claiming that it was durably committed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn pending(source: ServiceError, report: PendingCommandReport) -> Self {
         Self {
             source,
