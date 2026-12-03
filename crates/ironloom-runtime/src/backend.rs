@@ -63,6 +63,8 @@ pub use source_access::SourceAccessBinding;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command_readiness;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use command_readiness::CommandQualificationFailure;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command_tools;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod finalization;

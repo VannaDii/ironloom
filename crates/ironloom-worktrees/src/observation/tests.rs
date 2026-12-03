@@ -154,3 +154,39 @@ async fn ancestor_swap_cannot_redirect_writes_away_from_the_original_observation
         .expect("the original ancestor swap must notify before the observation deadline")
         .unwrap();
 }
+
+#[tokio::test]
+async fn intentional_finish_joins_cleanly_and_retains_queued_changes() {
+    let temporary = tree();
+    let observation = observe(&temporary).await;
+    assert_eq!(
+        observation.finish().await.unwrap(),
+        super::SourceFinish::Cancelled
+    );
+    let observation = observe(&temporary).await;
+    std::fs::write(
+        temporary.path().join("source/file"),
+        b"changed before finish",
+    )
+    .unwrap();
+    assert_eq!(
+        observation.finish().await.unwrap(),
+        super::SourceFinish::Changed
+    );
+}
+
+#[test]
+fn already_queued_native_change_wins_simultaneous_finish() {
+    let temporary = tree();
+    let root = temporary.path().join("source");
+    let (owner, cancel) = UnixStream::pair().unwrap();
+    let deadline = Instant::now() + TEST_DEADLINE;
+    let mut observer = native::Observation::new(cancel, deadline).unwrap();
+    let directory = open_directory(&root).unwrap();
+    observer.watch(&root, &directory, false, &root).unwrap();
+    observer.retain(directory);
+    // Both notifications are already queued before the original waiter is first entered.
+    std::fs::write(root.join("queued-change"), b"changed").unwrap();
+    drop(owner);
+    assert_eq!(observer.wait(deadline).unwrap(), SourceFinish::Changed);
+}

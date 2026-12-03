@@ -24,6 +24,13 @@ use tracing::{Instrument, instrument::WithSubscriber};
 const GATE_KIND: &str = "gate_execution";
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const NO_EXIT_CODE: i32 = -1;
+// Bounds registration, staging, durable admission and the actual private release ACK together.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const GATE_SETUP_BUDGET: Duration = Duration::from_secs(5);
+// Bounds the source capability beyond the payload timer while graceful/forced cleanup is observed.
+// It never terminates or abandons the original physical cleanup owner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const GATE_SOURCE_FINISH_BUDGET: Duration = Duration::from_secs(10);
 
 /// One exact configured required check and its confirmed, bounded observed result.
 /// A result alone grants no review, source write, integration or delivery permission.
@@ -563,10 +570,14 @@ impl FactoryBackend {
                 self.record_existing_worker(&run, &binding.worker).await;
                 let control = owner_control::OwnedControl::register(&self, claim, &run).await?;
                 let workspace = self.assignment_workspace(claim, &binding.worker).await?;
-                // Register native observation before the initial consuming digest check. Its action
-                // deadline is fixed; lease renewals never prolong source-observation capability.
-                let deadline = std::time::Instant::now()
+                // Register before consuming source. Setup includes the actual release ACK;
+                // neither lease renewals nor delayed persistence extend this fixed capability.
+                let setup_deadline = std::time::Instant::now()
+                    .checked_add(GATE_SETUP_BUDGET)
+                    .ok_or(ServiceError::Unavailable)?;
+                let deadline = setup_deadline
                     .checked_add(Duration::from_millis(spec.timeout_ms.get()))
+                    .and_then(|deadline| deadline.checked_add(GATE_SOURCE_FINISH_BUDGET))
                     .ok_or(ServiceError::Unavailable)?;
                 let source = workspace
                     .observe_source(deadline)
@@ -837,62 +848,88 @@ impl FactoryBackend {
                             .with_current_subscriber(),
                     );
                     // The physical original owner is already retained and responsive while these writes wait.
-                    let release = async {
-                        let mut batch = self.gate_observation_batch(&run).await?;
-                        batch
-                            .process_started(
+                    let release = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(setup_deadline),
+                        async {
+                            let mut batch = self.gate_observation_batch(&run).await?;
+                            batch
+                                .process_started(
+                                    claim,
+                                    &key,
+                                    &owned_process::durable_identity(&identity),
+                                )
+                                .await
+                                .map_err(database)?;
+                            batch
+                                .process_stage(
+                                    claim,
+                                    &key,
+                                    &owned_process::durable_identity(&stage),
+                                )
+                                .await
+                                .map_err(database)?;
+                            (*batch).commit(&body).await.map_err(database)?;
+                            self.require_gate_binding(claim, &binding.worker, binding)
+                                .await?;
+                            let (mut batch, _, current_run) = self
+                                .gate_batch(
+                                    claim,
+                                    &binding.worker,
+                                    &binding.content(),
+                                    Some(binding),
+                                )
+                                .await?;
+                            if !batch
+                                .request_process_release(claim, &key)
+                                .await
+                                .map_err(database)?
+                            {
+                                return Err(ServiceError::Conflict);
+                            }
+                            // Revalidate current business authority after the awaited process/event-head writes.
+                            self.gate_authority_in_batch(
+                                &mut batch,
                                 claim,
-                                &key,
-                                &owned_process::durable_identity(&identity),
+                                &binding.worker,
+                                &binding.content(),
+                                Some(binding),
+                                &current_run,
                             )
-                            .await
-                            .map_err(database)?;
-                        batch
-                            .process_stage(claim, &key, &owned_process::durable_identity(&stage))
-                            .await
-                            .map_err(database)?;
-                        (*batch).commit(&body).await.map_err(database)?;
-                        self.require_gate_binding(claim, &binding.worker, binding)
                             .await?;
-                        let (mut batch, _, current_run) = self
-                            .gate_batch(claim, &binding.worker, &binding.content(), Some(binding))
-                            .await?;
-                        if !batch
-                            .request_process_release(claim, &key)
-                            .await
-                            .map_err(database)?
-                        {
-                            return Err(ServiceError::Conflict);
-                        }
-                        // Revalidate current business authority after the awaited process/event-head writes.
-                        self.gate_authority_in_batch(
-                            &mut batch,
-                            claim,
-                            &binding.worker,
-                            &binding.content(),
-                            Some(binding),
-                            &current_run,
-                        )
-                        .await?;
-                        batch.require_dispatch(claim).await.map_err(database)?;
-                        if !batch
-                            .session_active(&current_run.origin_session.session_id)
-                            .await
-                            .map_err(database)?
-                        {
-                            return Err(forbidden());
-                        }
-                        owner.require_active()?;
-                        (*batch).commit(&body).await.map_err(database)?;
-                        owner.require_active()?;
-                        owned_process::release_payload(&mut execution.release).await
-                    }
+                            batch.require_dispatch(claim).await.map_err(database)?;
+                            if !batch
+                                .session_active(&current_run.origin_session.session_id)
+                                .await
+                                .map_err(database)?
+                            {
+                                return Err(forbidden());
+                            }
+                            owner.require_active()?;
+                            (*batch).commit(&body).await.map_err(database)?;
+                            owner.require_active()?;
+                            owned_process::release_payload(&mut execution.release).await
+                        },
+                    )
                     .await;
+                    let release = match release {
+                        Ok(result) => result,
+                        Err(_) => {
+                            owned_process::request_stop(
+                                &execution.stop,
+                                CommandStopCause::ControlFailure,
+                            );
+                            Err(ServiceError::Unavailable)
+                        }
+                    };
                     let acknowledged = matches!(release, Ok(true));
                     if !acknowledged {
                         owned_process::request_stop(
                             &execution.stop,
-                            CommandStopCause::AuthorityLoss,
+                            if matches!(release, Err(ServiceError::Unavailable)) {
+                                CommandStopCause::PersistenceFailure
+                            } else {
+                                CommandStopCause::AuthorityLoss
+                            },
                         );
                     }
                     let observed = self
@@ -1104,7 +1141,7 @@ impl FactoryBackend {
         self: Arc<Self>,
         execution: GateExecution,
         mut control: owner_control::OwnedControl,
-        mut source: ironloom_worktrees::observation::SourceObservation,
+        source: ironloom_worktrees::observation::SourceObservation,
         cancel: watch::Sender<Option<CommandStopCause>>,
         mut facts: watch::Receiver<CommandExecutionFacts>,
         mut done: watch::Receiver<bool>,
@@ -1128,8 +1165,15 @@ impl FactoryBackend {
         let mut dirty = true;
         let mut stopping = false;
         let mut source_changed = false;
+        let mut source = Some(source);
         let mut physically_closed = facts.borrow().closure.is_some();
         loop {
+            if physically_closed && let Some(observation) = source.take() {
+                source_changed |= !matches!(
+                    observation.finish().await,
+                    Ok(ironloom_worktrees::observation::SourceFinish::Cancelled)
+                );
+            }
             if dirty && !stopping && !physically_closed {
                 dirty = false;
                 // Only a superseded read-only observation is cancelled. Admitted cancellation,
@@ -1152,7 +1196,7 @@ impl FactoryBackend {
                 },
                 changed=done.changed()=>{if changed.is_err(){owned_process::request_stop(&cancel, CommandStopCause::AuthorityLoss);}break;},
                 _=owner.lost(), if !stopping=>true,
-                _=source.changed(), if !source_changed => {
+                _=async { match source.as_mut() {Some(source)=>source.changed().await,None=>std::future::pending().await} }, if !source_changed => {
                     source_changed=true;
                     let service=self.clone(); let original=claim.clone(); let binding=binding.clone();
                     work.push(async move { let _=service.invalidate_observed_source(&original,&binding.worker,&binding.content()).await; Work::Invalidated }.boxed());
@@ -1194,8 +1238,13 @@ impl FactoryBackend {
         // source-invalidation write before settling the same original process rows.
         drop(guard);
         while work.next().await.is_some() {}
-        let close_failed = source.close().await.is_err();
-        source_changed || close_failed
+        if let Some(source) = source {
+            source_changed |= !matches!(
+                source.finish().await,
+                Ok(ironloom_worktrees::observation::SourceFinish::Cancelled)
+            );
+        }
+        source_changed
     }
 }
 fn gate_key(binding: &GateBinding, spec: &GateSpec) -> Result<ActorId, ServiceError> {

@@ -1,4 +1,4 @@
-use super::WorkspaceError;
+use super::{SourceFinish, WorkspaceError};
 use nix::{
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor},
@@ -85,31 +85,32 @@ impl Observation {
         self.files.push(file);
     }
 
-    pub(super) fn wait(self, deadline: Instant) -> Result<(), WorkspaceError> {
+    pub(super) fn wait(self, deadline: Instant) -> Result<SourceFinish, WorkspaceError> {
+        let mut finishing = false;
         loop {
             let mut descriptors = [
                 PollFd::new(self.source.as_fd(), PollFlags::POLLIN),
                 PollFd::new(self.cancel.as_fd(), PollFlags::POLLIN),
             ];
-            // This is an OS notification wait, not a repeated source/status query. A wake for an
-            // unrelated sibling directory entry is consumed without scanning or revalidation.
+            // Finish consumes queued native notifications before cancellation. Unrelated sibling
+            // entries may require another native read; the original absolute deadline still bounds it.
             if poll(&mut descriptors, timeout(deadline)?).map_err(|_| WorkspaceError)? == 0 {
                 return Err(WorkspaceError);
             }
-            if descriptors[1]
-                .revents()
-                .is_none_or(|flags| !flags.is_empty())
+            let source_flags = descriptors[0].revents().ok_or(WorkspaceError)?;
+            let cancel_flags = descriptors[1].revents().ok_or(WorkspaceError)?;
+            if source_flags
+                .intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+                || cancel_flags.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL)
             {
                 return Err(WorkspaceError);
             }
-            let flags = descriptors[0].revents().ok_or(WorkspaceError)?;
-            if flags.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
-                return Err(WorkspaceError);
-            }
-            if !flags.contains(PollFlags::POLLIN) {
-                return Err(WorkspaceError);
-            }
-            let events = self.source.read_events().map_err(|_| WorkspaceError)?;
+            finishing |= cancel_flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP);
+            let events = match self.source.read_events() {
+                Ok(events) => events,
+                Err(nix::errno::Errno::EAGAIN) if finishing => return Ok(SourceFinish::Cancelled),
+                Err(_) => return Err(WorkspaceError),
+            };
             if events.is_empty() {
                 return Err(WorkspaceError);
             }
@@ -123,7 +124,7 @@ impl Observation {
                 {
                     continue;
                 }
-                return Ok(());
+                return Ok(SourceFinish::Changed);
             }
         }
     }
@@ -172,12 +173,13 @@ mod tests {
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
+        // A simultaneously queued finish request must not hide the overflow error.
+        drop(owner);
         let started = Instant::now();
         assert!(observation.wait(deadline).is_err());
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "overflow must deny, not wait for the deadline"
         );
-        drop(owner);
     }
 }

@@ -26,6 +26,16 @@ mod native;
 #[path = "observation/macos.rs"]
 mod native;
 
+/// Result of intentionally finishing the same native source observer.
+/// This is a finite notification drain, not a filesystem absence or immutability proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceFinish {
+    /// A relevant source event was retained before intentional cancellation completed.
+    Changed,
+    /// The original waiter joined after clean intentional cancellation.
+    Cancelled,
+}
+
 /// One native observation, retaining the original watched objects until change, error or closure.
 ///
 /// `changed` latches its first result. An error, deadline or missing notification capability must
@@ -33,9 +43,9 @@ mod native;
 /// the bounded owned waiter. This type neither freezes source nor authorizes any process effect.
 pub struct SourceObservation {
     cancel: Option<UnixStream>,
-    receiver: oneshot::Receiver<Result<(), WorkspaceError>>,
+    receiver: oneshot::Receiver<Result<SourceFinish, WorkspaceError>>,
     waiter: Option<JoinHandle<()>>,
-    result: Option<Result<(), WorkspaceError>>,
+    result: Option<Result<SourceFinish, WorkspaceError>>,
 }
 
 impl SourceObservation {
@@ -84,11 +94,31 @@ impl SourceObservation {
     /// Awaits and retains the first relevant native change, or a fail-closed observation error.
     /// Cancellation of this future does not lose an already queued native notification.
     pub async fn changed(&mut self) -> Result<(), WorkspaceError> {
-        if let Some(result) = self.result {
-            return result;
+        let result = match self.result {
+            Some(result) => result,
+            None => {
+                let result = (&mut self.receiver).await.unwrap_or(Err(WorkspaceError));
+                self.result = Some(result);
+                result
+            }
+        };
+        match result {
+            Ok(SourceFinish::Changed) => Ok(()),
+            Ok(SourceFinish::Cancelled) | Err(_) => Err(WorkspaceError),
         }
-        let result = (&mut self.receiver).await.unwrap_or(Err(WorkspaceError));
-        self.result = Some(result);
+    }
+
+    /// Intentionally finishes and joins this observer, retaining queued source/error events.
+    /// Native source events take precedence over cancellation; no replacement observer is created.
+    pub async fn finish(mut self) -> Result<SourceFinish, WorkspaceError> {
+        self.cancel.take();
+        let result = match self.result {
+            Some(result) => result,
+            None => (&mut self.receiver).await.unwrap_or(Err(WorkspaceError)),
+        };
+        if let Some(waiter) = self.waiter.take() {
+            waiter.await.map_err(|_| WorkspaceError)?;
+        }
         result
     }
 

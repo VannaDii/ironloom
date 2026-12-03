@@ -12,8 +12,8 @@ pub struct PendingCommandReport {
     pub operation: ActorId,
     /// Original node, instance, assignment and fence, independent of current authority.
     pub claim: DispatchLease,
-    /// True only when the original launch never created a Child or execution scope.
-    /// This is not a no-scope-after-helper-reap receipt.
+    /// True only when no Child/enrollment occurred and no newly allocated scope survives.
+    /// A fully bound scope still requires its exact cleanup receipt; this never represents helper reap.
     pub not_started: bool,
     /// Original incomplete Linux allocation still owned after exact removal failed.
     /// When present, no process/scope/receipt/release or NotStarted fact is asserted.

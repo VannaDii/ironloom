@@ -25,37 +25,64 @@ const SYSTEM_SEATBELT: &str = "/usr/bin/sandbox-exec";
 #[error("factory service configuration or dependency unavailable")]
 pub struct StartupError;
 /// Redacted service teardown failure retaining original observations not committed to storage.
-/// All owned execution joins finish before this value reaches the service caller.
+/// Started execution joins finish before this reaches the caller; incomplete pre-helper
+/// allocations remain explicitly owned here rather than becoming fictitious process reports.
 pub struct ServiceTeardown {
     pending: Vec<crate::backend::PendingCommandReport>,
+    #[cfg(target_os = "linux")]
+    allocations: Vec<ironloom_workers::sandbox::PartialAllocation>,
 }
 impl ServiceTeardown {
-    /// Borrows final original reports without granting workflow or resource-release authority.
+    /// Borrows original reports without granting workflow or resource-release authority.
     pub fn pending_reports(&self) -> &[crate::backend::PendingCommandReport] {
         &self.pending
     }
-    /// Transfers final uncommitted observations to the actual service caller.
-    pub fn into_pending_reports(self) -> Vec<crate::backend::PendingCommandReport> {
-        self.pending
+    /// Transfers uncommitted reports while retaining any other owned startup cleanup.
+    pub fn take_pending_reports(&mut self) -> Vec<crate::backend::PendingCommandReport> {
+        std::mem::take(&mut self.pending)
+    }
+    /// Transfers actual unfinished startup allocations without granting cleanup authority elsewhere.
+    #[cfg(target_os = "linux")]
+    pub fn take_allocations(&mut self) -> Vec<ironloom_workers::sandbox::PartialAllocation> {
+        std::mem::take(&mut self.allocations)
+    }
+    #[cfg(target_os = "linux")]
+    fn allocation(allocation: ironloom_workers::sandbox::PartialAllocation) -> Self {
+        Self {
+            pending: Vec::new(),
+            allocations: vec![allocation],
+        }
     }
 }
 impl From<StartupError> for ServiceTeardown {
     fn from(_: StartupError) -> Self {
         Self {
             pending: Vec::new(),
+            #[cfg(target_os = "linux")]
+            allocations: Vec::new(),
         }
     }
 }
 impl std::fmt::Debug for ServiceTeardown {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ServiceTeardown")
+        let mut summary = formatter.debug_struct("ServiceTeardown");
+        #[cfg(target_os = "linux")]
+        summary.field("unfinished_allocations", &self.allocations.len());
+        summary
             .field("uncommitted_reports", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
 impl std::fmt::Display for ServiceTeardown {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(target_os = "linux")]
+        return write!(
+            formatter,
+            "factory service unavailable; {} original reports and {} startup allocations remain unsettled",
+            self.pending.len(),
+            self.allocations.len()
+        );
+        #[cfg(not(target_os = "linux"))]
         write!(
             formatter,
             "factory service unavailable; {} original execution reports remain uncommitted",
@@ -74,6 +101,8 @@ fn merge_teardown(
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(mut left), Err(right)) => {
             left.pending.extend(right.pending);
+            #[cfg(target_os = "linux")]
+            left.allocations.extend(right.allocations);
             Err(left)
         }
     }
@@ -83,6 +112,8 @@ fn dispatch_teardown(joined: crate::backend::DispatchTeardown) -> Result<(), Ser
     if joined.result.is_err() || !joined.pending.is_empty() {
         Err(ServiceTeardown {
             pending: joined.pending,
+            #[cfg(target_os = "linux")]
+            allocations: Vec::new(),
         })
     } else {
         Ok(())
@@ -325,9 +356,22 @@ async fn serve_selected(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let backend = match command_runner {
         Some(runner) => {
-            backend
+            match backend
                 .with_qualified_command_runner(Arc::new(runner))
                 .await
+            {
+                Ok(backend) => backend,
+                Err(error) => {
+                    authority.close_grant_reader().await;
+                    #[cfg(target_os = "linux")]
+                    return Err(ServiceTeardown::allocation(error.allocation));
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = error;
+                        return Err(StartupError.into());
+                    }
+                }
+            }
         }
         None => backend,
     };
@@ -667,12 +711,12 @@ mod tests {
             result: Err(ironloom_service::factory::ServiceError::Unavailable),
             pending: vec![report],
         });
-        let error = merge_teardown(Err(StartupError.into()), dispatch).unwrap_err();
+        let mut error = merge_teardown(Err(StartupError.into()), dispatch).unwrap_err();
         assert_eq!(error.pending_reports().len(), 1);
         let redacted = format!("{error:?} {error}");
         assert!(!redacted.contains(std::str::from_utf8(PRIVATE_OUTPUT).unwrap()));
         assert!(!redacted.contains(operation.as_str()));
-        let mut reports = error.into_pending_reports();
+        let mut reports = error.take_pending_reports();
         let original = reports.pop().unwrap();
         assert!(
             reports.is_empty(),

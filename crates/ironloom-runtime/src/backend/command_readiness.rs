@@ -18,33 +18,49 @@ const ARTIFACT_AREA: &str = "qualification";
 // Both writes use the same shell builtin. The outside target exists before this launch.
 const QUALIFICATION_SCRIPT: &str = "if ! printf allowed > allowed/inside; then exit 1; fi; if (printf overwrite > \"$1\") 2>/dev/null; then exit 1; fi; printf qualified";
 
+/// Exceptional startup cleanup failure retaining its actual original Linux allocation.
+/// Ordinary unavailable capabilities still leave command admission false and administration usable.
+pub struct CommandQualificationFailure {
+    #[cfg(target_os = "linux")]
+    pub(crate) allocation: ironloom_workers::sandbox::PartialAllocation,
+}
+impl std::fmt::Debug for CommandQualificationFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("command qualification cleanup incomplete")
+    }
+}
+
 impl FactoryBackend {
     /// Binds the selected trusted command runner and qualifies it once with neutral owned paths.
     /// Readiness requires actual allowed/denied filesystem behavior and matching process cleanup.
-    /// Failure leaves command admission unavailable while configuration/admin access remains usable.
+    /// Ordinary failure leaves commands unavailable while configuration/admin remains usable.
+    /// An unremovable original allocation returns its typed cleanup owner to service startup.
     /// This never initializes models, devices, user assignments or another recurring service.
-    pub async fn with_qualified_command_runner(mut self, runner: Arc<Runner>) -> Self {
+    pub async fn with_qualified_command_runner(
+        mut self,
+        runner: Arc<Runner>,
+    ) -> Result<Self, CommandQualificationFailure> {
         self.infrastructure.sandbox_available = tokio::spawn(
             qualify(runner.clone())
                 .in_current_span()
                 .with_current_subscriber(),
         )
         .await
-        .unwrap_or(false);
+        .unwrap_or(Ok(false))?;
         self.command_runner = Some(runner);
-        self
+        Ok(self)
     }
 }
 
-async fn qualify(runner: Arc<Runner>) -> bool {
+async fn qualify(runner: Arc<Runner>) -> Result<bool, CommandQualificationFailure> {
     let Ok(scratch) = tempfile::Builder::new()
         .prefix("ironloom-command-readiness-")
         .tempdir()
     else {
-        return false;
+        return Ok(false);
     };
     let Ok(root) = scratch.path().canonicalize() else {
-        return false;
+        return Ok(false);
     };
     let workspace = root.join("workspace");
     let artifacts = root.join("artifacts");
@@ -53,16 +69,16 @@ async fn qualify(runner: Arc<Runner>) -> bool {
         || std::fs::create_dir_all(artifacts.join(ARTIFACT_AREA)).is_err()
         || std::fs::write(&outside, PRESERVED_CONTENT).is_err()
     {
-        return false;
+        return Ok(false);
     }
     let Some(outside_argument) = outside.to_str() else {
-        return false;
+        return Ok(false);
     };
     let Ok(assignment_id) = AssignmentId::new("sandbox-readiness") else {
-        return false;
+        return Ok(false);
     };
     let Ok(worker_id) = WorkerId::new("sandbox-readiness") else {
-        return false;
+        return Ok(false);
     };
     let Ok(paths) = WorkerPaths::new(WorkerPathsData {
         assignment_id,
@@ -71,7 +87,7 @@ async fn qualify(runner: Arc<Runner>) -> bool {
         write_directories: vec![ALLOWED_DIRECTORY.into()],
         artifact_area: ARTIFACT_AREA.into(),
     }) else {
-        return false;
+        return Ok(false);
     };
     let Ok(launch) = Launch::new(
         workspace.clone(),
@@ -85,19 +101,26 @@ async fn qualify(runner: Arc<Runner>) -> bool {
             outside_argument.into(),
         ],
     ) else {
-        return false;
+        return Ok(false);
     };
     #[cfg(target_os = "linux")]
     let scope = {
         let Ok(operation) =
             ironloom_core::ActorId::new(format!("sandbox-readiness-{}", uuid::Uuid::new_v4()))
         else {
-            return false;
+            return Ok(false);
         };
-        let Ok(scope) = runner.create_scope(&operation) else {
-            return false;
-        };
-        scope
+        match runner.create_scope(&operation) {
+            Ok(scope) => scope,
+            Err(failure) => {
+                if let Some(mut allocation) = failure.into_allocation()
+                    && allocation.try_remove().is_err()
+                {
+                    return Err(CommandQualificationFailure { allocation });
+                }
+                return Ok(false);
+            }
+        }
     };
     #[cfg(target_os = "linux")]
     let scope_identity = Some(scope.identity().clone());
@@ -125,26 +148,26 @@ async fn qualify(runner: Arc<Runner>) -> bool {
             {
                 let _ = failure;
             }
-            return false;
+            return Ok(false);
         }
     };
     let Some(original) = pending.original_identity().cloned() else {
         let execution = pending.abort(None, CommandStopCause::ControlFailure);
         let _ = execution.finished.await;
-        return false;
+        return Ok(false);
     };
     let stage = match owned_process::stage_command(&mut pending, &original).await {
         Ok(stage) => stage,
         Err(_) => {
             stop_unreleased(pending, &original).await;
-            return false;
+            return Ok(false);
         }
     };
     let observation = match pending.take_namespace_exit(&stage) {
         Ok(observation) => observation,
         Err(_) => {
             stop_unreleased(pending, &original).await;
-            return false;
+            return Ok(false);
         }
     };
     let (sink, chunks) = output::channel();
@@ -164,9 +187,9 @@ async fn qualify(runner: Arc<Runner>) -> bool {
             .send_replace(Some(CommandStopCause::ControlFailure));
     }
     let Ok(facts) = execution.finished.await else {
-        return false;
+        return Ok(false);
     };
-    released
+    Ok(released
         && owned_process::command_succeeded(&facts, &[])
         && match &facts.closure {
             Some(CommandCleanupReceipt::MacBestEffortObserved { helper, payload }) => {
@@ -183,7 +206,7 @@ async fn qualify(runner: Arc<Runner>) -> bool {
             &workspace.join(ALLOWED_DIRECTORY).join("inside"),
             ALLOWED_CONTENT,
         )
-        && exact_content(&outside, PRESERVED_CONTENT)
+        && exact_content(&outside, PRESERVED_CONTENT))
 }
 
 fn exact_content(path: &Path, expected: &str) -> bool {

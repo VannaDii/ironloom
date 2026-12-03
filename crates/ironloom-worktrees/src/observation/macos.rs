@@ -1,4 +1,4 @@
-use super::WorkspaceError;
+use super::{SourceFinish, WorkspaceError};
 use nix::{
     fcntl::{FcntlArg, FdFlag, fcntl},
     sys::{
@@ -100,10 +100,12 @@ impl Observation {
         self.files.push(file);
     }
 
-    pub(super) fn wait(self, deadline: Instant) -> Result<(), WorkspaceError> {
+    pub(super) fn wait(self, deadline: Instant) -> Result<SourceFinish, WorkspaceError> {
         let timeout = deadline
             .checked_duration_since(Instant::now())
             .ok_or(WorkspaceError)?;
+        // One cancel registration plus at least one queued vnode/error event can be returned
+        // together, so cancellation cannot hide an already queued source notification.
         let mut events = [KEvent::new(
             0,
             EventFilter::EVFILT_USER,
@@ -111,7 +113,7 @@ impl Observation {
             FilterFlag::empty(),
             0,
             0,
-        )];
+        ); 2];
         let count = self
             .queue
             .kevent(
@@ -120,14 +122,18 @@ impl Observation {
                 Some(*TimeSpec::from_duration(timeout).as_ref()),
             )
             .map_err(|_| WorkspaceError)?;
-        if count != 1
-            || events[0].udata() == CANCEL
-            || events[0].flags().contains(EvFlags::EV_ERROR)
+        if count == 0
+            || events[..count]
+                .iter()
+                .any(|event| event.flags().contains(EvFlags::EV_ERROR))
         {
             return Err(WorkspaceError);
         }
-        // Parent vnode writes conservatively invalidate: unlike inotify, kqueue supplies no child
-        // filename here. Never guess that the original root still occupies the same directory.
-        Ok(())
+        // Parent vnode writes conservatively invalidate: kqueue supplies no child filename.
+        if events[..count].iter().any(|event| event.udata() != CANCEL) {
+            Ok(SourceFinish::Changed)
+        } else {
+            Ok(SourceFinish::Cancelled)
+        }
     }
 }

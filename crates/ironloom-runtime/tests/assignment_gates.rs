@@ -288,7 +288,6 @@ struct Fixture {
     #[cfg(target_os = "linux")]
     auth: Arc<AuthenticationBackend>,
     store: Store,
-    #[cfg(target_os = "linux")]
     pool: sqlx::PgPool,
     grants: Arc<Grants>,
     session: AuthenticatedSession,
@@ -300,6 +299,8 @@ struct Fixture {
     name: String,
 }
 struct Case {
+    #[cfg(target_os = "macos")]
+    conversation: ConversationId,
     claim: ironloom_storage::postgres::dispatch::DispatchLease,
     worker: WorkerId,
     content: SourceValidationContent,
@@ -377,7 +378,10 @@ impl Fixture {
             .unwrap();
         // Source observation rejects aliased ancestors; macOS TMPDIR may start at /var.
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        #[cfg(target_os = "linux")]
         let helper = root.path().join("scripted-gate-helper");
+        #[cfg(target_os = "macos")]
+        let helper = std::path::PathBuf::from(env!("CARGO_BIN_EXE_ironloom"));
         #[cfg(target_os = "linux")]
         {
             // Count original launches without consuming any trusted control bytes/FDs.
@@ -412,6 +416,17 @@ impl Fixture {
             )
             .unwrap(),
         ));
+        #[cfg(target_os = "macos")]
+        let backend = backend
+            .with_qualified_command_runner(Arc::new(
+                ironloom_workers::sandbox::Runner::new(
+                    helper.clone(),
+                    "/usr/bin/sandbox-exec".into(),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
         let backend = Arc::new(backend);
         let credential=backend.credential(session.clone(),decode(json!({"command_id":"credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture","secret":{"type":"token","value":"inert fixture material"},"grantee":null,"permissions":[],"revoke":false}))).await.unwrap().unwrap().credential_id.clone();
         backend.configure(session.clone(),decode(json!({"command_id":"setup","project_id":null,"expected_revision":"1","changes":{"setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}}}))).await.unwrap();
@@ -477,7 +492,6 @@ impl Fixture {
             #[cfg(target_os = "linux")]
             auth,
             store,
-            #[cfg(target_os = "linux")]
             pool,
             grants,
             session,
@@ -602,6 +616,8 @@ impl Fixture {
             .await
             .unwrap();
         Case {
+            #[cfg(target_os = "macos")]
+            conversation: conversation.session.conversation_id.clone(),
             claim,
             worker,
             content,
@@ -613,7 +629,6 @@ impl Fixture {
             .map(|s| s.lines().count())
             .unwrap_or(0)
     }
-    #[cfg(target_os = "linux")]
     async fn released(&self, count: usize) {
         use ironloom_storage::postgres::changes::ChangeScope;
         let mut events = self
@@ -630,7 +645,6 @@ impl Fixture {
             }
         }).await.expect("the original staged child must actually acknowledge its one-shot release");
     }
-    #[cfg(target_os = "linux")]
     async fn observation(&self, case: &Case) -> (ActorId, ironloom_storage::postgres::Record) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -662,6 +676,239 @@ impl Fixture {
         drop(self.root);
     }
 }
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; actual Mac startup qualification and public gates, no model execution"]
+async fn native_gate_qualification_preserves_results_timeout_and_current_source_authority() {
+    let fixture = Box::pin(Fixture::open()).await;
+    let ready = fixture
+        .backend
+        .configuration(fixture.session.clone(), Some(fixture.project.clone()))
+        .await
+        .unwrap();
+    assert!(
+        ready.execution_ready,
+        "the actual selected production runner must qualify"
+    );
+    let success = Box::pin(fixture.case(
+        "native-success",
+        "printf gate-ok; printf gate-error >&2",
+        10_000,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let result = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(
+            success.claim.clone(),
+            success.worker.clone(),
+            success.content.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(result.passed());
+    assert_eq!(result.gates()[0].result().stdout, "gate-ok");
+    assert_eq!(result.gates()[0].result().stderr, "gate-error");
+    let (key, saved) = fixture.observation(&success).await;
+    let process = fixture.store.process(&key).await.unwrap().unwrap();
+    assert!(process.settled());
+    assert_eq!(
+        process.facts.payload,
+        Some(CommandPayloadExit::Code { code: 0 })
+    );
+    assert!(
+        matches!(&process.facts.closure, Some(CommandCleanupReceipt::MacBestEffortObserved {helper, payload}) if Some(helper)==process.identity.as_ref() && payload.as_ref()==process.stage.as_ref())
+    );
+    assert!(
+        fixture
+            .backend
+            .clone()
+            .run_assignment_gates(
+                success.claim.clone(),
+                success.worker.clone(),
+                success.content.clone()
+            )
+            .await
+            .unwrap()
+            .passed()
+    );
+    assert_eq!(fixture.observation(&success).await.1.body, saved.body);
+    assert_eq!(
+        fixture.store.process(&key).await.unwrap().unwrap().identity,
+        process.identity
+    );
+
+    let timeout = Box::pin(fixture.case(
+        "native-timeout",
+        "printf started; /bin/sleep 30",
+        500,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let result = fixture
+        .backend
+        .clone()
+        .run_assignment_gates(
+            timeout.claim.clone(),
+            timeout.worker.clone(),
+            timeout.content.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!result.passed());
+    let (key, saved) = fixture.observation(&timeout).await;
+    assert_eq!(saved.body["outcome"]["timed_out"], true);
+    assert!(
+        fixture
+            .store
+            .process(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .settled()
+    );
+
+    let drifted = Box::pin(fixture.case(
+        "native-source-loss",
+        "printf held; /bin/sleep 30",
+        40_000,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let running = tokio::spawn({
+        let backend = fixture.backend.clone();
+        let claim = drifted.claim.clone();
+        let worker = drifted.worker.clone();
+        let content = drifted.content.clone();
+        async move { backend.run_assignment_gates(claim, worker, content).await }
+    });
+    fixture.released(3).await;
+    std::fs::write(&drifted.source, b"changed during native gate").unwrap();
+    assert!(running.await.unwrap().is_err());
+    let (key, saved) = fixture.observation(&drifted).await;
+    assert_eq!(saved.body["outcome"]["result"]["status"], "failed");
+    assert!(
+        fixture
+            .store
+            .process(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .settled()
+    );
+    assert!(
+        fixture
+            .backend
+            .clone()
+            .run_assignment_gates(
+                drifted.claim.clone(),
+                drifted.worker.clone(),
+                drifted.content.clone()
+            )
+            .await
+            .is_err()
+    );
+    let cancelled = Box::pin(fixture.case(
+        "native-cancel",
+        "printf held; /bin/sleep 30",
+        40_000,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let running = tokio::spawn({
+        let backend = fixture.backend.clone();
+        let claim = cancelled.claim.clone();
+        let worker = cancelled.worker.clone();
+        let content = cancelled.content.clone();
+        async move { backend.run_assignment_gates(claim, worker, content).await }
+    });
+    fixture.released(4).await;
+    let current = fixture
+        .backend
+        .snapshot(fixture.session.clone(), cancelled.conversation.clone())
+        .await
+        .unwrap();
+    fixture
+        .backend
+        .command(
+            fixture.session.clone(),
+            decode(json!({
+                "command_id":"cancel-native-gate", "project_id":fixture.project,
+                "expected_revision":current.revision, "action":{"type":"control","data":{
+                    "assignment_id":cancelled.claim.assignment_id,"action":"cancel"
+                }}
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(running.await.unwrap().is_err());
+    let (key, saved) = fixture.observation(&cancelled).await;
+    assert_eq!(saved.body["outcome"]["cancelled"], true);
+    assert!(
+        fixture
+            .store
+            .process(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .settled()
+    );
+
+    let expired = Box::pin(fixture.case(
+        "native-lease-loss",
+        "printf held; /bin/sleep 30",
+        40_000,
+        Duration::from_secs(30),
+    ))
+    .await;
+    let running = tokio::spawn({
+        let backend = fixture.backend.clone();
+        let claim = expired.claim.clone();
+        let worker = expired.worker.clone();
+        let content = expired.content.clone();
+        async move { backend.run_assignment_gates(claim, worker, content).await }
+    });
+    fixture.released(5).await;
+    let confirmed = fixture.store.observe_claim(&expired.claim).await.unwrap();
+    fixture
+        .store
+        .renew_claim(&confirmed.claim, Duration::from_millis(20))
+        .await
+        .unwrap();
+    assert!(running.await.unwrap().is_err());
+    let (key, saved) = fixture.observation(&expired).await;
+    assert_eq!(saved.body["outcome"]["cancelled"], true);
+    let process = fixture.store.process(&key).await.unwrap().unwrap();
+    assert!(process.settled());
+    assert!(
+        matches!(&process.facts.closure,Some(CommandCleanupReceipt::MacBestEffortObserved {helper,payload}) if Some(helper)==process.identity.as_ref() && payload.as_ref()==process.stage.as_ref())
+    );
+    let held: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ironloom.file_owners WHERE assignment_id=$1")
+            .bind(expired.claim.assignment_id.as_str())
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        held, 0,
+        "historical exact cleanup releases only its own paths after lease loss"
+    );
+    assert!(
+        fixture
+            .backend
+            .clone()
+            .run_assignment_gates(
+                expired.claim.clone(),
+                expired.worker.clone(),
+                expired.content.clone()
+            )
+            .await
+            .is_err()
+    );
+    fixture.close().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and approved GNU namespace fixture; no model execution"]

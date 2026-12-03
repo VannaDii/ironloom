@@ -396,12 +396,12 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                 result.is_err(),
                 "original registration error must be retained after cleanup"
             );
-            let error = result.err().unwrap();
+            let mut error = result.err().unwrap();
             assert_eq!(error.pending_reports().len(), 1);
             let redacted = format!("{error:?} {error}");
             assert!(!redacted.contains("private retained output"));
             assert!(!redacted.contains("uncommitted-original"));
-            let mut reports = error.into_pending_reports();
+            let mut reports = error.take_pending_reports();
             let report = reports.pop().unwrap();
             assert!(
                 reports.is_empty(),
