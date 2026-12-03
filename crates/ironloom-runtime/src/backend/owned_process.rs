@@ -365,6 +365,8 @@ impl FactoryBackend {
                 return Err(super::OwnedTaskFailure::pending(
                     error,
                     super::PendingCommandReport {
+                        #[cfg(target_os = "linux")]
+                        allocation: None,
                         operation: key.clone(),
                         not_started,
                         claim: claim.clone(),
@@ -401,6 +403,8 @@ impl FactoryBackend {
                             };
                             complete_original_observation(&mut root, &mut stage, &mut scope, identities.2, not_started, &facts, true)?;
                             return Err(super::OwnedTaskFailure::pending(ServiceError::Unavailable, super::PendingCommandReport {
+                        #[cfg(target_os = "linux")]
+                        allocation: None,
                                 operation: key.clone(), not_started, claim: claim.clone(), root, stage, scope, release_acknowledged: identities.2, facts,
                             }));
                         }
@@ -426,7 +430,18 @@ impl FactoryBackend {
         let (claim, run, key) = original;
         let scope = match runner.create_scope(key) {
             Ok(scope) => scope,
-            Err(_) => {
+            Err(failure) => {
+                // None means no surviving NEW allocation from this call, never absence of
+                // a pre-existing same-name scope. The immutable intent prevents redispatch.
+                if let Some(mut allocation) = failure.into_allocation()
+                    && allocation.try_remove().is_err()
+                {
+                    return Err(super::OwnedTaskFailure::allocation(
+                        key.clone(),
+                        claim.clone(),
+                        allocation,
+                    ));
+                }
                 self.retain_command_observations(
                     claim,
                     run,

@@ -652,6 +652,8 @@ mod tests {
         };
         let operation = ActorId::new("original-operation").unwrap();
         let report = PendingCommandReport {
+            #[cfg(target_os = "linux")]
+            allocation: None,
             operation: operation.clone(),
             scope: Some(scope),
             not_started: false,

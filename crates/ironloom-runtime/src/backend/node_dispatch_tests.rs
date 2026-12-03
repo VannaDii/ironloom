@@ -359,6 +359,8 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
                     Err(OwnedTaskFailure::from_parts(
                         ServiceError::Unavailable,
                         vec![PendingCommandReport {
+                            #[cfg(target_os = "linux")]
+                            allocation: None,
                             operation: actor("uncommitted-original").unwrap(),
                             scope: Some(scope),
                             claim,

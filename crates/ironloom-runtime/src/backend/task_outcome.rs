@@ -4,7 +4,8 @@ use ironloom_core::{ActorId, CommandExecutionFacts, CommandProcessIdentity, Linu
 use ironloom_storage::postgres::dispatch::DispatchLease;
 use std::fmt;
 
-/// Final original command observations that could not be committed before storage shut down.
+/// Original command ownership or joined observations that could not be settled.
+/// An allocated-but-unbound Linux directory retains its actual owner, not a cleanup receipt.
 /// This value grants no authority, never releases paths and is not a durable receipt.
 pub struct PendingCommandReport {
     /// Exact original operation identity.
@@ -14,6 +15,10 @@ pub struct PendingCommandReport {
     /// True only when the original launch never created a Child or execution scope.
     /// This is not a no-scope-after-helper-reap receipt.
     pub not_started: bool,
+    /// Original incomplete Linux allocation still owned after exact removal failed.
+    /// When present, no process/scope/receipt/release or NotStarted fact is asserted.
+    #[cfg(target_os = "linux")]
+    pub allocation: Option<ironloom_workers::sandbox::PartialAllocation>,
     /// Original Linux cgroup retained even when helper creation never occurred.
     pub scope: Option<LinuxCommandScope>,
     /// Captured original helper identity, independently absent when capture failed or no helper
@@ -47,6 +52,29 @@ impl OwnedTaskFailure {
             pending: vec![report],
         }
     }
+    /// Transfers the original incomplete allocation without inventing kernel identity or closure.
+    #[cfg(target_os = "linux")]
+    pub(super) fn allocation(
+        operation: ActorId,
+        claim: DispatchLease,
+        allocation: ironloom_workers::sandbox::PartialAllocation,
+    ) -> Self {
+        Self::pending(
+            ServiceError::Unavailable,
+            PendingCommandReport {
+                operation,
+                claim,
+                allocation: Some(allocation),
+                not_started: false,
+                scope: None,
+                root: None,
+                stage: None,
+                release_acknowledged: false,
+                facts: CommandExecutionFacts::empty(),
+            },
+        )
+    }
+
     /// Combines all reports drained by the same containing task without copying their ownership.
     pub(super) fn from_parts(source: ServiceError, pending: Vec<PendingCommandReport>) -> Self {
         Self { source, pending }
