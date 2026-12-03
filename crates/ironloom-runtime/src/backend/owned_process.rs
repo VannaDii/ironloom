@@ -26,6 +26,22 @@ pub(super) const COMMAND_STOP_GRACE: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Saves the selected original Linux delegation locator in the immutable launch intent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn delegated_command_root(
+    runner: &ironloom_workers::sandbox::Runner,
+) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(runner.delegated_root().to_path_buf())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = runner;
+        None
+    }
+}
+
 /// Captures only the actual newly prepared child on the previously recorded kernel boot.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn original_identity(
@@ -392,6 +408,67 @@ impl FactoryBackend {
                 }
             }
         }
+    }
+
+    /// Allocates and durably binds the exact empty Linux scope before any helper is created.
+    /// Ambiguous persistence or lost authority transfers that same scope into retained cleanup.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn allocate_command_scope(
+        &self,
+        original: (&DispatchLease, &AssignmentRun, &ActorId),
+        runner: &ironloom_workers::sandbox::Runner,
+        owner: &super::owner_lease::LeaseWatch,
+        events: ironloom_storage::postgres::changes::ChangeSubscription,
+    ) -> super::OwnedTaskResult<(
+        ironloom_workers::sandbox::CommandScope,
+        ironloom_storage::postgres::changes::ChangeSubscription,
+    )> {
+        let (claim, run, key) = original;
+        let scope = match runner.create_scope(key) {
+            Ok(scope) => scope,
+            Err(_) => {
+                self.retain_command_observations(
+                    claim,
+                    run,
+                    key,
+                    (None, None, false, None),
+                    None,
+                    events,
+                )
+                .await?;
+                return Err(ServiceError::Unavailable.into());
+            }
+        };
+        let identity = scope.identity().clone();
+        let persisted = self
+            .record_original_command_facts(
+                claim,
+                run,
+                key,
+                (None, None, false, Some(&identity)),
+                &CommandExecutionFacts::empty(),
+                false,
+            )
+            .await;
+        let admitted = persisted.and_then(|()| owner.require_active());
+        if let Err(error) = admitted {
+            let cause = if error == ServiceError::Unavailable {
+                CommandStopCause::PersistenceFailure
+            } else {
+                CommandStopCause::AuthorityLoss
+            };
+            self.retain_command_observations(
+                claim,
+                run,
+                key,
+                (None, None, false, Some(&identity)),
+                Some(scope.abort(cause)),
+                events,
+            )
+            .await?;
+            return Err(error.into());
+        }
+        Ok((scope, events))
     }
 
     /// Records only authenticated original observations, independent of current effect authority.

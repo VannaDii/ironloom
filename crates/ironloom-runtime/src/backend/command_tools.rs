@@ -34,6 +34,8 @@ struct CommandIntent {
     run_id: RunId,
     invocation: ToolInvocation,
     launch: Launch,
+    #[serde(deserialize_with = "Option::deserialize")]
+    delegated_root: Option<std::path::PathBuf>,
 }
 #[derive(Clone)]
 struct CommandExecution {
@@ -431,6 +433,7 @@ impl FactoryBackend {
                     run_id: run.run_id.clone(),
                     invocation: call.clone(),
                     launch: launch.clone(),
+                    delegated_root: owned_process::delegated_command_root(runner),
                 })?;
                 let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
                 if !batch
@@ -477,18 +480,45 @@ impl FactoryBackend {
                     self.finish_not_started(&execution, events).await?;
                     return Err(error.into());
                 }
-                let mut pending = match runner
+                #[cfg(target_os = "linux")]
+                let (scope, events) = self
+                    .allocate_command_scope((claim, run, &execution.key), runner, owner, events)
+                    .await?;
+                #[cfg(target_os = "linux")]
+                let scope_identity = Some(scope.identity().clone());
+                #[cfg(target_os = "macos")]
+                let scope_identity = None;
+                let (sink, chunks) = output::channel();
+                #[cfg(target_os = "linux")]
+                let prepared = runner
+                    .prepare(launch, owned_process::COMMAND_STOP_GRACE, scope)
+                    .await;
+                #[cfg(target_os = "macos")]
+                let prepared = runner
                     .prepare(launch, owned_process::COMMAND_STOP_GRACE)
-                    .await
-                {
+                    .await;
+                let mut pending = match prepared {
                     Ok(pending) => pending,
+                    #[cfg(target_os = "linux")]
+                    Err(failure) => {
+                        return self
+                            .monitor_role_command(
+                                execution,
+                                failure.abort(CommandStopCause::ControlFailure),
+                                (None, None, scope_identity),
+                                chunks,
+                                control,
+                                events,
+                            )
+                            .await;
+                    }
+                    #[cfg(target_os = "macos")]
                     Err(_) => return self.finish_not_started(&execution, events).await,
                 };
                 let original = pending
                     .original_identity()
                     .cloned()
                     .filter(|identity| identity.boot == boot);
-                let (sink, chunks) = output::channel();
                 let mut stage = None;
                 let physical = match original.as_ref() {
                     Some(original) => {
@@ -518,7 +548,7 @@ impl FactoryBackend {
                 self.monitor_role_command(
                     execution,
                     physical,
-                    (original, stage),
+                    (original, stage, scope_identity),
                     chunks,
                     control,
                     events,
@@ -628,7 +658,11 @@ impl FactoryBackend {
         self: Arc<Self>,
         execution: CommandExecution,
         mut physical: output::Execution,
-        identities: (Option<process::Identity>, Option<process::Identity>),
+        identities: (
+            Option<process::Identity>,
+            Option<process::Identity>,
+            Option<ironloom_core::LinuxCommandScope>,
+        ),
         chunks: mpsc::Receiver<output::Chunk>,
         control: owner_control::OwnedControl,
         events: ChangeSubscription,
@@ -660,7 +694,7 @@ impl FactoryBackend {
         );
         // Missing setup identity never becomes a caller-invented cleanup receipt. The same
         // retained producer/persistence owner keeps it and accepts only its actual final facts.
-        let (original, stage) = identities;
+        let (original, stage, scope) = identities;
         let mut release_acknowledged = false;
         if let (Some(original), Some(stage)) = (&original, &stage)
             && physical.facts.borrow().physical_stop.is_none()
@@ -691,7 +725,7 @@ impl FactoryBackend {
                     original.as_ref(),
                     stage.as_ref(),
                     release_acknowledged,
-                    None,
+                    scope.as_ref(),
                 ),
                 Some(physical),
                 events,

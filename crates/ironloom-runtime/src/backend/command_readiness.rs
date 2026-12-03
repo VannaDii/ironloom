@@ -87,11 +87,46 @@ async fn qualify(runner: Arc<Runner>) -> bool {
     ) else {
         return false;
     };
-    let Ok(mut pending) = runner
+    #[cfg(target_os = "linux")]
+    let scope = {
+        let Ok(operation) =
+            ironloom_core::ActorId::new(format!("sandbox-readiness-{}", uuid::Uuid::new_v4()))
+        else {
+            return false;
+        };
+        let Ok(scope) = runner.create_scope(&operation) else {
+            return false;
+        };
+        scope
+    };
+    #[cfg(target_os = "linux")]
+    let scope_identity = Some(scope.identity().clone());
+    #[cfg(target_os = "macos")]
+    let scope_identity: Option<ironloom_core::LinuxCommandScope> = None;
+    #[cfg(target_os = "linux")]
+    let prepared = runner
+        .prepare(launch, owned_process::COMMAND_STOP_GRACE, scope)
+        .await;
+    #[cfg(target_os = "macos")]
+    let prepared = runner
         .prepare(launch, owned_process::COMMAND_STOP_GRACE)
-        .await
-    else {
-        return false;
+        .await;
+    let mut pending = match prepared {
+        Ok(pending) => pending,
+        Err(failure) => {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = failure
+                    .abort(CommandStopCause::ControlFailure)
+                    .finished
+                    .await;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = failure;
+            }
+            return false;
+        }
     };
     let Some(original) = pending.original_identity().cloned() else {
         let execution = pending.abort(None, CommandStopCause::ControlFailure);
@@ -138,7 +173,9 @@ async fn qualify(runner: Arc<Runner>) -> bool {
                 helper == &owned_process::durable_identity(&original)
                     && payload.as_ref() == Some(&owned_process::durable_identity(&stage))
             }
-            Some(CommandCleanupReceipt::LinuxCgroupEmpty { .. }) => cfg!(target_os = "linux"),
+            Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope }) => {
+                scope_identity.as_ref() == Some(scope)
+            }
             _ => false,
         }
         && facts.stdout.captured == QUALIFIED_OUTPUT.as_bytes()

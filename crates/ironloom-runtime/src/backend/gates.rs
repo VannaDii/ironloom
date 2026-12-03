@@ -603,7 +603,10 @@ impl FactoryBackend {
                         spec.argv.clone(),
                     )
                     .map_err(|_| ServiceError::Unavailable)?;
-                    let body = value(&launch)?;
+                    let body = serde_json::json!({
+                        "launch": launch,
+                        "delegated_root": owned_process::delegated_command_root(runner),
+                    });
                     let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;
                     let events = self
                         .store
@@ -700,19 +703,39 @@ impl FactoryBackend {
                         observed?;
                         return Err(error.into());
                     }
-                    let mut pending = match runner
+                    #[cfg(target_os = "linux")]
+                    let (scope, events) = self
+                        .allocate_command_scope((claim, &run, &key), runner, owner, events)
+                        .await?;
+                    #[cfg(target_os = "linux")]
+                    let scope_identity = Some(scope.identity().clone());
+                    #[cfg(target_os = "macos")]
+                    let scope_identity = None;
+                    #[cfg(target_os = "linux")]
+                    let prepared = runner
+                        .prepare(launch, owned_process::COMMAND_STOP_GRACE, scope)
+                        .await;
+                    #[cfg(target_os = "macos")]
+                    let prepared = runner
                         .prepare(launch, owned_process::COMMAND_STOP_GRACE)
-                        .await
-                    {
+                        .await;
+                    let mut pending = match prepared {
                         Ok(pending) => pending,
-                        Err(_) => {
+                        Err(failure) => {
+                            #[cfg(target_os = "linux")]
+                            let physical = Some(failure.abort(CommandStopCause::ControlFailure));
+                            #[cfg(target_os = "macos")]
+                            let physical = {
+                                let _ = failure;
+                                None
+                            };
                             let observed = self
                                 .retain_command_observations(
                                     claim,
                                     &run,
                                     &key,
-                                    (None, None, false, None),
-                                    None,
+                                    (None, None, false, scope_identity.as_ref()),
+                                    physical,
                                     events,
                                 )
                                 .await;
@@ -729,7 +752,7 @@ impl FactoryBackend {
                                     claim,
                                     &run,
                                     &key,
-                                    (None, None, false, None),
+                                    (None, None, false, scope_identity.as_ref()),
                                     Some(execution),
                                     events,
                                 )
@@ -748,7 +771,7 @@ impl FactoryBackend {
                                     claim,
                                     &run,
                                     &key,
-                                    (Some(&identity), None, false, None),
+                                    (Some(&identity), None, false, scope_identity.as_ref()),
                                     Some(execution),
                                     events,
                                 )
@@ -770,7 +793,12 @@ impl FactoryBackend {
                                         claim,
                                         &run,
                                         &key,
-                                        (Some(&identity), Some(&stage), false, None),
+                                        (
+                                            Some(&identity),
+                                            Some(&stage),
+                                            false,
+                                            scope_identity.as_ref(),
+                                        ),
                                         Some(execution),
                                         events,
                                     )
@@ -871,7 +899,12 @@ impl FactoryBackend {
                             claim,
                             &run,
                             &key,
-                            (Some(&identity), Some(&stage), acknowledged, None),
+                            (
+                                Some(&identity),
+                                Some(&stage),
+                                acknowledged,
+                                scope_identity.as_ref(),
+                            ),
                             Some(execution),
                             events,
                         )
