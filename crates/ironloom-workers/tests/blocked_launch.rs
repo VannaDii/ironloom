@@ -164,16 +164,11 @@ async fn missing_malformed_or_unbounded_namespace_report_cannot_release_payload(
         let original = process::identity(pending.child().id().unwrap()).unwrap();
         assert!(pending.stage(&original).await.is_err());
         assert!(pending.take_namespace_exit(&original).is_err());
-        let pinned = process::observe_exit(&original).unwrap();
         let mut execution = pending.abort(
             Some(original),
             ironloom_core::CommandStopCause::ControlFailure,
         );
         assert!(execution.release.release().await.is_err());
-        tokio::time::timeout(STOP_TIMEOUT, pinned.wait_closed())
-            .await
-            .unwrap()
-            .unwrap();
         tokio::time::timeout(
             STOP_TIMEOUT,
             execution.facts.wait_for(|facts| {

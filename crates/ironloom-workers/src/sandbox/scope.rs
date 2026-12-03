@@ -109,46 +109,182 @@ pub struct CommandScope {
     kill: File,
     enrollment_open: bool,
 }
-impl CommandScope {
-    pub(crate) fn create(root: &Path, operation: &ActorId) -> Result<Self, SandboxError> {
-        let boot = process::boot_identity()?;
-        let parent = directory(root)?;
-        if fstatfs(&parent)
-            .map_err(|_| SandboxError)?
-            .filesystem_type()
-            != CGROUP2_SUPER_MAGIC
-        {
+/// Scope allocation failed before any helper or enrollment could exist.
+/// A retained allocation must remain owned until its exact empty object is removed.
+pub enum ScopeCreateFailure {
+    /// This call created no cgroup; it does not authorize adoption of an existing name.
+    NoAllocation,
+    /// The newly-created empty object was synchronously and exactly removed.
+    Removed,
+    /// Removal failed; the original allocation and available handles remain owned.
+    Retained(PartialAllocation),
+}
+impl ScopeCreateFailure {
+    fn after_creation_failure(mut allocation: PartialAllocation) -> Self {
+        if allocation.remove_initial().is_ok() {
+            Self::Removed
+        } else {
+            Self::Retained(allocation)
+        }
+    }
+    /// Transfers this call's surviving allocation. None means this call owns no surviving
+    /// newly allocated object; it does not establish absence of a pre-existing name.
+    pub fn into_allocation(self) -> Option<PartialAllocation> {
+        match self {
+            Self::Retained(owner) => Some(owner),
+            Self::NoAllocation | Self::Removed => None,
+        }
+    }
+}
+impl std::fmt::Debug for ScopeCreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoAllocation => "command scope was not allocated",
+            Self::Removed => "failed command scope allocation was removed",
+            Self::Retained(_) => "command scope allocation failed; original cleanup owner retained",
+        })
+    }
+}
+impl std::fmt::Display for ScopeCreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for ScopeCreateFailure {}
+
+/// Original pre-helper allocation retained after setup and removal failed.
+/// This is not a complete scope identity or a cleanup receipt. No process was created.
+pub struct PartialAllocation {
+    parent: File,
+    name: String,
+    dir: Option<File>,
+    kernel_id: Option<u64>,
+    procs: Option<File>,
+    events: Option<File>,
+    kill: Option<File>,
+    removed: bool,
+}
+impl PartialAllocation {
+    fn new(parent: File, name: String) -> Self {
+        Self {
+            parent,
+            name,
+            dir: None,
+            kernel_id: None,
+            procs: None,
+            events: None,
+            kill: None,
+            removed: false,
+        }
+    }
+    /// Removes only the original empty allocation, preserving ownership on failure.
+    /// A missing original directory handle cannot authorize adoption of a later name lookup.
+    pub fn try_remove(&mut self) -> Result<(), SandboxError> {
+        if self.removed {
+            return Ok(());
+        }
+        let original = self.dir.as_ref().ok_or(SandboxError)?;
+        let inode = fstat(original).map_err(|_| SandboxError)?.st_ino;
+        if inode == 0 || self.kernel_id.is_some_and(|saved| saved != inode) {
             return Err(SandboxError);
         }
-        let name = component(operation)?;
-        mkdirat(&parent, name.as_str(), Mode::S_IRWXU).map_err(|_| SandboxError)?;
-        // Nothing can enroll until the complete owned handle is returned. A setup
-        // failure therefore removes only this newly created, still-empty directory.
-        let opened = (|| {
-            let dir = openat(
-                &parent,
-                name.as_str(),
-                OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map(File::from)
+        self.kernel_id = Some(inode);
+        let current = openat(
+            &self.parent,
+            self.name.as_str(),
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| SandboxError)?;
+        if fstat(current).map_err(|_| SandboxError)?.st_ino != inode {
+            return Err(SandboxError);
+        }
+        unlinkat(&self.parent, self.name.as_str(), UnlinkatFlags::RemoveDir)
             .map_err(|_| SandboxError)?;
-            let id = fstat(&dir).map_err(|_| SandboxError)?.st_ino;
-            let procs = control(&dir, PROCS, OFlag::O_RDWR)?;
-            let events = control(&dir, EVENTS, OFlag::O_RDONLY)?;
-            let kill = control(&dir, KILL, OFlag::O_WRONLY)?;
-            if populated(&read(&events)?)? || !pids(&read(&procs)?)?.is_empty() || id == 0 {
+        self.removed = true;
+        Ok(())
+    }
+    fn remove_initial(&mut self) -> Result<(), SandboxError> {
+        // This immediate cleanup runs synchronously in the same original mkdir call,
+        // before the allocation can be returned, used, or enrolled. rmdir itself
+        // rejects a populated cgroup. Later retries require the pinned original dir.
+        if self.dir.is_some() {
+            return self.try_remove();
+        }
+        unlinkat(&self.parent, self.name.as_str(), UnlinkatFlags::RemoveDir)
+            .map_err(|_| SandboxError)?;
+        self.removed = true;
+        Ok(())
+    }
+}
+impl std::fmt::Debug for PartialAllocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("original pre-helper scope allocation")
+    }
+}
+
+impl CommandScope {
+    pub(crate) fn create(root: &Path, operation: &ActorId) -> Result<Self, ScopeCreateFailure> {
+        let (boot, parent, name) = (|| {
+            let boot = process::boot_identity()?;
+            let parent = directory(root)?;
+            if fstatfs(&parent)
+                .map_err(|_| SandboxError)?
+                .filesystem_type()
+                != CGROUP2_SUPER_MAGIC
+            {
                 return Err(SandboxError);
             }
-            Ok((dir, procs, events, kill, id))
-        })();
-        let (dir, procs, events, kill, id) = match opened {
-            Ok(value) => value,
-            Err(error) => {
-                unlinkat(&parent, name.as_str(), UnlinkatFlags::RemoveDir)
-                    .map_err(|_| SandboxError)?;
-                return Err(error);
+            Ok((boot, parent, component(operation)?))
+        })()
+        .map_err(|_| ScopeCreateFailure::NoAllocation)?;
+        mkdirat(&parent, name.as_str(), Mode::S_IRWXU)
+            .map_err(|_| ScopeCreateFailure::NoAllocation)?;
+        let mut allocation = PartialAllocation::new(parent, name);
+        // Preserve every successfully acquired handle if a later setup step fails.
+        let opened = (|| {
+            allocation.dir = Some(
+                openat(
+                    &allocation.parent,
+                    allocation.name.as_str(),
+                    OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map(File::from)
+                .map_err(|_| SandboxError)?,
+            );
+            let dir = allocation.dir.as_ref().ok_or(SandboxError)?;
+            let inode = fstat(dir).map_err(|_| SandboxError)?.st_ino;
+            if inode == 0 {
+                return Err(SandboxError);
             }
+            allocation.kernel_id = Some(inode);
+            allocation.procs = Some(control(dir, PROCS, OFlag::O_RDWR)?);
+            allocation.events = Some(control(dir, EVENTS, OFlag::O_RDONLY)?);
+            allocation.kill = Some(control(dir, KILL, OFlag::O_WRONLY)?);
+            if populated(&read(allocation.events.as_ref().ok_or(SandboxError)?)?)?
+                || !pids(&read(allocation.procs.as_ref().ok_or(SandboxError)?)?)?.is_empty()
+            {
+                return Err(SandboxError);
+            }
+            Ok(())
+        })();
+        if opened.is_err() {
+            return Err(ScopeCreateFailure::after_creation_failure(allocation));
+        }
+        // All fields are acquired above without an await or intervening owner transfer.
+        let PartialAllocation {
+            parent,
+            name,
+            dir: Some(dir),
+            kernel_id: Some(id),
+            procs: Some(procs),
+            events: Some(events),
+            kill: Some(kill),
+            ..
+        } = allocation
+        else {
+            unreachable!("successful scope setup retains every original handle")
         };
         Ok(Self {
             identity: LinuxCommandScope {
@@ -305,6 +441,65 @@ fn pids(text: &str) -> Result<Vec<u32>, SandboxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn allocation(root: &Path) -> PartialAllocation {
+        let parent = directory(root).unwrap();
+        let name = "original".to_string();
+        std::fs::create_dir(root.join(&name)).unwrap();
+        let mut allocation = PartialAllocation::new(parent, name);
+        allocation.dir = Some(directory(&root.join("original")).unwrap());
+        allocation.kernel_id = Some(fstat(allocation.dir.as_ref().unwrap()).unwrap().st_ino);
+        allocation
+    }
+    #[test]
+    fn failed_empty_removal_retains_original_handle_until_exact_removal() {
+        // Ordinary filesystem handles qualify ownership/error routing, not cgroup closure.
+        let root = tempfile::tempdir().unwrap();
+        let original = allocation(root.path());
+        let blocker = root.path().join("original/blocker");
+        std::fs::write(&blocker, b"retained").unwrap();
+        let failure = ScopeCreateFailure::after_creation_failure(original);
+        let mut original = failure.into_allocation().unwrap();
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"retained");
+        std::fs::remove_file(blocker).unwrap();
+        original.try_remove().unwrap();
+        assert!(!root.path().join("original").exists());
+        original.try_remove().unwrap();
+    }
+    #[test]
+    fn immediate_empty_removal_leaves_no_retained_allocation() {
+        let root = tempfile::tempdir().unwrap();
+        let original = allocation(root.path());
+        let failure = ScopeCreateFailure::after_creation_failure(original);
+        assert!(matches!(failure, ScopeCreateFailure::Removed));
+        assert!(failure.into_allocation().is_none());
+        assert!(!root.path().join("original").exists());
+    }
+    #[test]
+    fn later_cleanup_never_adopts_a_replacement_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut original = allocation(root.path());
+        std::fs::rename(
+            root.path().join("original"),
+            root.path().join("held-original"),
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join("original")).unwrap();
+        assert!(original.try_remove().is_err());
+        assert!(root.path().join("held-original").is_dir());
+        assert!(root.path().join("original").is_dir());
+    }
+    #[test]
+    fn failed_initial_open_cannot_adopt_a_later_name_for_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let mut original = allocation(root.path());
+        original.dir = None;
+        original.kernel_id = None;
+        std::fs::write(root.path().join("original/blocker"), b"retained").unwrap();
+        assert!(original.remove_initial().is_err());
+        std::fs::remove_file(root.path().join("original/blocker")).unwrap();
+        assert!(original.try_remove().is_err());
+        assert!(root.path().join("original").exists());
+    }
     #[test]
     fn scope_identity_components_cannot_traverse_or_alias_operation_names() {
         let slash = component(&ActorId::new("a/b").unwrap()).unwrap();

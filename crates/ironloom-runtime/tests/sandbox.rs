@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 use ironloom_core::{
-    AssignmentId, CommandExecutionFacts, CommandPayloadExit, CommandStopCause, WorkerId,
+    ActorId, AssignmentId, CommandCleanupReceipt, CommandExecutionFacts, CommandPayloadExit,
+    CommandStopCause, LinuxCommandScope, WorkerId,
 };
 use ironloom_workers::sandbox::{Launch, Runner};
 use ironloom_workers::{output, process};
@@ -26,6 +27,9 @@ fn runner() -> Runner {
     Runner::new(
         env!("CARGO_BIN_EXE_ironloom").into(),
         "/usr/bin/bwrap".into(),
+        std::env::var_os("IRONLOOM_COMMAND_CGROUP_ROOT")
+            .expect("physical sandbox tests require a delegated cgroup-v2 root")
+            .into(),
     )
     .unwrap()
 }
@@ -37,8 +41,22 @@ async fn staged(
     output::Execution,
     process::Identity,
     tokio::sync::mpsc::Receiver<output::Chunk>,
+    LinuxCommandScope,
 ) {
-    let mut pending = runner().prepare(launch, STOP_GRACE).await.unwrap();
+    let runner = runner();
+    let operation = ActorId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let scope = runner.create_scope(&operation).unwrap();
+    let scope_identity = scope.identity().clone();
+    let mut pending = match runner.prepare(launch, STOP_GRACE, scope).await {
+        Ok(pending) => pending,
+        Err(failure) => {
+            let _ = failure
+                .abort(CommandStopCause::ControlFailure)
+                .finished
+                .await;
+            panic!("original scope preparation failed");
+        }
+    };
     let Some(original) = pending.original_identity().cloned() else {
         let _ = pending
             .abort(None, CommandStopCause::ControlFailure)
@@ -50,7 +68,7 @@ async fn staged(
     let namespace = match pending.stage(&original).await {
         Ok(namespace) => namespace,
         Err(_) => {
-            // A real post-request identity failure remains owned and cannot be relabelled clean.
+            // A failed metadata delivery still retains the same preallocated scope owner.
             let _ = pending
                 .abort(Some(original), CommandStopCause::ControlFailure)
                 .finished
@@ -74,10 +92,11 @@ async fn staged(
         ),
         original,
         chunks,
+        scope_identity,
     )
 }
 async fn run(launch: Launch) -> CommandExecutionFacts {
-    let (mut execution, _, chunks) = staged(launch).await;
+    let (mut execution, _, chunks, scope) = staged(launch).await;
     drop(chunks);
     assert!(execution.release.release().await.unwrap());
     assert!(
@@ -88,9 +107,9 @@ async fn run(launch: Launch) -> CommandExecutionFacts {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        facts.closure.is_some(),
-        "only actual original namespace closure completes the command"
+    assert_eq!(
+        facts.closure,
+        Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope })
     );
     facts
 }
@@ -263,7 +282,7 @@ async fn killing_owned_sandbox_stops_background_descendants_in_its_pid_namespace
         command("sleep 120 & echo ready; wait"),
     )
     .unwrap();
-    let (mut execution, original, mut chunks) = staged(launch).await;
+    let (mut execution, original, mut chunks, scope) = staged(launch).await;
     assert!(execution.release.release().await.unwrap());
     let ready = tokio::time::timeout(COMMAND_LIMIT, chunks.recv())
         .await
@@ -285,9 +304,9 @@ async fn killing_owned_sandbox_stops_background_descendants_in_its_pid_namespace
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        facts.closure.is_some(),
-        "the original namespace handle must actually close"
+    assert_eq!(
+        facts.closure,
+        Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope })
     );
     assert_eq!(
         facts.physical_stop.unwrap().cause,
@@ -457,7 +476,7 @@ async fn staged_command_is_blocked_until_its_once_only_release() {
         command("printf released > src/released"),
     )
     .unwrap();
-    let (mut execution, _, chunks) = staged(launch).await;
+    let (mut execution, _, chunks, scope) = staged(launch).await;
     drop(chunks);
     assert!(
         !marker.exists(),
@@ -473,7 +492,10 @@ async fn staged_command_is_blocked_until_its_once_only_release() {
         .unwrap()
         .unwrap();
     assert_eq!(facts.payload, Some(CommandPayloadExit::Code { code: 0 }));
-    assert!(facts.closure.is_some());
+    assert_eq!(
+        facts.closure,
+        Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope })
+    );
     assert_eq!(std::fs::read(marker).unwrap(), b"released");
 }
 #[tokio::test]
@@ -488,7 +510,7 @@ async fn stop_before_release_prevents_the_original_payload_effect() {
         command("printf escaped > src/stopped"),
     )
     .unwrap();
-    let (mut execution, _, chunks) = staged(launch).await;
+    let (mut execution, _, chunks, scope) = staged(launch).await;
     drop(chunks);
     execution
         .stop
@@ -498,7 +520,10 @@ async fn stop_before_release_prevents_the_original_payload_effect() {
         .await
         .unwrap()
         .unwrap();
-    assert!(facts.closure.is_some());
+    assert_eq!(
+        facts.closure,
+        Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope })
+    );
     assert!(
         facts.payload.is_none(),
         "blocked payload must never have been spawned"

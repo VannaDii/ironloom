@@ -94,8 +94,8 @@ pub fn child_identity(
     }
     Ok(observed)
 }
-/// Retained original kernel handle, captured before releasing a blocked payload.
-/// Exit-readable alone is insufficient: only actual reaping hangup permits final absence checking.
+/// Retained original process handle, captured before releasing a blocked payload.
+/// Its exit event is independent of owned reaping and never proves execution-scope closure.
 pub struct ExitObservation {
     identity: Identity,
     fd: std::os::fd::OwnedFd,
@@ -116,7 +116,7 @@ impl ExitObservation {
         &self.identity
     }
 
-    /// Requests forced termination through the retained original namespace handle.
+    /// Requests forced termination through the retained original process handle.
     /// Sending a signal is never itself a closure observation.
     pub fn force(&self) -> Result<(), super::sandbox::SandboxError> {
         match rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::KILL) {
@@ -125,9 +125,9 @@ impl ExitObservation {
         }
     }
 
-    /// Awaits actual original reaping without a termination deadline or PID-name lookup.
-    /// The owner retains this exact descriptor even when an observation attempt fails.
-    pub async fn wait_closed(&self) -> Result<(), super::sandbox::SandboxError> {
+    /// Awaits the original process exit event without a PID-name lookup.
+    /// This neither reaps a child nor proves that descendants or an execution scope closed.
+    pub async fn wait_exited(&self) -> Result<(), super::sandbox::SandboxError> {
         let fd = self
             .fd
             .try_clone()
@@ -135,7 +135,7 @@ impl ExitObservation {
         tokio::task::spawn_blocking(move || {
             let mut descriptors = [rustix::event::PollFd::new(
                 &fd,
-                rustix::event::PollFlags::HUP,
+                rustix::event::PollFlags::IN,
             )];
             loop {
                 match rustix::event::poll(&mut descriptors, None) {
@@ -143,7 +143,7 @@ impl ExitObservation {
                     Ok(1)
                         if descriptors[0]
                             .revents()
-                            .contains(rustix::event::PollFlags::HUP)
+                            .contains(rustix::event::PollFlags::IN)
                             && !descriptors[0].revents().intersects(
                                 rustix::event::PollFlags::ERR | rustix::event::PollFlags::NVAL,
                             ) =>
@@ -153,27 +153,6 @@ impl ExitObservation {
                     _ => return Err(super::sandbox::SandboxError),
                 }
             }
-        })
-        .await
-        .map_err(|_| super::sandbox::SandboxError)?
-    }
-
-    /// Waits once for actual reaping, then verifies original boot and process absence once.
-    /// The blocking wait owns its descriptor and deadline even if its async caller disappears.
-    /// Timeout, interruption, kernel error or missing final proof returns uncertainty without retry.
-    pub async fn wait_gone(self, deadline: Duration) -> Result<(), super::sandbox::SandboxError> {
-        let expires = std::time::Instant::now()
-            .checked_add(deadline)
-            .ok_or(super::sandbox::SandboxError)?;
-        tokio::task::spawn_blocking(move || {
-            let remaining = expires
-                .checked_duration_since(std::time::Instant::now())
-                .ok_or(super::sandbox::SandboxError)?;
-            let events = kernel_notification(self.fd, rustix::event::PollFlags::HUP, remaining)?;
-            if !events.contains(rustix::event::PollFlags::HUP) {
-                return Err(super::sandbox::SandboxError);
-            }
-            verify_gone(&self.identity)
         })
         .await
         .map_err(|_| super::sandbox::SandboxError)?
@@ -212,6 +191,7 @@ fn notification_handle(
     Ok(fd)
 }
 
+#[cfg(test)]
 fn kernel_notification(
     fd: std::os::fd::OwnedFd,
     flags: rustix::event::PollFlags,
@@ -287,14 +267,13 @@ mod tests {
         )
     }
 
-    async fn qualify_terminal_notification(reap_before_wait: bool) {
+    async fn qualify_exit_notification(reap_before_wait: bool) {
         use rustix::event::PollFlags;
         let mut child = blocked_child();
         let original = identity(child.0.id()).unwrap();
         let observation = observe_exit(&original).unwrap();
         let exit_fd = observation.fd.try_clone().unwrap();
         drop(child.0.stdin.take());
-        // A separate one-shot kernel notification witnesses exit without a status query.
         let exit = tokio::task::spawn_blocking(move || {
             kernel_notification(exit_fd, PollFlags::IN, EXIT_TEST_DEADLINE)
         })
@@ -302,50 +281,54 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(exit.contains(PollFlags::IN));
-        assert!(!exit.contains(PollFlags::HUP));
         if reap_before_wait {
             assert_eq!(child.0.wait().unwrap().code(), Some(7));
         }
-        // The closure owns the descriptor, and its single kernel wait has its own deadline.
-        let mut terminal = tokio::spawn(observation.wait_gone(EXIT_TEST_DEADLINE));
+        tokio::time::timeout(EXIT_TEST_DEADLINE, observation.wait_exited())
+            .await
+            .unwrap()
+            .unwrap();
         if !reap_before_wait {
-            assert!(
-                tokio::time::timeout(UNREAPED_TEST_WINDOW, &mut terminal)
-                    .await
-                    .is_err()
-            );
+            // An exit notification never consumes the original Child's actual wait status.
             assert_eq!(child.0.wait().unwrap().code(), Some(7));
         }
-        terminal.await.unwrap().unwrap();
-        assert_eq!(boot_identity().unwrap(), original.boot);
-        assert_eq!(
-            std::fs::read_to_string(format!("/proc/{}/stat", original.pid))
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound,
-        );
     }
 
     #[tokio::test]
-    async fn terminal_pidfd_notification_waits_for_actual_reaping() {
-        qualify_terminal_notification(false).await;
+    async fn pidfd_exit_notification_preserves_the_original_owned_reap() {
+        qualify_exit_notification(false).await;
     }
 
     #[tokio::test]
-    async fn terminal_pidfd_notification_retains_reaping_before_await() {
-        qualify_terminal_notification(true).await;
+    async fn pidfd_exit_notification_retains_identity_after_owned_reap() {
+        qualify_exit_notification(true).await;
     }
 
     #[tokio::test]
-    async fn terminal_pidfd_notification_denies_wrong_identity_and_timeout() {
-        let child = blocked_child();
+    async fn pidfd_exit_notification_rejects_wrong_identity_and_remains_pending_while_alive() {
+        let mut child = blocked_child();
         let original = identity(child.0.id()).unwrap();
         let mut wrong = original.clone();
         wrong.start = Counter::new(original.start.get() + 1);
         assert!(observe_exit(&wrong).is_err());
         let observation = observe_exit(&original).unwrap();
-        assert!(observation.wait_gone(UNREAPED_TEST_WINDOW).await.is_err());
+        let live = observation.fd.try_clone().unwrap();
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                kernel_notification(live, rustix::event::PollFlags::IN, UNREAPED_TEST_WINDOW)
+            })
+            .await
+            .unwrap()
+            .is_err()
+        );
         assert_eq!(identity(original.pid).unwrap(), original);
+        assert!(child.0.try_wait().unwrap().is_none());
+        drop(child.0.stdin.take());
+        tokio::time::timeout(EXIT_TEST_DEADLINE, observation.wait_exited())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.0.wait().unwrap().code(), Some(7));
     }
 
     #[test]

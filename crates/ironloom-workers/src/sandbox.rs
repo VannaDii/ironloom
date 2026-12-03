@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) mod command;
 mod scope;
-pub use scope::CommandScope;
+pub use scope::{CommandScope, PartialAllocation, ScopeCreateFailure};
 
 use crate::launch::MAX_REQUEST_BYTES;
 use std::time::Duration;
@@ -72,7 +72,7 @@ impl Runner {
     pub fn create_scope(
         &self,
         operation: &ironloom_core::ActorId,
-    ) -> Result<CommandScope, SandboxError> {
+    ) -> Result<CommandScope, ScopeCreateFailure> {
         CommandScope::create(&self.delegated_root, operation)
     }
     /// Starts only a blocked containment helper. The owning runtime must persist its kernel
@@ -861,17 +861,12 @@ mod control_tests {
             .await
             .unwrap();
         let original = pending.original_identity().unwrap().clone();
-        let pinned = crate::process::observe_exit(&original).unwrap();
         assert!(!pending.request_started);
         let execution = pending.abort(
             Some(original),
             ironloom_core::CommandStopCause::Cancellation,
         );
         let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(OWNED_ABORT_DEADLINE, pinned.wait_closed())
             .await
             .unwrap()
             .unwrap();
@@ -904,16 +899,11 @@ mod control_tests {
             .prepare(blocked_fixture(root.path()), SETUP_GRACE, scope)
             .await
             .unwrap();
-        let actual = pending.original_identity().unwrap().clone();
-        let pinned = crate::process::observe_exit(&actual).unwrap();
+        assert!(pending.original_identity().is_some());
         pending.original = None;
         assert!(!pending.request_started);
         let execution = pending.abort(None, ironloom_core::CommandStopCause::Cancellation);
         let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(OWNED_ABORT_DEADLINE, pinned.wait_closed())
             .await
             .unwrap()
             .unwrap();
@@ -944,7 +934,6 @@ mod control_tests {
             .await
             .unwrap();
         let original = pending.original_identity().unwrap().clone();
-        let pinned = crate::process::observe_exit(&original).unwrap();
         assert!(pending.stage(&original).await.is_err());
         assert!(pending.request_started);
         let execution = pending.abort(
@@ -952,10 +941,6 @@ mod control_tests {
             ironloom_core::CommandStopCause::Cancellation,
         );
         let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(OWNED_ABORT_DEADLINE, pinned.wait_closed())
             .await
             .unwrap()
             .unwrap();
