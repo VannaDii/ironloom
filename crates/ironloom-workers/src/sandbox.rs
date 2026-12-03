@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) mod command;
 mod scope;
-pub use scope::CommandScope;
+pub use scope::{CommandScope, PartialAllocation, ScopeCreateFailure};
 
 use crate::launch::MAX_REQUEST_BYTES;
 use std::time::Duration;
@@ -72,7 +72,7 @@ impl Runner {
     pub fn create_scope(
         &self,
         operation: &ironloom_core::ActorId,
-    ) -> Result<CommandScope, SandboxError> {
+    ) -> Result<CommandScope, ScopeCreateFailure> {
         CommandScope::create(&self.delegated_root, operation)
     }
     /// Starts only a blocked containment helper. The owning runtime must persist its kernel
