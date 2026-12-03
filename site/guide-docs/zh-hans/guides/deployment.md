@@ -23,14 +23,12 @@ flowchart LR
 
 服务现在在公开部署路径下提供配置、指令、会话状态、历史和可重放 SSE。SSE 要求 `Last-Event-ID`；缓冲区溢出时发送 `ironloom.error` 并要求重新同步。断开连接或关闭传输不会取消执行。请配置稳定的 `IRONLOOM_NODE_ID` 和独立的绝对路径 `IRONLOOM_PROJECTS_ROOT` / `IRONLOOM_MODELS_ROOT`；Helm 提供独立持久卷。适配器、沙箱和完整执行仍在开发中。
 
+Linux 服务和工作进程部署在容器中，包括 k3s；不要求原生 Linux 节点。原生 macOS 支持多个本地工作进程及可选远程工作进程。Web 和桌面客户端连接容器服务。
 
-Linux 命令隔离使用独立辅助进程、bubblewrap 命名空间、通过文件描述符固定的写入路径和 seccomp。隔离失败时绝不执行命令。原生 Linux 功能测试覆盖文件系统隔离、符号链接拒绝和后代进程清理。容器包含 bubblewrap/Git，使用 UID/GID 1000。完整工作流、Alpine 执行验证及 Mac/GPU 工作仍未完成。
-
-
-调度租约绑定所属节点、确切服务实例和单调递增的所有权令牌。租约过期不会自动续租或重试；未停止的进程和未确认的外部变更会阻止显式恢复。沙箱辅助进程从启动阶段保护父进程终止。原生测试通过，但此主机默认 Docker 策略禁止创建命名空间，因此容器工作进程拒绝执行，尚未获得验证。完整调度工作流仍在开发中。
+Linux 命令保留 bubblewrap、命名空间、描述符绑定的可写路径及内部 seccomp，每个操作预先创建独立的委派 cgroup v2。容器所有者必须在服务死亡时清理执行，包括辅助进程加入前的窗口。普通取消仅影响自己的操作。默认 Docker/Helm 设置及只读 cgroup 未验证此路线。委派、权限和所有者死亡行为仍需实现与实际验证；RuntimeClass 名称或可写路径本身不够。不要使用特权容器、`CAP_SYS_ADMIN` 或全主机可写 cgroup 挂载。systemd 示例仅供参考，不是交付要求；当前仅支持 systemd 的启动检查必须为目标容器路线替换。
 
 Linux 文件权限区分精确文件 `write_files` 与目录子树 `write_directories`。精确文件的创建、编辑、删除和移动通过原生文件工具完成；命令仅获得明确授权的目录挂载。可写目录拒绝硬链接，seccomp 禁止创建新硬链接。持久化路径所有权会保留至确认终止或完成协调，即使租约已经过期。完整运行时网关集成仍在进行。
 
-Linux 命令准入要求外部监督和仅限自身的可写委派 cgroup v2 子树。原生 systemd 示例位于 `deploy/systemd/ironloom.service`；同时设置字面单位名 `IRONLOOM_COMMAND_SYSTEMD_UNIT` 和绝对路径 `IRONLOOM_COMMAND_CGROUP_ROOT`。验证生产执行器前，必须核对真实单位、MainPID、cgroup 成员关系、委派、整个单位停止、强制终止及有限停止策略。监督缺失或不匹配时命令不可用，但管理和配置仍可用。可写路径或空 cgroup 探测本身不是所有者死亡清理验证。单位停止涵盖 Ironloom 及其命令子组，不涵盖单独管理的 PostgreSQL/OpenFGA；普通命令取消仅针对自己的子组。
+Mac 命令采用 Seatbelt 和已接受的尽力清理策略。清理辅助进程、原始进程组和已知子进程，并加入输出任务后，可释放该操作的路径；遗漏或逃逸后代以及监督进程死亡后的清理仍是明确限制。结果、清理和当前权限分别保留。租约过期不证明清理，也不允许自动重放。不支持命令基础设施时，管理和配置仍可用。
 
-默认 Docker/Helm 安全设置不提供可写 cgroup 委派，也未验证该生命周期。容器路线仍需要明确支持的 init/runtime 所有者死亡契约及仅属于自身的委派可写子树；不要使用特权容器、`CAP_SYS_ADMIN` 或全主机可写 cgroup 挂载。Docker Desktop 的 Linux VM 属于该部署边界。生产 Alpine 目标保持不变；开发和全工作区验证使用 Debian/GNU。
+生产 Alpine 目标保持不变。开发和全工作区验证使用 Debian/GNU；平台检查不能代替实际部署验证。
