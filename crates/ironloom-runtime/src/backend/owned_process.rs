@@ -510,6 +510,48 @@ pub(super) fn command_succeeded(
         && accepted_stops.is_empty()
 }
 
+/// Result of the original pre-spawn intent commit, retaining the registered observation feed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) enum ProcessIntentCommit {
+    /// The original intent committed; no child has been created yet.
+    Ready(ironloom_storage::postgres::changes::ChangeSubscription),
+    /// Commit failed or its reply was lost, and the same no-child observation has settled.
+    NotStarted {
+        /// Independent final empty-stream facts; no created-scope receipt is manufactured.
+        facts: CommandExecutionFacts,
+        /// Original commit failure, retained independently from no-child settlement.
+        error: ServiceError,
+    },
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FactoryBackend {
+    /// Retains the original no-child fact on an intent-commit failure before any prepare call.
+    /// The same conversation serialization resolves committed-row versus rollback absence.
+    pub(super) async fn retain_process_intent_commit(
+        &self,
+        original: (&DispatchLease, &AssignmentRun, &ActorId),
+        committed: Result<(), ServiceError>,
+        events: ironloom_storage::postgres::changes::ChangeSubscription,
+    ) -> super::OwnedTaskResult<ProcessIntentCommit> {
+        match committed {
+            Ok(()) => Ok(ProcessIntentCommit::Ready(events)),
+            Err(error) => {
+                let facts = self
+                    .retain_command_observations(
+                        original.0,
+                        original.1,
+                        original.2,
+                        (None, None, false, None),
+                        None,
+                        events,
+                    )
+                    .await?;
+                Ok(ProcessIntentCommit::NotStarted { facts, error })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,47 +695,5 @@ mod tests {
         assert!(!command_succeeded(&facts, &[]));
         assert_eq!(facts.payload, Some(CommandPayloadExit::Code { code: 0 }));
         assert!(facts.closure.is_some());
-    }
-}
-
-/// Result of the original pre-spawn intent commit, retaining the registered observation feed.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) enum ProcessIntentCommit {
-    /// The original intent committed; no child has been created yet.
-    Ready(ironloom_storage::postgres::changes::ChangeSubscription),
-    /// Commit failed or its reply was lost, and the same no-child observation has settled.
-    NotStarted {
-        /// Independent final empty-stream facts; no created-scope receipt is manufactured.
-        facts: CommandExecutionFacts,
-        /// Original commit failure, retained independently from no-child settlement.
-        error: ServiceError,
-    },
-}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl FactoryBackend {
-    /// Retains the original no-child fact on an intent-commit failure before any prepare call.
-    /// The same conversation serialization resolves committed-row versus rollback absence.
-    pub(super) async fn retain_process_intent_commit(
-        &self,
-        original: (&DispatchLease, &AssignmentRun, &ActorId),
-        committed: Result<(), ServiceError>,
-        events: ironloom_storage::postgres::changes::ChangeSubscription,
-    ) -> super::OwnedTaskResult<ProcessIntentCommit> {
-        match committed {
-            Ok(()) => Ok(ProcessIntentCommit::Ready(events)),
-            Err(error) => {
-                let facts = self
-                    .retain_command_observations(
-                        original.0,
-                        original.1,
-                        original.2,
-                        (None, None, false, None),
-                        None,
-                        events,
-                    )
-                    .await?;
-                Ok(ProcessIntentCommit::NotStarted { facts, error })
-            }
-        }
     }
 }
