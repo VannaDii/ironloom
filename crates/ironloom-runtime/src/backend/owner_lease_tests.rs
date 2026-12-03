@@ -559,12 +559,12 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
         boot: actor("original-boot").unwrap(),
         start: Counter::new(3),
     };
-    let namespace = CommandProcessIdentity::Linux {
-        pid: 12,
-        boot: original.boot.clone(),
-        start: Counter::new(4),
-    };
     let key = actor("original-operation").unwrap();
+    let scope = ironloom_core::LinuxCommandScope {
+        boot: original.boot.clone(),
+        operation: key.clone(),
+        kernel_id: Counter::new(91),
+    };
     let mut initial = Fixture::write(&fixture.store, &fixture.operator).await;
     initial
         .prepare_process(
@@ -574,6 +574,10 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
             &original.boot,
             &serde_json::json!({"command":["controlled-original"]}),
         )
+        .await
+        .unwrap();
+    initial
+        .process_scope(&fixture.claim, &key, &scope)
         .await
         .unwrap();
     initial
@@ -594,7 +598,7 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
     let (stop_send, mut stop_receive) = watch::channel(None);
     let (stopped_send, stopped_receive) = tokio::sync::oneshot::channel();
     let (finish_send, finish_receive) = tokio::sync::oneshot::channel();
-    let expected_namespace = namespace.clone();
+    let expected_scope = scope.clone();
     let owner = tokio::spawn(async move {
         stop_receive.changed().await.unwrap();
         assert_eq!(
@@ -610,8 +614,8 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
             error: CommandStreamError::Read,
         };
         final_facts.stderr.state = CommandStreamState::Complete;
-        final_facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: expected_namespace,
+        final_facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: expected_scope,
         });
         final_facts.physical_stop = Some(CommandStopTrigger {
             cause: CommandStopCause::PersistenceFailure,
@@ -666,7 +670,11 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
         report.root,
         Some(super::super::owned_process::durable_identity(&original))
     );
-    assert_eq!(report.stage, Some(namespace));
+    assert_eq!(
+        report.stage, None,
+        "a cgroup receipt cannot invent namespace metadata"
+    );
+    assert_eq!(report.scope, Some(scope));
     assert!(!report.not_started);
     assert!(!report.release_acknowledged);
     assert_eq!(report.facts.payload, None);
@@ -703,6 +711,11 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
         start: Counter::new(4),
     };
     let key = actor("reconnecting-original").unwrap();
+    let command_scope = ironloom_core::LinuxCommandScope {
+        boot: original.boot.clone(),
+        operation: key.clone(),
+        kernel_id: Counter::new(92),
+    };
     let worker = WorkerId::new("original-worker").unwrap();
     let mut initial = Fixture::write(&fixture.store, &fixture.operator).await;
     initial
@@ -713,6 +726,10 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
             &original.boot,
             &serde_json::json!({"command":["controlled-original"]}),
         )
+        .await
+        .unwrap();
+    initial
+        .process_scope(&fixture.claim, &key, &command_scope)
         .await
         .unwrap();
     initial
@@ -766,12 +783,11 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
     let (stop_send, mut stop_receive) = watch::channel(None);
     let (stopped_send, stopped_receive) = tokio::sync::oneshot::channel();
     let (finish_send, finish_receive) = tokio::sync::oneshot::channel();
-    let expected_namespace = super::super::owned_process::durable_identity(&namespace);
     let mut expected = prefix;
     expected.stdout.state = CommandStreamState::Complete;
     expected.stderr.state = CommandStreamState::Complete;
-    expected.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-        namespace: expected_namespace,
+    expected.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+        scope: command_scope.clone(),
     });
     expected.physical_stop = Some(CommandStopTrigger {
         cause: CommandStopCause::PersistenceFailure,
@@ -795,13 +811,14 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
     let task_key = key.clone();
     let task_root = original.clone();
     let task_stage = namespace.clone();
+    let task_scope = command_scope.clone();
     let retention = tokio::spawn(async move {
         task_backend
             .retain_command_observation_parts(
                 &task_claim,
                 &task_run,
                 &task_key,
-                (Some(&task_root), Some(&task_stage), true, None),
+                (Some(&task_root), Some(&task_stage), true, Some(&task_scope)),
                 Some((facts_receive, owner, stop_send)),
                 events,
             )
@@ -877,7 +894,12 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
             &fixture.claim,
             &run,
             &key,
-            (saved.identity.as_ref(), saved.stage.as_ref(), true, None),
+            (
+                saved.identity.as_ref(),
+                saved.stage.as_ref(),
+                true,
+                saved.scope.as_ref(),
+            ),
             &expected,
             false,
         )
