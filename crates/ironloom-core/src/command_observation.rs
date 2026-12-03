@@ -1,5 +1,5 @@
 //! Independent cumulative facts from one retained original command owner.
-use crate::{CommandCleanupReceipt, CommandProcessIdentity, Counter};
+use crate::{CommandCleanupReceipt, Counter};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -164,7 +164,7 @@ pub struct CommandExecutionFacts {
     pub stdout: CommandStreamFacts,
     /// Retained original stderr collection.
     pub stderr: CommandStreamFacts,
-    /// Authoritative exact-scope closure when confirmed.
+    /// Accepted original cleanup: authoritative Linux closure or explicitly limited Mac best effort.
     pub closure: Option<CommandCleanupReceipt>,
     /// Immutable first physical stop trigger; durable request acceptance is stored separately.
     pub physical_stop: Option<CommandStopTrigger>,
@@ -199,15 +199,10 @@ impl CommandExecutionFacts {
                 .iter()
                 .enumerate()
                 .all(|(index, error)| !self.scope_errors[..index].contains(error))
-            && self.closure.as_ref().is_none_or(|receipt| match receipt {
-                CommandCleanupReceipt::ScopeNotCreated { helper } => {
-                    helper.as_ref().is_none_or(CommandProcessIdentity::is_valid)
-                        && self.payload.is_none()
-                }
-                CommandCleanupReceipt::LinuxNamespaceGone { namespace } => {
-                    namespace.is_valid()
-                        && matches!(namespace, CommandProcessIdentity::Linux { .. })
-                }
+            && self.closure.as_ref().is_none_or(|receipt| {
+                receipt.is_valid()
+                    && (!matches!(receipt, CommandCleanupReceipt::ScopeNotCreated { .. })
+                        || self.payload.is_none())
             })
     }
     /// Rejects lost/conflicting facts while allowing closure with absent exit or failed output.
@@ -236,11 +231,11 @@ impl CommandExecutionFacts {
 mod tests {
     use super::*;
     fn closure() -> CommandCleanupReceipt {
-        CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: CommandProcessIdentity::Linux {
+        CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: crate::LinuxCommandScope {
                 boot: crate::ActorId::new("boot").unwrap(),
-                pid: 7,
-                start: Counter::new(9),
+                operation: crate::ActorId::new("operation").unwrap(),
+                kernel_id: Counter::new(9),
             },
         }
     }

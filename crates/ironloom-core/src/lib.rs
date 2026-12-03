@@ -7,7 +7,7 @@ pub use command_observation::{
     CommandStreamState,
 };
 mod command_process;
-pub use command_process::{CommandCleanupReceipt, CommandProcessIdentity};
+pub use command_process::{CommandCleanupReceipt, CommandProcessIdentity, LinuxCommandScope};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

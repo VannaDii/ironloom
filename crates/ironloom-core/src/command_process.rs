@@ -47,42 +47,95 @@ impl CommandProcessIdentity {
         };
         self.pid() > 0 && i32::try_from(self.pid()).is_ok() && birth.get() > 0
     }
-    /// Checks that the authoritative closure belongs to this process platform and kernel boot.
-    /// Storage additionally requires its exact namespace identity to match the saved stage.
+    /// Checks platform and original identity compatibility only. Storage additionally matches
+    /// Linux scope identity or the exact Mac helper/payload against the original process row.
     pub fn accepts(&self, receipt: &CommandCleanupReceipt) -> bool {
+        if !receipt.is_valid() {
+            return false;
+        }
         match (self, receipt) {
-            (Self::Linux { boot, .. }, CommandCleanupReceipt::LinuxNamespaceGone { namespace }) => {
-                matches!(namespace, Self::Linux { .. })
-                    && namespace.is_valid()
-                    && namespace.boot() == boot
+            (Self::Linux { boot, .. }, CommandCleanupReceipt::LinuxCgroupEmpty { scope }) => {
+                &scope.boot == boot
             }
-            (_, CommandCleanupReceipt::ScopeNotCreated { helper }) => helper
-                .as_ref()
-                .is_some_and(|helper| helper.is_valid() && helper == self),
+            (Self::Mac { .. }, CommandCleanupReceipt::MacBestEffortObserved { helper, .. }) => {
+                helper == self
+            }
+            (_, CommandCleanupReceipt::ScopeNotCreated { helper }) => helper.as_ref() == Some(self),
             _ => false,
         }
     }
 }
 
-/// Authoritative closure of the original execution scope, independent from payload/output facts.
-/// No macOS observation-only variant satisfies this contract.
+/// Immutable original Linux command cgroup, captured before creating its blocked helper.
+/// The operation selects a safely encoded child beneath the trusted delegated root; the kernel
+/// identity prevents replacement of that directory from being adopted as the original scope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxCommandScope {
+    /// Kernel boot in which the original cgroup was created.
+    pub boot: ActorId,
+    /// Existing original process-operation key, never a new parallel operation identity.
+    pub operation: ActorId,
+    /// Positive kernel cgroup identity captured from the original cgroup directory.
+    pub kernel_id: Counter,
+}
+impl LinuxCommandScope {
+    /// Rejects an absent kernel identity before durable binding or observation use.
+    pub fn is_valid(&self) -> bool {
+        self.kernel_id.get() > 0
+    }
+}
+
+/// Platform-specific original cleanup observation, independent from payload/output facts.
+/// Linux closure is authoritative; Mac best effort is explicitly limited to known owned work.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommandCleanupReceipt {
-    /// Original trusted helper was reaped without ever attempting scope-creation request delivery.
-    /// Missing stage metadata alone is never evidence for this fact.
+    /// Original helper was reaped without attempting scope creation. A separately created
+    /// Linux cgroup must still be closed; this receipt cannot replace its cleanup observation.
     ScopeNotCreated {
-        /// Exact retained helper identity when capture succeeded. Null is permitted only for
-        /// capture failure before any request attempt and actual same-Child reap; never by inference.
+        /// Exact retained helper, or explicit null only for initial identity capture failure
+        /// before any request attempt and actual same-Child reap; never inferred from absence.
         #[serde(deserialize_with = "Option::deserialize")]
         #[schemars(required, schema_with = "nullable_helper_schema")]
         helper: Option<CommandProcessIdentity>,
     },
-    /// Exact original Linux namespace disappeared after its init process was reaped.
-    LinuxNamespaceGone {
-        /// Captured original namespace-init identity, matched to the operation's stored stage.
-        namespace: CommandProcessIdentity,
+    /// Enrollment was closed, original launch/helper joined, and the exact cgroup became empty.
+    LinuxCgroupEmpty {
+        /// Complete original scope, matched exactly to the operation's saved binding.
+        scope: LinuxCommandScope,
     },
+    /// Accepted Mac cleanup after original reap and known tracked execution/collection cleanup.
+    /// This does not prove all descendants were found or guarantee supervisor-death cleanup.
+    MacBestEffortObserved {
+        /// Exact retained trusted helper/group anchor that was actually reaped.
+        helper: CommandProcessIdentity,
+        /// Exact staged payload when created; explicit null is required when none was staged.
+        #[serde(deserialize_with = "Option::deserialize")]
+        #[schemars(required, schema_with = "nullable_helper_schema")]
+        payload: Option<CommandProcessIdentity>,
+    },
+}
+impl CommandCleanupReceipt {
+    /// Checks intrinsic identity bounds and platform consistency, without granting authority.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::ScopeNotCreated { helper } => {
+                helper.as_ref().is_none_or(CommandProcessIdentity::is_valid)
+            }
+            Self::LinuxCgroupEmpty { scope } => scope.is_valid(),
+            Self::MacBestEffortObserved { helper, payload } => {
+                matches!(helper, CommandProcessIdentity::Mac { .. })
+                    && helper.is_valid()
+                    && payload.as_ref().is_none_or(|payload| {
+                        matches!(payload, CommandProcessIdentity::Mac { .. })
+                            && payload.is_valid()
+                            && payload.boot() == helper.boot()
+                            && payload.pid() != helper.pid()
+                    })
+            }
+        }
+    }
 }
 
 // `required` controls presence while this explicit field schema preserves the admitted null value.
@@ -160,28 +213,33 @@ mod tests {
             serde_json::to_value(schemars::schema_for!(crate::CommandExecutionFacts)).unwrap();
         for schema in [&cleanup, &facts["$defs"]["CommandCleanupReceipt"]] {
             let variants = schema.get("oneOf").or_else(|| schema.get("anyOf")).unwrap();
-            let variant = variants
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|variant| variant["properties"]["platform"]["const"] == "scope_not_created")
-                .unwrap();
-            assert!(
-                variant["required"]
+            for (platform, field) in [
+                ("scope_not_created", "helper"),
+                ("mac_best_effort_observed", "payload"),
+            ] {
+                let variant = variants
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|field| field == "helper"),
-                "missing helper must remain invalid"
-            );
-            assert!(
-                variant["properties"]["helper"]["anyOf"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|value| value["type"] == "null"),
-                "explicit null must remain a valid helper value"
-            );
+                    .find(|variant| variant["properties"]["platform"]["const"] == platform)
+                    .unwrap();
+                assert!(
+                    variant["required"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|value| value == field),
+                    "missing {field} must remain invalid"
+                );
+                assert!(
+                    variant["properties"][field]["anyOf"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|value| value["type"] == "null"),
+                    "explicit null must remain valid for {field}"
+                );
+            }
         }
         assert!(
             serde_json::from_value::<CommandCleanupReceipt>(
@@ -197,7 +255,7 @@ mod tests {
         );
     }
     #[test]
-    fn only_exact_platform_closure_is_supported() {
+    fn linux_scope_and_mac_observation_are_distinct_and_exactly_validated() {
         let linux = CommandProcessIdentity::Linux {
             boot: ActorId::new("boot").unwrap(),
             pid: 7,
@@ -205,42 +263,62 @@ mod tests {
         };
         let mac = CommandProcessIdentity::Mac {
             boot: ActorId::new("boot").unwrap(),
-            pid: 7,
-            birth_absolute: Counter::new(9),
+            pid: 8,
+            birth_absolute: Counter::new(10),
         };
-        let receipt = CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: linux.clone(),
+        let scope = LinuxCommandScope {
+            boot: linux.boot().clone(),
+            operation: ActorId::new("operation").unwrap(),
+            kernel_id: Counter::new(11),
         };
-        assert!(linux.is_valid() && mac.is_valid());
+        let receipt = CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: scope.clone(),
+        };
         assert!(linux.accepts(&receipt));
         assert!(!mac.accepts(&receipt));
-        assert_eq!(
-            serde_json::from_value::<CommandCleanupReceipt>(
-                serde_json::to_value(&receipt).unwrap()
-            )
-            .unwrap(),
-            receipt
-        );
+        let observed = CommandCleanupReceipt::MacBestEffortObserved {
+            helper: mac.clone(),
+            payload: None,
+        };
+        assert!(mac.accepts(&observed));
+        assert!(!linux.accepts(&observed));
+        assert!(observed.is_valid());
+        for value in [&receipt, &observed] {
+            assert_eq!(
+                serde_json::from_value::<CommandCleanupReceipt>(
+                    serde_json::to_value(value).unwrap()
+                )
+                .unwrap(),
+                *value
+            );
+        }
         assert!(
-            serde_json::from_str::<CommandCleanupReceipt>(
-                r#"{"platform":"mac_best_effort_observed"}"#
+            serde_json::from_value::<CommandCleanupReceipt>(
+                serde_json::json!({"platform":"mac_best_effort_observed","helper":mac})
             )
             .is_err()
         );
-        assert!(serde_json::from_value::<CommandCleanupReceipt>(serde_json::json!({"platform":"linux_namespace_gone","namespace":linux,"proof":true})).is_err());
-        let invalid = CommandProcessIdentity::Mac {
-            boot: ActorId::new("boot").unwrap(),
-            pid: 0,
-            birth_absolute: Counter::new(0),
+        assert!(
+            serde_json::from_value::<CommandCleanupReceipt>(
+                serde_json::json!({"platform":"linux_namespace_gone","namespace":linux})
+            )
+            .is_err()
+        );
+        let mut invalid = scope.clone();
+        invalid.kernel_id = Counter::new(0);
+        assert!(!CommandCleanupReceipt::LinuxCgroupEmpty { scope: invalid }.is_valid());
+        let foreign = CommandCleanupReceipt::MacBestEffortObserved {
+            helper: mac.clone(),
+            payload: Some(linux.clone()),
         };
-        assert!(!invalid.is_valid());
-        let foreign = CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: CommandProcessIdentity::Linux {
-                boot: ActorId::new("other-boot").unwrap(),
-                pid: 8,
-                start: Counter::new(10),
-            },
+        assert!(!foreign.is_valid());
+        let reused = CommandCleanupReceipt::MacBestEffortObserved {
+            helper: mac.clone(),
+            payload: Some(mac.clone()),
         };
-        assert!(!linux.accepts(&foreign));
+        assert!(!reused.is_valid());
+        let mut other_boot = scope;
+        other_boot.boot = ActorId::new("other-boot").unwrap();
+        assert!(!linux.accepts(&CommandCleanupReceipt::LinuxCgroupEmpty { scope: other_boot }));
     }
 }
