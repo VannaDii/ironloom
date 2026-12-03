@@ -8,7 +8,7 @@ mod launch;
 pub mod sandbox;
 
 /// Native macOS Seatbelt profiles and trusted helper entrypoints.
-/// Command admission requires a conforming lifetime scope and is not provided here.
+/// Commands use the approved best-effort native lifetime policy, distinct from Linux scope closure.
 #[cfg(target_os = "macos")]
 #[path = "sandbox/macos.rs"]
 pub mod sandbox;
