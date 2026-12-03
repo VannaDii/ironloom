@@ -321,4 +321,54 @@ mod tests {
         .unwrap();
         tracker.close().await.unwrap();
     }
+    #[tokio::test]
+    async fn observed_child_detach_is_not_cleanup_until_its_actual_exit() {
+        let script = r#"use POSIX qw(setsid); $|=1; alarm 10; read(STDIN,my $start,1)==1 or die;
+pipe(my $r,my $w) or die; my $pid=fork(); defined($pid) or die;
+if (!$pid) { close $w; read($r,my $gate,1)==1 or die; setsid()==$$ or die; print "detached\n"; read($r,$gate,1)==1 or die; exit 0; }
+close $r; my $old=select($w); $|=1; select($old); print "$pid\n"; read(STDIN,my $next,1)==1 or die; print $w "d"; read(STDIN,$next,1)==1 or die; print $w "x"; close $w; waitpid($pid,0);"#;
+        let mut root = Owned(
+            Command::new("/usr/bin/perl")
+                .args(["-e", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let original = identity(root.0.id()).unwrap();
+        let group = nix::unistd::getpgid(Some(Pid::from_raw(i32::try_from(original.pid).unwrap())))
+            .unwrap()
+            .as_raw() as u32;
+        let mut tracker = Tracker::new(std::slice::from_ref(&original)).unwrap();
+        root.0.stdin.as_mut().unwrap().write_all(b"s").unwrap();
+        let mut output = std::io::BufReader::new(root.0.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let child: u32 = line.trim().parse().unwrap();
+        tokio::time::timeout(LIMIT, tracker.next())
+            .await
+            .unwrap()
+            .unwrap();
+        tracker.discover(original.pid).unwrap();
+        assert!(tracker.live.contains_key(&child));
+        root.0.stdin.as_mut().unwrap().write_all(b"d").unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "detached\n");
+        assert!(tracker.has_escaped(group).unwrap());
+        assert!(
+            !tracker.is_empty(),
+            "observed detach is not a cleanup receipt"
+        );
+        root.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        root.0.wait().unwrap();
+        tokio::time::timeout(LIMIT, async {
+            while !tracker.is_empty() {
+                tracker.next().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        tracker.close().await.unwrap();
+    }
 }
