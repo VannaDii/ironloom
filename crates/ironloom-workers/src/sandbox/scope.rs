@@ -127,7 +127,8 @@ impl ScopeCreateFailure {
             Self::Retained(allocation)
         }
     }
-    /// Transfers any surviving allocation. None is allowed only when no object remains.
+    /// Transfers this call's surviving allocation. None means this call owns no surviving
+    /// newly allocated object; it does not establish absence of a pre-existing name.
     pub fn into_allocation(self) -> Option<PartialAllocation> {
         match self {
             Self::Retained(owner) => Some(owner),

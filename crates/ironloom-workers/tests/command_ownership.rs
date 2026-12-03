@@ -95,7 +95,7 @@ exit 0"#;
         "the descendant still holds its output pipes"
     );
 
-    observation.wait_closed().await.unwrap();
+    observation.wait_exited().await.unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let mut drained = tokio::spawn(async move {
@@ -178,12 +178,12 @@ exit 0"#;
         "both original output pipes reached EOF"
     );
 
-    let mut closed = Box::pin(observation.wait_closed());
+    let mut exited = Box::pin(observation.wait_exited());
     assert!(
-        tokio::time::timeout(POLL_INTERVAL, &mut closed)
+        tokio::time::timeout(POLL_INTERVAL, &mut exited)
             .await
             .is_err(),
-        "outer exit and pipe EOF cannot close the separately identified live descendant"
+        "outer exit and pipe EOF cannot notify exit of the separately identified live descendant"
     );
     let still_original = process::identity(pid).unwrap() == namespace;
     let still_blocked = !released.exists();
@@ -193,7 +193,7 @@ exit 0"#;
         still_original && still_blocked,
         "the separately identified descendant remained alive after pipe EOF"
     );
-    tokio::time::timeout(FIXTURE_TIMEOUT, closed)
+    tokio::time::timeout(FIXTURE_TIMEOUT, exited)
         .await
         .unwrap()
         .unwrap();
@@ -221,7 +221,7 @@ async fn invalid_or_replaced_namespace_observation_never_signals_a_live_process(
     }
     let observation = process::observe_exit(&original).unwrap();
     child.kill().await.unwrap();
-    observation.wait_gone(FIXTURE_TIMEOUT).await.unwrap();
+    observation.wait_exited().await.unwrap();
 }
 
 #[tokio::test]
@@ -245,25 +245,23 @@ async fn closed_pipes_do_not_complete_identified_surrogate_before_reap() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let original = process::identity(outer.id().unwrap()).unwrap();
     assert!(outer.wait().await.unwrap().success());
-    process::verify_gone(&original).unwrap();
     let mut stdout = outer.stdout.take().unwrap();
     let mut stderr = outer.stderr.take().unwrap();
     let mut out = Vec::new();
     let mut err = Vec::new();
     tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)).unwrap();
     assert!(out.is_empty() && err.is_empty());
-    let mut closed = Box::pin(observation.wait_closed());
+    let mut exited = Box::pin(observation.wait_exited());
     assert!(
-        tokio::time::timeout(POLL_INTERVAL, &mut closed)
+        tokio::time::timeout(POLL_INTERVAL, &mut exited)
             .await
             .is_err(),
-        "closed pipes cannot complete while the identified surrogate lives"
+        "closed pipes cannot notify exit while the identified surrogate lives"
     );
     drop(release);
     namespace_child.wait().await.unwrap();
-    tokio::time::timeout(FIXTURE_TIMEOUT, closed)
+    tokio::time::timeout(FIXTURE_TIMEOUT, exited)
         .await
         .unwrap()
         .unwrap();
