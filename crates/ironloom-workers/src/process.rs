@@ -116,13 +116,6 @@ impl ExitObservation {
         &self.identity
     }
 
-    pub(crate) fn graceful(&self) -> Result<(), super::sandbox::SandboxError> {
-        match rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::TERM) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-            Err(_) => Err(super::sandbox::SandboxError),
-        }
-    }
-
     /// Requests forced termination through the retained original namespace handle.
     /// Sending a signal is never itself a closure observation.
     pub fn force(&self) -> Result<(), super::sandbox::SandboxError> {

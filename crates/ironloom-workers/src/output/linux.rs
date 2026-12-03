@@ -1,15 +1,15 @@
-//! Same-owner Linux control, exact namespace closure and independent collection facts.
+//! Same-owner Linux control, original cgroup emptiness and independent collection facts.
 use super::{Chunk, Execution, ReleaseHandle, capture};
 use crate::{
     process::Identity,
     sandbox::{
-        CommandObservation, PendingLaunch,
+        CommandObservation, CommandScope, PendingLaunch,
         command::{Frame, STOP_BYTE},
     },
 };
 use ironloom_core::{
-    CommandCleanupReceipt, CommandExecutionFacts, CommandProcessIdentity, CommandScopeError,
-    CommandStopCause, CommandStopTrigger, CommandStreamError, CommandStreamState, Counter,
+    CommandCleanupReceipt, CommandExecutionFacts, CommandScopeError, CommandStopCause,
+    CommandStopTrigger, CommandStreamError, CommandStreamState, Counter,
 };
 use std::{future::pending, time::Duration};
 use tokio::{
@@ -106,7 +106,7 @@ async fn finish_stream(
     }
 }
 /// Starts the retained original owner before returning its cumulative facts and final join.
-/// The execution deadline requests termination; only the pinned namespace handle confirms closure.
+/// The execution deadline requests termination; only the original cgroup observation confirms empty.
 /// Display/caller loss never aborts original control, collection or closure work.
 pub fn monitor(
     child: Child,
@@ -157,7 +157,8 @@ async fn owned(
         facts,
     } = signals;
     let CommandObservation {
-        namespace,
+        namespace: _namespace,
+        mut scope,
         mut control,
         stop_grace,
         mut completion,
@@ -194,11 +195,26 @@ async fn owned(
     let mut released = false;
     let mut release_answer: Option<oneshot::Sender<bool>> = None;
     let mut requests_open = true;
-    let closed = namespace.wait_closed();
+    scope.close_enrollment();
+    let mut empty = match scope.observation() {
+        Ok(empty) => Some(empty),
+        Err(_) => {
+            error(&facts, CommandScopeError::Observation);
+            stop(&facts, CommandStopCause::ControlFailure);
+            None
+        }
+    };
+    let closed = async {
+        match empty.as_mut() {
+            Some(empty) => empty.wait_empty().await,
+            None => pending().await,
+        }
+    };
     tokio::pin!(closed);
     let mut observed_error = false;
     let mut control_done = false;
     let mut outer_done = false;
+    let mut outer_joined = false;
     let mut force_at = None;
     let mut forced = false;
     let mut stop_sent = false;
@@ -223,7 +239,7 @@ async fn owned(
                 }
                 _ = tokio::time::sleep_until(force_at.unwrap()) => {
                     forced = true;
-                    if namespace.force().is_err() { error(&facts, CommandScopeError::Termination); }
+                    if scope.force().is_err() { error(&facts, CommandScopeError::Termination); }
                 }
             }
         }
@@ -303,6 +319,7 @@ async fn owned(
             }
             result = child.wait(), if !outer_done => {
                 outer_done = true;
+                outer_joined = result.is_ok();
                 if result.is_err() { error(&facts, CommandScopeError::Control); }
                 // Outer status is NEVER a payload result. Drain the private final frame below.
             }
@@ -327,23 +344,14 @@ async fn owned(
                 match force_at { Some(at) => tokio::time::sleep_until(at).await, None => pending().await }
             }, if !forced => {
                 forced = true;
-                if namespace.force().is_err() { error(&facts, CommandScopeError::Termination); }
+                if scope.force().is_err() { error(&facts, CommandScopeError::Termination); }
             }
         }
         // Observation failure does not drop ownership or turn its deadline into closure.
-        // The original task remains nonterminal with all handles until an actual observation.
+        // The original task retains all handles; stream facts continue independently.
     }
-    let stage = namespace.identity();
-    facts.send_modify(|latest| {
-        latest.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: CommandProcessIdentity::Linux {
-                boot: stage.boot.clone(),
-                pid: stage.pid,
-                start: stage.start,
-            },
-        })
-    });
-    if !outer_done && child.wait().await.is_err() {
+    let joined = outer_joined || (!outer_done && child.wait().await.is_ok());
+    if !joined {
         error(&facts, CommandScopeError::Control);
     }
     while !control_done {
@@ -370,83 +378,144 @@ async fn owned(
     }
     finish_stream(out, false, &facts).await;
     finish_stream(err, true, &facts).await;
+    if joined {
+        let identity = scope.identity().clone();
+        if scope.remove().is_err() {
+            error(&facts, CommandScopeError::Control);
+        }
+        facts.send_modify(|latest| {
+            latest.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope: identity })
+        });
+    }
     drop(sink);
     facts.borrow().clone()
 }
 
-/// Continues the original setup/cleanup task after a pre-release failure.
+/// Continues the same allocated scope and helper after any preparation or stage failure.
 pub(crate) fn abort(
-    mut pending_launch: PendingLaunch,
+    mut launch: PendingLaunch,
     expected: Option<Identity>,
     cause: CommandStopCause,
 ) -> Execution {
     let (facts, latest) = watch::channel(CommandExecutionFacts::empty());
     stop(&facts, cause);
-    let (stop_sender, cancel) = watch::channel(Some(cause));
-    let (sink, viewer) = super::channel();
-    drop(viewer);
+    let (stop_sender, _cancel) = watch::channel(Some(cause));
     let finished = tokio::spawn(async move {
-        let captured = pending_launch.original_identity().cloned();
-        let matches_original = expected.as_ref().is_none_or(|expected| captured.as_ref() == Some(expected));
-        let original = captured.filter(|_| matches_original);
-        if !pending_launch.request_started() {
-            let grace = pending_launch.stop_grace();
-            let observation = original.as_ref().and_then(|original| crate::process::observe_exit(original).ok());
-            let mut child = pending_launch.into_child();
-            let out = child.stdout.take().map(|pipe| tokio::spawn(capture::drain(pipe, false, sink.clone(), facts.clone())));
-            let err = child.stderr.take().map(|pipe| tokio::spawn(capture::drain(pipe, true, sink.clone(), facts.clone())));
-            let reaped = if let Some(observation) = &observation {
-                if observation.graceful().is_err() { error(&facts, CommandScopeError::Termination); }
-                tokio::select! {
-                    biased;
-                    result = child.wait() => result.is_ok(),
-                    _ = tokio::time::sleep(grace) => {
-                        if observation.force().is_err() { error(&facts, CommandScopeError::Termination); }
-                        child.wait().await.is_ok()
-                    }
-                }
-            } else {
-                error(&facts, CommandScopeError::Observation);
-                if child.start_kill().is_err() { error(&facts, CommandScopeError::Termination); }
-                child.wait().await.is_ok()
-            };
-            if reaped && matches_original {
-                facts.send_modify(|latest| latest.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
-                    helper: original.map(|helper| CommandProcessIdentity::Linux { boot: helper.boot, pid: helper.pid, start: helper.start }),
-                }));
-                finish_stream(out, false, &facts).await;
-                finish_stream(err, true, &facts).await;
-                return facts.borrow().clone();
-            }
-            error(&facts, CommandScopeError::Observation);
-            finish_stream(out, false, &facts).await;
-            finish_stream(err, true, &facts).await;
-            // Keep the unresolved original owner, not a terminal error or made-up receipt.
-            let _original = child;
+        if expected.as_ref().is_some_and(|expected| launch.original_identity()!=Some(expected)) {
+            error(&facts,CommandScopeError::Observation);
+        }
+        let Some(mut scope)=launch.take_scope() else {
+            error(&facts,CommandScopeError::Observation);
             return pending().await;
-        }
-        if let Some(original) = original && pending_launch.request_complete() {
-                let grace = pending_launch.stop_grace();
-                if let Ok(Ok(stage)) = tokio::time::timeout(grace, pending_launch.stage(&original)).await
-                    && let Ok(observation) = pending_launch.take_namespace_exit(&stage) {
-                        let (release, requests) = mpsc::channel(1);
-                        drop(release);
-                        return owned(pending_launch.into_child(), original, observation, Duration::ZERO, sink, Signals { cancel, releases: requests, facts }).await;
+        };
+        scope.close_enrollment();
+        let grace=launch.stop_grace();
+        let complete=launch.request_complete();
+        let mut out=launch.child().stdout.take().map(|pipe| {let (sink,_viewer)=super::channel();tokio::spawn(capture::drain(pipe,false,sink,facts.clone()))});
+        let mut err=launch.child().stderr.take().map(|pipe| {let (sink,_viewer)=super::channel();tokio::spawn(capture::drain(pipe,true,sink,facts.clone()))});
+        let force_at=tokio::time::Instant::now()+grace;
+        if complete {
+            if let Some(control)=launch.abort_control() {
+                tokio::select! {
+                    result=control.write_all(&[STOP_BYTE]) => if result.is_err() {error(&facts,CommandScopeError::Control);},
+                    _=tokio::time::sleep_until(force_at)=>{},
                 }
+            }
+        } else { launch.close_abort_control(); }
+        let mut empty=scope.observation().ok();
+        let mut observation_failed=empty.is_none();
+        if observation_failed {error(&facts,CommandScopeError::Observation);}
+        let closed=async { match empty.as_mut(){Some(empty)=>empty.wait_empty().await,None=>pending().await} };
+        tokio::pin!(closed);
+        let mut forced=false;
+        let mut child_done=false;
+        let mut child_joined=false;
+        loop {
+            tokio::select! {
+                result=&mut closed, if !observation_failed => {
+                    if result.is_ok() {break;}
+                    observation_failed=true;
+                    error(&facts,CommandScopeError::Observation);
+                },
+                result=launch.child().wait(), if !child_done => {
+                    child_done=true;
+                    child_joined=result.is_ok();
+                    if !child_joined {error(&facts,CommandScopeError::Control);}
+                },
+                result=joined(&mut out), if out.is_some() => {
+                    out=None;
+                    stream_done(&facts,false,result);
+                },
+                result=joined(&mut err), if err.is_some() => {
+                    err=None;
+                    stream_done(&facts,true,result);
+                },
+                _=tokio::time::sleep_until(force_at), if !forced => {
+                    forced=true;
+                    if scope.force().is_err(){error(&facts,CommandScopeError::Termination);}
+                },
+                else => pending::<()>().await,
+            }
         }
-        error(&facts, CommandScopeError::Observation);
-        // A begun/ambiguous request is never reissued or relabelled "scope not created".
-        // Stop only this original Child; absent its namespace handle, retain nonterminal ownership.
-        // Its original pipes still carry independent facts even when closure cannot be established.
-        let out = pending_launch.child().stdout.take().map(|pipe| tokio::spawn(capture::drain(pipe, false, sink.clone(), facts.clone())));
-        let err = pending_launch.child().stderr.take().map(|pipe| tokio::spawn(capture::drain(pipe, true, sink.clone(), facts.clone())));
-        if pending_launch.child().start_kill().is_err() { error(&facts, CommandScopeError::Termination); }
-        if pending_launch.child().wait().await.is_err() { error(&facts, CommandScopeError::Control); }
-        finish_stream(out, false, &facts).await;
-        finish_stream(err, true, &facts).await;
-        let _original = pending_launch;
-        pending().await
+        let joined=child_joined || (!child_done && launch.child().wait().await.is_ok());
+        if !joined {error(&facts,CommandScopeError::Control);}
+        launch.close_abort_control();
+        finish_stream(out,false,&facts).await;
+        finish_stream(err,true,&facts).await;
+        if joined {
+            let identity=scope.identity().clone();
+            if scope.remove().is_err(){error(&facts,CommandScopeError::Control);}
+            facts.send_modify(|latest|latest.closure=Some(CommandCleanupReceipt::LinuxCgroupEmpty{scope:identity}));
+        }
+        facts.borrow().clone()
     }.in_current_span().with_current_subscriber());
+    Execution {
+        facts: latest,
+        finished,
+        stop: stop_sender,
+        release: ReleaseHandle { request: None },
+    }
+}
+/// Retains cleanup for an allocated original scope when no helper was created.
+pub(crate) fn abort_scope(mut scope: CommandScope, cause: CommandStopCause) -> Execution {
+    let (facts, latest) = watch::channel(CommandExecutionFacts::empty());
+    stop(&facts, cause);
+    let (stop_sender, _cancel) = watch::channel(Some(cause));
+    let finished = tokio::spawn(
+        async move {
+            scope.close_enrollment();
+            facts.send_modify(|latest| {
+                latest.stdout.state = CommandStreamState::Complete;
+                latest.stderr.state = CommandStreamState::Complete;
+            });
+            if scope.force().is_err() {
+                error(&facts, CommandScopeError::Termination);
+            }
+            let mut empty = match scope.observation() {
+                Ok(empty) => empty,
+                Err(_) => {
+                    error(&facts, CommandScopeError::Observation);
+                    return pending().await;
+                }
+            };
+            if empty.wait_empty().await.is_err() {
+                error(&facts, CommandScopeError::Observation);
+                return pending().await;
+            }
+            let identity = scope.identity().clone();
+            if scope.remove().is_err() {
+                error(&facts, CommandScopeError::Control);
+            }
+            facts.send_modify(|latest| {
+                latest.stdout.state = CommandStreamState::Complete;
+                latest.stderr.state = CommandStreamState::Complete;
+                latest.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope: identity });
+            });
+            facts.borrow().clone()
+        }
+        .in_current_span()
+        .with_current_subscriber(),
+    );
     Execution {
         facts: latest,
         finished,
