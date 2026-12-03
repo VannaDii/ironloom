@@ -22,6 +22,14 @@ spec:
     spec:
       serviceAccountName: {{ include "ironloom.serviceAccountName" . }}
       automountServiceAccountToken: false
+      hostPID: false
+      shareProcessNamespace: false
+      {{- if .Values.runtime.runtimeClassName }}
+      runtimeClassName: {{ .Values.runtime.runtimeClassName | quote }}
+      {{- end }}
+      {{- if ne .Values.runtime.hostUsers nil }}
+      hostUsers: {{ .Values.runtime.hostUsers }}
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -29,7 +37,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml (mergeOverwrite (deepCopy .Values.securityContext) .Values.runtime.securityContext) | nindent 12 }}
           ports:
             - name: http
               containerPort: {{ .Values.runtime.port }}

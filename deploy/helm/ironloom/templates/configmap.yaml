@@ -14,3 +14,6 @@ data:
   IRONLOOM_DOWNLOAD_MAX_FILE_BYTES: {{ .Values.download.maxFileBytes | quote }}
   IRONLOOM_DOWNLOAD_MAX_TRANSFER_BYTES: {{ .Values.download.maxTransferBytes | quote }}
   IRONLOOM_OPENFGA_URL: {{ include "ironloom.openfgaUrl" . | quote }}
+{{- if .Values.runtime.commandCgroupRoot }}
+  IRONLOOM_COMMAND_CGROUP_ROOT: {{ .Values.runtime.commandCgroupRoot | quote }}
+{{- end }}

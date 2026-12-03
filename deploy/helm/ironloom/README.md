@@ -43,3 +43,17 @@ The default runtime remains nonroot, drops capabilities, disallows privilege esc
 helm lint deploy/helm/ironloom
 helm template ironloom deploy/helm/ironloom
 ```
+
+## Opt-in K3s command runtime
+
+[The K3s setup](../../k3s/README.md) supplies an additive containerd handler,
+RuntimeClass and concrete Legion values overlay. Node installation/restart and
+physical lifecycle qualification are separate from chart rendering.
+
+`runtime.runtimeClassName` selects the already installed RuntimeClass.
+`runtime.hostUsers` is omitted by default; the overlay sets it to `false`.
+`runtime.securityContext` merges overrides into the runtime container's ordinary
+security context, preserving its capability drop, nonroot identity and read-only
+root. These overrides do not apply to initialization Jobs, PostgreSQL or OpenFGA.
+`runtime.commandCgroupRoot` emits `IRONLOOM_COMMAND_CGROUP_ROOT` only when set.
+Defaults do not opt workloads into writable cgroups or the proc/seccomp exceptions.

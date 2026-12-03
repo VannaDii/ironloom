@@ -1,0 +1,9 @@
+{{ template "base" . }}
+
+# Dedicated opt-in handler; preserve K3s defaults and every existing runtime.
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'ironloom-command']
+  runtime_type = "io.containerd.runc.v2"
+  cgroup_writable = true
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'ironloom-command'.options]
+  BinaryName = "/var/lib/rancher/k3s/data/current/bin/runc"
+  SystemdCgroup = {{ .SystemdCgroup }}
