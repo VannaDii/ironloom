@@ -147,6 +147,22 @@
         "operatorAssetsRoot": {
           "type": "string",
           "pattern": "^/"
+        },
+        "runtimeClassName": {
+          "type": "string"
+        },
+        "hostUsers": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "securityContext": {
+          "type": "object"
+        },
+        "commandCgroupRoot": {
+          "type": "string",
+          "pattern": "^(/.*)?$"
         }
       }
     },

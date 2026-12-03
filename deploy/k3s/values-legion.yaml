@@ -1,0 +1,13 @@
+# Opt-in runtime pod settings. Node handler installation and qualification come first.
+# This uses Legion's existing AppArmor profile; it does not install or replace profiles.
+runtime:
+  runtimeClassName: ironloom-command
+  hostUsers: false
+  commandCgroupRoot: /sys/fs/cgroup/commands
+  securityContext:
+    procMount: Unmasked
+    seccompProfile:
+      type: Unconfined
+    appArmorProfile:
+      type: Localhost
+      localhostProfile: legion-devspace

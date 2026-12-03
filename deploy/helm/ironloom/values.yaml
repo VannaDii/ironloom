@@ -20,6 +20,11 @@ service:
   type: ClusterIP
   port: 8080
 runtime:
+  # Applied only to the runtime pod; dependencies and initialization keep their defaults.
+  runtimeClassName: ""
+  hostUsers: null
+  securityContext: {}
+  commandCgroupRoot: ""
   port: 8080
   publicUrl: "https://ironloom.dev"
   nodeId: ironloom-primary
