@@ -55,33 +55,6 @@ pub fn command_cgroup_root(
     Ok(Some(PathBuf::from(value)))
 }
 
-/// Native system service whose manager owns command cleanup after service-process death.
-pub const COMMAND_SYSTEMD_UNIT_ENV: &str = "IRONLOOM_COMMAND_SYSTEMD_UNIT";
-
-/// Parses an optional literal system service name; it never discovers or starts a unit.
-/// Both this name and the delegated root must be present before Linux command qualification.
-pub fn command_systemd_unit(
-    values: &BTreeMap<String, String>,
-) -> Result<Option<String>, ValidationErrors> {
-    let Some(value) = values.get(COMMAND_SYSTEMD_UNIT_ENV) else {
-        return Ok(None);
-    };
-    let valid = value.strip_suffix(".service").is_some_and(|name| {
-        !name.is_empty()
-            && !name.starts_with('-')
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:@".contains(&byte))
-    });
-    if !valid {
-        return Err(ValidationErrors::field(
-            COMMAND_SYSTEMD_UNIT_ENV,
-            "literal_service_unit_required",
-        ));
-    }
-    Ok(Some(value.clone()))
-}
-
 /// Trusted node configuration; browser requests cannot select host filesystem roots.
 pub struct NodeConfiguration {
     /// Stable identity whose enrollment is independently checked in PostgreSQL.
@@ -121,27 +94,6 @@ pub fn node_configuration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn command_supervisor_unit_is_optional_literal_and_not_a_pattern_or_option() {
-        let mut values = BTreeMap::new();
-        assert_eq!(command_systemd_unit(&values).unwrap(), None);
-        for value in [
-            "",
-            ".service",
-            "*.service",
-            "--all.service",
-            "ironloom",
-            "other/service.service",
-        ] {
-            values.insert(COMMAND_SYSTEMD_UNIT_ENV.into(), value.into());
-            assert!(command_systemd_unit(&values).is_err());
-        }
-        values.insert(COMMAND_SYSTEMD_UNIT_ENV.into(), "ironloom.service".into());
-        assert_eq!(
-            command_systemd_unit(&values).unwrap(),
-            Some("ironloom.service".into())
-        );
-    }
     #[test]
     fn command_delegation_is_optional_absolute_and_never_discovered_by_parsing() {
         let mut values = BTreeMap::new();

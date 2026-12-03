@@ -36,6 +36,8 @@ struct CommandIntent {
     launch: Launch,
     service_owner: ironloom_core::CommandProcessIdentity,
     #[serde(deserialize_with = "Option::deserialize")]
+    container_owner: Option<crate::command_supervision::ContainerOwner>,
+    #[serde(deserialize_with = "Option::deserialize")]
     delegated_root: Option<std::path::PathBuf>,
 }
 #[derive(Clone)]
@@ -435,6 +437,7 @@ impl FactoryBackend {
                     invocation: call.clone(),
                     launch: launch.clone(),
                     service_owner: owned_process::original_service_identity()?,
+                    container_owner: owned_process::original_container_owner()?,
                     delegated_root: owned_process::delegated_command_root(runner),
                 })?;
                 let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;

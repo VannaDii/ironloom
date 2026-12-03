@@ -42,6 +42,22 @@ pub(super) fn delegated_command_root(
     }
 }
 
+/// Retains the original local container view, independently of current lease authority.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn original_container_owner()
+-> Result<Option<crate::command_supervision::ContainerOwner>, ServiceError> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::command_supervision::original_owner()
+            .map(Some)
+            .ok_or(ServiceError::Unavailable)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(None)
+    }
+}
+
 /// Captures this actual service process before allocating or starting any command scope.
 /// Its later absence is distinct from lease expiry and from another service instance UUID.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -25,10 +25,12 @@ flowchart LR
 
 Linux 服务和工作进程部署在容器中，包括 k3s；不要求原生 Linux 节点。原生 macOS 支持多个本地工作进程及可选远程工作进程。Web 和桌面客户端连接容器服务。
 
-Linux 命令保留 bubblewrap、命名空间、描述符绑定的可写路径及内部 seccomp，每个操作预先创建独立的委派 cgroup v2。容器所有者必须在服务死亡时清理执行，包括辅助进程加入前的窗口。普通取消仅影响自己的操作。默认 Docker/Helm 设置及只读 cgroup 未验证此路线。委派、权限和所有者死亡行为仍需实现与实际验证；RuntimeClass 名称或可写路径本身不够。不要使用特权容器、`CAP_SYS_ADMIN` 或全主机可写 cgroup 挂载。systemd 示例仅供参考，不是交付要求；当前仅支持 systemd 的启动检查必须为目标容器路线替换。
+Linux 命令保留 bubblewrap、命名空间、描述符绑定的可写路径及内部 seccomp，每个操作预先创建独立的委派 cgroup v2。容器所有者必须在服务死亡时清理执行，包括辅助进程加入前的窗口。普通取消仅影响自己的操作。默认 Docker/Helm 设置及只读 cgroup 未验证此路线。委派、权限和所有者死亡行为仍需实现与实际验证；RuntimeClass 名称或可写路径本身不够。不要使用特权容器、`CAP_SYS_ADMIN` 或全主机可写 cgroup 挂载。容器启动要求标准 Tini 作为 PID 1，在已验证的私有 PID 命名空间中直接监督 Ironloom，并具有私有 cgroup 视图及服务拥有的 cgroup v2 挂载。随后才可创建 `IRONLOOM_COMMAND_CGROUP_ROOT` 指定的固定 `/sys/fs/cgroup/commands` 基目录；不创建任意祖先路径。主进程退出时 runtime 必须终止容器。此本地检查不等于实际的所有者死亡清理验证。恢复保留原始命名空间、服务身份、委派根和作用域身份；新命名空间、租约过期或 Pod 缺失均不能证明旧容器已停止。
 
 Linux 文件权限区分精确文件 `write_files` 与目录子树 `write_directories`。精确文件的创建、编辑、删除和移动通过原生文件工具完成；命令仅获得明确授权的目录挂载。可写目录拒绝硬链接，seccomp 禁止创建新硬链接。持久化路径所有权会保留至确认终止或完成协调，即使租约已经过期。完整运行时网关集成仍在进行。
 
 Mac 命令采用 Seatbelt 和已接受的尽力清理策略。清理辅助进程、原始进程组和已知子进程，并加入输出任务后，可释放该操作的路径；遗漏或逃逸后代以及监督进程死亡后的清理仍是明确限制。结果、清理和当前权限分别保留。租约过期不证明清理，也不允许自动重放。不支持命令基础设施时，管理和配置仍可用。
 
 生产 Alpine 目标保持不变。开发和全工作区验证使用 Debian/GNU；平台检查不能代替实际部署验证。
+
+k3s 提案位于 `deploy/k3s/`。Helm 覆盖设置 `runtime.runtimeClassName`、`runtime.hostUsers`、`runtime.securityContext` 和 `runtime.commandCgroupRoot`，仅影响 runtime Deployment，不影响数据库、授权或初始化工作负载。默认 chart 保持不变。仅安装明确验证的 handler/节点配置；提案本身不代表执行验证完成。

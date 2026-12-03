@@ -1,201 +1,243 @@
-//! One-shot validation of the supported native systemd owner; never an execution supervisor.
-use std::{
-    collections::BTreeMap,
-    path::{Component, Path},
+//! One-shot validation of the supported private-container owner, never a process manager.
+use ironloom_core::{ActorId, Counter};
+use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use std::{collections::BTreeMap, path::PathBuf};
+#[cfg(target_os = "linux")]
+use {
+    nix::{
+        fcntl::{OFlag, open, openat},
+        sys::{
+            stat::{Mode, fstat, mkdirat},
+            statfs::{CGROUP2_SUPER_MAGIC, fstatfs},
+        },
+        unistd::{getppid, getuid},
+    },
+    std::{fs::File, os::unix::fs::MetadataExt, path::Path},
 };
-#[cfg(target_os = "linux")]
-use std::{path::PathBuf, process::Stdio, time::Duration};
-#[cfg(target_os = "linux")]
-use tokio::{io::AsyncReadExt, process::Command};
 
 #[cfg(target_os = "linux")]
-const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const TINI: &str = "/sbin/tini";
+#[cfg(target_os = "linux")]
+const INIT_EXECUTABLE: &str = "/proc/1/exe";
+#[cfg(target_os = "linux")]
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 #[cfg(target_os = "linux")]
-const OWN_CGROUP: &str = "/proc/self/cgroup";
+const COMMANDS: &str = "commands";
 #[cfg(target_os = "linux")]
-const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const COMMAND_ROOT: &str = "/sys/fs/cgroup/commands";
 #[cfg(target_os = "linux")]
-const MAX_QUERY_BYTES: u64 = 16 * 1024;
+const SELF_CGROUP: &str = "/proc/self/cgroup";
 #[cfg(target_os = "linux")]
-const PROPERTIES: &str = "MainPID,ControlGroup,Delegate,KillMode,SendSIGKILL,FinalKillSignal,TimeoutStopUSec,ExitType,RemainAfterExit";
-const TIME_UNITS: &[&str] = &["us", "ms", "s", "min", "h", "d", "w", "month", "y"];
+const INIT_CGROUP: &str = "/proc/1/cgroup";
+#[cfg(any(target_os = "linux", test))]
+const PRIVATE_CGROUP: &str = "0::/";
+#[cfg(any(target_os = "linux", test))]
+const INIT_PID: u32 = 1;
+#[cfg(any(target_os = "linux", test))]
+const WRITABLE_BY_OTHERS: u32 = 0o022;
 
-/// Returns only a configured root whose actual current system unit enforces owner-death cleanup.
-/// Query failure leaves command admission unavailable; it does not stop configuration/admin work.
-/// A matching policy is a deployment prerequisite, not a substitute for physical qualification.
+/// Original local container view retained in the existing immutable launch intent.
+/// This identifies a view, not historical runtime termination or replacement authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContainerOwner {
+    boot: ActorId,
+    pid_namespace_device: u64,
+    pid_namespace_inode: u64,
+    init_start: Counter,
+}
+
+/// Captures the existing workers observer's consistent local PID namespace and init identity.
+/// A replacement namespace cannot use these facts to infer that its predecessor has stopped.
+#[cfg(target_os = "linux")]
+pub(crate) fn original_owner() -> Option<ContainerOwner> {
+    match ironloom_workers::process::domain::observe() {
+        ironloom_workers::process::domain::Observation::Known(domain) => Some(ContainerOwner {
+            boot: domain.boot,
+            pid_namespace_device: domain.pid_namespace_device,
+            pid_namespace_inode: domain.pid_namespace_inode,
+            init_start: domain.init_start,
+        }),
+        ironloom_workers::process::domain::Observation::Unknown => None,
+    }
+}
+
+/// Checks the locally observable part of the qualified private-container deployment contract.
+/// The deployment must supply a private PID/cgroup view and stock runtime cleanup; this check
+/// does not establish a host's namespace topology or turn a writable path into qualification.
 #[cfg(target_os = "linux")]
 pub(crate) async fn delegated_root(values: &BTreeMap<String, String>) -> Option<PathBuf> {
     let root = ironloom_config::infrastructure::command_cgroup_root(values).ok()??;
-    let unit = ironloom_config::infrastructure::command_systemd_unit(values).ok()??;
-    let membership = tokio::fs::read_to_string(OWN_CGROUP).await.ok()?;
-    let mut child = Command::new(SYSTEMCTL)
-        .args([
-            "--system",
-            "show",
-            "--no-pager",
-            "--property",
-            PROPERTIES,
-            "--",
-            &unit,
-        ])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return None;
-    };
-    let mut output = Vec::new();
-    let observed = tokio::time::timeout(QUERY_TIMEOUT, async {
-        stdout
-            .take(MAX_QUERY_BYTES)
-            .read_to_end(&mut output)
-            .await
-            .ok()?;
-        if output.len() as u64 == MAX_QUERY_BYTES {
-            return None;
-        }
-        child.wait().await.ok().filter(|status| status.success())?;
-        Some(())
-    })
-    .await;
-    if !matches!(observed, Ok(Some(()))) {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+    if root != Path::new(COMMAND_ROOT) {
         return None;
     }
-    let properties = std::str::from_utf8(&output).ok()?;
-    policy_matches(properties, std::process::id(), &membership, &root).then_some(root)
+    let owner = original_owner()?;
+    let installed = std::fs::metadata(TINI).ok()?;
+    let running = std::fs::metadata(INIT_EXECUTABLE).ok()?;
+    let current = std::fs::read_to_string(SELF_CGROUP).ok()?;
+    let init = std::fs::read_to_string(INIT_CGROUP).ok()?;
+    if !owner_matches(OwnerFacts {
+        parent: getppid().as_raw() as u32,
+        current: &current,
+        init: &init,
+        installed: [installed.dev(), installed.ino()],
+        running: [running.dev(), running.ino()],
+        uid: installed.uid(),
+        mode: installed.mode(),
+        regular: installed.is_file(),
+    }) || original_owner()? != owner
+    {
+        return None;
+    }
+    create_base(getuid().as_raw())?;
+    Some(root)
 }
 
-fn normalized_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+#[cfg(any(target_os = "linux", test))]
+struct OwnerFacts<'a> {
+    parent: u32,
+    current: &'a str,
+    init: &'a str,
+    installed: [u64; 2],
+    running: [u64; 2],
+    uid: u32,
+    mode: u32,
+    regular: bool,
 }
-fn finite_timeout(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.split_whitespace().all(|part| {
-            let end = part
-                .find(|character: char| !character.is_ascii_digit() && character != '.')
-                .unwrap_or(part.len());
-            let (number, unit) = part.split_at(end);
-            number
-                .parse::<f64>()
-                .is_ok_and(|number| number.is_finite() && number >= 0.0)
-                && (TIME_UNITS.contains(&unit) || unit.is_empty() && number == "0")
-        })
+#[cfg(any(target_os = "linux", test))]
+fn owner_matches(facts: OwnerFacts<'_>) -> bool {
+    facts.parent == INIT_PID
+        && facts.current.trim() == PRIVATE_CGROUP
+        && facts.init.trim() == PRIVATE_CGROUP
+        && facts.installed == facts.running
+        && facts.installed[1] != 0
+        && facts.uid == 0
+        && facts.mode & WRITABLE_BY_OTHERS == 0
+        && facts.regular
 }
-fn policy_matches(output: &str, pid: u32, membership: &str, root: &Path) -> bool {
-    let mut properties = BTreeMap::new();
-    for line in output.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            return false;
-        };
-        if properties.insert(key, value).is_some() {
-            return false;
-        }
+
+#[cfg(target_os = "linux")]
+fn create_base(uid: u32) -> Option<()> {
+    if uid == 0 {
+        return None;
     }
-    if properties
-        .get("MainPID")
-        .and_then(|value| value.parse::<u32>().ok())
-        != Some(pid)
-        || properties.get("Delegate") != Some(&"yes")
-        || properties.get("KillMode") != Some(&"control-group")
-        || properties.get("SendSIGKILL") != Some(&"yes")
-        || !matches!(properties.get("FinalKillSignal"), Some(&"9" | &"SIGKILL"))
-        || properties.get("ExitType") != Some(&"main")
-        || properties.get("RemainAfterExit") != Some(&"no")
-        || !properties
-            .get("TimeoutStopUSec")
-            .is_some_and(|value| finite_timeout(value))
+    let parent = open(
+        CGROUP_MOUNT,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    if fstatfs(&parent).ok()?.filesystem_type() != CGROUP2_SUPER_MAGIC
+        || fstat(&parent).ok()?.st_uid != uid
     {
-        return false;
+        return None;
     }
-    let Some(unit) = properties.get("ControlGroup").map(Path::new) else {
-        return false;
-    };
-    let mut unified = membership
-        .lines()
-        .filter_map(|line| line.strip_prefix("0::"));
-    let Some(current) = unified.next().map(Path::new) else {
-        return false;
-    };
-    if unified.next().is_some()
-        || !normalized_absolute(unit)
-        || !normalized_absolute(current)
-        || !normalized_absolute(root)
-        || unit == Path::new("/")
-        || !current.starts_with(unit)
-    {
-        return false;
+    match mkdirat(&parent, COMMANDS, Mode::from_bits_truncate(0o755)) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(_) => return None,
     }
-    let Ok(current_relative) = current.strip_prefix("/") else {
-        return false;
-    };
-    let own_root = Path::new(CGROUP_MOUNT).join(current_relative);
-    root.starts_with(&own_root) && root != Path::new(CGROUP_MOUNT)
+    let child = File::from(
+        openat(
+            &parent,
+            COMMANDS,
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let metadata = fstat(&child).ok()?;
+    (metadata.st_uid == uid && fstatfs(&child).ok()?.filesystem_type() == CGROUP2_SUPER_MAGIC)
+        .then_some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const POLICY: &str = "MainPID=42\nControlGroup=/system.slice/ironloom.service\nDelegate=yes\nKillMode=control-group\nSendSIGKILL=yes\nFinalKillSignal=9\nTimeoutStopUSec=1min 30s\nExitType=main\nRemainAfterExit=no\n";
-    const MEMBER: &str = "0::/system.slice/ironloom.service\n";
-    const ROOT: &str = "/sys/fs/cgroup/system.slice/ironloom.service/commands";
     #[test]
-    fn policy_requires_actual_service_death_cleanup_and_component_containment() {
-        assert!(policy_matches(POLICY, 42, MEMBER, Path::new(ROOT)));
-        for (before, after) in [
-            ("MainPID=42", "MainPID=43"),
-            ("Delegate=yes", "Delegate=no"),
-            ("KillMode=control-group", "KillMode=process"),
-            ("SendSIGKILL=yes", "SendSIGKILL=no"),
-            ("FinalKillSignal=9", "FinalKillSignal=15"),
-            ("TimeoutStopUSec=1min 30s", "TimeoutStopUSec=infinity"),
-            ("ExitType=main", "ExitType=cgroup"),
-            ("RemainAfterExit=no", "RemainAfterExit=yes"),
-        ] {
-            assert!(
-                !policy_matches(&POLICY.replace(before, after), 42, MEMBER, Path::new(ROOT)),
-                "{before}"
-            );
-        }
-        for root in [
-            "/sys/fs/cgroup",
-            "/sys/fs/cgroup/system.slice/ironloom.service-other/commands",
-            "/sys/fs/cgroup/system.slice/ironloom.service/../other",
-        ] {
-            assert!(!policy_matches(POLICY, 42, MEMBER, Path::new(root)));
-        }
-        assert!(!policy_matches(
-            POLICY,
-            42,
-            "0::/other.service\n",
-            Path::new(ROOT)
+    fn owner_requires_direct_stock_init_and_private_cgroup_view() {
+        let valid = |parent, current, init, installed, running, uid, mode, regular| {
+            owner_matches(OwnerFacts {
+                parent,
+                current,
+                init,
+                installed,
+                running,
+                uid,
+                mode,
+                regular,
+            })
+        };
+        assert!(valid(1, "0::/\n", "0::/\n", [7, 8], [7, 8], 0, 0o755, true));
+        assert!(!valid(
+            2,
+            PRIVATE_CGROUP,
+            PRIVATE_CGROUP,
+            [7, 8],
+            [7, 8],
+            0,
+            0o755,
+            true
         ));
-        assert!(!policy_matches(POLICY, 42, "0::/\n", Path::new(ROOT)));
-        assert!(!policy_matches(
-            &format!("{POLICY}MainPID=42\n"),
-            42,
-            MEMBER,
-            Path::new(ROOT)
+        assert!(!valid(
+            1,
+            "0::/other",
+            PRIVATE_CGROUP,
+            [7, 8],
+            [7, 8],
+            0,
+            0o755,
+            true
         ));
-    }
-    #[test]
-    fn stop_deadline_must_be_a_finite_systemd_timespan() {
-        for value in ["0", "5s", "1min 30s", "500ms"] {
-            assert!(finite_timeout(value));
-        }
-        for value in ["", "infinity", "NaNs", "-1s", "5unknown"] {
-            assert!(!finite_timeout(value));
-        }
+        assert!(!valid(
+            1,
+            PRIVATE_CGROUP,
+            "0::/other",
+            [7, 8],
+            [7, 8],
+            0,
+            0o755,
+            true
+        ));
+        assert!(!valid(
+            1,
+            PRIVATE_CGROUP,
+            PRIVATE_CGROUP,
+            [7, 8],
+            [7, 9],
+            0,
+            0o755,
+            true
+        ));
+        assert!(!valid(
+            1,
+            PRIVATE_CGROUP,
+            PRIVATE_CGROUP,
+            [7, 8],
+            [7, 8],
+            1000,
+            0o755,
+            true
+        ));
+        assert!(!valid(
+            1,
+            PRIVATE_CGROUP,
+            PRIVATE_CGROUP,
+            [7, 8],
+            [7, 8],
+            0,
+            0o775,
+            true
+        ));
+        assert!(!valid(
+            1,
+            PRIVATE_CGROUP,
+            PRIVATE_CGROUP,
+            [7, 8],
+            [7, 8],
+            0,
+            0o755,
+            false
+        ));
     }
 }

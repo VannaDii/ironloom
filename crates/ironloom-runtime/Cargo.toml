@@ -51,7 +51,7 @@ thiserror.workspace = true
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "=0.15.0"

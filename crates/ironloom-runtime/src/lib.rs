@@ -133,7 +133,7 @@ pub fn configured_download_limits()
 /// Authenticated Axum server and explicit fresh installation initialization.
 pub mod server;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod command_supervision;
 
 /// Durable factory application orchestration over shared contracts and trusted adapter bindings.
