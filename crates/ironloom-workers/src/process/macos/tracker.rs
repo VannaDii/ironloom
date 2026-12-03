@@ -3,6 +3,7 @@
 use super::{Identity, identity};
 use crate::sandbox::SandboxError;
 use libproc::processes::{ProcFilter, pids_by_type};
+use libproc::{bsd_info::BSDInfo, proc_pid::pidinfo};
 use nix::{
     errno::Errno,
     sys::{
@@ -23,6 +24,8 @@ const EVENT_BATCH: usize = 32;
 pub(crate) struct Tracker {
     queue: Arc<Kqueue>,
     pending: Option<JoinHandle<Result<Vec<KEvent>, SandboxError>>>,
+    #[cfg(test)]
+    fail_discovery: bool,
     live: BTreeMap<u32, Identity>,
 }
 impl Tracker {
@@ -31,26 +34,37 @@ impl Tracker {
         let mut tracker = Self {
             queue: Arc::new(queue),
             pending: None,
+            #[cfg(test)]
+            fail_discovery: false,
             live: BTreeMap::new(),
         };
         for original in originals {
-            tracker.register(original.clone())?;
+            if !tracker.register(original.clone())? {
+                return Err(SandboxError);
+            }
         }
         Ok(tracker)
     }
     pub(crate) fn observe(&mut self, original: Identity) -> Result<(), SandboxError> {
-        self.register(original)
+        if self.register(original)? {
+            Ok(())
+        } else {
+            Err(SandboxError)
+        }
     }
-    fn register(&mut self, original: Identity) -> Result<(), SandboxError> {
+    fn register(&mut self, original: Identity) -> Result<bool, SandboxError> {
         if let Some(saved) = self.live.get(&original.pid) {
             return if saved == &original {
-                Ok(())
+                Ok(true)
             } else {
-                Err(SandboxError)
+                Ok(false)
             };
         }
-        if identity(original.pid)? != original {
-            return Err(SandboxError);
+        match identity(original.pid) {
+            Ok(actual) if actual == original => {}
+            Ok(_) => return Ok(false),
+            Err(_) if gone(original.pid) => return Ok(false),
+            Err(error) => return Err(error),
         }
         let event = KEvent::new(
             original.pid as _,
@@ -72,8 +86,32 @@ impl Tracker {
         if count != 1 || !receipt[0].flags().contains(EvFlags::EV_ERROR) || receipt[0].data() != 0 {
             return Err(SandboxError);
         }
+        let checked = identity(original.pid);
+        if checked.as_ref() != Ok(&original) {
+            let remove = KEvent::new(
+                original.pid as _,
+                EventFilter::EVFILT_PROC,
+                EvFlags::EV_DELETE,
+                FilterFlag::empty(),
+                0,
+                0,
+            );
+            match self.queue.kevent(
+                &[remove],
+                &mut [],
+                Some(*TimeSpec::from_duration(std::time::Duration::ZERO).as_ref()),
+            ) {
+                Ok(_) | Err(Errno::ENOENT) => {}
+                Err(_) => return Err(SandboxError),
+            }
+            return match checked {
+                Ok(_) => Ok(false),
+                Err(_) if gone(original.pid) => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
         self.live.insert(original.pid, original);
-        Ok(())
+        Ok(true)
     }
     pub(crate) fn discover(&mut self, parent: u32) -> Result<(), SandboxError> {
         let mut parents = VecDeque::from([parent]);
@@ -81,6 +119,7 @@ impl Tracker {
             let saved = self.live.get(&parent).cloned().ok_or(SandboxError)?;
             match identity(parent) {
                 Ok(actual) if actual == saved => {}
+                Ok(_) => continue,
                 Err(_) if gone(parent) => continue,
                 _ => return Err(SandboxError),
             }
@@ -88,6 +127,7 @@ impl Tracker {
                 .map_err(|_| SandboxError)?;
             match identity(parent) {
                 Ok(actual) if actual == saved => {}
+                Ok(_) => continue,
                 Err(_) if gone(parent) => continue,
                 _ => return Err(SandboxError),
             }
@@ -95,13 +135,12 @@ impl Tracker {
                 if self.live.contains_key(&pid) {
                     continue;
                 }
-                let observed = match identity(pid) {
-                    Ok(observed) => observed,
-                    Err(_) if gone(pid) => continue,
-                    Err(error) => return Err(error),
+                let Some(observed) = attributed_child(pid, &saved)? else {
+                    continue;
                 };
                 match self.register(observed) {
-                    Ok(()) => parents.push_back(pid),
+                    Ok(true) => parents.push_back(pid),
+                    Ok(false) => {}
                     Err(_) if gone(pid) => {}
                     Err(error) => return Err(error),
                 }
@@ -135,7 +174,15 @@ impl Tracker {
     pub(crate) fn is_empty(&self) -> bool {
         self.live.is_empty()
     }
+    #[cfg(test)]
+    pub(crate) fn fail_next_discovery(&mut self) {
+        self.fail_discovery = true;
+    }
     pub(crate) async fn next(&mut self) -> Result<(), SandboxError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_discovery) {
+            return Err(SandboxError);
+        }
         if self.pending.is_none() {
             let queue = self.queue.clone();
             self.pending = Some(tokio::task::spawn_blocking(move || {
@@ -161,26 +208,31 @@ impl Tracker {
             .await
             .map_err(|_| SandboxError)??;
         self.pending = None;
+        let mut failed = false;
         for event in events {
             if event.flags().contains(EvFlags::EV_ERROR) {
-                return Err(SandboxError);
+                failed = true;
+                continue;
             }
             let pid = u32::try_from(event.ident()).map_err(|_| SandboxError)?;
             if !self.live.contains_key(&pid) {
-                return Err(SandboxError);
+                // A registration rejected by its postcheck can already have a
+                // queued event. It grants no ownership of the current PID.
+                continue;
             }
             // Consume fork/exec facts before a coalesced exit. Discovery is best effort.
             if event
                 .fflags()
                 .intersects(FilterFlag::NOTE_FORK | FilterFlag::NOTE_EXEC)
+                && self.discover(pid).is_err()
             {
-                self.discover(pid)?;
+                failed = true;
             }
             if event.fflags().contains(FilterFlag::NOTE_EXIT) {
                 self.live.remove(&pid);
             }
         }
-        Ok(())
+        if failed { Err(SandboxError) } else { Ok(()) }
     }
     pub(crate) async fn close(&mut self) -> Result<(), SandboxError> {
         if let Some(task) = self.pending.take() {
@@ -204,6 +256,38 @@ impl Tracker {
         Ok(())
     }
 }
+fn attributed_child(pid: u32, parent: &Identity) -> Result<Option<Identity>, SandboxError> {
+    match identity(parent.pid) {
+        Ok(actual) if actual == *parent => {}
+        Ok(_) => return Ok(None),
+        Err(_) if gone(parent.pid) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let observed = match identity(pid) {
+        Ok(value) => value,
+        Err(_) if gone(pid) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let info = match pidinfo::<BSDInfo>(i32::try_from(pid).map_err(|_| SandboxError)?, 0) {
+        Ok(info) => info,
+        Err(_) if gone(pid) => return Ok(None),
+        Err(_) => return Err(SandboxError),
+    };
+    if info.pbi_ppid != parent.pid || observed.boot != parent.boot {
+        return Ok(None);
+    }
+    match (identity(parent.pid), identity(pid)) {
+        (Ok(actual_parent), Ok(actual_child))
+            if actual_parent == *parent && actual_child == observed =>
+        {
+            Ok(Some(observed))
+        }
+        (Ok(_), Ok(_)) => Ok(None),
+        _ if gone(parent.pid) || gone(pid) => Ok(None),
+        _ => Err(SandboxError),
+    }
+}
+
 fn gone(pid: u32) -> bool {
     i32::try_from(pid)
         .ok()
@@ -246,6 +330,11 @@ mod tests {
         let root = identity(original.0.id()).unwrap();
         let mut tracker = Tracker::new(std::slice::from_ref(&root)).unwrap();
         tracker.discover(root.pid).unwrap();
+        assert_eq!(
+            attributed_child(unrelated.0.id(), &root).unwrap(),
+            None,
+            "a stale parent-filter PID must not adopt an unrelated current child"
+        );
         assert_eq!(tracker.live.len(), 1);
         original
             .0
