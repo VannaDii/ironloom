@@ -1,5 +1,5 @@
 //! Retained original command facts and continuously drained bounded output.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod capture;
 use crate::sandbox::SandboxError;
 use ironloom_core::CommandExecutionFacts;
@@ -50,3 +50,8 @@ pub fn channel() -> (mpsc::Sender<Chunk>, mpsc::Receiver<Chunk>) {
 pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::monitor;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::monitor;

@@ -4,7 +4,7 @@ pub use crate::launch::{Launch, SandboxError};
 mod profile;
 pub use profile::Profile;
 
-use crate::process::{self, ExitObservation, Identity};
+use crate::process::{self, ExitObservation, Identity, tracker::Tracker};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
@@ -20,8 +20,8 @@ use std::{
 };
 
 const MAX_STATUS_BYTES: usize = 4096;
-const RELEASE: u8 = b'r';
-const STOP: u8 = b's';
+pub(crate) const RELEASE: u8 = b'r';
+pub(crate) const STOP: u8 = b's';
 const READY: &str = "ready";
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +30,7 @@ struct Request {
     parent_pid: u32,
     sandbox_exec: PathBuf,
     launch: Launch,
+    stop_grace: std::time::Duration,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,9 +38,181 @@ struct Stage {
     payload: Identity,
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Completion {
-    pub(crate) status: i32,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Frame {
+    Released,
+    Payload { status: i32 },
+}
+
+/// Infrastructure-selected trusted service executable and system Seatbelt launcher.
+pub struct Runner {
+    helper: PathBuf,
+    sandbox_exec: PathBuf,
+}
+impl Runner {
+    /// Requires absolute trusted executable paths, without a PATH fallback.
+    pub fn new(helper: PathBuf, sandbox_exec: PathBuf) -> Result<Self, SandboxError> {
+        if !helper.is_absolute() || !sandbox_exec.is_absolute() {
+            return Err(SandboxError);
+        }
+        Ok(Self {
+            helper,
+            sandbox_exec,
+        })
+    }
+    /// Creates only the blocked original helper; no untrusted payload is released.
+    pub async fn prepare(
+        &self,
+        launch: Launch,
+        stop_grace: std::time::Duration,
+    ) -> Result<PendingLaunch, SandboxError> {
+        launch.validate()?;
+        let mut request = serde_json::to_vec(&Request {
+            parent_pid: std::process::id(),
+            sandbox_exec: self.sandbox_exec.clone(),
+            launch,
+            stop_grace,
+        })
+        .map_err(|_| SandboxError)?;
+        if request.len() >= crate::launch::MAX_REQUEST_BYTES {
+            return Err(SandboxError);
+        }
+        request.push(b'\n');
+        let (parent, child_control) = ControlStream::pair().map_err(|_| SandboxError)?;
+        parent.set_nonblocking(true).map_err(|_| SandboxError)?;
+        let control = tokio::net::UnixStream::from_std(parent).map_err(|_| SandboxError)?;
+        let child = tokio::process::Command::new(&self.helper)
+            .arg("sandbox-child")
+            .env_clear()
+            .stdin(Stdio::from(OwnedFd::from(child_control)))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| SandboxError)?;
+        let original = child.id().and_then(|pid| process::identity(pid).ok());
+        Ok(PendingLaunch {
+            child,
+            control: Some(control),
+            request,
+            offset: 0,
+            request_started: false,
+            original,
+            payload: None,
+            tracker: None,
+            status_bytes: Vec::new(),
+            stop_grace,
+        })
+    }
+}
+/// Same original blocked helper, retained across staging and durable authority checks.
+pub struct PendingLaunch {
+    pub(crate) child: tokio::process::Child,
+    pub(crate) control: Option<tokio::net::UnixStream>,
+    request: Vec<u8>,
+    offset: usize,
+    pub(crate) request_started: bool,
+    pub(crate) original: Option<Identity>,
+    pub(crate) payload: Option<Identity>,
+    pub(crate) tracker: Option<Tracker>,
+    status_bytes: Vec<u8>,
+    pub(crate) stop_grace: std::time::Duration,
+}
+impl PendingLaunch {
+    /// Returns the exact captured original identity, without a replacement lookup.
+    pub fn original_identity(&self) -> Option<&Identity> {
+        self.original.as_ref()
+    }
+    /// Borrows the original helper handle while the payload remains blocked.
+    pub fn child(&mut self) -> &mut tokio::process::Child {
+        &mut self.child
+    }
+    /// Installs Seatbelt and observes the actual blocked payload before release.
+    pub async fn stage(&mut self, original: &Identity) -> Result<Identity, SandboxError> {
+        use tokio::io::AsyncWriteExt;
+        if self.original.as_ref() != Some(original) || self.child.id() != Some(original.pid) {
+            return Err(SandboxError);
+        }
+        if let Some(payload) = &self.payload {
+            return Ok(payload.clone());
+        }
+        if self.tracker.is_none() {
+            self.tracker = Some(Tracker::new(std::slice::from_ref(original))?);
+        }
+        let control = self.control.as_mut().ok_or(SandboxError)?;
+        while self.offset < self.request.len() {
+            self.request_started = true;
+            let count = control
+                .write(&self.request[self.offset..])
+                .await
+                .map_err(|_| SandboxError)?;
+            if count == 0 {
+                return Err(SandboxError);
+            }
+            self.offset += count;
+        }
+        let stage: Stage = message(control, &mut self.status_bytes).await?;
+        if process::child_identity(stage.payload.pid, original)? != stage.payload {
+            return Err(SandboxError);
+        }
+        self.tracker
+            .as_mut()
+            .ok_or(SandboxError)?
+            .observe(stage.payload.clone())?;
+        self.payload = Some(stage.payload.clone());
+        self.status_bytes.clear();
+        Ok(stage.payload)
+    }
+    /// Transfers the original tracking and private control exactly once, without a new census.
+    pub fn take_namespace_exit(
+        &mut self,
+        payload: &Identity,
+    ) -> Result<CommandObservation, SandboxError> {
+        if self.payload.as_ref() != Some(payload) {
+            return Err(SandboxError);
+        }
+        Ok(CommandObservation {
+            payload: self.payload.clone(),
+            tracker: self.tracker.take().ok_or(SandboxError)?,
+            control: self.control.take().ok_or(SandboxError)?,
+            stop_grace: self.stop_grace,
+            status_bytes: Vec::new(),
+        })
+    }
+    /// Transfers the original helper to the same retained physical monitor.
+    pub fn into_child(self) -> tokio::process::Child {
+        self.child
+    }
+    /// Retains post-spawn cleanup and independent collection even after staging fails.
+    pub fn abort(
+        self,
+        original: Option<Identity>,
+        cause: ironloom_core::CommandStopCause,
+    ) -> crate::output::Execution {
+        crate::output::macos::abort(self, original, cause)
+    }
+}
+/// Best-effort original Mac tracking/control; never a Linux namespace proof.
+pub struct CommandObservation {
+    pub(crate) payload: Option<Identity>,
+    pub(crate) tracker: Tracker,
+    pub(crate) control: tokio::net::UnixStream,
+    pub(crate) stop_grace: std::time::Duration,
+    pub(crate) status_bytes: Vec<u8>,
+}
+pub(crate) async fn message<T: DeserializeOwned>(
+    control: &mut tokio::net::UnixStream,
+    bytes: &mut Vec<u8>,
+) -> Result<T, SandboxError> {
+    use tokio::io::AsyncReadExt;
+    while bytes.len() < MAX_STATUS_BYTES {
+        let byte = control.read_u8().await.map_err(|_| SandboxError)?;
+        if byte == b'\n' {
+            return serde_json::from_slice(bytes).map_err(|_| SandboxError);
+        }
+        bytes.push(byte);
+    }
+    Err(SandboxError)
 }
 
 fn receive<T: DeserializeOwned>(input: &mut impl Read, limit: usize) -> Result<T, SandboxError> {
@@ -84,9 +257,12 @@ fn kill_original_group() {
 /// It retains the original session/group anchor and never shares its private channel with payload.
 pub fn child_main() -> Result<(), SandboxError> {
     nix::unistd::setsid().map_err(|_| SandboxError)?;
+    // Keep the group anchor alive during graceful group termination. The trusted
+    // payload release entrypoint removes this inherited mask before untrusted exec.
+    term_mask(nix::sys::signal::SigmaskHow::SIG_BLOCK)?;
     let result = anchor();
     // Premature parent/control loss does not allow an original command to continue deliberately.
-    // Abrupt service loss before this is observed still retains durable uncertainty on recovery.
+    // Abrupt service loss can miss escaped descendants under the approved best-effort policy.
     kill_original_group();
     result
 }
@@ -148,8 +324,9 @@ fn anchor() -> Result<(), SandboxError> {
         child_control
             .shutdown(std::net::Shutdown::Write)
             .map_err(|_| SandboxError)?;
+        send(&mut control, &Frame::Released)?;
         enum Event {
-            Control(bool),
+            Control,
             Exit(Result<i32, SandboxError>),
         }
         let (events, incoming) = std::sync::mpsc::channel();
@@ -157,27 +334,35 @@ fn anchor() -> Result<(), SandboxError> {
         let commands = events.clone();
         let control_task = std::thread::spawn(move || {
             let mut byte = [0];
-            let stop = loss_control.read_exact(&mut byte).is_ok() && byte == [STOP];
-            let _ = commands.send(Event::Control(stop));
+            let _ = loss_control.read_exact(&mut byte);
+            let _ = commands.send(Event::Control);
         });
         let exit_task = std::thread::spawn(move || {
             let _ = events.send(Event::Exit(exit.wait_blocking(None)));
         });
         let event = incoming.recv().map_err(|_| SandboxError)?;
-        let stop = matches!(event, Event::Control(_));
+        let stop = !matches!(event, Event::Exit(Ok(_)));
         if stop {
-            payload.kill().map_err(|_| SandboxError)?;
+            // This sole Child owner cannot reap/reuse the payload while signalling it.
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(payload.id()).map_err(|_| SandboxError)?),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .map_err(|_| SandboxError)?;
+            if incoming.recv_timeout(request.stop_grace).is_err() {
+                payload.kill().map_err(|_| SandboxError)?;
+            }
         }
         let status = payload.wait().map_err(|_| SandboxError)?;
         exit_task.join().map_err(|_| SandboxError)?;
         match event {
             Event::Exit(Ok(raw)) if raw == status.into_raw() => {}
-            Event::Control(true) => {}
+            Event::Control => {}
             _ => return Err(SandboxError),
         }
         send(
             &mut control,
-            &Completion {
+            &Frame::Payload {
                 status: status.into_raw(),
             },
         )?;
@@ -196,7 +381,7 @@ fn anchor() -> Result<(), SandboxError> {
     // Blocked cancellation never launched untrusted argv; its exact child was still owned.
     send(
         &mut control,
-        &Completion {
+        &Frame::Payload {
             status: status.into_raw(),
         },
     )?;
@@ -228,9 +413,16 @@ pub fn release_main(argv: Vec<String>) -> Result<(), SandboxError> {
         return Err(SandboxError);
     }
     drop(control);
+    term_mask(nix::sys::signal::SigmaskHow::SIG_UNBLOCK)?;
     let _ = Command::new(&args[0])
         .args(&args[1..])
         .stdin(Stdio::null())
         .exec();
     Err(SandboxError)
+}
+
+fn term_mask(how: nix::sys::signal::SigmaskHow) -> Result<(), SandboxError> {
+    let mut mask = nix::sys::signal::SigSet::empty();
+    mask.add(nix::sys::signal::Signal::SIGTERM);
+    nix::sys::signal::pthread_sigmask(how, Some(&mask), None).map_err(|_| SandboxError)
 }

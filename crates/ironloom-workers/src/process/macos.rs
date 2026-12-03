@@ -1,4 +1,6 @@
 //! Exact original Mac process identities and exit observations, never scope-closure proof.
+#[path = "macos/tracker.rs"]
+pub(crate) mod tracker;
 use crate::sandbox::SandboxError;
 use ironloom_core::{ActorId, Counter};
 use libproc::{
@@ -20,7 +22,6 @@ use std::time::Duration;
 use sysctl::Sysctl;
 
 const BOOT_SESSION: &str = "kern.bootsessionuuid";
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Exact original child identity. `start` is Darwin absolute birth time, not Linux start ticks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,12 +157,12 @@ impl ExitObservation {
     }
 }
 
-/// Stops the original anchored session/group only while its exact helper identity is live.
-/// Unattributed host PIDs are never signalled; failure leaves cleanup uncertain.
-pub async fn stop(
-    child: &mut tokio::process::Child,
+/// Signals only the exact original unreaped group anchor, never a discovered host PID.
+pub(crate) fn signal_group(
+    child: &tokio::process::Child,
     original: &Identity,
-) -> Result<std::process::ExitStatus, SandboxError> {
+    signal: Signal,
+) -> Result<(), SandboxError> {
     if child.id() != Some(original.pid) || identity(original.pid)? != *original {
         return Err(SandboxError);
     }
@@ -171,11 +172,7 @@ pub async fn stop(
     {
         return Err(SandboxError);
     }
-    killpg(pid, Signal::SIGKILL).map_err(|_| SandboxError)?;
-    tokio::time::timeout(STOP_TIMEOUT, child.wait())
-        .await
-        .map_err(|_| SandboxError)?
-        .map_err(|_| SandboxError)
+    killpg(pid, signal).map_err(|_| SandboxError)
 }
 
 #[cfg(test)]
