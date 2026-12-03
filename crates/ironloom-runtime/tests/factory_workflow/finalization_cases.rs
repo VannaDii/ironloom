@@ -343,7 +343,12 @@ pub(super) async fn run(
     let helper = temporary.path().join("finalization-scripted-child");
     command_cases::prepare_command_helper(&helper).await;
     let backend = backend.clone().with_command_runner(Arc::new(
-        ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
+        ironloom_workers::sandbox::Runner::new(
+            helper,
+            "/usr/bin/bwrap".into(),
+            super::command_cgroup_root(),
+        )
+        .unwrap(),
     ));
     for mode in ["held", "gate-fail", "changes"] {
         Box::pin(case(&backend, store, session, project, node, gate, mode)).await;

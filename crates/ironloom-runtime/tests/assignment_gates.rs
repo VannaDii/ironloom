@@ -405,8 +405,12 @@ impl Fixture {
         .unwrap();
         #[cfg(target_os = "linux")]
         let backend = backend.with_command_runner(Arc::new(
-            ironloom_workers::sandbox::Runner::new(helper.clone(), "/usr/bin/bwrap".into())
-                .unwrap(),
+            ironloom_workers::sandbox::Runner::new(
+                helper.clone(),
+                "/usr/bin/bwrap".into(),
+                command_cgroup_root(),
+            )
+            .unwrap(),
         ));
         let backend = Arc::new(backend);
         let credential=backend.credential(session.clone(),decode(json!({"command_id":"credential","credential_id":null,"expected_revision":"0","operation":"create","label":"fixture","secret":{"type":"token","value":"inert fixture material"},"grantee":null,"permissions":[],"revoke":false}))).await.unwrap().unwrap().credential_id.clone();
@@ -720,8 +724,8 @@ async fn exercise() {
     let original_process = fixture.store.process(&original_key).await.unwrap().unwrap();
     assert!(original_process.settled());
     assert!(matches!(
-        original_process.facts.closure,
-        Some(CommandCleanupReceipt::LinuxNamespaceGone { .. })
+        &original_process.facts.closure,
+        Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope }) if Some(scope) == original_process.scope.as_ref()
     ));
     let replay = fixture
         .backend
@@ -977,7 +981,7 @@ async fn exercise() {
         .unwrap();
     assert!(
         result.passed(),
-        "ordinary background children are closed by the same namespace owner, not a generic uncertain terminal"
+        "ordinary background children require the exact saved cgroup to be empty"
     );
     let (key, _) = fixture.observation(&background).await;
     let process = fixture.store.process(&key).await.unwrap().unwrap();
@@ -991,8 +995,8 @@ async fn exercise() {
         Some(CommandPayloadExit::Code { code: 0 })
     );
     assert!(matches!(
-        process.facts.closure,
-        Some(CommandCleanupReceipt::LinuxNamespaceGone { .. })
+        &process.facts.closure,
+        Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope }) if Some(scope) == process.scope.as_ref()
     ));
     assert_eq!(process.facts.stdout.state, CommandStreamState::Complete);
     assert_eq!(process.facts.stderr.state, CommandStreamState::Complete);
@@ -4691,4 +4695,11 @@ async fn failed_initial_command_commit_retains_no_spawn_and_replays_without_laun
     );
     pool.close().await;
     fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+fn command_cgroup_root() -> std::path::PathBuf {
+    std::env::var_os(ironloom_config::infrastructure::COMMAND_CGROUP_ROOT_ENV)
+        .expect("explicit delegated cgroup required for physical command fixtures")
+        .into()
 }

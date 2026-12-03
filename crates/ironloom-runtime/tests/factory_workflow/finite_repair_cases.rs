@@ -28,8 +28,12 @@ impl Restart {
         .await
         .unwrap()
         .with_command_runner(Arc::new(
-            ironloom_workers::sandbox::Runner::new(self.helper.clone(), "/usr/bin/bwrap".into())
-                .unwrap(),
+            ironloom_workers::sandbox::Runner::new(
+                self.helper.clone(),
+                "/usr/bin/bwrap".into(),
+                super::command_cgroup_root(),
+            )
+            .unwrap(),
         ))
     }
     /// Captures only existing fixture infrastructure; no identities or records are fabricated.
@@ -963,7 +967,12 @@ pub(super) async fn run(
     command_cases::prepare_command_helper(&helper).await;
     restart.helper = helper.clone();
     let backend = backend.clone().with_command_runner(Arc::new(
-        ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
+        ironloom_workers::sandbox::Runner::new(
+            helper,
+            "/usr/bin/bwrap".into(),
+            super::command_cgroup_root(),
+        )
+        .unwrap(),
     ));
     for mode in [
         "repair-none",
@@ -994,7 +1003,12 @@ pub(super) async fn run_questions(
     command_cases::prepare_command_helper(&helper).await;
     restart.helper = helper.clone();
     let backend = backend.clone().with_command_runner(Arc::new(
-        ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
+        ironloom_workers::sandbox::Runner::new(
+            helper,
+            "/usr/bin/bwrap".into(),
+            super::command_cgroup_root(),
+        )
+        .unwrap(),
     ));
     for mode in [
         "repair-root-question",

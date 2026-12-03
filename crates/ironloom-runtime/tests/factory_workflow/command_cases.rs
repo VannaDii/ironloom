@@ -177,6 +177,7 @@ impl CommandFixture {
                     helper.into()
                 },
                 platform_sandbox(),
+                super::command_cgroup_root(),
             )
             .unwrap();
             let backend = Arc::new(self.backend.clone().with_command_runner(Arc::new(runner)));
@@ -318,8 +319,8 @@ impl CommandFixture {
                 assert!(process.identity.is_some() && process.stage.is_some());
                 assert!(process.settled());
                 assert!(matches!(
-                    process.facts.closure,
-                    Some(CommandCleanupReceipt::LinuxNamespaceGone { .. })
+                    &process.facts.closure,
+                    Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope }) if Some(scope) == process.scope.as_ref()
                 ));
                 assert!(
                     self.store
@@ -394,8 +395,12 @@ impl CommandFixture {
                 .await
                 .unwrap()
                 .with_command_runner(Arc::new(
-                    ironloom_workers::sandbox::Runner::new(helper.into(), platform_sandbox())
-                        .unwrap(),
+                    ironloom_workers::sandbox::Runner::new(
+                        helper.into(),
+                        platform_sandbox(),
+                        super::command_cgroup_root(),
+                    )
+                    .unwrap(),
                 ));
                 assert!(matches!(
                     Arc::new(reconstructed)
@@ -528,7 +533,7 @@ impl CommandFixture {
                         assert_eq!(content["cancelled"], false);
                         assert!(process.settled());
                         assert!(
-                            matches!(&process.facts.closure,Some(CommandCleanupReceipt::LinuxNamespaceGone {namespace}) if Some(namespace)==process.stage.as_ref())
+                            matches!(&process.facts.closure,Some(CommandCleanupReceipt::LinuxCgroupEmpty {scope}) if Some(scope)==process.scope.as_ref())
                         );
                         assert_eq!(process.facts.stdout.state, CommandStreamState::Complete);
                         assert_eq!(process.facts.stderr.state, CommandStreamState::Complete);

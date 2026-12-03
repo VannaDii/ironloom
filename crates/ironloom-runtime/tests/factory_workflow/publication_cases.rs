@@ -413,7 +413,12 @@ pub(super) async fn run(
         .with_publication_writer(remote.clone())
         .with_project_github(remote.clone())
         .with_command_runner(Arc::new(
-            ironloom_workers::sandbox::Runner::new(helper, "/usr/bin/bwrap".into()).unwrap(),
+            ironloom_workers::sandbox::Runner::new(
+                helper,
+                "/usr/bin/bwrap".into(),
+                super::command_cgroup_root(),
+            )
+            .unwrap(),
         ));
     let global = backend.configuration(session.clone(), None).await.unwrap();
     let mut setup = serde_json::to_value(&global.setup).unwrap();

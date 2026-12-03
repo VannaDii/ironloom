@@ -4828,3 +4828,11 @@ async fn shared_instruction_fixture(
         .unwrap()
         .unwrap();
 }
+
+// Physical command tests require an explicitly delegated, service-owned cgroup subtree.
+#[cfg(target_os = "linux")]
+fn command_cgroup_root() -> std::path::PathBuf {
+    std::env::var_os(ironloom_config::infrastructure::COMMAND_CGROUP_ROOT_ENV)
+        .expect("explicit delegated cgroup required for physical command fixtures")
+        .into()
+}
