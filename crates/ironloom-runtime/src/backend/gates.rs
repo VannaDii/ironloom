@@ -605,6 +605,7 @@ impl FactoryBackend {
                     .map_err(|_| ServiceError::Unavailable)?;
                     let body = serde_json::json!({
                         "launch": launch,
+                        "service_owner": owned_process::original_service_identity()?,
                         "delegated_root": owned_process::delegated_command_root(runner),
                     });
                     let boot = process::boot_identity().map_err(|_| ServiceError::Unavailable)?;

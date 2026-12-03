@@ -42,6 +42,15 @@ pub(super) fn delegated_command_root(
     }
 }
 
+/// Captures this actual service process before allocating or starting any command scope.
+/// Its later absence is distinct from lease expiry and from another service instance UUID.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn original_service_identity() -> Result<CommandProcessIdentity, ServiceError> {
+    process::identity(std::process::id())
+        .map(|identity| durable_identity(&identity))
+        .map_err(|_| ServiceError::Unavailable)
+}
+
 /// Captures only the actual newly prepared child on the previously recorded kernel boot.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn original_identity(
@@ -646,6 +655,16 @@ impl FactoryBackend {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn original_service_binding_captures_the_same_actual_process() {
+        let first = super::original_service_identity().unwrap();
+        let second = super::original_service_identity().unwrap();
+        assert!(first.is_valid());
+        assert_eq!(first.pid(), std::process::id());
+        assert_eq!(first, second);
+    }
+
     use super::*;
     use ironloom_core::{CommandStreamError, Counter};
 
