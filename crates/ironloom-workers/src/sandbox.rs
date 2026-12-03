@@ -19,6 +19,8 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) mod command;
+mod scope;
+pub use scope::CommandScope;
 
 use crate::launch::MAX_REQUEST_BYTES;
 use std::time::Duration;
@@ -42,14 +44,36 @@ struct Request {
 pub struct Runner {
     helper: PathBuf,
     bwrap: PathBuf,
+    delegated_root: PathBuf,
 }
 impl Runner {
     /// Uses only absolute trusted executable paths; no PATH search or unsandboxed fallback exists.
-    pub fn new(helper: PathBuf, bwrap: PathBuf) -> Result<Self, SandboxError> {
+    pub fn new(
+        helper: PathBuf,
+        bwrap: PathBuf,
+        delegated_root: PathBuf,
+    ) -> Result<Self, SandboxError> {
         if !helper.is_absolute() || !bwrap.is_absolute() {
             return Err(SandboxError);
         }
-        Ok(Self { helper, bwrap })
+        let delegated_root = scope::delegated_root(&delegated_root)?;
+        Ok(Self {
+            helper,
+            bwrap,
+            delegated_root,
+        })
+    }
+    /// Returns the validated infrastructure root saved with the original launch intent.
+    pub fn delegated_root(&self) -> &Path {
+        &self.delegated_root
+    }
+    /// Allocates the original empty kernel scope before helper creation. Its full
+    /// immutable identity must be committed before passing it back to prepare.
+    pub fn create_scope(
+        &self,
+        operation: &ironloom_core::ActorId,
+    ) -> Result<CommandScope, SandboxError> {
+        CommandScope::create(&self.delegated_root, operation)
     }
     /// Starts only a blocked containment helper. The owning runtime must persist its kernel
     /// identity and recheck its live dispatch fence before releasing the launch request.
@@ -57,38 +81,57 @@ impl Runner {
         &self,
         launch: Launch,
         stop_grace: Duration,
-    ) -> Result<PendingLaunch, SandboxError> {
-        launch.validate()?;
-        let mut bytes = serde_json::to_vec(&Request {
-            parent_pid: std::process::id(),
-            bwrap: self.bwrap.clone(),
-            launch,
-            stop_grace,
-        })
-        .map_err(|_| SandboxError)?;
-        if bytes.len() > MAX_REQUEST_BYTES {
-            return Err(SandboxError);
-        }
-        bytes.push(b'\n');
-        u64::try_from(stop_grace.as_nanos()).map_err(|_| SandboxError)?;
-        let (control, child_control) =
-            std::os::unix::net::UnixStream::pair().map_err(|_| SandboxError)?;
-        control.set_nonblocking(true).map_err(|_| SandboxError)?;
-        let control = tokio::net::UnixStream::from_std(control).map_err(|_| SandboxError)?;
-        let mut command = tokio::process::Command::new(&self.helper);
-        command
-            .arg("sandbox-child")
-            .env_clear()
-            .stdin(Stdio::from(OwnedFd::from(child_control)))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        command.process_group(0);
-        let child = command.spawn().map_err(|_| SandboxError)?;
+        scope: CommandScope,
+    ) -> Result<PendingLaunch, PrepareFailure> {
+        let inputs = (|| -> Result<_, SandboxError> {
+            launch.validate()?;
+            let mut bytes = serde_json::to_vec(&Request {
+                parent_pid: std::process::id(),
+                bwrap: self.bwrap.clone(),
+                launch,
+                stop_grace,
+            })
+            .map_err(|_| SandboxError)?;
+            if bytes.len() > MAX_REQUEST_BYTES {
+                return Err(SandboxError);
+            }
+            bytes.push(b'\n');
+            u64::try_from(stop_grace.as_nanos()).map_err(|_| SandboxError)?;
+            let (control, child_control) =
+                std::os::unix::net::UnixStream::pair().map_err(|_| SandboxError)?;
+            control.set_nonblocking(true).map_err(|_| SandboxError)?;
+            let control = tokio::net::UnixStream::from_std(control).map_err(|_| SandboxError)?;
+            let mut command = tokio::process::Command::new(&self.helper);
+            command
+                .arg("sandbox-child")
+                .env_clear()
+                .stdin(Stdio::from(OwnedFd::from(child_control)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            command.process_group(0);
+            Ok((command, bytes, control))
+        })();
+        let (mut command, bytes, control) = match inputs {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(PrepareFailure {
+                    owner: FailedLaunch::Scope(scope),
+                });
+            }
+        };
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                return Err(PrepareFailure {
+                    owner: FailedLaunch::Scope(scope),
+                });
+            }
+        };
         let original = child
             .id()
             .and_then(|pid| crate::process::identity(pid).ok());
-        Ok(PendingLaunch {
+        let mut pending = PendingLaunch {
             child,
             bytes,
             staged: false,
@@ -99,9 +142,49 @@ impl Runner {
             request_offset: 0,
             stage_status: Vec::new(),
             original,
-        })
+            scope: Some(scope),
+        };
+        if pending
+            .scope
+            .as_mut()
+            .is_none_or(|scope| scope.enroll(&pending.child).is_err())
+        {
+            return Err(PrepareFailure {
+                owner: FailedLaunch::Pending(Box::new(pending)),
+            });
+        }
+        Ok(pending)
     }
 }
+/// Failed preparation retains its actual allocated scope, including a spawned
+/// helper when present. The caller must hand this same owner to abort.
+pub struct PrepareFailure {
+    owner: FailedLaunch,
+}
+enum FailedLaunch {
+    Scope(CommandScope),
+    Pending(Box<PendingLaunch>),
+}
+impl PrepareFailure {
+    /// Retains original physical cleanup after a preparation failure; never redispatches.
+    pub fn abort(self, cause: ironloom_core::CommandStopCause) -> crate::output::Execution {
+        match self.owner {
+            FailedLaunch::Scope(scope) => scope.abort(cause),
+            FailedLaunch::Pending(pending) => (*pending).abort(None, cause),
+        }
+    }
+}
+impl std::fmt::Debug for PrepareFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("command preparation failed; original scope retained")
+    }
+}
+impl std::fmt::Display for PrepareFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for PrepareFailure {}
 /// Newly created helper blocked on its bounded input, before any command can execute.
 /// Dropping it retains Tokio's kill-on-drop protection for this exact child.
 pub struct PendingLaunch {
@@ -115,10 +198,11 @@ pub struct PendingLaunch {
     request_offset: usize,
     stage_status: Vec<u8>,
     original: Option<crate::process::Identity>,
+    scope: Option<CommandScope>,
 }
 impl PendingLaunch {
     /// Retains the original helper/setup after failure; it never substitutes a replacement.
-    /// Only a never-attempted scope request and exact helper reap permit no-scope settlement.
+    /// The same preallocated cgroup remains owned even when no namespace metadata was delivered.
     pub fn abort(
         self,
         original: Option<crate::process::Identity>,
@@ -127,6 +211,15 @@ impl PendingLaunch {
         crate::output::linux::abort(self, original, cause)
     }
 
+    pub(crate) fn abort_control(&mut self) -> Option<&mut tokio::net::UnixStream> {
+        self.control.as_mut()
+    }
+    pub(crate) fn close_abort_control(&mut self) {
+        self.control.take();
+    }
+    pub(crate) fn take_scope(&mut self) -> Option<CommandScope> {
+        self.scope.take()
+    }
     /// Original identity captured from this same owned helper before any setup request.
     /// Missing metadata remains absent; callers must not invent or adopt an identity.
     pub fn original_identity(&self) -> Option<&crate::process::Identity> {
@@ -136,9 +229,6 @@ impl PendingLaunch {
         self.request_offset == self.bytes.len()
     }
 
-    pub(crate) fn request_started(&self) -> bool {
-        self.request_started
-    }
     pub(crate) fn stop_grace(&self) -> Duration {
         self.stop_grace
     }
@@ -220,11 +310,14 @@ impl PendingLaunch {
             .as_ref()
             .map(crate::process::ExitObservation::identity)
             != Some(namespace)
+            || self.scope.is_none()
+            || self.control.is_none()
         {
             return Err(SandboxError);
         }
         Ok(CommandObservation {
             namespace: self.namespace_exit.take().ok_or(SandboxError)?,
+            scope: self.scope.take().ok_or(SandboxError)?,
             control: self.control.take().ok_or(SandboxError)?,
             stop_grace: self.stop_grace,
             completion: Vec::new(),
@@ -238,6 +331,7 @@ impl PendingLaunch {
 /// Private original control and exact namespace handle, transferred together to its retained owner.
 pub struct CommandObservation {
     pub(crate) namespace: crate::process::ExitObservation,
+    pub(crate) scope: CommandScope,
     pub(crate) control: tokio::net::UnixStream,
     pub(crate) stop_grace: Duration,
     pub(crate) completion: Vec<u8>,
@@ -743,20 +837,34 @@ mod control_tests {
         Launch::new(worktree, artifacts, paths, vec!["/bin/true".into()]).unwrap()
     }
 
+    fn scope_runner(root: &Path) -> Runner {
+        use std::os::unix::fs::PermissionsExt;
+        // An ordinary echo utility deliberately cannot acknowledge the trusted protocol.
+        // It stays blocked before input, avoiding an executable-exit/enrollment race.
+        let helper = root.join("echo-helper");
+        std::fs::write(&helper, "#!/bin/sh\nexec /bin/cat\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let delegated = std::env::var_os("IRONLOOM_COMMAND_CGROUP_ROOT")
+            .expect("physical scope controls require a delegated cgroup-v2 root");
+        Runner::new(helper, "/usr/bin/bwrap".into(), delegated.into()).unwrap()
+    }
+
     #[tokio::test]
-    async fn never_requested_setup_settles_only_after_original_helper_reap() {
+    async fn never_requested_setup_reaps_helper_and_observes_original_cgroup_empty() {
         let root = tempfile::tempdir().unwrap();
-        // A real blocked utility tests ownership/latch behavior, not namespace enforcement.
-        let runner = Runner::new("/bin/cat".into(), "/usr/bin/bwrap".into()).unwrap();
+        let runner = scope_runner(root.path());
+        let operation = ironloom_core::ActorId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+        let scope = runner.create_scope(&operation).unwrap();
+        let expected = scope.identity().clone();
         let pending = runner
-            .prepare(blocked_fixture(root.path()), SETUP_GRACE)
+            .prepare(blocked_fixture(root.path()), SETUP_GRACE, scope)
             .await
             .unwrap();
         let original = pending.original_identity().unwrap().clone();
         let pinned = crate::process::observe_exit(&original).unwrap();
-        assert!(!pending.request_started());
+        assert!(!pending.request_started);
         let execution = pending.abort(
-            Some(original.clone()),
+            Some(original),
             ironloom_core::CommandStopCause::Cancellation,
         );
         let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
@@ -769,41 +877,37 @@ mod control_tests {
             .unwrap();
         assert_eq!(
             facts.closure,
-            Some(ironloom_core::CommandCleanupReceipt::ScopeNotCreated {
-                helper: Some(ironloom_core::CommandProcessIdentity::Linux {
-                    boot: original.boot,
-                    pid: original.pid,
-                    start: original.start
-                }),
-            })
+            Some(ironloom_core::CommandCleanupReceipt::LinuxCgroupEmpty { scope: expected })
         );
         assert!(
             facts.payload.is_none(),
             "helper status is not a payload exit"
         );
-        assert!(matches!(
+        assert_eq!(
             facts.stdout.state,
             ironloom_core::CommandStreamState::Complete
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
             facts.stderr.state,
             ironloom_core::CommandStreamState::Complete
-        ));
+        );
     }
 
     #[tokio::test]
-    async fn missing_capture_before_request_still_requires_reaping_same_owned_child() {
+    async fn missing_helper_capture_does_not_lose_the_original_cgroup_owner() {
         let root = tempfile::tempdir().unwrap();
-        let runner = Runner::new("/bin/cat".into(), "/usr/bin/bwrap".into()).unwrap();
+        let runner = scope_runner(root.path());
+        let operation = ironloom_core::ActorId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+        let scope = runner.create_scope(&operation).unwrap();
+        let expected = scope.identity().clone();
         let mut pending = runner
-            .prepare(blocked_fixture(root.path()), SETUP_GRACE)
+            .prepare(blocked_fixture(root.path()), SETUP_GRACE, scope)
             .await
             .unwrap();
         let actual = pending.original_identity().unwrap().clone();
         let pinned = crate::process::observe_exit(&actual).unwrap();
-        // Inject metadata capture failure while retaining the actual original Child.
         pending.original = None;
-        assert!(!pending.request_started());
+        assert!(!pending.request_started);
         let execution = pending.abort(None, ironloom_core::CommandStopCause::Cancellation);
         let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
             .await
@@ -815,7 +919,7 @@ mod control_tests {
             .unwrap();
         assert_eq!(
             facts.closure,
-            Some(ironloom_core::CommandCleanupReceipt::ScopeNotCreated { helper: None })
+            Some(ironloom_core::CommandCleanupReceipt::LinuxCgroupEmpty { scope: expected })
         );
         assert!(facts.payload.is_none());
         assert_eq!(
@@ -829,60 +933,44 @@ mod control_tests {
     }
 
     #[tokio::test]
-    async fn begun_request_without_namespace_ack_never_becomes_no_scope_receipt() {
+    async fn begun_request_without_namespace_ack_still_closes_original_cgroup() {
         let root = tempfile::tempdir().unwrap();
-        let runner = Runner::new("/bin/cat".into(), "/usr/bin/bwrap".into()).unwrap();
+        let runner = scope_runner(root.path());
+        let operation = ironloom_core::ActorId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+        let scope = runner.create_scope(&operation).unwrap();
+        let expected = scope.identity().clone();
         let mut pending = runner
-            .prepare(blocked_fixture(root.path()), SETUP_GRACE)
+            .prepare(blocked_fixture(root.path()), SETUP_GRACE, scope)
             .await
             .unwrap();
         let original = pending.original_identity().unwrap().clone();
         let pinned = crate::process::observe_exit(&original).unwrap();
-        // This real utility rejects the helper argument; its exit is not a namespace ACK.
         assert!(pending.stage(&original).await.is_err());
-        assert!(pending.request_started());
-        let mut execution = pending.abort(
+        assert!(pending.request_started);
+        let execution = pending.abort(
             Some(original),
             ironloom_core::CommandStopCause::Cancellation,
         );
+        let facts = tokio::time::timeout(OWNED_ABORT_DEADLINE, execution.finished)
+            .await
+            .unwrap()
+            .unwrap();
         tokio::time::timeout(OWNED_ABORT_DEADLINE, pinned.wait_closed())
             .await
             .unwrap()
             .unwrap();
-        assert!(execution.facts.borrow().closure.is_none());
-        assert!(execution.facts.borrow().payload.is_none());
-        tokio::time::timeout(
-            OWNED_ABORT_DEADLINE,
-            execution.facts.wait_for(|facts| {
-                facts.stdout.state != ironloom_core::CommandStreamState::Pending
-                    && facts.stderr.state != ironloom_core::CommandStreamState::Pending
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
         assert_eq!(
-            execution.facts.borrow().stdout.state,
+            facts.closure,
+            Some(ironloom_core::CommandCleanupReceipt::LinuxCgroupEmpty { scope: expected })
+        );
+        assert!(facts.payload.is_none());
+        assert_eq!(
+            facts.stdout.state,
             ironloom_core::CommandStreamState::Complete
         );
         assert_eq!(
-            execution.facts.borrow().stderr.state,
+            facts.stderr.state,
             ironloom_core::CommandStreamState::Complete
         );
-        assert!(!execution.facts.borrow().stderr.captured.is_empty());
-        assert!(
-            tokio::time::timeout(PARTIAL_FRAME_WINDOW, &mut execution.finished)
-                .await
-                .is_err()
-        );
-        assert!(
-            execution.facts.borrow().closure.is_none(),
-            "first-write attempt is irreversible even when the ACK is missing"
-        );
-        // This controlled utility fixture never creates a namespace, and its exact Child is
-        // already reaped above. Join the deliberately pending harness task without claiming
-        // any application scope receipt or using this teardown for a real setup failure.
-        execution.finished.abort();
-        assert!(execution.finished.await.unwrap_err().is_cancelled());
     }
 }

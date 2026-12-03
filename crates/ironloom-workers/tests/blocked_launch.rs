@@ -151,9 +151,14 @@ async fn missing_malformed_or_unbounded_namespace_report_cannot_release_payload(
         let helper = root.path().join(format!("invalid-helper-{index}"));
         std::fs::write(&helper,format!("#!/usr/bin/python3\nimport sys\nsys.stdin.buffer.readline()\nsys.stdout.write({})\nsys.stdout.flush()\n",serde_json::to_string(&report).unwrap())).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let runner = Runner::new(helper, "/usr/bin/bwrap".into()).unwrap();
+        let delegated = std::env::var_os("IRONLOOM_COMMAND_CGROUP_ROOT")
+            .expect("physical scope controls require a delegated cgroup-v2 root");
+        let runner = Runner::new(helper, "/usr/bin/bwrap".into(), delegated.into()).unwrap();
+        let operation = ironloom_core::ActorId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+        let scope = runner.create_scope(&operation).unwrap();
+        let scope_identity = scope.identity().clone();
         let mut pending = runner
-            .prepare(launch(root.path()), FIXTURE_STOP_GRACE)
+            .prepare(launch(root.path()), FIXTURE_STOP_GRACE, scope)
             .await
             .unwrap();
         let original = process::identity(pending.child().id().unwrap()).unwrap();
@@ -179,12 +184,20 @@ async fn missing_malformed_or_unbounded_namespace_report_cannot_release_payload(
         .await
         .unwrap()
         .unwrap();
-        assert!(execution.facts.borrow().closure.is_none());
-        assert!(execution.facts.borrow().payload.is_none());
-        // The controlled fixture never creates a namespace. This joins its harness task only;
-        // missing-identity teardown for a real begun scope remains explicitly unqualified.
-        execution.finished.abort();
-        assert!(execution.finished.await.unwrap_err().is_cancelled());
+        let facts = tokio::time::timeout(STOP_TIMEOUT, execution.finished)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            facts.closure,
+            Some(ironloom_core::CommandCleanupReceipt::LinuxCgroupEmpty {
+                scope: scope_identity
+            })
+        );
+        assert!(
+            facts.payload.is_none(),
+            "helper status is not a payload result"
+        );
     }
 }
 
