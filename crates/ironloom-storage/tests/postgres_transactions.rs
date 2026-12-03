@@ -1,7 +1,7 @@
 use ironloom_core::{
     ActorId, CommandCleanupReceipt, CommandExecutionFacts, CommandId, CommandPayloadExit,
     CommandProcessIdentity, CommandStopCause, CommandStopTrigger, CommandStreamError,
-    CommandStreamState, ConversationId, Counter, OperatorId, ProjectId,
+    CommandStreamState, ConversationId, Counter, LinuxCommandScope, OperatorId, ProjectId,
 };
 use ironloom_storage::factory::{CommandClaim, FactoryStore, StoredCommand, StoredCommandData};
 use ironloom_storage::postgres::{DatabaseError, Operation, Store};
@@ -749,6 +749,44 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         );
         (*batch).commit(&json!({"prepared":fresh})).await.unwrap();
     }
+    let Operation::Write(mut scoped) = store
+        .begin(
+            &alice,
+            &CommandId::new("original-cgroup").unwrap(),
+            &json!({}),
+            &scope,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh scope")
+    };
+    let command_scope = LinuxCommandScope {
+        boot: boot.clone(),
+        operation: owned_process.clone(),
+        kernel_id: Counter::new(42),
+    };
+    assert!(
+        scoped
+            .process_scope(&claim, &owned_process, &command_scope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !scoped
+            .process_scope(&claim, &owned_process, &command_scope)
+            .await
+            .unwrap()
+    );
+    let mut foreign_scope = command_scope.clone();
+    foreign_scope.kernel_id = Counter::new(43);
+    assert!(matches!(
+        scoped
+            .process_scope(&claim, &owned_process, &foreign_scope)
+            .await,
+        Err(DatabaseError::Conflict)
+    ));
+    (*scoped).commit(&json!({"scope":true})).await.unwrap();
     let pending = store.process(&owned_process).await.unwrap().unwrap();
     assert_eq!(pending.state, ProcessState::Prepared);
     assert!(pending.pid.is_none());
@@ -885,16 +923,19 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
         panic!("fresh stop")
     };
     let mut facts = CommandExecutionFacts::empty();
-    facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-        namespace: saved.stage.clone().unwrap(),
+    facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+        scope: saved.scope.clone().unwrap(),
     });
     assert!(matches!(
         stopped.process_facts(&forged, &owned_process, &facts).await,
         Err(DatabaseError::Conflict)
     ));
     let mut foreign = facts.clone();
-    foreign.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-        namespace: saved.identity.clone().unwrap(),
+    foreign.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+        scope: LinuxCommandScope {
+            kernel_id: Counter::new(43),
+            ..saved.scope.clone().unwrap()
+        },
     });
     assert!(
         matches!(
@@ -1339,6 +1380,15 @@ async fn assert_original_scope_settlement_after_owner_loss(
                 .await
                 .unwrap()
         );
+        let command_scope = LinuxCommandScope {
+            boot: boot.clone(),
+            operation: key.clone(),
+            kernel_id: Counter::new(100),
+        };
+        launched
+            .process_scope(&claim, &key, &command_scope)
+            .await
+            .unwrap();
         for created in [false, true] {
             let early = ActorId::new(format!("pre-root-stop-{loss}-{created}")).unwrap();
             launched
@@ -1350,6 +1400,15 @@ async fn assert_original_scope_settlement_after_owner_loss(
                 .await
                 .unwrap();
             if created {
+                let early_scope = LinuxCommandScope {
+                    boot: boot.clone(),
+                    operation: early.clone(),
+                    kernel_id: Counter::new(101),
+                };
+                launched
+                    .process_scope(&claim, &early, &early_scope)
+                    .await
+                    .unwrap();
                 // Actual scope exists, but cancellation wins its durable root-write race.
                 launched
                     .process_started(&claim, &early, &root)
@@ -1364,9 +1423,8 @@ async fn assert_original_scope_settlement_after_owner_loss(
                     Err(DatabaseError::Conflict)
                 ));
                 let mut closed = CommandExecutionFacts::empty();
-                closed.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-                    namespace: payload.clone(),
-                });
+                closed.closure =
+                    Some(CommandCleanupReceipt::LinuxCgroupEmpty { scope: early_scope });
                 closed.stdout.state = CommandStreamState::Complete;
                 closed.stderr.state = CommandStreamState::Complete;
                 launched
@@ -1450,8 +1508,13 @@ async fn assert_original_scope_settlement_after_owner_loss(
             .prepare_process(&claim, &no_scope, &worker, &boot, &body)
             .await
             .unwrap();
+        let mac_helper = CommandProcessIdentity::Mac {
+            boot: boot.clone(),
+            pid: 7000,
+            birth_absolute: Counter::new(12000),
+        };
         launched
-            .process_started(&claim, &no_scope, &root)
+            .process_started(&claim, &no_scope, &mac_helper)
             .await
             .unwrap();
         launched
@@ -1465,7 +1528,7 @@ async fn assert_original_scope_settlement_after_owner_loss(
             .unwrap();
         let mut reaped = CommandExecutionFacts::empty();
         reaped.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
-            helper: Some(root.clone()),
+            helper: Some(mac_helper.clone()),
         });
         assert!(
             launched
@@ -1493,6 +1556,42 @@ async fn assert_original_scope_settlement_after_owner_loss(
             .process_facts(&claim, &no_scope, &reaped)
             .await
             .unwrap();
+        let mac_key = ActorId::new(format!("mac-best-effort-{loss}")).unwrap();
+        let mac_payload = CommandProcessIdentity::Mac {
+            boot: boot.clone(),
+            pid: 7001,
+            birth_absolute: Counter::new(12001),
+        };
+        launched
+            .prepare_process(&claim, &mac_key, &worker, &boot, &body)
+            .await
+            .unwrap();
+        launched
+            .process_started(&claim, &mac_key, &mac_helper)
+            .await
+            .unwrap();
+        launched
+            .process_stage(&claim, &mac_key, &mac_payload)
+            .await
+            .unwrap();
+        launched
+            .acquire_paths(
+                &claim,
+                &worker,
+                &PathOperation::Process(mac_key.clone()),
+                &[
+                    PathAccess::new(PathArea::Artifacts, format!("best-effort-{loss}"), true)
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            launched
+                .request_process_release(&claim, &mac_key)
+                .await
+                .unwrap()
+        );
         launched.process_started(&claim, &key, &root).await.unwrap();
         launched
             .process_stage(&claim, &key, &payload)
@@ -1597,8 +1696,67 @@ async fn assert_original_scope_settlement_after_owner_loss(
                 .await,
             Err(DatabaseError::Conflict)
         ));
-        facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: payload.clone(),
+        let mut mac_facts = CommandExecutionFacts::empty();
+        mac_facts.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+            helper: mac_helper.clone(),
+            payload: Some(mac_payload.clone()),
+        });
+        assert!(
+            matches!(
+                settled.process_facts(&claim, &mac_key, &mac_facts).await,
+                Err(DatabaseError::Conflict)
+            ),
+            "Mac best-effort release requires joined final collection"
+        );
+        mac_facts.stdout.state = CommandStreamState::Complete;
+        mac_facts.stderr.state = CommandStreamState::Failed {
+            error: CommandStreamError::Read,
+        };
+        let mut foreign_mac = mac_facts.clone();
+        foreign_mac.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+            helper: mac_helper.clone(),
+            payload: None,
+        });
+        assert!(matches!(
+            settled.process_facts(&claim, &mac_key, &foreign_mac).await,
+            Err(DatabaseError::Conflict)
+        ));
+        assert!(
+            settled
+                .process_facts(&claim, &mac_key, &mac_facts)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !settled
+                .process_facts(&claim, &mac_key, &mac_facts)
+                .await
+                .unwrap()
+        );
+        assert!(
+            settled
+                .release_paths(&claim, &PathOperation::Process(mac_key.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !settled
+                .release_paths(&claim, &PathOperation::Process(mac_key.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !settled
+                .request_process_release(&claim, &mac_key)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            settled.require_dispatch(&claim).await,
+            Err(DatabaseError::Conflict)
+        ));
+        facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: command_scope.clone(),
         });
         assert!(settled.process_facts(&claim, &key, &facts).await.unwrap());
         assert!(

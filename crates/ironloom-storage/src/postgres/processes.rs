@@ -2,7 +2,7 @@
 use super::{dispatch::DispatchLease, *};
 use ironloom_core::{
     AssignmentId, CommandCleanupReceipt, CommandExecutionFacts, CommandProcessIdentity,
-    CommandStopCause, CommandStreamState, Counter, NodeId, WorkerId,
+    CommandStopCause, CommandStreamState, Counter, LinuxCommandScope, NodeId, WorkerId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ pub enum ProcessState {
     Running,
     /// Owned stopping remains in progress; no timeout/error can manufacture closure.
     CancellationRequested,
-    /// Exact original execution scope has authoritatively closed.
+    /// Exact original cleanup satisfies its platform policy; payload/output remain independent.
     Stopped,
     /// The launcher confirmed no physical scope was ever created.
     NotStarted,
@@ -64,6 +64,8 @@ pub enum ProcessRelease {
 struct Body {
     worker: WorkerId,
     instance: ActorId,
+    #[serde(deserialize_with = "Option::deserialize")]
+    scope: Option<LinuxCommandScope>,
     identity: Option<CommandProcessIdentity>,
     stage: Option<CommandProcessIdentity>,
     facts: CommandExecutionFacts,
@@ -89,6 +91,8 @@ pub struct ProcessRecord {
     pub boot: ActorId,
     /// Actual root PID, absent before physical creation.
     pub pid: Option<u32>,
+    /// Immutable delegated Linux cgroup, durably bound before helper creation.
+    pub scope: Option<LinuxCommandScope>,
     /// Original platform-tagged root identity.
     pub identity: Option<CommandProcessIdentity>,
     /// Exact staged scope/payload identity before any payload release.
@@ -116,6 +120,7 @@ impl ProcessRecord {
         Body {
             worker: self.worker.clone(),
             instance: self.instance.clone(),
+            scope: self.scope.clone(),
             identity: self.identity.clone(),
             stage: self.stage.clone(),
             facts: self.facts.clone(),
@@ -126,7 +131,18 @@ impl ProcessRecord {
     }
 }
 fn valid_body(body: &Body, pid: Option<u32>, boot: &ActorId, state: ProcessState) -> bool {
-    let identities = pid == body.identity.as_ref().map(CommandProcessIdentity::pid)
+    let scope = body
+        .scope
+        .as_ref()
+        .is_none_or(|scope| scope.is_valid() && &scope.boot == boot);
+    let identities = body
+        .identity
+        .as_ref()
+        .is_none_or(|identity| match identity {
+            CommandProcessIdentity::Linux { .. } => body.scope.is_some(),
+            CommandProcessIdentity::Mac { .. } => body.scope.is_none(),
+        })
+        && pid == body.identity.as_ref().map(CommandProcessIdentity::pid)
         && body
             .identity
             .as_ref()
@@ -151,20 +167,24 @@ fn valid_body(body: &Body, pid: Option<u32>, boot: &ActorId, state: ProcessState
         .closure
         .as_ref()
         .is_none_or(|receipt| match receipt {
-            CommandCleanupReceipt::LinuxNamespaceGone { namespace } => {
-                body.identity
-                    .as_ref()
-                    .is_some_and(|identity| identity.accepts(receipt))
-                    && body.stage.as_ref() == Some(namespace)
+            CommandCleanupReceipt::LinuxCgroupEmpty { scope } => body.scope.as_ref() == Some(scope),
+            CommandCleanupReceipt::MacBestEffortObserved { helper, payload } => {
+                body.scope.is_none()
+                    && body.identity.as_ref() == Some(helper)
+                    && body.stage.as_ref() == payload.as_ref()
+                    && body.facts.stdout.state != CommandStreamState::Pending
+                    && body.facts.stderr.state != CommandStreamState::Pending
             }
             CommandCleanupReceipt::ScopeNotCreated { helper } => {
-                body.identity.as_ref() == helper.as_ref()
+                body.scope.is_none()
+                    && body.identity.as_ref() == helper.as_ref()
                     && body.stage.is_none()
                     && body.release == ProcessRelease::NotRequested
                     && body.facts.payload.is_none()
             }
         });
-    identities
+    scope
+        && identities
         && closure
         && body.facts.is_valid()
         && (state == ProcessState::Stopped) == body.facts.closure.is_some()
@@ -176,7 +196,8 @@ fn valid_body(body: &Body, pid: Option<u32>, boot: &ActorId, state: ProcessState
             .enumerate()
             .all(|(index, cause)| !body.accepted_stops[..index].contains(cause))
         && (state != ProcessState::NotStarted
-            || pid.is_none()
+            || body.scope.is_none()
+                && pid.is_none()
                 && body.stage.is_none()
                 && body.release == ProcessRelease::NotRequested)
 }
@@ -190,11 +211,18 @@ fn row(row: sqlx::postgres::PgRow) -> Result<ProcessRecord, DatabaseError> {
     let boot =
         ActorId::new(row.get::<String, _>("boot_identity")).map_err(|_| DatabaseError::Corrupt)?;
     let state = ProcessState::decode(&row.get::<String, _>("state"))?;
-    if !valid_body(&body, pid, &boot, state) {
+    let id =
+        ActorId::new(row.get::<String, _>("process_id")).map_err(|_| DatabaseError::Corrupt)?;
+    if body
+        .scope
+        .as_ref()
+        .is_some_and(|scope| scope.operation != id)
+        || !valid_body(&body, pid, &boot, state)
+    {
         return Err(DatabaseError::Corrupt);
     }
     Ok(ProcessRecord {
-        id: ActorId::new(row.get::<String, _>("process_id")).map_err(|_| DatabaseError::Corrupt)?,
+        id,
         assignment: AssignmentId::new(row.get::<String, _>("assignment_id"))
             .map_err(|_| DatabaseError::Corrupt)?,
         node: NodeId::new(row.get::<String, _>("node_id")).map_err(|_| DatabaseError::Corrupt)?,
@@ -205,6 +233,7 @@ fn row(row: sqlx::postgres::PgRow) -> Result<ProcessRecord, DatabaseError> {
         ),
         boot,
         pid,
+        scope: body.scope,
         identity: body.identity,
         stage: body.stage,
         facts: body.facts,
@@ -242,6 +271,7 @@ impl Batch {
         let body = serde_json::to_value(Body {
             worker: worker.clone(),
             instance: claim.instance.clone(),
+            scope: None,
             identity: None,
             stage: None,
             facts: CommandExecutionFacts::empty(),
@@ -305,7 +335,12 @@ impl Batch {
         record: &ProcessRecord,
     ) -> Result<(), DatabaseError> {
         let body = record.body();
-        if !valid_body(&body, record.pid, &record.boot, record.state) {
+        if body
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.operation != record.id)
+            || !valid_body(&body, record.pid, &record.boot, record.state)
+        {
             return Err(DatabaseError::Conflict);
         }
         sqlx::query("UPDATE ironloom.processes SET os_pid=$2,state=$3,body=$4 WHERE process_id=$1")
@@ -316,6 +351,33 @@ impl Batch {
             .execute(&mut *self.tx)
             .await?;
         self.process_changes(claim).await
+    }
+    /// Binds the complete original empty cgroup before helper creation; replay never permits a launch.
+    /// This historical observation grants no payload-release or replacement authority.
+    pub async fn process_scope(
+        &mut self,
+        claim: &DispatchLease,
+        id: &ActorId,
+        scope: &LinuxCommandScope,
+    ) -> Result<bool, DatabaseError> {
+        let mut previous = self.process_owned(claim, id).await?;
+        if previous.scope.as_ref() == Some(scope) {
+            return Ok(false);
+        }
+        if !scope.is_valid()
+            || scope.operation != *id
+            || scope.boot != previous.boot
+            || previous.scope.is_some()
+            || previous.identity.is_some()
+            || previous.stage.is_some()
+            || previous.release != ProcessRelease::NotRequested
+            || previous.state.terminal()
+        {
+            return Err(DatabaseError::Conflict);
+        }
+        previous.scope = Some(scope.clone());
+        self.save_process(claim, &previous).await?;
+        Ok(true)
     }
     /// Records the exact newly created root, including after expiry, without authorizing release.
     pub async fn process_started(
@@ -468,7 +530,8 @@ impl Batch {
                 && (!matches!(
                     previous.state,
                     ProcessState::Prepared | ProcessState::CancellationRequested
-                ) || previous.identity.is_some())
+                ) || previous.identity.is_some()
+                    || previous.scope.is_some())
         {
             return Err(DatabaseError::Conflict);
         }
@@ -489,6 +552,11 @@ mod tests {
         Body {
             worker: WorkerId::new("worker").unwrap(),
             instance: ActorId::new("instance").unwrap(),
+            scope: Some(LinuxCommandScope {
+                boot: ActorId::new("boot").unwrap(),
+                operation: ActorId::new("operation").unwrap(),
+                kernel_id: Counter::new(7),
+            }),
             identity: Some(CommandProcessIdentity::Linux {
                 boot: ActorId::new("boot").unwrap(),
                 pid: 10,
@@ -508,6 +576,12 @@ mod tests {
     #[test]
     fn no_scope_receipt_requires_exact_helper_and_no_stage_release_or_payload() {
         let mut body = body();
+        body.scope = None;
+        body.identity = Some(CommandProcessIdentity::Mac {
+            boot: ActorId::new("boot").unwrap(),
+            pid: 10,
+            birth_absolute: Counter::new(1),
+        });
         body.stage = None;
         body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated {
             helper: body.identity.clone(),
@@ -540,6 +614,7 @@ mod tests {
     fn identityless_reap_requires_no_saved_root_stage_release_or_payload() {
         let mut body = body();
         let boot = ActorId::new("boot").unwrap();
+        body.scope = None;
         body.stage = None;
         body.identity = None;
         body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated { helper: None });
@@ -563,8 +638,8 @@ mod tests {
     #[test]
     fn closure_requires_exact_original_scope_but_not_payload_or_complete_output() {
         let mut body = body();
-        body.facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: body.stage.clone().unwrap(),
+        body.facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: body.scope.clone().unwrap(),
         });
         assert!(valid_body(
             &body,
@@ -572,8 +647,11 @@ mod tests {
             &ActorId::new("boot").unwrap(),
             ProcessState::Stopped
         ));
-        body.facts.closure = Some(CommandCleanupReceipt::LinuxNamespaceGone {
-            namespace: body.identity.clone().unwrap(),
+        body.facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: LinuxCommandScope {
+                kernel_id: Counter::new(8),
+                ..body.scope.clone().unwrap()
+            },
         });
         assert!(!valid_body(
             &body,
@@ -581,6 +659,68 @@ mod tests {
             &ActorId::new("boot").unwrap(),
             ProcessState::Stopped
         ));
+    }
+    #[test]
+    fn created_cgroup_requires_its_receipt_even_without_a_helper() {
+        let mut body = body();
+        body.identity = None;
+        body.stage = None;
+        let boot = ActorId::new("boot").unwrap();
+        assert!(valid_body(&body, None, &boot, ProcessState::Prepared));
+        assert!(!valid_body(&body, None, &boot, ProcessState::NotStarted));
+        body.facts.closure = Some(CommandCleanupReceipt::ScopeNotCreated { helper: None });
+        assert!(!valid_body(&body, None, &boot, ProcessState::Stopped));
+        body.facts.closure = Some(CommandCleanupReceipt::LinuxCgroupEmpty {
+            scope: body.scope.clone().unwrap(),
+        });
+        assert!(valid_body(&body, None, &boot, ProcessState::Stopped));
+        body.scope.as_mut().unwrap().kernel_id = Counter::new(99);
+        assert!(!valid_body(&body, None, &boot, ProcessState::Stopped));
+    }
+    #[test]
+    fn mac_cleanup_binds_originals_and_requires_final_collection_without_inventing_exit() {
+        let mut body = body();
+        body.scope = None;
+        let boot = ActorId::new("boot").unwrap();
+        body.identity = Some(CommandProcessIdentity::Mac {
+            boot: boot.clone(),
+            pid: 10,
+            birth_absolute: Counter::new(1),
+        });
+        body.stage = Some(CommandProcessIdentity::Mac {
+            boot: boot.clone(),
+            pid: 11,
+            birth_absolute: Counter::new(2),
+        });
+        body.facts.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+            helper: body.identity.clone().unwrap(),
+            payload: body.stage.clone(),
+        });
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.facts.stdout.state = CommandStreamState::Complete;
+        body.facts.stderr.state = CommandStreamState::Failed {
+            error: ironloom_core::CommandStreamError::Read,
+        };
+        assert!(valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        assert_eq!(body.facts.payload, None);
+        let original = body.facts.closure.clone();
+        if let Some(CommandCleanupReceipt::MacBestEffortObserved { payload, .. }) =
+            &mut body.facts.closure
+        {
+            *payload = None;
+        }
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+        body.facts.closure = original;
+        body.scope = self::body().scope;
+        assert!(!valid_body(&body, Some(10), &boot, ProcessState::Stopped));
+    }
+    #[test]
+    fn private_scope_field_is_required_and_nullable() {
+        let mut value = serde_json::to_value(body()).unwrap();
+        value.as_object_mut().unwrap().remove("scope");
+        assert!(serde_json::from_value::<Body>(value.clone()).is_err());
+        value["scope"] = Value::Null;
+        assert!(serde_json::from_value::<Body>(value).is_ok());
     }
     #[test]
     fn release_cannot_exist_without_staged_scope_and_stop_acceptances_are_distinct() {
