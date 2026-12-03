@@ -154,24 +154,22 @@ async fn drain_join(
     stderr: bool,
     facts: &watch::Sender<CommandExecutionFacts>,
 ) {
-    let result = match task {
-        Some(mut task) => match tokio::time::timeout(DRAIN_GRACE, &mut task).await {
-            Ok(Ok(Ok(()))) => CommandStreamState::Complete,
-            Ok(Ok(Err(error))) => CommandStreamState::Failed { error },
-            Ok(Err(_)) => CommandStreamState::Failed {
-                error: CommandStreamError::Join,
-            },
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                CommandStreamState::Failed {
-                    error: CommandStreamError::Deadline,
-                }
+    let Some(mut task) = task else {
+        return;
+    };
+    let result = match tokio::time::timeout(DRAIN_GRACE, &mut task).await {
+        Ok(Ok(Ok(()))) => CommandStreamState::Complete,
+        Ok(Ok(Err(error))) => CommandStreamState::Failed { error },
+        Ok(Err(_)) => CommandStreamState::Failed {
+            error: CommandStreamError::Join,
+        },
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            CommandStreamState::Failed {
+                error: CommandStreamError::Deadline,
             }
-        },
-        None => CommandStreamState::Failed {
-            error: CommandStreamError::Read,
-        },
+        }
     };
     facts.send_modify(|latest| {
         let stream = if stderr {
@@ -182,6 +180,38 @@ async fn drain_join(
         stream.state = result;
     });
 }
+async fn joined(
+    task: &mut Option<Drain>,
+) -> Result<Result<(), CommandStreamError>, tokio::task::JoinError> {
+    match task.as_mut() {
+        Some(task) => task.await,
+        None => pending().await,
+    }
+}
+fn stream_done(
+    facts: &watch::Sender<CommandExecutionFacts>,
+    stderr: bool,
+    result: Result<Result<(), CommandStreamError>, tokio::task::JoinError>,
+) -> bool {
+    let state = match result {
+        Ok(Ok(())) => CommandStreamState::Complete,
+        Ok(Err(error)) => CommandStreamState::Failed { error },
+        Err(_) => CommandStreamState::Failed {
+            error: CommandStreamError::Join,
+        },
+    };
+    let failed = state != CommandStreamState::Complete;
+    facts.send_modify(|latest| {
+        let stream = if stderr {
+            &mut latest.stderr
+        } else {
+            &mut latest.stdout
+        };
+        stream.state = state;
+    });
+    failed
+}
+
 async fn frame(
     control: &mut Option<tokio::net::UnixStream>,
     bytes: &mut Vec<u8>,
@@ -206,11 +236,33 @@ async fn owned(
     sink: mpsc::Sender<Chunk>,
     signals: Signals,
 ) -> CommandExecutionFacts {
+    let out = owner.child.stdout.take().map(|pipe| {
+        tokio::spawn(capture::drain(
+            pipe,
+            false,
+            sink.clone(),
+            signals.facts.clone(),
+        ))
+    });
+    let err = owner
+        .child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(capture::drain(pipe, true, sink, signals.facts.clone())));
+    run_owner(owner, lifetime, signals, (out, err)).await
+}
+async fn run_owner(
+    mut owner: Owner,
+    lifetime: Duration,
+    signals: Signals,
+    drains: (Option<Drain>, Option<Drain>),
+) -> CommandExecutionFacts {
     let Signals {
         facts,
         mut stops,
         mut releases,
     } = signals;
+    let (mut out, mut err) = drains;
     if let Some(cause) = *stops.borrow() {
         stop(&facts, cause);
     }
@@ -218,18 +270,11 @@ async fn owned(
         record_error(&facts, CommandScopeError::Observation);
         stop(&facts, CommandStopCause::ControlFailure);
     }
-    let mut out = owner
-        .child
-        .stdout
-        .take()
-        .map(|pipe| tokio::spawn(capture::drain(pipe, false, sink.clone(), facts.clone())));
-    let mut err = owner
-        .child
-        .stderr
-        .take()
-        .map(|pipe| tokio::spawn(capture::drain(pipe, true, sink, facts.clone())));
-    if out.is_none() || err.is_none() {
-        stop(&facts, CommandStopCause::OutputFailure);
+    for (missing, stderr) in [(out.is_none(), false), (err.is_none(), true)] {
+        if missing {
+            stream_done(&facts, stderr, Ok(Err(CommandStreamError::Read)));
+            stop(&facts, CommandStopCause::OutputFailure);
+        }
     }
     if !owner.requested {
         // No request byte was attempted; the sole retained Child is still trusted and blocked.
@@ -255,7 +300,6 @@ async fn owned(
     let mut force_at = None;
     let mut stop_sent = false;
     let mut control_done = false;
-    let mut tracker_failed = owner.tracker.is_none();
     let mut forced = false;
     let mut reaped = false;
     let mut stops_open = true;
@@ -289,15 +333,23 @@ async fn owned(
             break;
         }
         tokio::select! {
-            result = event(&mut owner.tracker), if !tracker_failed => {
-                if result.is_err() { tracker_failed = true; record_error(&facts, CommandScopeError::Observation); stop(&facts, CommandStopCause::ControlFailure); }
+            result = joined(&mut out) => {
+                out.take();
+                if stream_done(&facts, false, result) { stop(&facts, CommandStopCause::OutputFailure); }
+            }
+            result = joined(&mut err) => {
+                err.take();
+                if stream_done(&facts, true, result) { stop(&facts, CommandStopCause::OutputFailure); }
+            }
+            result = event(&mut owner.tracker), if owner.tracker.as_ref().is_some_and(|tracker| !tracker.is_empty()) => {
+                if result.is_err() { record_error(&facts, CommandScopeError::Observation); stop(&facts, CommandStopCause::ControlFailure); }
             }
             result = frame(&mut owner.control, &mut owner.bytes), if !control_done => {
                 match result {
                     Ok(Frame::Released) if release_requested && !released => {
                         released = true;
                         execution_deadline = Some(tokio::time::Instant::now() + lifetime);
-                        if let Some(answer) = answer.take() { let _ = answer.send(true); }
+                        if let Some(answer) = answer.take() && answer.send(true).is_err() { stop(&facts, CommandStopCause::ControlFailure); }
                         owner.bytes.clear();
                     }
                     Ok(Frame::Payload { status }) if released && facts.borrow().payload.is_none() => {
@@ -342,7 +394,7 @@ async fn owned(
                 if let (Some(root), Some(tracker)) = (&owner.root, &owner.tracker) {
                     match tracker.has_escaped(root.pid) {
                         Ok(true) => record_error(&facts, CommandScopeError::Termination),
-                        Err(_) => { record_error(&facts, CommandScopeError::Observation); tracker_failed = true; },
+                        Err(_) => { record_error(&facts, CommandScopeError::Observation); },
                         Ok(false) => {},
                     }
                 }
@@ -350,7 +402,6 @@ async fn owned(
                 // escaped process is still awaiting its actual exit event.
                 drain_join(out.take(), false, &facts).await;
                 drain_join(err.take(), true, &facts).await;
-                if tracker_failed { break; }
                 // Exit events may already be queued; known-process closure is
                 // awaited independently rather than inferred from the grace deadline.
             }
@@ -363,7 +414,6 @@ async fn owned(
         && tracker.close().await.is_err()
     {
         record_error(&facts, CommandScopeError::Observation);
-        tracker_failed = true;
     }
     if out.is_some() {
         drain_join(out, false, &facts).await;
@@ -372,7 +422,6 @@ async fn owned(
         drain_join(err, true, &facts).await;
     }
     if reaped
-        && !tracker_failed
         && owner.tracker.as_ref().is_some_and(Tracker::is_empty)
         && let Some(helper) = owner.root.as_ref().map(native)
     {
@@ -384,4 +433,251 @@ async fn owned(
         });
     }
     facts.borrow().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    const LIMIT: Duration = Duration::from_secs(5);
+    const GRACE: Duration = Duration::from_millis(20);
+    async fn original() -> (Owner, tokio::net::UnixStream) {
+        let mut child = tokio::process::Command::new("/usr/bin/perl")
+            .args(["-MPOSIX=setsid", "-e", "setsid()==$$ or die; $SIG{TERM}='IGNORE'; $|=1; print qq(ready\\n); read(STDIN,my $gate,1);"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        let root = process::identity(child.id().unwrap()).unwrap();
+        let tracker = Tracker::new(std::slice::from_ref(&root)).unwrap();
+        let (control, peer) = tokio::net::UnixStream::pair().unwrap();
+        (
+            Owner {
+                child,
+                root: Some(root),
+                payload: None,
+                tracker: Some(tracker),
+                control: Some(control),
+                requested: true,
+                grace: GRACE,
+                bytes: Vec::new(),
+            },
+            peer,
+        )
+    }
+    type TestSignals = (
+        Signals,
+        watch::Receiver<CommandExecutionFacts>,
+        watch::Sender<Option<CommandStopCause>>,
+        mpsc::Sender<oneshot::Sender<bool>>,
+    );
+    fn signals(initial: CommandExecutionFacts) -> TestSignals {
+        let (facts, latest) = watch::channel(initial);
+        let (stop, stops) = watch::channel(None);
+        let (release, releases) = mpsc::channel(1);
+        (
+            Signals {
+                facts,
+                stops,
+                releases,
+            },
+            latest,
+            stop,
+            release,
+        )
+    }
+    async fn observe(
+        latest: &mut watch::Receiver<CommandExecutionFacts>,
+        predicate: impl Fn(&CommandExecutionFacts) -> bool,
+    ) {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                if predicate(&latest.borrow()) {
+                    break;
+                }
+                latest.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn original_owner_stops_on_collector_failure_but_not_successful_eof() {
+        for failure in [false, true] {
+            let (owner, _peer) = original().await;
+            let mut initial = CommandExecutionFacts::empty();
+            initial.stdout.captured = b"prefix".to_vec();
+            initial.stdout.total_bytes = Counter::new(6);
+            let (signals, mut latest, stop, _release) = signals(initial);
+            let out = tokio::spawn(async move {
+                if failure {
+                    Err(CommandStreamError::Read)
+                } else {
+                    Ok(())
+                }
+            });
+            let err = tokio::spawn(async { Ok(()) });
+            let finished = tokio::spawn(run_owner(owner, LIMIT, signals, (Some(out), Some(err))));
+            observe(&mut latest, |facts| {
+                facts.stdout.state != CommandStreamState::Pending
+            })
+            .await;
+            if failure {
+                observe(&mut latest, |facts| facts.physical_stop.is_some()).await;
+                assert_eq!(
+                    latest.borrow().physical_stop.as_ref().unwrap().cause,
+                    CommandStopCause::OutputFailure
+                );
+            } else {
+                assert_eq!(latest.borrow().physical_stop, None);
+                assert!(
+                    !finished.is_finished(),
+                    "EOF alone does not stop an active original"
+                );
+                stop.send(Some(CommandStopCause::Cancellation)).unwrap();
+            }
+            let facts = tokio::time::timeout(LIMIT, finished)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(facts.stdout.captured, b"prefix");
+            assert_eq!(
+                facts.stdout.state,
+                if failure {
+                    CommandStreamState::Failed {
+                        error: CommandStreamError::Read,
+                    }
+                } else {
+                    CommandStreamState::Complete
+                }
+            );
+            assert_eq!(
+                facts.payload, None,
+                "helper status never supplies payload exit"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn lost_original_release_reply_stops_without_resending() {
+        use tokio::io::AsyncReadExt;
+        let (owner, mut peer) = original().await;
+        let (signals, mut latest, _stop, release) = signals(CommandExecutionFacts::empty());
+        let finished = tokio::spawn(run_owner(
+            owner,
+            LIMIT,
+            signals,
+            (
+                Some(tokio::spawn(async { Ok(()) })),
+                Some(tokio::spawn(async { Ok(()) })),
+            ),
+        ));
+        let (reply, receiver) = oneshot::channel();
+        drop(receiver);
+        release.send(reply).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), RELEASE);
+        peer.write_all(b"{\"kind\":\"released\"}\n").await.unwrap();
+        observe(&mut latest, |facts| facts.physical_stop.is_some()).await;
+        assert_eq!(
+            latest.borrow().physical_stop.as_ref().unwrap().cause,
+            CommandStopCause::ControlFailure
+        );
+        let facts = tokio::time::timeout(LIMIT, finished)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.payload, None);
+    }
+    #[tokio::test]
+    async fn discovery_failure_retains_a_known_detached_child_until_actual_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("detached");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let script = r#"use POSIX qw(setsid); setsid()==$$ or die; $SIG{TERM}='IGNORE'; $|=1; alarm 15;
+read(STDIN,my $start,1)==1 or die; my $pid=fork(); defined($pid) or die;
+if(!$pid){ alarm 15; setsid()==$$ or die; open(my $gate,'<',$ARGV[0]) or die; <$gate>; exit 0; }
+print "$pid\n"; read(STDIN,$start,1);"#;
+        let mut child = tokio::process::Command::new("/usr/bin/perl")
+            .args(["-e", script, fifo.to_str().unwrap()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let root = process::identity(child.id().unwrap()).unwrap();
+        let mut tracker = Tracker::new(std::slice::from_ref(&root)).unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"s").await.unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        tracker
+            .observe(process::child_identity(pid, &root).unwrap())
+            .unwrap();
+        let root_exit = process::ExitObservation::new(&root).unwrap();
+        tracker.fail_next_discovery();
+        let (control, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let owner = Owner {
+            child,
+            root: Some(root),
+            payload: None,
+            tracker: Some(tracker),
+            control: Some(control),
+            requested: true,
+            grace: GRACE,
+            bytes: Vec::new(),
+        };
+        let (signals, mut latest, _stop, _release) = signals(CommandExecutionFacts::empty());
+        let finished = tokio::spawn(run_owner(
+            owner,
+            LIMIT,
+            signals,
+            (
+                Some(tokio::spawn(async { Ok(()) })),
+                Some(tokio::spawn(async { Ok(()) })),
+            ),
+        ));
+        observe(&mut latest, |facts| {
+            facts.scope_errors.contains(&CommandScopeError::Observation)
+        })
+        .await;
+        tokio::time::timeout(
+            LIMIT,
+            tokio::task::spawn_blocking(move || root_exit.wait_blocking(Some(LIMIT))),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(
+            !finished.is_finished(),
+            "a surviving original owner must retain the known escaped process"
+        );
+        assert!(process::identity(pid).is_ok());
+        let writer = tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new().write(true).open(fifo).unwrap()
+        });
+        drop(tokio::time::timeout(LIMIT, writer).await.unwrap().unwrap());
+        let facts = tokio::time::timeout(LIMIT, finished)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(facts.scope_errors.contains(&CommandScopeError::Observation));
+        assert!(
+            matches!(
+                facts.closure,
+                Some(CommandCleanupReceipt::MacBestEffortObserved { .. })
+            ),
+            "actual known exits permit limited cleanup independently of the retained operation error"
+        );
+    }
 }
