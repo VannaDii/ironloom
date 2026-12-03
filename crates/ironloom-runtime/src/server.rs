@@ -309,25 +309,28 @@ async fn serve_selected(
     .map_err(|_| StartupError)?
     .with_remote_http();
     #[cfg(target_os = "linux")]
-    let backend = backend
-        .with_qualified_command_runner(Arc::new(
-            ironloom_workers::sandbox::Runner::new(
-                std::env::current_exe().map_err(|_| StartupError)?,
-                PACKAGED_BUBBLEWRAP.into(),
-            )
-            .map_err(|_| StartupError)?,
-        ))
-        .await;
+    let command_runner = match (
+        crate::command_supervision::delegated_root(&std::env::vars().collect()).await,
+        std::env::current_exe(),
+    ) {
+        (Some(root), Ok(helper)) => {
+            ironloom_workers::sandbox::Runner::new(helper, PACKAGED_BUBBLEWRAP.into(), root).ok()
+        }
+        _ => None,
+    };
     #[cfg(target_os = "macos")]
-    let backend = backend
-        .with_qualified_command_runner(Arc::new(
-            ironloom_workers::sandbox::Runner::new(
-                std::env::current_exe().map_err(|_| StartupError)?,
-                SYSTEM_SEATBELT.into(),
-            )
-            .map_err(|_| StartupError)?,
-        ))
-        .await;
+    let command_runner = std::env::current_exe().ok().and_then(|helper| {
+        ironloom_workers::sandbox::Runner::new(helper, SYSTEM_SEATBELT.into()).ok()
+    });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let backend = match command_runner {
+        Some(runner) => {
+            backend
+                .with_qualified_command_runner(Arc::new(runner))
+                .await
+        }
+        None => backend,
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let local = match packaged_device_factory(_state_root) {
         Some(factory) => {

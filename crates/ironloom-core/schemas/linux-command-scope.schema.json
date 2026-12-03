@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LinuxCommandScope",
+  "description": "Immutable original Linux command cgroup, captured before creating its blocked helper.\nThe operation selects a safely encoded child beneath the trusted delegated root; the kernel\nidentity prevents replacement of that directory from being adopted as the original scope.",
+  "type": "object",
+  "properties": {
+    "boot": {
+      "description": "Kernel boot in which the original cgroup was created.",
+      "$ref": "#/$defs/ActorId"
+    },
+    "kernel_id": {
+      "description": "Positive kernel cgroup identity captured from the original cgroup directory.",
+      "$ref": "#/$defs/Counter"
+    },
+    "operation": {
+      "description": "Existing original process-operation key, never a new parallel operation identity.",
+      "$ref": "#/$defs/ActorId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "boot",
+    "operation",
+    "kernel_id"
+  ],
+  "$defs": {
+    "ActorId": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Validated Ironloom ActorId value.",
+      "type": "string",
+      "minLength": 1
+    },
+    "Counter": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "string",
+      "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    }
+  }
+}

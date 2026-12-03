@@ -35,6 +35,53 @@ pub fn operator_assets_root(
     Ok(Some(PathBuf::from(value)))
 }
 
+/// Optional narrowly delegated cgroup v2 root for command scopes, never a worker-selected path.
+pub const COMMAND_CGROUP_ROOT_ENV: &str = "IRONLOOM_COMMAND_CGROUP_ROOT";
+
+/// Parses the optional infrastructure-owned Linux command delegation without filesystem access.
+/// Invalid values cannot select a fallback; the runtime keeps command admission unavailable.
+pub fn command_cgroup_root(
+    values: &BTreeMap<String, String>,
+) -> Result<Option<PathBuf>, ValidationErrors> {
+    let Some(value) = values.get(COMMAND_CGROUP_ROOT_ENV) else {
+        return Ok(None);
+    };
+    if value.trim().is_empty() || !Path::new(value).is_absolute() {
+        return Err(ValidationErrors::field(
+            COMMAND_CGROUP_ROOT_ENV,
+            "absolute_path_required",
+        ));
+    }
+    Ok(Some(PathBuf::from(value)))
+}
+
+/// Native system service whose manager owns command cleanup after service-process death.
+pub const COMMAND_SYSTEMD_UNIT_ENV: &str = "IRONLOOM_COMMAND_SYSTEMD_UNIT";
+
+/// Parses an optional literal system service name; it never discovers or starts a unit.
+/// Both this name and the delegated root must be present before Linux command qualification.
+pub fn command_systemd_unit(
+    values: &BTreeMap<String, String>,
+) -> Result<Option<String>, ValidationErrors> {
+    let Some(value) = values.get(COMMAND_SYSTEMD_UNIT_ENV) else {
+        return Ok(None);
+    };
+    let valid = value.strip_suffix(".service").is_some_and(|name| {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:@".contains(&byte))
+    });
+    if !valid {
+        return Err(ValidationErrors::field(
+            COMMAND_SYSTEMD_UNIT_ENV,
+            "literal_service_unit_required",
+        ));
+    }
+    Ok(Some(value.clone()))
+}
+
 /// Trusted node configuration; browser requests cannot select host filesystem roots.
 pub struct NodeConfiguration {
     /// Stable identity whose enrollment is independently checked in PostgreSQL.
@@ -74,6 +121,47 @@ pub fn node_configuration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn command_supervisor_unit_is_optional_literal_and_not_a_pattern_or_option() {
+        let mut values = BTreeMap::new();
+        assert_eq!(command_systemd_unit(&values).unwrap(), None);
+        for value in [
+            "",
+            ".service",
+            "*.service",
+            "--all.service",
+            "ironloom",
+            "other/service.service",
+        ] {
+            values.insert(COMMAND_SYSTEMD_UNIT_ENV.into(), value.into());
+            assert!(command_systemd_unit(&values).is_err());
+        }
+        values.insert(COMMAND_SYSTEMD_UNIT_ENV.into(), "ironloom.service".into());
+        assert_eq!(
+            command_systemd_unit(&values).unwrap(),
+            Some("ironloom.service".into())
+        );
+    }
+    #[test]
+    fn command_delegation_is_optional_absolute_and_never_discovered_by_parsing() {
+        let mut values = BTreeMap::new();
+        assert_eq!(command_cgroup_root(&values).unwrap(), None);
+        for value in ["", " ", "relative/cgroup"] {
+            values.insert(COMMAND_CGROUP_ROOT_ENV.into(), value.into());
+            assert_eq!(
+                command_cgroup_root(&values).unwrap_err(),
+                ValidationErrors::field(COMMAND_CGROUP_ROOT_ENV, "absolute_path_required")
+            );
+        }
+        values.insert(
+            COMMAND_CGROUP_ROOT_ENV.into(),
+            "/not-created/delegated".into(),
+        );
+        assert_eq!(
+            command_cgroup_root(&values).unwrap(),
+            Some(PathBuf::from("/not-created/delegated"))
+        );
+    }
     #[test]
     fn packaged_asset_root_is_optional_but_explicit_values_are_absolute() {
         let mut values = BTreeMap::new();

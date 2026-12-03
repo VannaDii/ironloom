@@ -83,6 +83,9 @@ fn schema_files() -> SchemaResult<Vec<SchemaFile>> {
         schema::<ironloom_core::CommandProcessIdentity>(
             "crates/ironloom-core/schemas/command-process-identity.schema.json",
         )?,
+        schema::<ironloom_core::LinuxCommandScope>(
+            "crates/ironloom-core/schemas/linux-command-scope.schema.json",
+        )?,
         schema::<ironloom_core::CommandCleanupReceipt>(
             "crates/ironloom-core/schemas/command-cleanup-receipt.schema.json",
         )?,

@@ -1,0 +1,27 @@
+[Unit]
+Description=Ironloom software factory
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ironloom
+Group=ironloom
+EnvironmentFile=/etc/ironloom/environment
+Environment=IRONLOOM_COMMAND_SYSTEMD_UNIT=ironloom.service
+Environment=IRONLOOM_COMMAND_CGROUP_ROOT=/sys/fs/cgroup/system.slice/ironloom.service/commands
+ExecStartPre=/usr/bin/mkdir -p /sys/fs/cgroup/system.slice/ironloom.service/commands
+ExecStart=/usr/local/bin/ironloom serve
+Delegate=yes
+KillMode=control-group
+ExitType=main
+RemainAfterExit=no
+SendSIGKILL=yes
+FinalKillSignal=SIGKILL
+TimeoutStopSec=90s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

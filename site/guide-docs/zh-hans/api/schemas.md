@@ -69,3 +69,5 @@ Linux 文件权限区分精确文件 `write_files` 与目录子树 `write_direct
 本地配置保存 `local_binding`：不可变的 `inventory_id`、明确的相对 `weights` 路径、可选 `tokenizer`/`template` 和 `options: EngineLoadOptions`。缺少绑定时不具备执行条件；不会默认选择第一个文件或替换模型、引擎及设备。`ModelFilesQuery` 选择库存 ID 或完整的主机、仓库和版本，返回有界元数据页。`GET /api/v1/models/files` 的传输及源绑定仍在实现中；公开结果仅含路径、可选大小、SHA-256 和校验来源，不含下载 URL。Kaggle 归档的权重从解压后的库存中选择。
 
 轮次顺序和生命周期结果按实际服务事件水位持久保存。存储支持双向遍历、包含反向锚点及按存储顺序精确查询有界项目 ID；拒绝其他作用域、缺失或未来的锚点。输入及重放返回前会建立任务与项目的父级关系，失败时保留持久恢复意图。API 密钥端点支持声明的非流式响应；符合条件的账户端点仍须流式输出。原生回调组合尚待完成。
+
+私有进程正文要求显式且可为空的 scope 字段。提交的核心 schema 包含 `LinuxCommandScope`、`CommandCleanupReceipt` 和 `CommandExecutionFacts`。清理变体区分 `linux_cgroup_empty`、`mac_best_effort_observed` 和经验证的 `scope_not_created`；helper/payload 字段必须存在，可显式为 null，不能用省略后的默认值替代。Rust 校验事实本身以及与保存的操作、根、阶段、范围的精确绑定。Linux 保证与已接受的 Mac 尽力观察不可互换。

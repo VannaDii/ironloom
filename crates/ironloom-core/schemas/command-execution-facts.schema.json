@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "closure": {
-      "description": "Authoritative exact-scope closure when confirmed.",
+      "description": "Accepted original cleanup: authoritative Linux closure or explicitly limited Mac best effort.",
       "anyOf": [
         {
           "$ref": "#/$defs/CommandCleanupReceipt"
@@ -68,14 +68,14 @@
       "minLength": 1
     },
     "CommandCleanupReceipt": {
-      "description": "Authoritative closure of the original execution scope, independent from payload/output facts.\nNo macOS observation-only variant satisfies this contract.",
+      "description": "Platform-specific original cleanup observation, independent from payload/output facts.\nLinux closure is authoritative; Mac best effort is explicitly limited to known owned work.",
       "oneOf": [
         {
-          "description": "Original trusted helper was reaped without ever attempting scope-creation request delivery.\nMissing stage metadata alone is never evidence for this fact.",
+          "description": "Original helper was reaped without attempting scope creation. A separately created\nLinux cgroup must still be closed; this receipt cannot replace its cleanup observation.",
           "type": "object",
           "properties": {
             "helper": {
-              "description": "Exact retained helper identity when capture succeeded. Null is permitted only for\ncapture failure before any request attempt and actual same-Child reap; never by inference.",
+              "description": "Exact retained helper, or explicit null only for initial identity capture failure\nbefore any request attempt and actual same-Child reap; never inferred from absence.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/CommandProcessIdentity"
@@ -97,22 +97,53 @@
           ]
         },
         {
-          "description": "Exact original Linux namespace disappeared after its init process was reaped.",
+          "description": "Enrollment was closed, original launch/helper joined, and the exact cgroup became empty.",
           "type": "object",
           "properties": {
-            "namespace": {
-              "description": "Captured original namespace-init identity, matched to the operation's stored stage.",
-              "$ref": "#/$defs/CommandProcessIdentity"
-            },
             "platform": {
               "type": "string",
-              "const": "linux_namespace_gone"
+              "const": "linux_cgroup_empty"
+            },
+            "scope": {
+              "description": "Complete original scope, matched exactly to the operation's saved binding.",
+              "$ref": "#/$defs/LinuxCommandScope"
             }
           },
           "additionalProperties": false,
           "required": [
             "platform",
-            "namespace"
+            "scope"
+          ]
+        },
+        {
+          "description": "Accepted Mac cleanup after original reap and known tracked execution/collection cleanup.\nThis does not prove all descendants were found or guarantee supervisor-death cleanup.",
+          "type": "object",
+          "properties": {
+            "helper": {
+              "description": "Exact retained trusted helper/group anchor that was actually reaped.",
+              "$ref": "#/$defs/CommandProcessIdentity"
+            },
+            "payload": {
+              "description": "Exact staged payload when created; explicit null is required when none was staged.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CommandProcessIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "platform": {
+              "type": "string",
+              "const": "mac_best_effort_observed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "platform",
+            "helper",
+            "payload"
           ]
         }
       ]
@@ -416,6 +447,30 @@
       "description": "Canonical decimal u64; semantic validation also enforces u64 maximum.",
       "type": "string",
       "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "LinuxCommandScope": {
+      "description": "Immutable original Linux command cgroup, captured before creating its blocked helper.\nThe operation selects a safely encoded child beneath the trusted delegated root; the kernel\nidentity prevents replacement of that directory from being adopted as the original scope.",
+      "type": "object",
+      "properties": {
+        "boot": {
+          "description": "Kernel boot in which the original cgroup was created.",
+          "$ref": "#/$defs/ActorId"
+        },
+        "kernel_id": {
+          "description": "Positive kernel cgroup identity captured from the original cgroup directory.",
+          "$ref": "#/$defs/Counter"
+        },
+        "operation": {
+          "description": "Existing original process-operation key, never a new parallel operation identity.",
+          "$ref": "#/$defs/ActorId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "boot",
+        "operation",
+        "kernel_id"
+      ]
     }
   }
 }

@@ -30,3 +30,7 @@ Linux 命令隔离使用独立辅助进程、bubblewrap 命名空间、通过文
 调度租约绑定所属节点、确切服务实例和单调递增的所有权令牌。租约过期不会自动续租或重试；未停止的进程和未确认的外部变更会阻止显式恢复。沙箱辅助进程从启动阶段保护父进程终止。原生测试通过，但此主机默认 Docker 策略禁止创建命名空间，因此容器工作进程拒绝执行，尚未获得验证。完整调度工作流仍在开发中。
 
 Linux 文件权限区分精确文件 `write_files` 与目录子树 `write_directories`。精确文件的创建、编辑、删除和移动通过原生文件工具完成；命令仅获得明确授权的目录挂载。可写目录拒绝硬链接，seccomp 禁止创建新硬链接。持久化路径所有权会保留至确认终止或完成协调，即使租约已经过期。完整运行时网关集成仍在进行。
+
+Linux 命令准入要求外部监督和仅限自身的可写委派 cgroup v2 子树。原生 systemd 示例位于 `deploy/systemd/ironloom.service`；同时设置字面单位名 `IRONLOOM_COMMAND_SYSTEMD_UNIT` 和绝对路径 `IRONLOOM_COMMAND_CGROUP_ROOT`。验证生产执行器前，必须核对真实单位、MainPID、cgroup 成员关系、委派、整个单位停止、强制终止及有限停止策略。监督缺失或不匹配时命令不可用，但管理和配置仍可用。可写路径或空 cgroup 探测本身不是所有者死亡清理验证。单位停止涵盖 Ironloom 及其命令子组，不涵盖单独管理的 PostgreSQL/OpenFGA；普通命令取消仅针对自己的子组。
+
+默认 Docker/Helm 安全设置不提供可写 cgroup 委派，也未验证该生命周期。容器路线仍需要明确支持的 init/runtime 所有者死亡契约及仅属于自身的委派可写子树；不要使用特权容器、`CAP_SYS_ADMIN` 或全主机可写 cgroup 挂载。Docker Desktop 的 Linux VM 属于该部署边界。生产 Alpine 目标保持不变；开发和全工作区验证使用 Debian/GNU。
