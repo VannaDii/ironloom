@@ -772,8 +772,10 @@ mod tests {
     #[test]
     fn packaged_metadata_constructor_materializes_verified_bytes_without_execution() {
         use ironloom_models::devices::native::{Probe, ProbeRunner};
+        use std::os::unix::fs::PermissionsExt;
         const INERT_ARTIFACT: &[u8] = b"inert packaged artifact; not an executable program";
         let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let first = materialized_metal_runner(root.path(), INERT_ARTIFACT).unwrap();
         let second = materialized_metal_runner(root.path(), INERT_ARTIFACT).unwrap();
         assert_eq!(
