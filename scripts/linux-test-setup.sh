@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepares a Linux test machine for the command sandbox: installs bubblewrap, loads Ironloom's
-# AppArmor profile, and checks that bubblewrap works while other programs are still refused.
+# AppArmor profile, and checks that bubblewrap works while a program started directly is still refused.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,8 +15,12 @@ if ! bwrap --unshare-user --ro-bind / / true; then
   echo "bubblewrap cannot create a user namespace with the ${PROFILE} profile loaded" >&2
   exit 1
 fi
-if unshare -U -r true 2>/dev/null; then
+if refusal="$(LC_ALL=C unshare -U -r true 2>&1)"; then
   echo "another program can create a user namespace; the machine-wide protection is off" >&2
   exit 1
 fi
-echo "bubblewrap can create user namespaces; other programs are still refused"
+if [[ "${refusal}" != *"Operation not permitted"* ]]; then
+  echo "unshare failed for another reason, so the machine-wide protection is unproven: ${refusal}" >&2
+  exit 1
+fi
+echo "bubblewrap can create user namespaces; other programs are refused when started directly"

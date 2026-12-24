@@ -37,7 +37,7 @@ k3s proposal `deploy/k3s/` में है। Helm overlay के `runtime.runt
 
 ## Ubuntu 24.04 और बाद के होस्ट
 
-Ubuntu डिफ़ॉल्ट रूप से bubblewrap को user namespace बनाने से रोकता है, इसलिए Linux commands शुरू नहीं हो सकते। Ironloom के साथ दिया गया प्रोफ़ाइल लोड करें। यह केवल `/usr/bin/bwrap` को user namespaces बनाने देता है; बाकी सभी प्रोग्राम अब भी रोके जाते हैं।
+Ubuntu डिफ़ॉल्ट रूप से bubblewrap को user namespace बनाने से रोकता है, इसलिए Linux commands शुरू नहीं हो सकते। Ironloom के साथ दिया गया प्रोफ़ाइल लोड करें। यह `/usr/bin/bwrap` को user namespaces बनाने देता है; बाकी प्रोग्राम सीधे शुरू करने पर अब भी रोके जाते हैं। फिर भी कोई भी स्थानीय उपयोगकर्ता bubblewrap के ज़रिए प्रोग्राम चलाकर user namespace पा सकता है।
 
 ```sh
 sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap

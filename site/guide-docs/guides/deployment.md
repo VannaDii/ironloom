@@ -37,7 +37,7 @@ The k3s proposal is in `deploy/k3s/`. Its Helm overlay sets `runtime.runtimeClas
 
 ## Ubuntu 24.04 and later hosts
 
-Ubuntu blocks bubblewrap from creating a user namespace by default, so Linux commands cannot start. Load the profile that ships with Ironloom. It lets only `/usr/bin/bwrap` create user namespaces; every other program is still refused.
+Ubuntu blocks bubblewrap from creating a user namespace by default, so Linux commands cannot start. Load the profile that ships with Ironloom. It lets `/usr/bin/bwrap` create user namespaces; other programs are still refused when started directly. Any local user can still get a user namespace by running a program through bubblewrap.
 
 ```sh
 sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap

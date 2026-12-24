@@ -11,6 +11,10 @@ if ! limactl list --quiet | grep -qx "${MACHINE}"; then
   limactl create --tty=false --name="${MACHINE}" --mount-none --containerd=none \
     --cpus=4 --memory=16 --disk=60 template:ubuntu-24.04
 fi
+if [[ "$(limactl list --format '{{.Status}}' "${MACHINE}")" == "Running" ]]; then
+  echo "${MACHINE} is already running, so another test run may be using it. If none is, run: limactl stop ${MACHINE}" >&2
+  exit 1
+fi
 trap 'limactl stop "${MACHINE}"' EXIT
 limactl start --tty=false "${MACHINE}"
 

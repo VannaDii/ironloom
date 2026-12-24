@@ -37,7 +37,7 @@ La propuesta k3s está en `deploy/k3s/`. El overlay Helm define `runtime.runtime
 
 ## Hosts con Ubuntu 24.04 o posterior
 
-Ubuntu impide de forma predeterminada que bubblewrap cree un espacio de nombres de usuario, por lo que los comandos Linux no pueden iniciarse. Cargue el perfil incluido con Ironloom. Solo permite que `/usr/bin/bwrap` cree espacios de nombres de usuario; los demás programas siguen bloqueados.
+Ubuntu impide de forma predeterminada que bubblewrap cree un espacio de nombres de usuario, por lo que los comandos Linux no pueden iniciarse. Cargue el perfil incluido con Ironloom. Permite que `/usr/bin/bwrap` cree espacios de nombres de usuario; los demás programas siguen bloqueados cuando se inician directamente. Aun así, cualquier usuario local puede obtener un espacio de nombres de usuario si ejecuta un programa a través de bubblewrap.
 
 ```sh
 sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap

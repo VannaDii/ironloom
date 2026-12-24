@@ -37,7 +37,7 @@ k3s 提案位于 `deploy/k3s/`。Helm 覆盖设置 `runtime.runtimeClassName`、
 
 ## Ubuntu 24.04 及更高版本的主机
 
-Ubuntu 默认阻止 bubblewrap 创建用户命名空间，因此 Linux 命令无法启动。请加载 Ironloom 附带的配置文件。它只允许 `/usr/bin/bwrap` 创建用户命名空间；其他程序仍会被拒绝。
+Ubuntu 默认阻止 bubblewrap 创建用户命名空间，因此 Linux 命令无法启动。请加载 Ironloom 附带的配置文件。它允许 `/usr/bin/bwrap` 创建用户命名空间；直接启动的其他程序仍会被拒绝。但任何本地用户仍可通过 bubblewrap 运行程序来获得用户命名空间。
 
 ```sh
 sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap
