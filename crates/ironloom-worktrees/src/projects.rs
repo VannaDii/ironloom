@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 const GIT_BINARY: &str = "/usr/bin/git";
+const REPOSITORY_DIRECTORY: &str = "repository";
 const INITIAL_BRANCH: &str = "main";
 const PROJECT_KEY: &str = "ironloom.project";
 const OPERATION_KEY: &str = "ironloom.creation";
@@ -134,7 +135,9 @@ impl ProjectRepository {
     /// Returns only this service-assigned repository location, never an arbitrary source root.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        self.root.join(self.project.as_str()).join("repository")
+        self.root
+            .join(self.project.as_str())
+            .join(REPOSITORY_DIRECTORY)
     }
     /// Initializes one new empty repository after its original operation is durable.
     /// Existing/partial directories are never replaced or retried; observe the original instead.
@@ -293,15 +296,21 @@ impl ProjectRepository {
     /// Observes only the exact original initialized repository; absence/partial state is unknown.
     /// This never recreates a missing root or resets content; empty origins require the exact original baseline.
     pub async fn observe(&self) -> Result<(), WorkspaceError> {
+        self.observe_after(|| {}).await
+    }
+    async fn observe_after(&self, links_checked: impl FnOnce()) -> Result<(), WorkspaceError> {
         self.validate()?;
-        for path in [
-            self.root.clone(),
-            self.root.join(self.project.as_str()),
-            self.path(),
-            self.path().join(".git"),
-        ] {
-            directory(&path).await?;
+        // Git reports real paths, and folders above the configured root may be links. Only the root
+        // is resolved, and before the link checks: a folder swapped for a link later still differs.
+        let real_root = tokio::fs::canonicalize(&self.root)
+            .await
+            .map_err(|_| WorkspaceError)?;
+        let project = real_root.join(self.project.as_str());
+        let repository = project.join(REPOSITORY_DIRECTORY);
+        for path in [&self.root, &project, &repository, &repository.join(".git")] {
+            directory(path).await?;
         }
+        links_checked();
         if self
             .git(&["config", "--local", "--get", PROJECT_KEY])
             .await?
@@ -312,7 +321,7 @@ impl ProjectRepository {
                 != format!("{}\n", self.operation.as_str()).as_bytes()
             || self.git(&["rev-parse", "--is-bare-repository"]).await? != b"false\n"
             || self.git(&["rev-parse", "--show-toplevel"]).await?
-                != format!("{}\n", self.path().display()).as_bytes()
+                != format!("{}\n", repository.display()).as_bytes()
         {
             return Err(WorkspaceError);
         }
@@ -868,6 +877,78 @@ mod tests {
         assert!(original.initialize().await.is_err());
         assert!(original.observe().await.is_err());
         assert!(!original.path().exists());
+    }
+    async fn initialized(root: &Path) -> ProjectRepository {
+        let original = ProjectRepository::prepare(
+            root,
+            ProjectId::new("assigned").unwrap(),
+            ActorId::new("creation").unwrap(),
+            fixture_identity(),
+        )
+        .await
+        .unwrap();
+        original.initialize().await.unwrap();
+        std::fs::write(original.path().join("kept"), b"existing work").unwrap();
+        original
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repository_below_a_linked_parent_folder_is_observed_unchanged() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("real/projects")).unwrap();
+        std::os::unix::fs::symlink("real", base.path().join("link")).unwrap();
+        let original = initialized(&base.path().join("link/projects")).await;
+        let head = original.git(&["rev-parse", "HEAD"]).await.unwrap();
+        original.observe().await.unwrap();
+        assert_eq!(original.git(&["rev-parse", "HEAD"]).await.unwrap(), head);
+        assert_eq!(
+            original.git(&["status", "--porcelain"]).await.unwrap(),
+            b"?? kept\n"
+        );
+        assert_eq!(
+            std::fs::read(
+                base.path()
+                    .join("real/projects/assigned/repository")
+                    .join("kept")
+            )
+            .unwrap(),
+            b"existing work"
+        );
+    }
+    /// The moved repository is still valid and still carries the original identity, so only its
+    /// location can refuse it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repository_reached_through_a_swapped_link_is_refused_before_and_after_link_checks() {
+        for (swapped, moved_repository) in [("assigned", "repository"), ("assigned/repository", "")]
+        {
+            for linked_from_start in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                let original = initialized(root.path()).await;
+                original.observe().await.unwrap();
+                let moved = outside.path().join("moved");
+                let swap = || {
+                    std::fs::rename(root.path().join(swapped), &moved).unwrap();
+                    std::os::unix::fs::symlink(&moved, root.path().join(swapped)).unwrap();
+                };
+                let result = if linked_from_start {
+                    swap();
+                    original.observe().await
+                } else {
+                    original.observe_after(swap).await
+                };
+                assert!(
+                    result.is_err(),
+                    "swapped {swapped}, linked from start {linked_from_start}"
+                );
+                assert_eq!(
+                    std::fs::read(moved.join(moved_repository).join("kept")).unwrap(),
+                    b"existing work"
+                );
+                assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+            }
+        }
     }
     #[cfg(unix)]
     #[tokio::test]
