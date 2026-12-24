@@ -28,6 +28,7 @@ pub struct StartupError;
 /// Started execution joins finish before this reaches the caller; incomplete pre-helper
 /// allocations remain explicitly owned here rather than becoming fictitious process reports.
 pub struct ServiceTeardown {
+    startup: Option<StartupError>,
     pending: Vec<crate::backend::PendingCommandReport>,
     #[cfg(target_os = "linux")]
     allocations: Vec<ironloom_workers::sandbox::PartialAllocation>,
@@ -49,14 +50,16 @@ impl ServiceTeardown {
     #[cfg(target_os = "linux")]
     fn allocation(allocation: ironloom_workers::sandbox::PartialAllocation) -> Self {
         Self {
+            startup: None,
             pending: Vec::new(),
             allocations: vec![allocation],
         }
     }
 }
 impl From<StartupError> for ServiceTeardown {
-    fn from(_: StartupError) -> Self {
+    fn from(error: StartupError) -> Self {
         Self {
+            startup: Some(error),
             pending: Vec::new(),
             #[cfg(target_os = "linux")]
             allocations: Vec::new(),
@@ -75,6 +78,9 @@ impl std::fmt::Debug for ServiceTeardown {
 }
 impl std::fmt::Display for ServiceTeardown {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(cause) = &self.startup {
+            write!(formatter, "{cause}; ")?;
+        }
         #[cfg(target_os = "linux")]
         return write!(
             formatter,
@@ -100,6 +106,7 @@ fn merge_teardown(
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(mut left), Err(right)) => {
+            left.startup = left.startup.or(right.startup);
             left.pending.extend(right.pending);
             #[cfg(target_os = "linux")]
             left.allocations.extend(right.allocations);
@@ -111,6 +118,7 @@ fn merge_teardown(
 fn dispatch_teardown(joined: crate::backend::DispatchTeardown) -> Result<(), ServiceTeardown> {
     if joined.result.is_err() || !joined.pending.is_empty() {
         Err(ServiceTeardown {
+            startup: None,
             pending: joined.pending,
             #[cfg(target_os = "linux")]
             allocations: Vec::new(),
@@ -713,6 +721,8 @@ mod tests {
         });
         let mut error = merge_teardown(Err(StartupError.into()), dispatch).unwrap_err();
         assert_eq!(error.pending_reports().len(), 1);
+        assert!(error.to_string().starts_with(&StartupError.to_string()));
+        assert!(error.to_string().contains("; 1 original"));
         let redacted = format!("{error:?} {error}");
         assert!(!redacted.contains(std::str::from_utf8(PRIVATE_OUTPUT).unwrap()));
         assert!(!redacted.contains(operation.as_str()));
@@ -731,6 +741,32 @@ mod tests {
         assert!(!original.not_started);
         assert!(original.release_acknowledged);
         assert_eq!(original.facts, facts);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn startup_cause_survives_either_merge_order_and_is_never_claimed_by_other_failures() {
+        use crate::backend::DispatchTeardown;
+        let cause = StartupError.to_string();
+        let dispatch = || {
+            dispatch_teardown(DispatchTeardown {
+                result: Err(ironloom_service::factory::ServiceError::Unavailable),
+                pending: vec![],
+            })
+        };
+        let startup = || Err(ServiceTeardown::from(StartupError));
+        for (left, right, claimed) in [
+            (startup(), Ok(()), true),
+            (Ok(()), startup(), true),
+            (startup(), dispatch(), true),
+            (dispatch(), startup(), true),
+            (dispatch(), Ok(()), false),
+            (dispatch(), dispatch(), false),
+        ] {
+            let message = merge_teardown(left, right).unwrap_err().to_string();
+            assert_eq!(message.contains(&cause), claimed, "{message}");
+            assert!(message.contains("0 original"), "{message}");
+        }
+        assert!(merge_teardown(Ok(()), Ok(())).is_ok());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
