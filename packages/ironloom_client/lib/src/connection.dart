@@ -512,8 +512,9 @@ final class IronloomClient {
           if (response.statusCode != 200) {
             final bytes = <int>[];
             await for (final chunk in response.stream.timeout(timeout)) {
-              if (bytes.length + chunk.length > maxResponseBytes)
+              if (bytes.length + chunk.length > maxResponseBytes) {
                 throw ApiFailure(response.statusCode, null);
+              }
               bytes.addAll(chunk);
             }
             ServiceError? error;
@@ -545,8 +546,9 @@ final class IronloomClient {
                 final cursor = watermark(value);
                 if (!owns(value) ||
                     frame.id != cursor.toJson() ||
-                    (after != null && cursor.compareTo(after) < 0))
+                    (after != null && cursor.compareTo(after) < 0)) {
                   throw ApiFailure(502, null);
+                }
                 if (last != null && cursor.compareTo(last!) <= 0) return;
                 last = cursor;
                 output.add(value);
@@ -739,8 +741,9 @@ Stream<SseFrame> decodeSse(
               }
               if (c == 10 || c == 13) {
                 final segment = chunk.substring(start, i);
-                if (line.length + segment.length > maximumFrameBytes)
+                if (line.length + segment.length > maximumFrameBytes) {
                   throw ApiFailure(502, null);
+                }
                 line += segment;
                 completedLine(sink);
                 start = i + 1;
@@ -748,8 +751,9 @@ Stream<SseFrame> decodeSse(
               }
             }
             final segment = chunk.substring(start);
-            if (line.length + segment.length > maximumFrameBytes)
+            if (line.length + segment.length > maximumFrameBytes) {
               throw ApiFailure(502, null);
+            }
             line += segment;
           },
           // A partial frame at EOF never becomes a completed event.

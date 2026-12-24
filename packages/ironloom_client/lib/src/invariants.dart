@@ -282,10 +282,12 @@ void _validateModel(WireModel model) {
       }
       final dependencies = <String>{};
       for (final dependency in v.dependsOn) {
-        if (dependency.value == v.taskId.value)
+        if (dependency.value == v.taskId.value) {
           _fail('depends_on', 'self_dependency');
-        if (!dependencies.add(dependency.value))
+        }
+        if (!dependencies.add(dependency.value)) {
           _fail('depends_on', 'duplicate_dependency');
+        }
       }
     case PlanIntegration v:
       _positive('source_plan_revision', v.sourcePlanRevision);
@@ -296,10 +298,12 @@ void _validateModel(WireModel model) {
       if (v.gitIdentityRevision case final revision?) {
         _positive('git_identity_revision', revision);
       }
-      if ((v.validation != null) != (v.validationRevision != null))
+      if ((v.validation != null) != (v.validationRevision != null)) {
         _fail('validation_revision', 'validation_pair_required');
-      if (v.validationRevision case final revision?)
+      }
+      if (v.validationRevision case final revision?) {
         _positive('validation_revision', revision);
+      }
       _positive('revision', v.revision);
       _required('scope', v.scope);
       _planTasks(v.tasks);
@@ -452,14 +456,17 @@ void _validateModel(WireModel model) {
         _fail('bytes', 'measured_size_required');
       }
     case ModelAssessmentQuery v:
-      if (v.contextTokens.value == BigInt.zero)
+      if (v.contextTokens.value == BigInt.zero) {
         _fail('context_tokens', 'must_be_positive');
-      if (v.concurrency.value == BigInt.zero)
+      }
+      if (v.concurrency.value == BigInt.zero) {
         _fail('concurrency', 'must_be_positive');
+      }
       final source =
           v.host != null || v.repositoryId != null || v.revision != null;
-      if (v.inventoryId != null && source)
+      if (v.inventoryId != null && source) {
         _fail('inventory_id', 'exclusive_assessment_selector_required');
+      }
       if (v.inventoryId == null &&
           !(v.host != null && v.repositoryId != null && v.revision != null)) {
         _fail('host', 'complete_pinned_source_required');
@@ -536,8 +543,9 @@ void _validateModel(WireModel model) {
     case ContextCache v:
       if (v.capacityBytes case final bytes?) _positive('capacity_bytes', bytes);
     case EngineLoadOptions v:
-      if (v.memoryAllowanceBytes case final bytes?)
+      if (v.memoryAllowanceBytes case final bytes?) {
         _positive('memory_allowance_bytes', bytes);
+      }
       if (v.accelerators.map((a) => a.value).toSet().length !=
           v.accelerators.length) {
         _fail('accelerators', 'duplicate_accelerator');
@@ -773,8 +781,9 @@ void _validateModel(WireModel model) {
       if (v.projectId == null && v.changes.publication != null) {
         _fail('changes.publication', 'project_scope_required');
       }
-      if (v.projectId == null && v.changes.validation != null)
+      if (v.projectId == null && v.changes.validation != null) {
         _fail('changes.validation', 'project_scope_required');
+      }
       if (v.projectId != null && v.changes.setup != null) {
         _fail('changes.setup', 'installation_scope_required');
       }
@@ -803,12 +812,14 @@ void _validateModel(WireModel model) {
       )) {
         _fail('roles', 'unknown_model_profile');
       }
-      if ((v.validation != null) != (v.validationRevision != null))
+      if ((v.validation != null) != (v.validationRevision != null)) {
         _fail('validation_revision', 'validation_pair_required');
+      }
       if (v.validationRevision case final revision?) {
         _positive('validation_revision', revision);
-        if (revision > v.revision)
+        if (revision > v.revision) {
           _fail('validation_revision', 'future_revision');
+        }
       }
       if (v.validation case final validation?) {
         if (v.projectId == null) _fail('validation', 'project_scope_required');
@@ -1024,20 +1035,23 @@ void _command(List<String> argv, Counter timeoutMs) {
           65536) {
     _fail('argv', 'bounded_command_required');
   }
-  if (timeoutMs.value == BigInt.zero || timeoutMs.value > BigInt.from(300000))
+  if (timeoutMs.value == BigInt.zero || timeoutMs.value > BigInt.from(300000)) {
     _fail('timeout_ms', 'bounded_duration_required');
+  }
 }
 
 void _planTasks(List<PlanTask> tasks) {
   final remaining = <String, PlanTask>{};
   for (final task in tasks) {
-    if (remaining.containsKey(task.taskId.value))
+    if (remaining.containsKey(task.taskId.value)) {
       _fail('tasks', 'duplicate_task');
+    }
     remaining[task.taskId.value] = task;
   }
   for (final task in tasks) {
-    if (task.dependsOn.any((id) => !remaining.containsKey(id.value)))
+    if (task.dependsOn.any((id) => !remaining.containsKey(id.value))) {
       _fail('depends_on', 'unknown_task');
+    }
   }
   while (remaining.isNotEmpty) {
     String? ready;
