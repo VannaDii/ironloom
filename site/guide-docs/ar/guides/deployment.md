@@ -34,3 +34,14 @@ flowchart LR
 يبقى Alpine هدف الإنتاج. يستخدم التطوير والتحقق الكامل Debian/GNU؛ ولا تستبدل فحوص المنصة التحقق الفعلي من النشر.
 
 مقترح k3s موجود في `deploy/k3s/`. يحدد تراكب Helm الحقول `runtime.runtimeClassName` و`runtime.hostUsers` و`runtime.securityContext` و`runtime.commandCgroupRoot` للخدمة فقط، ولا يغير أحمال قواعد البيانات أو التفويض أو التهيئة. تبقى افتراضيات المخطط كما هي. لا تثبّت إلا إعداد handler وعقدة معتمدًا صراحةً؛ المقترح وحده لا يؤهل التنفيذ.
+
+## مضيفات Ubuntu 24.04 والأحدث
+
+يمنع Ubuntu افتراضيًا أداة bubblewrap من إنشاء مساحة أسماء مستخدم، فلا يمكن بدء أوامر Linux. حمّل ملف التعريف المرفق مع Ironloom. فهو يسمح لـ `/usr/bin/bwrap` وحده بإنشاء مساحات أسماء المستخدم، ويظل كل برنامج آخر ممنوعًا.
+
+```sh
+sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap
+sudo apparmor_parser -r /etc/apparmor.d/ironloom-bwrap
+```
+
+إذا تعذر تحميل ملف التعريف، فالبديل هو `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`. يوقف هذا الإعداد حماية Ubuntu هذه على الجهاز كله: يمكن عندها لأي برنامج يشغله أي مستخدم إنشاء مساحة أسماء مستخدم. يُفضَّل استخدام ملف التعريف.

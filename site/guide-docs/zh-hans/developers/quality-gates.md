@@ -21,6 +21,8 @@ helm template ironloom deploy/helm/ironloom
 
 - `just external-probe` 使用真实绑定的运行时凭据读取 GitHub 事实源仓库状态，并轮询 SonarCloud 质量和问题状态。
 - `just gates` 运行常用本地关卡：格式化、Clippy、测试、schema、SonarCloud bootstrap 脚本行为、docs、Helm、依赖策略和漏洞审计。
+- `just test-linux` 通过 Lima 在小型 Ubuntu 24.04 虚拟机中，以普通用户身份在委派的 cgroup 内运行默认功能的测试。
+- 拉取请求标题必须符合 Conventional Commits，因为标题会成为 `main` 上的提交。CI 使用 `scripts/check-commit-messages.sh` 进行检查。
 
 ## 发布关卡
 

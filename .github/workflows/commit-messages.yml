@@ -1,0 +1,38 @@
+name: Commit Messages
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  conventional:
+    name: Conventional Commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check the pull request title
+        if: github.event_name == 'pull_request'
+        run: scripts/check-commit-messages.sh title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+
+      - name: Check the commits that landed
+        if: github.event_name == 'push'
+        run: scripts/check-commit-messages.sh range "${BEFORE}" "${AFTER}"
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}

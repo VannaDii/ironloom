@@ -34,3 +34,14 @@ Mac commands use Seatbelt and the accepted best-effort cleanup policy. Exact hel
 The production Alpine target is unchanged. Development and full-workspace validation use Debian/GNU; platform-specific checks do not replace actual deployment qualification.
 
 The k3s proposal is in `deploy/k3s/`. Its Helm overlay sets `runtime.runtimeClassName`, `runtime.hostUsers`, `runtime.securityContext` and `runtime.commandCgroupRoot`; these overrides apply only to the runtime Deployment, not database, authorization or initializer workloads. The default chart remains unchanged. Install only an explicitly qualified handler/node configuration; the proposal alone does not qualify execution.
+
+## Ubuntu 24.04 and later hosts
+
+Ubuntu blocks bubblewrap from creating a user namespace by default, so Linux commands cannot start. Load the profile that ships with Ironloom. It lets only `/usr/bin/bwrap` create user namespaces; every other program is still refused.
+
+```sh
+sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap
+sudo apparmor_parser -r /etc/apparmor.d/ironloom-bwrap
+```
+
+If the profile cannot be loaded, the fallback is `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`. It turns off this Ubuntu protection for the whole machine: any program run by any user may then create a user namespace. Prefer the profile.

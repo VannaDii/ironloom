@@ -21,6 +21,8 @@ helm template ironloom deploy/helm/ironloom
 
 - `just external-probe` real bound runtime credentials का उपयोग करके GitHub source-of-truth repository state read करता है और SonarCloud quality तथा issue state poll करता है।
 - `just gates` format, Clippy, tests, schemas, SonarCloud bootstrap script behavior, docs, Helm, dependency policy, और vulnerability audit के common local gates चलाता है।
+- `just test-linux` Lima के ज़रिए एक छोटी Ubuntu 24.04 वर्चुअल मशीन में, सामान्य उपयोगकर्ता के रूप में और delegated cgroup के अंदर, डिफ़ॉल्ट features वाले परीक्षण चलाता है।
+- Pull request के शीर्षक Conventional Commits के अनुसार होने चाहिए, क्योंकि शीर्षक ही `main` का commit बनता है। CI में `scripts/check-commit-messages.sh` इसकी जाँच करता है।
 
 ## Publishing Gates
 

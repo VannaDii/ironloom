@@ -21,6 +21,8 @@ helm template ironloom deploy/helm/ironloom
 
 - `just external-probe` usa credenciales reales enlazadas al runtime para leer el estado de repositorio fuente de verdad en GitHub y consultar el estado de calidad e incidencias de SonarCloud.
 - `just gates` ejecuta los controles locales comunes de formato, Clippy, pruebas, esquemas, comportamiento del script bootstrap de SonarCloud, docs, Helm, política de dependencias y auditoría de vulnerabilidades.
+- `just test-linux` ejecuta las pruebas con las funciones predeterminadas en una pequeña máquina virtual Ubuntu 24.04 mediante Lima, como usuario normal y en un cgroup delegado.
+- Los títulos de los pull requests deben seguir Conventional Commits, porque el título se convierte en el commit de `main`. `scripts/check-commit-messages.sh` lo comprueba en CI.
 
 ## Controles de publicación
 

@@ -34,3 +34,14 @@ Mac commands Seatbelt और स्वीकृत best-effort cleanup उपय
 Production Alpine target नहीं बदलता। Development और full-workspace validation Debian/GNU पर होते हैं; platform checks वास्तविक deployment qualification का विकल्प नहीं हैं।
 
 k3s proposal `deploy/k3s/` में है। Helm overlay के `runtime.runtimeClassName`, `runtime.hostUsers`, `runtime.securityContext` और `runtime.commandCgroupRoot` केवल runtime Deployment पर लागू होते हैं; database, authorization और initializer workloads नहीं बदलते। Default chart जस का तस है। केवल explicitly qualified handler/node configuration लगाएँ; proposal अकेले execution qualification नहीं है।
+
+## Ubuntu 24.04 और बाद के होस्ट
+
+Ubuntu डिफ़ॉल्ट रूप से bubblewrap को user namespace बनाने से रोकता है, इसलिए Linux commands शुरू नहीं हो सकते। Ironloom के साथ दिया गया प्रोफ़ाइल लोड करें। यह केवल `/usr/bin/bwrap` को user namespaces बनाने देता है; बाकी सभी प्रोग्राम अब भी रोके जाते हैं।
+
+```sh
+sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap
+sudo apparmor_parser -r /etc/apparmor.d/ironloom-bwrap
+```
+
+यदि प्रोफ़ाइल लोड न हो सके, तो विकल्प है `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`। यह पूरी मशीन पर Ubuntu की यह सुरक्षा बंद कर देता है: तब किसी भी उपयोगकर्ता का कोई भी प्रोग्राम user namespace बना सकता है। प्रोफ़ाइल को प्राथमिकता दें।
