@@ -88,7 +88,8 @@ pub(super) struct ProcessDomain {
     pub pid_namespace_device: u64,
     /// Original PID namespace inode.
     pub pid_namespace_inode: u64,
-    /// Original namespace-init start ticks, fencing namespace inode reuse.
+    /// Original namespace-init start ticks, fencing namespace inode reuse. Zero is valid: outside
+    /// a container, process 1 starts with the kernel itself.
     pub init_start: Counter,
 }
 /// Original service process; caller instance identifiers cannot substitute for this observation.
@@ -123,7 +124,6 @@ impl ProcessOwner {
                     && identity.start >= domain.init_start
                     && identity.boot == domain.boot
                     && domain.pid_namespace_inode > 0
-                    && domain.init_start.get() > 0
             }
             Self::MacSdk {
                 boot_session,
@@ -347,6 +347,35 @@ mod tests {
             &None,
         )
         .unwrap()
+    }
+    #[test]
+    fn only_process_one_of_a_linux_owner_may_start_at_zero() {
+        let boot = || ActorId::new("original-kernel-boot").unwrap();
+        let owner = |start, init_start| ProcessOwner::Linux {
+            identity: HelperIdentity {
+                boot: boot(),
+                pid: Counter::new(42),
+                start: Counter::new(start),
+            },
+            domain: ProcessDomain {
+                boot: boot(),
+                pid_namespace_device: 4,
+                pid_namespace_inode: 123,
+                init_start: Counter::new(init_start),
+            },
+        };
+        for (start, init_start, valid) in [
+            (900, 100, true),
+            (900, 0, true),
+            (0, 0, false),
+            (99, 100, false),
+        ] {
+            assert_eq!(
+                owner(start, init_start).valid(),
+                valid,
+                "service start {start}, process 1 start {init_start}"
+            );
+        }
     }
     #[test]
     fn reusable_weights_do_not_borrow_profile_authority_or_share_cache_identity() {

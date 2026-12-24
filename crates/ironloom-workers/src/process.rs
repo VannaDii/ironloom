@@ -31,7 +31,7 @@ pub fn boot_identity() -> Result<ActorId, super::sandbox::SandboxError> {
     )
     .map_err(|_| super::sandbox::SandboxError)
 }
-fn start_ticks(stat: &str) -> Result<Counter, super::sandbox::SandboxError> {
+fn raw_start_ticks(stat: &str) -> Result<u64, super::sandbox::SandboxError> {
     // comm may contain spaces and ')'; only the final closing delimiter precedes fixed fields.
     let fields = stat
         .rsplit_once(')')
@@ -39,11 +39,14 @@ fn start_ticks(stat: &str) -> Result<Counter, super::sandbox::SandboxError> {
         .1
         .split_whitespace()
         .collect::<Vec<_>>();
-    let value = fields
+    fields
         .get(19)
         .ok_or(super::sandbox::SandboxError)?
         .parse::<u64>()
-        .map_err(|_| super::sandbox::SandboxError)?;
+        .map_err(|_| super::sandbox::SandboxError)
+}
+fn start_ticks(stat: &str) -> Result<Counter, super::sandbox::SandboxError> {
+    let value = raw_start_ticks(stat)?;
     if value == 0 {
         return Err(super::sandbox::SandboxError);
     }
