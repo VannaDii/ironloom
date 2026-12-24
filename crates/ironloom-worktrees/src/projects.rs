@@ -916,38 +916,51 @@ mod tests {
         );
     }
     /// The moved repository is still valid and still carries the original identity, so only its
-    /// location can refuse it.
+    /// location can refuse it. A linked root and a linked `.git` are refused by the link checks
+    /// alone, because Git reports the expected location for both.
     #[cfg(unix)]
     #[tokio::test]
     async fn repository_reached_through_a_swapped_link_is_refused_before_and_after_link_checks() {
-        for (swapped, moved_repository) in [("assigned", "repository"), ("assigned/repository", "")]
-        {
-            for linked_from_start in [true, false] {
-                let root = tempfile::tempdir().unwrap();
-                let outside = tempfile::tempdir().unwrap();
-                let original = initialized(root.path()).await;
-                original.observe().await.unwrap();
-                let moved = outside.path().join("moved");
-                let swap = || {
-                    std::fs::rename(root.path().join(swapped), &moved).unwrap();
-                    std::os::unix::fs::symlink(&moved, root.path().join(swapped)).unwrap();
-                };
-                let result = if linked_from_start {
-                    swap();
-                    original.observe().await
-                } else {
-                    original.observe_after(swap).await
-                };
-                assert!(
-                    result.is_err(),
-                    "swapped {swapped}, linked from start {linked_from_start}"
-                );
-                assert_eq!(
-                    std::fs::read(moved.join(moved_repository).join("kept")).unwrap(),
-                    b"existing work"
-                );
-                assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
-            }
+        for (swapped, linked_from_start) in [
+            ("", true),
+            ("assigned", true),
+            ("assigned/repository", true),
+            ("assigned/repository/.git", true),
+            ("assigned", false),
+            ("assigned/repository", false),
+        ] {
+            let base = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let root = base.path().join("projects");
+            std::fs::create_dir(&root).unwrap();
+            let original = initialized(&root).await;
+            original.observe().await.unwrap();
+            let link = if swapped.is_empty() {
+                root.clone()
+            } else {
+                root.join(swapped)
+            };
+            let moved = outside.path().join("moved");
+            let swap = || {
+                std::fs::rename(&link, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &link).unwrap();
+            };
+            let result = if linked_from_start {
+                swap();
+                original.observe().await
+            } else {
+                original.observe_after(swap).await
+            };
+            assert!(
+                result.is_err(),
+                "swapped {swapped:?}, linked from start {linked_from_start}"
+            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), moved);
+            assert_eq!(
+                std::fs::read(original.path().join("kept")).unwrap(),
+                b"existing work"
+            );
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
         }
     }
     #[cfg(unix)]
