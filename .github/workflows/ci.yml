@@ -33,15 +33,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Show process 1 facts
-        run: |
-          id
-          ps -o user=,args= -p 1
-          echo "start ticks: $(sed 's/.*) //' /proc/1/stat | cut -d' ' -f20)"
-          stat -Lc 'process 1 namespace %d %i' /proc/1/ns/pid || true
-          stat -Lc 'own namespace %d %i' /proc/self/ns/pid
-          grep NSpid /proc/self/status
-
       - uses: actions/checkout@v6
 
       - name: Install the pinned Rust toolchain
