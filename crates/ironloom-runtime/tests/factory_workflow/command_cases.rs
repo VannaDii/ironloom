@@ -255,7 +255,7 @@ impl CommandFixture {
                 .clone()
                 .start_assignment(claim.clone(), providers.clone());
             if mode == "cancel" {
-                tokio::time::timeout(Duration::from_secs(5),async {
+                tokio::time::timeout(HUNG,async {
                     loop {
                         if let Some((worker,call)) = pending_call(&requests) {
                             let process = id(&format!("command-{}-{}",worker.as_str(),call.as_str()));
@@ -282,7 +282,7 @@ impl CommandFixture {
                 .await
                 .unwrap();
                 assert!(matches!(
-                    tokio::time::timeout(Duration::from_secs(5), running)
+                    tokio::time::timeout(HUNG, running)
                         .await
                         .unwrap()
                         .unwrap()
@@ -290,7 +290,7 @@ impl CommandFixture {
                     AssignmentProgress::Controlled
                 ));
             } else if mode == "owner-lost" {
-                let key = tokio::time::timeout(Duration::from_secs(10), async {
+                let key = tokio::time::timeout(HUNG, async {
                     loop {
                         if let Some((worker, call)) = pending_call(&requests) {
                             let key = id(&format!("command-{}-{}", worker.as_str(), call.as_str()));
@@ -305,7 +305,7 @@ impl CommandFixture {
                 }).await.expect("native command did not release its original payload");
                 self.store.uncertain_claim(&claim).await.unwrap();
                 assert!(
-                    tokio::time::timeout(Duration::from_secs(10), running)
+                    tokio::time::timeout(HUNG, running)
                         .await
                         .unwrap()
                         .unwrap()
@@ -438,7 +438,7 @@ impl CommandFixture {
             } else if mode == "success" {
                 drop(running);
                 let root = id(&format!("{}-root", claim.assignment_id.as_str()));
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(HUNG, async {
                     while self
                         .store
                         .get("role_outcome", &root)
@@ -480,7 +480,7 @@ impl CommandFixture {
                 );
             } else {
                 assert!(matches!(
-                    tokio::time::timeout(Duration::from_secs(5), running)
+                    tokio::time::timeout(HUNG, running)
                         .await
                         .unwrap()
                         .unwrap()
@@ -504,10 +504,17 @@ impl CommandFixture {
                 let process = self.store.process(&key).await.unwrap().unwrap();
                 assert!(process.state.terminal());
                 if mode == "unavailable" {
+                    // Linux has already started the process that prepares the sandbox, and stops it.
+                    // The Mac finds out before it starts anything.
                     assert_eq!(
                         process.state,
-                        ironloom_storage::postgres::processes::ProcessState::NotStarted
+                        if cfg!(target_os = "linux") {
+                            ironloom_storage::postgres::processes::ProcessState::Stopped
+                        } else {
+                            ironloom_storage::postgres::processes::ProcessState::NotStarted
+                        }
                     );
+                    assert!(process.pid.is_none(), "the command itself never ran");
                 } else {
                     assert_eq!(
                         process.state,
@@ -527,7 +534,8 @@ impl CommandFixture {
                             .and_then(|text: String| serde_json::from_str(&text))
                             .unwrap();
                     if mode == "release-failure" {
-                        assert_eq!(content["outcome"], "unavailable");
+                        assert_eq!(content["outcome"], "unobserved");
+                        assert!(content["payload"].is_null(), "the command itself never ran");
                     } else if mode == "background" {
                         assert_eq!(content["exit_code"], 0);
                         assert_eq!(content["cancelled"], false);

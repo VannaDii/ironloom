@@ -3,7 +3,6 @@ use super::*;
 use ironloom_storage::postgres::changes::ChangeScope;
 use sqlx::Connection;
 
-const HEAD_WAIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 const LOCK_OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Existing fixture switch for current Operate denial after the proven scoped wait.
@@ -25,10 +24,9 @@ pub(super) async fn held_ack_revocation(
         .await
         .unwrap();
     let before = before.unwrap();
-    let mut connection =
-        sqlx::PgConnection::connect(&std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+    let mut connection = sqlx::PgConnection::connect_with(&gate.pool.connect_options())
+        .await
+        .unwrap();
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut connection)
         .await
@@ -53,7 +51,7 @@ pub(super) async fn held_ack_revocation(
     );
     // Test-only bounded SQL lock observation, matching the existing head-wait fixtures.
     // This is not a product status fallback or a condition that substitutes for the actual wait.
-    tokio::time::timeout(HEAD_WAIT_DEADLINE, async {
+    tokio::time::timeout(HUNG, async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')").bind(blocker).fetch_one(&gate.pool).await.unwrap();
             if waiting { break; }

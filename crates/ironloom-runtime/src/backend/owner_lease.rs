@@ -10,7 +10,7 @@ use ironloom_storage::postgres::{
 use std::{
     sync::{
         Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -99,6 +99,17 @@ impl LeaseObservation {
     }
 }
 
+impl From<&DispatchLease> for OwnerKey {
+    fn from(claim: &DispatchLease) -> Self {
+        Self::Assignment(
+            claim.assignment_id.clone(),
+            claim.project_id.clone(),
+            claim.node_id.clone(),
+            claim.instance.clone(),
+            claim.fence,
+        )
+    }
+}
 #[derive(Clone, Default)]
 pub(super) struct OwnerLeases(Arc<Mutex<BTreeMap<OwnerKey, Weak<Owner>>>>);
 #[derive(Clone)]
@@ -135,6 +146,8 @@ impl Deadline {
 struct Owner {
     deadline: watch::Sender<Deadline>,
     lost: watch::Sender<bool>,
+    /// This owner's own transaction gave the claim up, so losing it is no conflict.
+    released: AtomicBool,
     stop: watch::Sender<bool>,
     users: AtomicUsize,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -145,18 +158,22 @@ pub(super) struct OwnerLease {
     finished: bool,
 }
 impl OwnerLeases {
+    /// Records that this process gave up exactly this claim. Call it only after that commit.
+    ///
+    /// The owner may already count as lost, because it can see the release before the commit's
+    /// caller does. Unlike `acquire`, this must still find it.
+    pub(super) async fn record_release(&self, claim: &DispatchLease) {
+        let owners = self.0.lock().await;
+        if let Some(owner) = owners.get(&OwnerKey::from(claim)).and_then(Weak::upgrade) {
+            owner.released.store(true, Ordering::Release);
+        }
+    }
     pub(super) async fn acquire(
         &self,
         store: &Store,
         claim: &DispatchLease,
     ) -> Result<OwnerLease, ServiceError> {
-        let key = OwnerKey::Assignment(
-            claim.assignment_id.clone(),
-            claim.project_id.clone(),
-            claim.node_id.clone(),
-            claim.instance.clone(),
-            claim.fence,
-        );
+        let key = OwnerKey::from(claim);
         let mut owners = self.0.lock().await;
         owners.retain(|_, owner| owner.strong_count() > 0);
         if let Some(owner) = owners.get(&key).and_then(Weak::upgrade) {
@@ -202,6 +219,7 @@ impl OwnerLeases {
         let owner = Arc::new(Owner {
             deadline: watch::channel(deadline).0,
             lost: watch::channel(false).0,
+            released: AtomicBool::new(false),
             stop: watch::channel(false).0,
             users: AtomicUsize::new(1),
             task: Mutex::new(None),
@@ -275,6 +293,7 @@ impl OwnerLeases {
         let owner = Arc::new(Owner {
             deadline: watch::channel(deadline).0,
             lost: watch::channel(false).0,
+            released: AtomicBool::new(false),
             stop: watch::channel(false).0,
             users: AtomicUsize::new(1),
             task: Mutex::new(None),
@@ -299,6 +318,10 @@ impl OwnerLease {
     }
     pub(super) fn require_active(&self) -> Result<(), ServiceError> {
         self.watch().require_active()
+    }
+    /// Whether this owner gave its claim up itself. A claim that someone else took is not.
+    pub(super) fn released(&self) -> bool {
+        self.owner.released.load(Ordering::Acquire)
     }
     pub(super) async fn lost(&self) {
         self.watch().lost().await

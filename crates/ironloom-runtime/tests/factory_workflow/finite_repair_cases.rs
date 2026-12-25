@@ -9,6 +9,8 @@ pub(super) struct Restart {
     pub(super) authority: Arc<FileGrantFixture>,
     pub(super) projects_root: std::path::PathBuf,
     helper: std::path::PathBuf,
+    /// Stands between the store and the database.
+    pub(super) relay: Arc<CommitRelay>,
 }
 impl Restart {
     async fn backend(&self, store: &Store, node: &NodeId) -> FactoryBackend {
@@ -41,12 +43,14 @@ impl Restart {
         authentication: Arc<AuthenticationBackend>,
         authority: Arc<FileGrantFixture>,
         projects_root: std::path::PathBuf,
+        relay: Arc<CommitRelay>,
     ) -> Self {
         Self {
             authentication,
             authority,
             projects_root,
             helper: std::path::PathBuf::new(),
+            relay,
         }
     }
 }
@@ -343,19 +347,21 @@ async fn case(
             .failure
             .store(AUTHORITY_UNAVAILABLE, Ordering::SeqCst);
     }
+    // In these two, the owner always notices the released claim before the question is answered.
+    let release = matches!(mode, "repair-root-question" | "repair-task-question")
+        .then(|| restart.relay.hold_release(claim_key(&claim)));
     let mut running =
         Arc::new(backend.clone()).start_assignment_finalization(claim.clone(), providers.clone());
     if mode == "repair-complete-obsolete" {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        reached(
             restart.authority.scheduler_gate.entered.notified(),
+            &mut running,
         )
-        .await
-        .unwrap();
+        .await;
         // Fail only this pure read, then wait for normal owned cleanup and actual lock release.
         // Never abort/revive the owner or hold its metadata locks across configuration writes.
         restart.authority.scheduler_gate.release.notify_one();
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), &mut running)
+        let stopped = tokio::time::timeout(HUNG, &mut running)
             .await
             .expect("failed pure read must drain the owned task")
             .unwrap();
@@ -408,12 +414,7 @@ async fn case(
             Arc::new(reconstructed).start_assignment_finalization(claim.clone(), providers.clone());
     }
     if mode == "repair-obsolete" {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            response.entered.notified(),
-        )
-        .await
-        .unwrap();
+        reached(response.entered.notified(), &mut running).await;
         let initial = backend
             .configuration(session.clone(), Some(project.clone()))
             .await
@@ -444,12 +445,7 @@ async fn case(
         response.release.notify_one();
     }
     if mode == "repair-question-uncertain" {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            response.entered.notified(),
-        )
-        .await
-        .unwrap();
+        reached(response.entered.notified(), &mut running).await;
         let mutation = id("finite-question-original-mutation");
         let Operation::Write(mut batch) = store
             .begin(
@@ -484,14 +480,13 @@ async fn case(
             .unwrap();
         (*batch).commit(&json!({})).await.unwrap();
         response.release.notify_one();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        reached(
             restart.authority.scheduler_gate.entered.notified(),
+            &mut running,
         )
-        .await
-        .unwrap();
+        .await;
         restart.authority.scheduler_gate.release.notify_one();
-        let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), &mut running)
+        let blocked = tokio::time::timeout(HUNG, &mut running)
             .await
             .expect("the original unknown journal must deny the quiescent yield")
             .unwrap();
@@ -551,7 +546,11 @@ async fn case(
         running = Arc::new(backend.clone())
             .start_assignment_finalization(claim.clone(), providers.clone());
     }
-    let mut progress = running.await.unwrap().unwrap();
+    let progress = running.await.unwrap();
+    if let Some(release) = release {
+        release.finish(progress.as_ref().err().map(|error| error.source_error()));
+    }
+    let mut progress = answered(progress);
     let question_mode = question_mode(mode);
     let mut answered_questions = 0;
     while question_mode && matches!(progress, AssignmentProgress::WaitingForHuman) {
@@ -568,6 +567,14 @@ async fn case(
             .await
             .unwrap();
         assert_eq!(snapshot.pending_questions.len(), 1);
+        assert_eq!(
+            snapshot.execution_state,
+            Some(ironloom_queue::factory::ExecutionState::WaitingForHuman)
+        );
+        assert!(
+            store.uncertain_claims(node, None).await.unwrap().is_empty(),
+            "a claim that its owner gave up leaves nothing to reconcile"
+        );
         let question = &snapshot.pending_questions[0];
         let before = store
             .get(
