@@ -36,3 +36,6 @@ workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tracing-subscriber.workspace = true

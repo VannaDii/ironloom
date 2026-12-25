@@ -4,7 +4,10 @@ pub use crate::launch::{Launch, SandboxError};
 mod profile;
 pub use profile::Profile;
 
-use crate::process::{self, ExitObservation, Identity, tracker::Tracker};
+use crate::process::{
+    self, ExitObservation, Identity,
+    tracker::{CheckFailed, Tracker},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
@@ -137,7 +140,8 @@ impl PendingLaunch {
             return Ok(payload.clone());
         }
         if self.tracker.is_none() {
-            self.tracker = Some(Tracker::new(std::slice::from_ref(original))?);
+            self.tracker =
+                Some(Tracker::new(std::slice::from_ref(original)).map_err(CheckFailed::log)?);
         }
         let control = self.control.as_mut().ok_or(SandboxError)?;
         while self.offset < self.request.len() {
@@ -158,7 +162,8 @@ impl PendingLaunch {
         self.tracker
             .as_mut()
             .ok_or(SandboxError)?
-            .observe(stage.payload.clone())?;
+            .observe(stage.payload.clone())
+            .map_err(CheckFailed::log)?;
         self.payload = Some(stage.payload.clone());
         self.status_bytes.clear();
         Ok(stage.payload)

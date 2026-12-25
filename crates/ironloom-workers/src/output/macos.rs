@@ -1,7 +1,10 @@
 //! Retained native Mac command owner with explicitly best-effort descendant cleanup.
 use super::{Chunk, Execution, ReleaseHandle, capture};
 use crate::{
-    process::{self, Identity, tracker::Tracker},
+    process::{
+        self, Identity,
+        tracker::{CheckFailed, Tracker},
+    },
     sandbox::{CommandObservation, Frame, PendingLaunch, RELEASE, STOP, message},
 };
 use ironloom_core::{
@@ -218,7 +221,7 @@ async fn frame(
 ) -> Result<Frame, crate::sandbox::SandboxError> {
     message(control.as_mut().ok_or(crate::sandbox::SandboxError)?, bytes).await
 }
-async fn event(tracker: &mut Option<Tracker>) -> Result<(), crate::sandbox::SandboxError> {
+async fn event(tracker: &mut Option<Tracker>) -> Result<(), CheckFailed> {
     match tracker {
         Some(tracker) => tracker.next().await,
         None => pending().await,
@@ -342,7 +345,7 @@ async fn run_owner(
                 if stream_done(&facts, true, result) { stop(&facts, CommandStopCause::OutputFailure); }
             }
             result = event(&mut owner.tracker), if owner.tracker.as_ref().is_some_and(|tracker| !tracker.is_empty()) => {
-                if result.is_err() { record_error(&facts, CommandScopeError::Observation); stop(&facts, CommandStopCause::ControlFailure); }
+                if let Err(error) = result { error.log(); record_error(&facts, CommandScopeError::Observation); stop(&facts, CommandStopCause::ControlFailure); }
             }
             result = frame(&mut owner.control, &mut owner.bytes), if !control_done => {
                 match result {
@@ -394,7 +397,7 @@ async fn run_owner(
                 if let (Some(root), Some(tracker)) = (&owner.root, &owner.tracker) {
                     match tracker.has_escaped(root.pid) {
                         Ok(true) => record_error(&facts, CommandScopeError::Termination),
-                        Err(_) => { record_error(&facts, CommandScopeError::Observation); },
+                        Err(error) => { error.log(); record_error(&facts, CommandScopeError::Observation); },
                         Ok(false) => {},
                     }
                 }
@@ -411,8 +414,9 @@ async fn run_owner(
         let _ = answer.send(false);
     }
     if let Some(tracker) = owner.tracker.as_mut()
-        && tracker.close().await.is_err()
+        && let Err(error) = tracker.close().await
     {
+        error.log();
         record_error(&facts, CommandScopeError::Observation);
     }
     if out.is_some() {
@@ -438,6 +442,7 @@ async fn run_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::tracker::tests::captured_log;
     use tokio::io::{AsyncBufReadExt, BufReader};
     const LIMIT: Duration = Duration::from_secs(5);
     const GRACE: Duration = Duration::from_millis(20);
@@ -590,6 +595,119 @@ mod tests {
             .unwrap();
         assert_eq!(facts.payload, None);
     }
+    /// Known gap: a process that leaves the group is missed when its parent exits before tracking.
+    /// Nothing stops it. The log can say so only while the kernel still lists that parent.
+    #[tokio::test]
+    async fn stop_reaches_an_untracked_grandchild_only_inside_the_process_group() {
+        let script = r#"use POSIX qw(setsid); my($detach,$collect)=@ARGV; setsid()==$$ or die;
+$SIG{TERM}='IGNORE'; $|=1; alarm 30; read(STDIN,my $b,1)==1 or die; pipe(my $r,my $w) or die;
+my $child=fork(); defined($child) or die;
+if(!$child){ close $w; my $pid=fork(); defined($pid) or die;
+  if(!$pid){ close $r; if($detach){ setsid()==$$ or die; } print getppid()." $$\n"; sleep 30; exit 0; }
+  read($r,$b,1); exit 7; }
+close $r; read(STDIN,$b,1)==1 or die; close $w;
+if($collect){ waitpid($child,0)==$child or die; } print "ready\n"; read(STDIN,$b,1);"#;
+        for (detached, collected) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("detached {detached}, collected {collected}");
+            let mut child = tokio::process::Command::new("/usr/bin/perl")
+                .args(["-e", script])
+                .args([detached, collected].map(|on| if on { "1" } else { "0" }))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let root = process::identity(child.id().unwrap()).unwrap();
+            let tracker = Tracker::new(std::slice::from_ref(&root)).unwrap();
+            child.stdin.as_mut().unwrap().write_all(b"s").await.unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+            let line = output.next_line().await.unwrap().unwrap();
+            let (parent, grandchild) = line.split_once(' ').unwrap();
+            let parent = process::identity(parent.parse().unwrap()).unwrap();
+            let grandchild = process::identity(grandchild.parse().unwrap()).unwrap();
+            let parent_exit = process::ExitObservation::new(&parent).unwrap();
+            let grandchild_exit = process::ExitObservation::new(&grandchild).unwrap();
+            child.stdin.as_mut().unwrap().write_all(b"x").await.unwrap();
+            tokio::task::spawn_blocking(move || parent_exit.wait_blocking(Some(LIMIT)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.next_line().await.unwrap().unwrap(), "ready");
+
+            let (control, _peer) = tokio::net::UnixStream::pair().unwrap();
+            let owner = Owner {
+                child,
+                root: Some(root.clone()),
+                payload: None,
+                tracker: Some(tracker),
+                control: Some(control),
+                requested: true,
+                grace: GRACE,
+                bytes: Vec::new(),
+            };
+            let (signals, _latest, stop, _release) = signals(CommandExecutionFacts::empty());
+            let (log, mut lines) = captured_log();
+            let finished = tokio::spawn(
+                run_owner(
+                    owner,
+                    LIMIT,
+                    signals,
+                    (
+                        Some(tokio::spawn(async { Ok(()) })),
+                        Some(tokio::spawn(async { Ok(()) })),
+                    ),
+                )
+                .with_subscriber(log),
+            );
+            if !collected {
+                let line = tokio::time::timeout(LIMIT, lines.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    line.contains(
+                        "exited before it could be tracked; a process it started may still run"
+                    ) && line.contains(&format!("child_pid={}", parent.pid)),
+                    "{case}: {line}"
+                );
+            }
+            stop.send(Some(CommandStopCause::Cancellation)).unwrap();
+            let facts = tokio::time::timeout(LIMIT, finished)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut expected = CommandExecutionFacts::empty();
+            expected.stdout.state = CommandStreamState::Complete;
+            expected.stderr.state = CommandStreamState::Complete;
+            expected.physical_stop = Some(CommandStopTrigger {
+                cause: CommandStopCause::Cancellation,
+                order: Counter::new(1),
+            });
+            expected.closure = Some(CommandCleanupReceipt::MacBestEffortObserved {
+                helper: native(&root),
+                payload: None,
+            });
+            assert_eq!(facts, expected, "{case}");
+            assert!(lines.try_recv().is_err(), "{case}: nothing else is logged");
+            if detached {
+                assert_eq!(
+                    process::identity(grandchild.pid).unwrap(),
+                    grandchild,
+                    "{case}: nothing stops a process that left the group"
+                );
+                nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(i32::try_from(grandchild.pid).unwrap()),
+                    Signal::SIGKILL,
+                )
+                .unwrap();
+            }
+            tokio::task::spawn_blocking(move || grandchild_exit.wait_blocking(Some(LIMIT)))
+                .await
+                .unwrap()
+                .unwrap_or_else(|_| panic!("{case}: the grandchild must be gone"));
+        }
+    }
     #[tokio::test]
     async fn discovery_failure_retains_a_known_detached_child_until_actual_exit() {
         let temp = tempfile::tempdir().unwrap();
@@ -637,19 +755,28 @@ print "$pid\n"; read(STDIN,$start,1);"#;
             bytes: Vec::new(),
         };
         let (signals, mut latest, _stop, _release) = signals(CommandExecutionFacts::empty());
-        let finished = tokio::spawn(run_owner(
-            owner,
-            LIMIT,
-            signals,
-            (
-                Some(tokio::spawn(async { Ok(()) })),
-                Some(tokio::spawn(async { Ok(()) })),
-            ),
-        ));
+        let (log, mut lines) = captured_log();
+        let finished = tokio::spawn(
+            run_owner(
+                owner,
+                LIMIT,
+                signals,
+                (
+                    Some(tokio::spawn(async { Ok(()) })),
+                    Some(tokio::spawn(async { Ok(()) })),
+                ),
+            )
+            .with_subscriber(log),
+        );
         observe(&mut latest, |facts| {
             facts.scope_errors.contains(&CommandScopeError::Observation)
         })
         .await;
+        let line = lines.try_recv().unwrap();
+        assert!(
+            line.contains("injected test failure") && line.contains("errno=5"),
+            "the log names the failed check and the kernel's answer: {line}"
+        );
         tokio::time::timeout(
             LIMIT,
             tokio::task::spawn_blocking(move || root_exit.wait_blocking(Some(LIMIT))),
