@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 const HOLD_COMPLETION: &str = "hold-completion";
+/// The engine picks a free port and closes it before its helper opens it. A connection of another
+/// test can take the port in between, so these tests run one at a time.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn capabilities() -> EngineCapabilities {
     decode(&serde_json::to_vec(&json!({"engine":{"name":"llama.cpp","version":REVISION,"backend":"cpu","configuration_hash":"fixture"},"architectures":["llama"],"formats":["gguf"],"quantizations":["Q4_K_M"],"streaming":true,"tools":true,"draft_models":"unsupported","context_cache":"unsupported","batching":"unsupported","multi_gpu":"unsupported","accelerators":[]})).unwrap()).unwrap()
 }
@@ -98,8 +101,37 @@ async fn setup() -> (
         .unwrap();
     (root, kernel)
 }
+/// Reads a request to its end. A refused connection ends it at once and a time limit does not, so
+/// a failure shows the time and what arrived.
+async fn read_to_completion(
+    output: &mut ironloom_models::providers::InferenceStream,
+) -> Vec<ironloom_workers::factory::WorkerEvent> {
+    let started = std::time::Instant::now();
+    let mut events = Vec::new();
+    while let Some(event) = output.recv().await {
+        events.push(event);
+    }
+    assert!(
+        events.iter().any(|e| e.kind == StreamKind::Completed),
+        "not completed after {:?}: {events:?}",
+        started.elapsed()
+    );
+    events
+}
+async fn read_to_text(output: &mut ironloom_models::providers::InferenceStream) {
+    let started = std::time::Instant::now();
+    let mut events = Vec::new();
+    while let Some(event) = output.recv().await {
+        if event.kind == StreamKind::TextDelta {
+            return;
+        }
+        events.push(event);
+    }
+    panic!("no text after {:?}: {events:?}", started.elapsed());
+}
 #[tokio::test]
 async fn owned_helper_streams_scripted_output_and_stops_only_its_own_process() {
+    let _alone = ALONE.lock().await;
     let (_root, kernel) = setup().await;
     let mut output = kernel.stream(request()).await.unwrap();
     let mut events = Vec::new();
@@ -116,18 +148,15 @@ async fn owned_helper_streams_scripted_output_and_stops_only_its_own_process() {
                 .stream(InferenceRequest::new(next).unwrap())
                 .await
                 .unwrap();
-            while let Some(event) = reused.recv().await {
-                if event.kind == StreamKind::Completed {
-                    break;
-                }
-            }
+            read_to_completion(&mut reused).await;
         }
         events.push(event);
     }
     assert!(
         events
             .iter()
-            .any(|e| e.kind == StreamKind::TextDelta && e.text == "scripted")
+            .any(|e| e.kind == StreamKind::TextDelta && e.text == "scripted"),
+        "{events:?}"
     );
     assert_eq!(
         events
@@ -145,7 +174,7 @@ async fn owned_helper_streams_scripted_output_and_stops_only_its_own_process() {
     value["messages"][0]["text"] = "wait".into();
     let request: InferenceRequest = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
     let mut output = kernel.stream(request.clone()).await.unwrap();
-    while output.recv().await.unwrap().kind != StreamKind::TextDelta {}
+    read_to_text(&mut output).await;
     assert_eq!(
         kernel.cancel(InferenceId::new("unrelated").unwrap()).await,
         Err(AdapterError::Unavailable)
@@ -180,6 +209,7 @@ async fn owned_helper_streams_scripted_output_and_stops_only_its_own_process() {
 
 #[tokio::test]
 async fn cancelling_startup_reaps_owned_helper_and_preserves_installation_files() {
+    let _alone = ALONE.lock().await;
     let (root, driver, load, artifact) = fixture();
     std::fs::write(root.path().join("hold-startup"), b"scripted startup delay").unwrap();
     let task = tokio::spawn(async move {
@@ -362,7 +392,11 @@ impl ironloom_models::engines::runtime::EngineAuthority for Authority {
             };
             ironloom_workers::process::verify_connection(&original, local, remote)
                 .await
-                .map_err(|_| AdapterError::Unavailable)
+                .map_err(|_| {
+                    // The engine does not pass the reason on, so a failed test shows it from here.
+                    eprintln!("the helper's connection {local} to {remote} was refused");
+                    AdapterError::Unavailable
+                })
         })
     }
     fn helper_stopped(
@@ -396,6 +430,7 @@ fn reservation() -> ironloom_policy::factory::ResourceReservation {
 #[tokio::test]
 async fn admitted_lifecycle_survives_caller_loss_reuses_residency_and_never_refreshes_lru_on_poll()
 {
+    let _alone = ALONE.lock().await;
     use ironloom_models::{
         engines::{Engine, runtime::LocalEngine},
         providers::Provider,
@@ -586,6 +621,7 @@ impl ironloom_models::engines::runtime::EngineAuthority for SelectedAuthority {
 #[tokio::test]
 async fn authorized_provider_facades_reuse_one_owned_helper_without_changing_transport_or_active_request()
  {
+    let _alone = ALONE.lock().await;
     use ironloom_models::{
         engines::{Engine, runtime::LocalEngine},
         providers::Provider,
@@ -639,7 +675,7 @@ async fn authorized_provider_facades_reuse_one_owned_helper_without_changing_tra
     );
     std::fs::write(root.path().join(HOLD_COMPLETION), b"hold").unwrap();
     let mut first_output = engine.stream(request()).await.unwrap();
-    while first_output.recv().await.unwrap().kind != StreamKind::TextDelta {}
+    read_to_text(&mut first_output).await;
     let mut second_request = (*request()).clone();
     second_request.inference_id = InferenceId::new("other-provider-request").unwrap();
     second_request.selection = second_selection;
@@ -668,15 +704,12 @@ async fn authorized_provider_facades_reuse_one_owned_helper_without_changing_tra
     while first_output.recv().await.is_some() {}
     first_authority.allowed.store(false, Ordering::SeqCst);
     let mut output = second.stream(second_request.clone()).await.unwrap();
-    let mut completed = false;
-    while let Some(event) = output.recv().await {
+    for event in read_to_completion(&mut output).await {
         assert_eq!(
             event.inference_id.as_ref(),
             Some(&second_request.inference_id)
         );
-        completed |= event.kind == StreamKind::Completed;
     }
-    assert!(completed);
     assert!(engine.stream(request()).await.is_err());
     assert_eq!(
         std::fs::read(root.path().join("owned-process.json")).unwrap(),
@@ -703,6 +736,7 @@ fn gguf(shards: u16) -> Vec<u8> {
 }
 #[tokio::test]
 async fn implicit_gguf_sibling_shards_are_rejected_before_any_helper_process() {
+    let _alone = ALONE.lock().await;
     let (root, driver, load, artifact) = fixture();
     std::fs::write(root.path().join("fixture.gguf"), gguf(2)).unwrap();
     assert!(matches!(
@@ -775,6 +809,7 @@ fn fixture_parent_service() {
 
 #[tokio::test]
 async fn killed_service_leaves_durable_identity_and_parent_death_stops_only_its_helper() {
+    let _alone = ALONE.lock().await;
     let (root, _, _, _) = fixture();
     let sleep = ["/usr/bin/sleep", "/bin/sleep"]
         .into_iter()
@@ -841,6 +876,7 @@ async fn killed_service_leaves_durable_identity_and_parent_death_stops_only_its_
 
 #[tokio::test]
 async fn failed_stop_persistence_keeps_ownership_uncertain_until_reconciled() {
+    let _alone = ALONE.lock().await;
     let (root, kernel) = setup().await;
     let path = root.path().join("owned-process.json");
     let record = std::fs::read(&path).unwrap();
@@ -856,6 +892,7 @@ async fn failed_stop_persistence_keeps_ownership_uncertain_until_reconciled() {
 
 #[tokio::test]
 async fn explicit_cuda_placement_masks_exact_uuid_in_inert_helper_and_rejects_missing_binding() {
+    let _alone = ALONE.lock().await;
     use ironloom_models::{devices::native::NativeAddress, engines::runtime::NativePlacement};
     let (root, _, mut load, mut artifact) = fixture();
     let mut caps = capabilities();
@@ -903,6 +940,7 @@ async fn explicit_cuda_placement_masks_exact_uuid_in_inert_helper_and_rejects_mi
 
 #[tokio::test]
 async fn selected_effort_requires_known_matching_facts_before_helper_side_effects() {
+    let _alone = ALONE.lock().await;
     let (root, driver, load, artifact) = fixture();
     let mut changed = (*load).clone();
     let mut selection = (*changed.selection).clone();
@@ -991,16 +1029,12 @@ async fn scripted_completion(
     kernel: &std::sync::Arc<dyn ironloom_models::engines::runtime::Kernel>,
     request: InferenceRequest,
 ) {
-    let mut events = kernel.stream(request).await.unwrap();
-    let mut completed = false;
-    while let Some(event) = events.recv().await {
-        completed |= event.kind == StreamKind::Completed;
-    }
-    assert!(completed);
+    read_to_completion(&mut kernel.stream(request).await.unwrap()).await;
 }
 
 #[tokio::test]
 async fn owned_props_bind_verified_default_and_explicit_template_before_effort_generation() {
+    let _alone = ALONE.lock().await;
     for explicit in [None, Some(" explicit override\r\n{{ messages }} café ")] {
         let default = " default GGUF template\n{{ messages }} ";
         let (root, driver, mut load, artifact) = template_fixture(
@@ -1056,6 +1090,7 @@ async fn owned_props_bind_verified_default_and_explicit_template_before_effort_g
 
 #[tokio::test]
 async fn distinct_tool_variant_never_authorizes_default_effort_but_exact_tool_source_does() {
+    let _alone = ALONE.lock().await;
     let default = "default without aggregate tool facts";
     let tools = "exact named tool source";
     let (root, driver, load, artifact) = template_fixture(default, Some(tools), None);
@@ -1086,6 +1121,7 @@ async fn distinct_tool_variant_never_authorizes_default_effort_but_exact_tool_so
 
 #[tokio::test]
 async fn missing_malformed_failed_or_mismatched_props_cannot_authorize_generation_controls() {
+    let _alone = ALONE.lock().await;
     let source = "verified exact default source";
     let mut malformed = props(source, None);
     malformed["chat_template_caps"]["supports_tools"] = json!("not a boolean");
@@ -1153,6 +1189,7 @@ async fn missing_malformed_failed_or_mismatched_props_cannot_authorize_generatio
 
 #[tokio::test]
 async fn captured_full_engine_mismatch_never_starts_or_attaches_a_helper() {
+    let _alone = ALONE.lock().await;
     let (root, driver, load, artifact) = template_fixture("verified source", None, None);
     let mut changed = (*load).clone();
     let mut selection = (*changed.selection).clone();
@@ -1222,6 +1259,7 @@ async fn foreign_connection_bytes(listener: tokio::net::TcpListener) -> Vec<u8> 
 
 #[tokio::test]
 async fn live_unbound_helper_sends_only_public_head_to_a_foreign_listener() {
+    let _alone = ALONE.lock().await;
     let (root, driver, load, artifact) = fixture();
     std::fs::write(root.path().join("hold-startup"), []).unwrap();
     std::fs::write(root.path().join("startup-mode"), "early").unwrap();
@@ -1259,6 +1297,7 @@ async fn live_unbound_helper_sends_only_public_head_to_a_foreign_listener() {
 
 #[tokio::test]
 async fn reconnect_sends_only_public_head_to_a_replacement_listener_while_helper_lives() {
+    let _alone = ALONE.lock().await;
     let source = "exact verified source before endpoint replacement";
     let (root, driver, load, artifact) = template_fixture(source, None, None);
     std::fs::write(
@@ -1302,6 +1341,7 @@ async fn reconnect_sends_only_public_head_to_a_replacement_listener_while_helper
 
 #[tokio::test]
 async fn original_output_hint_confirms_once_and_failed_confirmation_never_retries() {
+    let _alone = ALONE.lock().await;
     for (mode, success) in [("duplicate", true), ("fail-confirmation", false)] {
         let (root, driver, load, artifact) = fixture();
         std::fs::write(root.path().join("startup-mode"), mode).unwrap();
@@ -1326,6 +1366,7 @@ async fn original_output_hint_confirms_once_and_failed_confirmation_never_retrie
 
 #[tokio::test]
 async fn original_output_exit_eof_malformed_or_oversize_never_queries_metadata() {
+    let _alone = ALONE.lock().await;
     for mode in ["exit", "stdout-eof", "malformed", "oversized"] {
         let (root, driver, load, artifact) = fixture();
         std::fs::write(root.path().join("startup-mode"), mode).unwrap();
@@ -1357,6 +1398,7 @@ async fn original_output_exit_eof_malformed_or_oversize_never_queries_metadata()
 
 #[tokio::test]
 async fn absent_original_hint_never_queries_and_caller_loss_reaps_and_drains() {
+    let _alone = ALONE.lock().await;
     let (root, driver, load, artifact) = fixture();
     std::fs::write(root.path().join("startup-mode"), "no-hint").unwrap();
     let task = tokio::spawn(async move {
