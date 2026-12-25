@@ -20,7 +20,7 @@ helm template ironloom deploy/helm/ironloom
 ## Atajos de recetas
 
 - `just external-probe` usa credenciales reales enlazadas al runtime para leer el estado de repositorio fuente de verdad en GitHub y consultar el estado de calidad e incidencias de SonarCloud.
-- `just gates` ejecuta los controles locales comunes de formato, Clippy, pruebas, esquemas, comportamiento del script bootstrap de SonarCloud, docs, Helm, política de dependencias y auditoría de vulnerabilidades.
+- `just gates` ejecuta los controles locales comunes de formato, Clippy, pruebas, esquemas, comportamiento del script bootstrap de SonarCloud, docs, Helm, política de dependencias y auditoría de vulnerabilidades. En todos los sistemas necesita Docker, porque las pruebas de scripts inician contenedores reales.
 - `just test` ejecuta las pruebas de Rust con todas las funciones. En Linux inicia PostgreSQL y OpenFGA para la ejecución y los elimina al terminar, por lo que necesita Docker y ejecutar `scripts/linux-test-setup.sh` una vez. En un Mac, las pruebas que necesitan estos servicios se omiten por ahora, y la salida las cuenta.
 - `just test-linux` ejecuta las pruebas con todas las funciones en una pequeña máquina virtual Ubuntu 24.04 mediante Lima, como usuario normal y en un cgroup delegado.
 - Los títulos de los pull requests deben seguir Conventional Commits, porque el título se convierte en el commit de `main`. `scripts/check-commit-messages.sh` lo comprueba en CI.
