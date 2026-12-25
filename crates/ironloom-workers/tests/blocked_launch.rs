@@ -5,7 +5,6 @@ use ironloom_workers::{
     sandbox::{Launch, Runner},
 };
 use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
-use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const FIXTURE_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -40,6 +39,20 @@ fn production_release_guard_subprocess() {
     unreachable!("successful release replaces the test subprocess");
 }
 
+/// Writes a program through another process, which has ended before this returns. If this process
+/// held the file open for writing, a test starting a child at that moment would hand the open file
+/// to it, and Linux refuses to run a file that is open for writing ("Text file busy").
+fn write_program(path: &std::path::Path, text: &str) {
+    let source = path.with_extension("source");
+    std::fs::write(&source, text).unwrap();
+    let status = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .args([&source, path])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 fn faithful_helper(root: &std::path::Path, marker: &std::path::Path) -> std::path::PathBuf {
     let helper = root.join("fixture-helper");
     let args = vec![
@@ -51,7 +64,10 @@ fn faithful_helper(root: &std::path::Path, marker: &std::path::Path) -> std::pat
     ];
     // The outer gate faithfully accepts a byte OR EOF, like bubblewrap. Only the real
     // production release guard may decide whether the original command can execute.
-    std::fs::write(&helper, format!(r#"#!/usr/bin/python3
+    write_program(
+        &helper,
+        &format!(
+            r#"#!/usr/bin/python3
 import json,os,sys
 json.loads(sys.stdin.buffer.readline())
 gate_read,gate_write=os.pipe()
@@ -79,11 +95,12 @@ os.close(gate_write)
 _,status=os.waitpid(pid,0)
 os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
 "#,
-        env_key=serde_json::to_string(RELEASE_ARGS_ENV).unwrap(),
-        args=serde_json::to_string(&serde_json::to_string(&args).unwrap()).unwrap(),
-        executable=serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
-    )).unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            env_key = serde_json::to_string(RELEASE_ARGS_ENV).unwrap(),
+            args = serde_json::to_string(&serde_json::to_string(&args).unwrap()).unwrap(),
+            executable =
+                serde_json::to_string(std::env::current_exe().unwrap().to_str().unwrap()).unwrap(),
+        ),
+    );
     helper
 }
 
@@ -149,8 +166,13 @@ async fn missing_malformed_or_unbounded_namespace_report_cannot_release_payload(
     .enumerate()
     {
         let helper = root.path().join(format!("invalid-helper-{index}"));
-        std::fs::write(&helper,format!("#!/usr/bin/python3\nimport sys\nsys.stdin.buffer.readline()\nsys.stdout.write({})\nsys.stdout.flush()\n",serde_json::to_string(&report).unwrap())).unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_program(
+            &helper,
+            &format!(
+                "#!/usr/bin/python3\nimport sys\nsys.stdin.buffer.readline()\nsys.stdout.write({})\nsys.stdout.flush()\n",
+                serde_json::to_string(&report).unwrap()
+            ),
+        );
         let delegated = std::env::var_os("IRONLOOM_COMMAND_CGROUP_ROOT")
             .expect("physical scope controls require a delegated cgroup-v2 root");
         let runner = Runner::new(helper, "/usr/bin/bwrap".into(), delegated.into()).unwrap();
