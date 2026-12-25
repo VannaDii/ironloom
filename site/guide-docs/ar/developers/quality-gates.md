@@ -21,7 +21,7 @@ helm template ironloom deploy/helm/ironloom
 
 - يستخدم `just external-probe` بيانات اعتماد وقت التشغيل الحقيقية المربوطة لقراءة حالة مستودع GitHub كمصدر للحقيقة واستطلاع حالة الجودة والمشكلات في SonarCloud.
 - يشغل `just gates` البوابات المحلية الشائعة للتنسيق وClippy والاختبارات والمخططات وسلوك bootstrap في SonarCloud والوثائق وHelm وسياسة الاعتماد وتدقيق الثغرات.
-- يشغّل `just test-linux` الاختبارات بالميزات الافتراضية في جهاز افتراضي صغير بنظام Ubuntu 24.04 عبر Lima، كمستخدم عادي داخل cgroup مفوّضة.
+- يشغّل `just test-linux` الاختبارات بجميع الميزات في جهاز افتراضي صغير بنظام Ubuntu 24.04 عبر Lima، كمستخدم عادي داخل cgroup مفوّضة.
 - يجب أن تتبع عناوين طلبات السحب Conventional Commits، لأن العنوان يصبح الالتزام على `main`. يتحقق `scripts/check-commit-messages.sh` من ذلك في CI.
 
 ## بوابات النشر

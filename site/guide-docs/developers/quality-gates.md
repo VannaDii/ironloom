@@ -21,7 +21,7 @@ helm template ironloom deploy/helm/ironloom
 
 - `just external-probe` uses real bound runtime credentials to read GitHub source-of-truth repository state and poll SonarCloud quality and issue state.
 - `just gates` runs the common local gates for format, Clippy, tests, schemas, SonarCloud bootstrap script behavior, docs, Helm, dependency policy, and vulnerability audit.
-- `just test-linux` runs the default-feature tests in a small Ubuntu 24.04 virtual machine through Lima, as a normal user in a delegated cgroup.
+- `just test-linux` runs the tests with all features in a small Ubuntu 24.04 virtual machine through Lima, as a normal user in a delegated cgroup.
 - Pull request titles must be Conventional Commits, because the title becomes the commit on `main`. `scripts/check-commit-messages.sh` checks this in CI.
 
 ## Publishing Gates

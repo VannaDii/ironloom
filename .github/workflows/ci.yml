@@ -45,10 +45,10 @@ jobs:
         run: scripts/linux-test-setup.sh
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test as a normal user in a delegated cgroup
-        run: scripts/linux-test-scope.sh cargo test --workspace --locked --no-fail-fast
+        run: scripts/linux-test-scope.sh cargo test --workspace --all-features --locked --no-fail-fast
 
   mac:
     name: Lint And Tests (Mac)
@@ -63,11 +63,32 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Install just
+        uses: taiki-e/install-action@just
+
+      # Some runner images miss the Metal compiler that the local engine needs.
+      - name: Make sure the Metal toolchain is installed
+        run: |
+          xcrun metal --version || {
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          }
+
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+
+      - name: Build the shipped Mac service
+        run: just mac-build
+
+      # The service reports its engines first, then stops because nothing is configured here.
+      - name: Check that the shipped Mac service has the local engine
+        run: |
+          report="$(target/release/ironloom serve || true)"
+          echo "${report}"
+          [[ "${report}" == "local engines built in: "*" for cpu, "*" for metal" ]]
 
   schemas:
     name: Schema Check
