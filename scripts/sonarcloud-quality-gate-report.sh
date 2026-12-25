@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Judges only the analysis that this run uploaded, found through the scanner's own task.
+# A pull request must have its own SonarCloud gate. A branch without one is judged against the
+# organization's default gate. Anything that cannot be judged fails.
+
 SONAR_HOST_URL="${SONAR_HOST_URL:-https://sonarcloud.io}"
 SONAR_PROJECT_PROPERTIES="${SONAR_PROJECT_PROPERTIES:-sonar-project.properties}"
-SONAR_MAIN_BRANCH="${SONAR_MAIN_BRANCH:-main}"
+# The pull request number, or empty on a branch push.
+SONAR_PULL_REQUEST="${SONAR_PULL_REQUEST:-}"
 SONAR_REPORT_TASK_FILE="${SONAR_REPORT_TASK_FILE:-.scannerwork/report-task.txt}"
 SONAR_CE_TIMEOUT_SECONDS="${SONAR_CE_TIMEOUT_SECONDS:-300}"
 SONAR_CE_POLL_INTERVAL_SECONDS="${SONAR_CE_POLL_INTERVAL_SECONDS:-5}"
@@ -54,6 +59,8 @@ ce_body="${tmp_dir}/ce-task.json"
 gate_body="${tmp_dir}/quality-gate.json"
 quality_gates_body="${tmp_dir}/quality-gates.json"
 measures_body="${tmp_dir}/measures.json"
+analyses_body="${tmp_dir}/analyses.json"
+fallback_rows="${tmp_dir}/fallback-rows.tsv"
 fallback_lines="${tmp_dir}/fallback-lines.txt"
 
 report_task_value() {
@@ -83,9 +90,7 @@ wait_for_compute_engine() {
   local deadline
 
   task_id="$(report_task_value ceTaskId)"
-  if [[ -z "${task_id}" ]]; then
-    return
-  fi
+  require_value "ceTaskId in ${SONAR_REPORT_TASK_FILE}" "${task_id}"
 
   deadline=$((SECONDS + SONAR_CE_TIMEOUT_SECONDS))
   while true; do
@@ -207,32 +212,58 @@ measure_value() {
     "${measures_body}"
 }
 
-condition_is_failing() {
-  local actual="$1"
-  local comparator="$2"
-  local threshold="$3"
-
+# Prints OK or ERROR. A value that is not a number, or an unknown comparison, is an ERROR.
+condition_status() {
   awk \
-    -v actual="${actual}" \
-    -v comparator="${comparator}" \
-    -v threshold="${threshold}" \
+    -v actual="$1" \
+    -v comparator="$2" \
+    -v threshold="$3" \
     'BEGIN {
-      actual_value = actual + 0
-      threshold_value = threshold + 0
-      if (comparator == "LT") {
-        exit !(actual_value < threshold_value)
+      number = "^[0-9]+([.][0-9]+)?$"
+      passes = 0
+      if (actual ~ number && threshold ~ number) {
+        actual += 0
+        threshold += 0
+        if (comparator == "LT") passes = actual >= threshold
+        if (comparator == "GT") passes = actual <= threshold
+        if (comparator == "EQ") passes = actual != threshold
+        if (comparator == "NE") passes = actual == threshold
       }
-      if (comparator == "GT") {
-        exit !(actual_value > threshold_value)
-      }
-      if (comparator == "EQ") {
-        exit !(actual_value == threshold_value)
-      }
-      if (comparator == "NE") {
-        exit !(actual_value != threshold_value)
-      }
-      exit 2
+      print passes ? "OK" : "ERROR"
     }'
+}
+
+# The measures belong to the branch's newest analysis, so that must still be this run's.
+require_newest_analysis() {
+  local status
+  local newest
+
+  status="$(
+    curl -sS -G \
+      -o "${analyses_body}" \
+      -w "%{http_code}" \
+      -H "Authorization: Bearer ${SONAR_TOKEN}" \
+      --data-urlencode "project=${project_key}" \
+      --data-urlencode "branch=${analysis_branch}" \
+      --data-urlencode "ps=1" \
+      "${SONAR_HOST_URL%/}/api/project_analyses/search"
+  )"
+
+  case "${status}" in
+    2*)
+      ;;
+    *)
+      echo "Failed to read SonarCloud analyses for ${project_key}; status ${status}" >&2
+      cat "${analyses_body}" >&2
+      exit 1
+      ;;
+  esac
+
+  newest="$(jq -r '.analyses[0].key // empty' "${analyses_body}")"
+  if [[ "${newest}" != "${analysis_id}" ]]; then
+    echo "SonarCloud measures belong to analysis ${newest:-none}, not to this run's ${analysis_id}" >&2
+    exit 1
+  fi
 }
 
 enforce_default_gate_fallback() {
@@ -245,7 +276,7 @@ enforce_default_gate_fallback() {
   local threshold
   local source_metric
   local actual
-  local condition_status
+  local result
 
   status="$(
     curl -sS -G \
@@ -279,7 +310,7 @@ enforce_default_gate_fallback() {
       -H "Authorization: Bearer ${SONAR_TOKEN}" \
       --data-urlencode "component=${project_key}" \
       --data-urlencode "metricKeys=${metric_keys}" \
-      --data-urlencode "branch=${SONAR_MAIN_BRANCH}" \
+      --data-urlencode "branch=${analysis_branch}" \
       "${SONAR_HOST_URL%/}/api/measures/component"
   )"
 
@@ -293,23 +324,20 @@ enforce_default_gate_fallback() {
       ;;
   esac
 
+  require_newest_analysis
+
+  condition_rows "${gate_id}" >"${fallback_rows}"
   : >"${fallback_lines}"
   while IFS=$'\t' read -r metric comparator threshold source_metric; do
     actual="$(measure_value "${source_metric}")"
-    condition_status="OK"
-    if [[ -z "${actual}" ]]; then
-      actual="missing"
-      condition_status="ERROR"
-    elif condition_is_failing "${actual}" "${comparator}" "${threshold}"; then
-      condition_status="ERROR"
-    fi
-
-    if [[ "${condition_status}" == "ERROR" ]]; then
+    actual="${actual:-missing}"
+    result="$(condition_status "${actual}" "${comparator}" "${threshold}")"
+    if [[ "${result}" != "OK" ]]; then
       fallback_status="ERROR"
     fi
 
-    echo "- ${metric}: status=${condition_status} actual=${actual} comparator=${comparator} threshold=${threshold} source=${source_metric}" >>"${fallback_lines}"
-  done < <(condition_rows "${gate_id}")
+    echo "- ${metric}: status=${result} actual=${actual} comparator=${comparator} threshold=${threshold} source=${source_metric}" >>"${fallback_lines}"
+  done <"${fallback_rows}"
 
   echo "SonarCloud default quality gate fallback status: ${fallback_status}"
   cat "${fallback_lines}"
@@ -321,13 +349,24 @@ enforce_default_gate_fallback() {
 
 wait_for_compute_engine
 
+analysis_id="$(jq -r '.task.analysisId // empty' "${ce_body}")"
+analysis_pull_request="$(jq -r '.task.pullRequest // empty' "${ce_body}")"
+analysis_branch="$(jq -r '.task.branch // empty' "${ce_body}")"
+require_value "SonarCloud analysis id" "${analysis_id}"
+if [[ "${analysis_pull_request}" != "${SONAR_PULL_REQUEST}" ]]; then
+  echo "SonarCloud analyzed pull request '${analysis_pull_request}', but this run is for '${SONAR_PULL_REQUEST}'" >&2
+  exit 1
+fi
+if [[ -z "${analysis_pull_request}" ]]; then
+  require_value "SonarCloud analysis branch" "${analysis_branch}"
+fi
+
 status="$(
   curl -sS -G \
     -o "${gate_body}" \
     -w "%{http_code}" \
     -H "Authorization: Bearer ${SONAR_TOKEN}" \
-    --data-urlencode "projectKey=${project_key}" \
-    --data-urlencode "branch=${SONAR_MAIN_BRANCH}" \
+    --data-urlencode "analysisId=${analysis_id}" \
     "${SONAR_HOST_URL%/}/api/qualitygates/project_status"
 )"
 
@@ -351,6 +390,10 @@ case "${gate_status}" in
     exit 1
     ;;
   NONE)
+    if [[ -n "${analysis_pull_request}" ]]; then
+      echo "SonarCloud has no quality gate result for pull request ${analysis_pull_request}" >&2
+      exit 1
+    fi
     enforce_default_gate_fallback
     ;;
   *)

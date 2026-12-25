@@ -946,9 +946,10 @@ Required work:
 - Keep mandatory SonarCloud quality gate enforcement after the scan. The CI token
   must have enough SonarCloud project access to submit analysis, read the quality
   gate result, read the organization default gate, and read analyzed measures.
-  When SonarCloud returns `NONE` because the project has no associated gate, CI
-  fails closed by evaluating the organization default gate conditions against the
-  authenticated project measures.
+  CI judges only the analysis it uploaded: a pull request by its own gate, a
+  branch push by that branch's gate. When a branch's gate is `NONE`, CI evaluates
+  the organization default gate conditions against the measures of the same
+  analysis. A pull request without a gate, and anything CI cannot judge, fails.
 - Keep Docker image publication to GHCR.
 - Keep Helm chart publication to GHCR OCI.
 - Keep GitHub Pages publication for the rewritten documentation and landing page.
