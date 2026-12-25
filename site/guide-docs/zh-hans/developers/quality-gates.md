@@ -7,7 +7,7 @@ Ironloom 通过 Cargo 格式化、Clippy、测试、依赖策略、漏洞审计�
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+just test
 cargo run -p ironloom-schemas -- --check
 cargo deny check
 cargo audit
@@ -21,6 +21,7 @@ helm template ironloom deploy/helm/ironloom
 
 - `just external-probe` 使用真实绑定的运行时凭据读取 GitHub 事实源仓库状态，并轮询 SonarCloud 质量和问题状态。
 - `just gates` 运行常用本地关卡：格式化、Clippy、测试、schema、SonarCloud bootstrap 脚本行为、docs、Helm、依赖策略和漏洞审计。
+- `just test` 运行启用全部功能的 Rust 测试。在 Linux 上，它会为本次运行启动 PostgreSQL 和 OpenFGA，并在结束后将其移除，因此需要 Docker，并需先运行一次 `scripts/linux-test-setup.sh`。在 Mac 上，需要这些服务的测试目前会被跳过，输出中会显示其数量。
 - `just test-linux` 通过 Lima 在小型 Ubuntu 24.04 虚拟机中，以普通用户身份在委派的 cgroup 内运行启用全部功能的测试。
 - 拉取请求标题必须符合 Conventional Commits，因为标题会成为 `main` 上的提交。CI 使用 `scripts/check-commit-messages.sh` 进行检查。
 

@@ -26,7 +26,7 @@ Run the canonical local gates before publishing changes:
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+just test
 cargo deny check
 cargo audit
 npm run docs:build

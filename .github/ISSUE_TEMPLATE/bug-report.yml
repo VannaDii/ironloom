@@ -48,7 +48,7 @@ body:
       label: Reproduction
       description: Provide exact reproduction steps.
       placeholder: |
-        1. cargo test --workspace --all-features
+        1. just test
         2. helm template ironloom deploy/helm/ironloom
     validations:
       required: true

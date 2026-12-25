@@ -15,7 +15,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Validate Rust workspace
-        run: cargo test --workspace --all-features
+        run: |
+          scripts/linux-test-setup.sh
+          scripts/with-test-services.sh scripts/linux-test-scope.sh cargo test --workspace --all-features
 
       - name: Dispatch Docker publication
         run: gh workflow run docker-publish.yml --ref "${GITHUB_REF_NAME}"

@@ -9,7 +9,7 @@ Ejecuta los controles de validación de Rust y documentación antes de publicar 
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+just test
 cargo deny check
 cargo audit
 npm run docs:build

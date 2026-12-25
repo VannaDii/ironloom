@@ -48,7 +48,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test as a normal user in a delegated cgroup
-        run: scripts/linux-test-scope.sh cargo test --workspace --all-features --locked --no-fail-fast
+        run: >-
+          scripts/with-test-services.sh scripts/linux-test-scope.sh
+          cargo test --workspace --all-features --locked --no-fail-fast
 
   mac:
     name: Lint And Tests (Mac)
@@ -241,7 +243,7 @@ jobs:
 
       - name: Coverage
         run: >-
-          scripts/linux-test-scope.sh
+          scripts/with-test-services.sh scripts/linux-test-scope.sh
           cargo llvm-cov --workspace --locked --lcov --output-path target/lcov.info
 
       - name: Coverage summary
