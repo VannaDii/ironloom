@@ -326,9 +326,6 @@ fn anchor() -> Result<(), SandboxError> {
         child_control
             .write_all(&release)
             .map_err(|_| SandboxError)?;
-        child_control
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(|_| SandboxError)?;
         send(&mut control, &Frame::Released)?;
         enum Event {
             Control,
@@ -410,11 +407,8 @@ pub fn release_main(argv: Vec<String>) -> Result<(), SandboxError> {
     send(&mut control, &READY)?;
     let mut release = [0];
     control.read_exact(&mut release).map_err(|_| SandboxError)?;
-    let mut end = [0];
-    if release != [RELEASE]
-        || control.read(&mut end).map_err(|_| SandboxError)? != 0
-        || nix::unistd::getppid().as_raw() != parent
-    {
+    // The byte is the whole message. macOS can lose an end-of-stream signal, so never wait for one.
+    if release != [RELEASE] || nix::unistd::getppid().as_raw() != parent {
         return Err(SandboxError);
     }
     drop(control);
