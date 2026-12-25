@@ -3416,6 +3416,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
  "uuid 1.23.3",
 ]

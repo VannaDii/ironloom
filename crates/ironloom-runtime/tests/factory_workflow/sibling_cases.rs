@@ -6,8 +6,6 @@ use std::{
 
 const REQUEST_WINDOW: Duration = Duration::from_secs(120);
 const ORIGINAL_LEASE: Duration = Duration::from_secs(90);
-const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
-const RENEWAL_TIMEOUT: Duration = Duration::from_secs(55);
 const OBSERVATION_LOCK: i64 = 1622199236;
 const OBSERVATION_POLL: Duration = Duration::from_millis(20);
 
@@ -216,7 +214,7 @@ async fn case(
             response.clone() as Arc<dyn ironloom_models::providers::Provider>,
         )]),
     );
-    tokio::time::timeout(OBSERVATION_TIMEOUT, async {
+    tokio::time::timeout(HUNG, async {
         while response.entered.load(Ordering::SeqCst) < if denied || conflict { 1 } else { 2 } {
             response.changed.notified().await
         }
@@ -252,7 +250,7 @@ async fn case(
         );
         response.first.add_permits(1);
         response.second.add_permits(1);
-        let result = tokio::time::timeout(OBSERVATION_TIMEOUT, owned)
+        let result = tokio::time::timeout(HUNG, owned)
             .await
             .unwrap()
             .unwrap()
@@ -276,7 +274,7 @@ async fn case(
         } else {
             "sibling-invalid"
         };
-        tokio::time::timeout(OBSERVATION_TIMEOUT,async {
+        tokio::time::timeout(HUNG,async {
             loop {
                 let failed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.records dialog, jsonb_array_elements(dialog.body->'messages') message WHERE dialog.kind='role_dialog' AND dialog.assignment_id=$1 AND message->'tool_result'->>'tool_call_id'=$2 AND message->'tool_result'->>'status'='failed')")
                     .bind(claim.assignment_id.as_str()).bind(failed_call).fetch_one(&gate.pool).await.unwrap();
@@ -297,7 +295,7 @@ async fn case(
             response.first.add_permits(1);
         }
         if !conflict {
-            tokio::time::timeout(OBSERVATION_TIMEOUT, async {
+            tokio::time::timeout(HUNG, async {
                 while response.entered.load(Ordering::SeqCst) < 2 {
                     response.changed.notified().await
                 }
@@ -310,7 +308,7 @@ async fn case(
     }
     if !question {
         response.second.add_permits(1);
-        let progress = tokio::time::timeout(OBSERVATION_TIMEOUT, owned)
+        let progress = tokio::time::timeout(HUNG, owned)
             .await
             .unwrap()
             .unwrap()
@@ -334,7 +332,7 @@ async fn case(
         }
     } else {
         let caller = tokio::spawn(owned);
-        tokio::time::timeout(OBSERVATION_TIMEOUT,async {
+        tokio::time::timeout(HUNG,async {
             loop {
                 let saved:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.records WHERE kind='role_call' AND assignment_id=$1 AND body->'effect'->>'kind'='question')").bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
                 if saved {break}
@@ -365,7 +363,7 @@ async fn case(
             "question publication cannot yield while another actual request is held"
         );
         response.second.add_permits(1);
-        tokio::time::timeout(OBSERVATION_TIMEOUT, async {
+        tokio::time::timeout(HUNG, async {
             loop {
                 let snapshot = backend
                     .snapshot(
@@ -456,11 +454,11 @@ async fn observe_while_blocked(
     claim: &ironloom_storage::postgres::dispatch::DispatchLease,
     guard: sqlx::Transaction<'static, sqlx::Postgres>,
 ) {
-    tokio::time::timeout(OBSERVATION_TIMEOUT, gate.sibling_held.notified())
+    tokio::time::timeout(HUNG, gate.sibling_held.notified())
         .await
         .expect("the third actual registration must be admitted and held outside database locks");
     response.second.add_permits(1);
-    tokio::time::timeout(OBSERVATION_TIMEOUT,async {
+    tokio::time::timeout(HUNG,async {
         loop {
             let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid::bigint=$1 AND NOT granted)").bind(OBSERVATION_LOCK).fetch_one(&gate.pool).await.unwrap();
             if waiting { break }
@@ -476,7 +474,7 @@ async fn observe_while_blocked(
             .unwrap();
         transaction
     });
-    tokio::time::timeout(OBSERVATION_TIMEOUT,async {
+    tokio::time::timeout(HUNG,async {
         loop {
             let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND query='LOCK TABLE ironloom.records IN ACCESS EXCLUSIVE MODE' AND cardinality(pg_blocking_pids(pid))>0)").fetch_one(&gate.pool).await.unwrap();
             if queued { break }
@@ -484,11 +482,8 @@ async fn observe_while_blocked(
         }
     }).await.expect("the observation barrier must queue behind the actual result transaction");
     guard.rollback().await.unwrap();
-    let barrier = tokio::time::timeout(OBSERVATION_TIMEOUT, lock)
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::time::timeout(OBSERVATION_TIMEOUT,async {
+    let barrier = tokio::time::timeout(HUNG, lock).await.unwrap().unwrap();
+    tokio::time::timeout(HUNG,async {
         loop {
             let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND query='SELECT revision::text,project_id,assignment_id,body FROM ironloom.records WHERE kind=$1 AND record_id=$2' AND cardinality(pg_blocking_pids(pid))>0)").fetch_one(&gate.pool).await.unwrap();
             if waiting { break }
@@ -510,7 +505,7 @@ async fn observe_while_blocked(
         "no independently owned inference task may supply the decisive progress or renewal"
     );
     gate.sibling_resume.add_permits(1);
-    tokio::time::timeout(OBSERVATION_TIMEOUT, async {
+    tokio::time::timeout(HUNG, async {
         while !gate.sibling_progressed.load(Ordering::SeqCst) {
             gate.sibling_progress.notified().await;
         }
@@ -556,7 +551,7 @@ async fn require_next_renewal(
     previous_deadline: u64,
 ) {
     use ironloom_storage::postgres::changes::{Change, ChangeDelivery, LeaseTransition};
-    tokio::time::timeout(RENEWAL_TIMEOUT, async {
+    tokio::time::timeout(HUNG, async {
         loop {
             let ChangeDelivery::Change(event) = changes.next().await.unwrap() else {
                 panic!("the original scoped renewal subscription must remain current");

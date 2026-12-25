@@ -9,7 +9,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-const DELIVERY_BOUND: std::time::Duration = std::time::Duration::from_secs(15);
 #[derive(Default)]
 struct CreateGate {
     entered: tokio::sync::Notify,
@@ -21,9 +20,7 @@ impl CreateGate {
         self.entered.notify_one();
         let (released, _) = self
             .resume
-            .wait_timeout_while(self.released.lock().unwrap(), DELIVERY_BOUND, |released| {
-                !*released
-            })
+            .wait_timeout_while(self.released.lock().unwrap(), HUNG, |released| !*released)
             .unwrap();
         assert!(
             *released,
@@ -131,6 +128,8 @@ struct ReadonlyDelivery {
     requests: AtomicUsize,
     writes: bool,
     integration: bool,
+    /// The reviewer proposes this plan instead of a decision.
+    reviewer_plan: Option<serde_json::Value>,
 }
 impl ironloom_models::providers::Provider for ReadonlyDelivery {
     fn stream(
@@ -146,6 +145,7 @@ impl ironloom_models::providers::Provider for ReadonlyDelivery {
         self.requests.fetch_add(1, Ordering::SeqCst);
         let writes = self.writes;
         let integration = self.integration;
+        let reviewer_plan = self.reviewer_plan.clone();
         Box::pin(async move {
             let count = request
                 .messages
@@ -153,7 +153,13 @@ impl ironloom_models::providers::Provider for ReadonlyDelivery {
                 .filter(|message| message.tool_result.is_some())
                 .count();
             let call = if request.worker_id.as_str().starts_with("review-") {
-                if count == 0 {
+                if let Some(arguments) = reviewer_plan {
+                    PolicyCall {
+                        call: "delivery-review-plan",
+                        name: "workflow",
+                        arguments,
+                    }
+                } else if count == 0 {
                     PolicyCall {
                         call: "delivery-review-read",
                         name: "files",
@@ -296,6 +302,8 @@ pub(super) enum Case {
     LostResponse,
     Writes,
     Integration,
+    CancelledIntegration,
+    ReviewerPlan,
     CallerLoss,
 }
 
@@ -306,18 +314,21 @@ pub(super) async fn run(
     project: &ProjectId,
     node: &NodeId,
     credential: &CredentialId,
-    fixture: (&std::path::Path, Case),
+    fixture: (&TestDatabase, &std::path::Path, Option<&CommitRelay>, Case),
 ) {
-    let (projects_root, case) = fixture;
+    let (database, projects_root, relay, case) = fixture;
     let lose_create = matches!(case, Case::LostResponse);
     let writes = matches!(case, Case::Writes | Case::LostResponse | Case::CallerLoss);
     let caller_loss = matches!(case, Case::CallerLoss);
-    let integration = matches!(case, Case::Integration);
+    let cancelled = matches!(case, Case::CancelledIntegration);
+    let integration = cancelled || matches!(case, Case::Integration);
     let prefix = match case {
         Case::Committed => "committed",
         Case::LostResponse => "lost",
         Case::Writes => "writes",
         Case::Integration => "integration",
+        Case::CancelledIntegration => "cancelled",
+        Case::ReviewerPlan => "reviewer-plan",
         Case::CallerLoss => "caller-loss",
     };
     let order = if integration {
@@ -328,7 +339,7 @@ pub(super) async fn run(
             project,
             node,
             credential,
-            (projects_root, Case::Writes),
+            (database, projects_root, None, Case::Writes),
         ))
         .await;
         let rows = store
@@ -456,6 +467,15 @@ pub(super) async fn run(
     let draft = json!({"plan_id":format!("{prefix}-delivery-plan"),"revision":"1","project_id":project,"scope":"Publish exact approved source",
         "assumptions":[],"integration_order":order,"tasks":[{"task_id":"inspect-source","role_id":"product-manager","brief":"Inspect committed source","write_files":if writes || integration { vec!["delivered.txt"] } else { vec![] },"write_directories":[],"depends_on":[]}],
         "acceptance_criteria":["Current gates and independent review pass"],"content_hash":"untrusted","model_assignments":["fixture-profile"],"allowed_permissions":if writes || integration {vec!["publication.publish","workspace.write"]} else {vec!["publication.publish"]}});
+    let reviewer_plan = matches!(case, Case::ReviewerPlan).then(|| {
+        let mut arguments = draft.clone();
+        for key in ["plan_id", "revision", "project_id", "content_hash"] {
+            arguments.as_object_mut().unwrap().remove(key);
+        }
+        arguments["action"] = json!("plan");
+        arguments["scope"] = json!("A scope that the reviewer proposes");
+        arguments
+    });
     if writes || integration {
         let question = Arc::new(PolicyCall {
             call: "delivery-scope-question",
@@ -546,6 +566,7 @@ pub(super) async fn run(
         requests: AtomicUsize::new(0),
         writes,
         integration,
+        reviewer_plan,
     });
     let providers = BTreeMap::from([(
         id("fixture"),
@@ -555,17 +576,122 @@ pub(super) async fn run(
         .subscribe_conversation(&conversation.session.conversation_id)
         .await
         .unwrap();
-    let task =
+    // The first round of an integration is saved right before the service looks for a cancellation.
+    let round = relay.filter(|_| cancelled).map(|relay| {
+        relay.hold_record("assignment_decision_history", claim.assignment_id.as_str())
+    });
+    // Here the owner always notices the released claim before the outcome is reported.
+    let release = relay
+        .filter(|_| {
+            matches!(
+                case,
+                Case::Writes | Case::CancelledIntegration | Case::ReviewerPlan
+            )
+        })
+        .map(|relay| relay.hold_release(claim_key(&claim)));
+    let mut task =
         Arc::new(backend.clone()).start_assignment_finalization(claim.clone(), providers.clone());
+    if let Some(round) = round {
+        reached(round.reached(), &mut task).await;
+        let running = backend
+            .snapshot(
+                session.clone(),
+                conversation.session.conversation_id.clone(),
+            )
+            .await
+            .unwrap();
+        backend
+            .command(
+                session.clone(),
+                control(
+                    "cancel-during-integration",
+                    project,
+                    &claim.assignment_id,
+                    running.revision.get(),
+                    "cancel",
+                ),
+            )
+            .await
+            .unwrap();
+        round.release();
+        round.finish("still running");
+        let progress = task.await.unwrap();
+        release
+            .unwrap()
+            .finish(progress.as_ref().err().map(|error| error.source_error()));
+        assert!(
+            matches!(answered(progress), AssignmentProgress::Controlled),
+            "a confirmed cancellation is reported as one"
+        );
+        let stopped = backend
+            .snapshot(
+                session.clone(),
+                conversation.session.conversation_id.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stopped.execution_state,
+            Some(ironloom_queue::factory::ExecutionState::Terminated)
+        );
+        assert!(stopped.active_assignment_id.is_none());
+        assert!(store.uncertain_claims(node, None).await.unwrap().is_empty());
+        for kind in ["assignment_integration", "assignment_publication"] {
+            let records = store
+                .assignment_records(kind, &claim.assignment_id, None, 100)
+                .await
+                .unwrap();
+            assert!(
+                records
+                    .iter()
+                    .all(|(_, record)| record.body["result"].is_null()
+                        && record.body["materialized"].is_null()),
+                "nothing was merged or delivered after the cancellation: {kind}"
+            );
+        }
+        assert_eq!(remote.pushes.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.creates.load(Ordering::SeqCst), 0);
+        return;
+    }
+    if matches!(case, Case::ReviewerPlan) {
+        let progress = task.await.unwrap();
+        release
+            .unwrap()
+            .finish(progress.as_ref().err().map(|error| error.source_error()));
+        assert!(matches!(
+            answered(progress),
+            AssignmentProgress::WaitingForHuman
+        ));
+        let waiting = backend
+            .snapshot(
+                session.clone(),
+                conversation.session.conversation_id.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            waiting.execution_state,
+            Some(ironloom_queue::factory::ExecutionState::WaitingForHuman)
+        );
+        let proposed = waiting.plan.as_ref().unwrap();
+        assert_eq!(proposed.scope, "A scope that the reviewer proposes");
+        assert_eq!(proposed.revision.get(), plan.revision.get() + 1);
+        assert!(
+            waiting.approval.is_none(),
+            "a new plan needs a new approval"
+        );
+        assert!(store.uncertain_claims(node, None).await.unwrap().is_empty());
+        assert_eq!(remote.pushes.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.creates.load(Ordering::SeqCst), 0);
+        return;
+    }
     let progress = if caller_loss {
         let gate = gate.as_ref().unwrap();
-        tokio::time::timeout(DELIVERY_BOUND, gate.entered.notified())
-            .await
-            .expect("original admitted create did not reach the held response");
+        reached(gate.entered.notified(), &mut task).await;
         // Losing the caller's result handle does not abort the actual owned continuation.
         drop(task);
         gate.release();
-        tokio::time::timeout(DELIVERY_BOUND, async {
+        tokio::time::timeout(HUNG, async {
             loop {
                 let snapshot = backend
                     .snapshot(
@@ -587,11 +713,14 @@ pub(super) async fn run(
         None
     } else {
         let first = task.await.unwrap();
+        if let Some(release) = release {
+            release.finish(first.as_ref().err().map(|error| error.source_error()));
+        }
         let progress = if lose_create {
             assert!(
                 matches!(first, Err(error) if matches!(error.source_error(),ServiceError::Conflict))
             );
-            let gate = SchedulerGate::open().await;
+            let gate = SchedulerGate::open(database.url()).await;
             let uncertain: i64 = sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND operation='github.pr.create' AND state='uncertain'")
             .bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
             assert_eq!(
@@ -614,8 +743,8 @@ pub(super) async fn run(
             let result = Arc::new(backend.clone())
                 .start_assignment_finalization(claim.clone(), providers)
                 .await
-                .unwrap()
                 .unwrap();
+            let result = answered(result);
             assert_eq!(
                 provider.requests.load(Ordering::SeqCst),
                 requests,
@@ -623,7 +752,7 @@ pub(super) async fn run(
             );
             result
         } else {
-            first.unwrap()
+            answered(first)
         };
         Some(progress)
     };
@@ -722,7 +851,8 @@ pub(super) async fn run(
         snapshot.execution_state,
         Some(ironloom_queue::factory::ExecutionState::Completed)
     );
+    assert!(store.uncertain_claims(node, None).await.unwrap().is_empty());
     drop(completed);
-    let pending:i64=sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND state IN ('pending','uncertain')").bind(claim.assignment_id.as_str()).fetch_one(&SchedulerGate::open().await.pool).await.unwrap();
+    let pending:i64=sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND state IN ('pending','uncertain')").bind(claim.assignment_id.as_str()).fetch_one(&SchedulerGate::open(database.url()).await.pool).await.unwrap();
     assert_eq!(pending, 0);
 }

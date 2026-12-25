@@ -6,8 +6,24 @@ use ironloom_storage::postgres::changes::{
 };
 use sqlx::ConnectOptions;
 
-const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 const LOCK_OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The connections that hear about committed changes in this database.
+async fn listeners(admin: &sqlx::PgPool) -> Vec<i32> {
+    sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'")
+        .fetch_all(admin)
+        .await
+        .unwrap()
+}
+
+async fn disconnect_listeners_except(admin: &sqlx::PgPool, kept: &[i32]) {
+    let ended: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events' AND pid<>ALL($1)")
+        .bind(kept)
+        .fetch_all(admin)
+        .await
+        .unwrap();
+    assert_eq!(ended, [true]);
+}
 
 async fn applied(store: &Store, worker: &str) {
     let mut events = store
@@ -16,7 +32,7 @@ async fn applied(store: &Store, worker: &str) {
         ))
         .await
         .unwrap();
-    tokio::time::timeout(BOUND, async {
+    tokio::time::timeout(HUNG, async {
         loop {
             let mut guard = store
                 .resource_grants("role_worker", &id(worker))
@@ -56,13 +72,11 @@ pub(super) async fn run(
     project: &ProjectId,
     infrastructure: BackendInfrastructure,
 ) {
-    let url = std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let admin = authority.scheduler_gate.connect().await.unwrap();
     sqlx::query("CREATE FUNCTION ironloom.reject_direct_maintenance_admission() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('application_name')='maintenance-direct-caller' THEN RAISE EXCEPTION 'fixture direct admission rejected'; END IF; RETURN NEW; END $$").execute(&admin).await.unwrap();
     sqlx::query("CREATE TRIGGER reject_direct_maintenance_admission BEFORE UPDATE OF admitted_at ON ironloom.authorization_outbox FOR EACH ROW WHEN (NEW.body->>'resource_kind'='role_worker' AND OLD.admitted_at IS NULL AND NEW.admitted_at IS NOT NULL) EXECUTE FUNCTION ironloom.reject_direct_maintenance_admission()").execute(&admin).await.unwrap();
-    let options = url
-        .parse::<sqlx::postgres::PgConnectOptions>()
-        .unwrap()
+    let service_listeners = listeners(&admin).await;
+    let options = sqlx::postgres::PgConnectOptions::clone(&admin.connect_options())
         .application_name("maintenance-direct-caller")
         .disable_statement_logging();
     let caller_store = Store::from_pool(
@@ -118,7 +132,7 @@ pub(super) async fn run(
         let input = input.clone();
         async move { backend.command(session, input).await }
     });
-    tokio::time::timeout(BOUND, async { loop {
+    tokio::time::timeout(HUNG, async { loop {
         let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')").bind(blocker_pid).fetch_one(&admin).await.unwrap();
         if waiting { break; }
         tokio::time::sleep(LOCK_OBSERVATION_INTERVAL).await;
@@ -137,7 +151,7 @@ pub(super) async fn run(
     blocker.commit().await.unwrap();
     assert!(
         matches!(
-            tokio::time::timeout(BOUND, blocked).await.unwrap().unwrap(),
+            tokio::time::timeout(HUNG, blocked).await.unwrap().unwrap(),
             Err(ServiceError::Authentication(AuthenticationError::Forbidden))
         ),
         "current Operate revoked during event-head wait must roll back Input and its outbox event"
@@ -185,6 +199,11 @@ pub(super) async fn run(
         )
     };
     assert!(launch("maintenance-startup-worker").await.unwrap().is_err());
+    // The caller gives up its claim when it loses its own listener, so only the service's
+    // listener is disconnected below.
+    let mut caller_listener = listeners(&admin).await;
+    caller_listener.retain(|pid| !service_listeners.contains(pid));
+    assert_eq!(caller_listener.len(), 1);
     // Hold the real initial pending-page SELECT, then cancel that actual PG statement. No
     // application hook or transport timeout substitutes for the failed durable read.
     let mut blocked_page = admin.begin().await.unwrap();
@@ -197,7 +216,7 @@ pub(super) async fn run(
         .await
         .unwrap();
     let maintenance = backend.start_maintenance().await.unwrap();
-    let page_reader = tokio::time::timeout(BOUND, async { loop {
+    let page_reader = tokio::time::timeout(HUNG, async { loop {
         let reader: Option<i32> = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT operation_id,body FROM ironloom.authorization_outbox%' LIMIT 1").bind(page_blocker).fetch_optional(&admin).await.unwrap();
         if let Some(reader) = reader { break reader; }
         tokio::time::sleep(LOCK_OBSERVATION_INTERVAL).await;
@@ -209,7 +228,7 @@ pub(super) async fn run(
             .await
             .unwrap()
     );
-    tokio::time::timeout(BOUND, async {
+    tokio::time::timeout(HUNG, async {
         loop {
             let active: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state='active')",
@@ -229,7 +248,7 @@ pub(super) async fn run(
     blocked_page.rollback().await.unwrap();
     // Real shared-listener reconnection is the only recovery wake. No outbox row/change is
     // committed between the failed read and this wake; receipt events come from recovery itself.
-    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'").execute(&admin).await.unwrap();
+    disconnect_listeners_except(&admin, &caller_listener).await;
     applied(store, "maintenance-startup-worker").await;
     assert!(
         !maintenance.is_finished(),
@@ -237,16 +256,21 @@ pub(super) async fn run(
     );
     // The same actual enqueue after registration is recovered by its event. The original caller
     // cannot perform the FGA write because its distinct pool always fails durable admission.
-    let _ = launch("maintenance-event-worker").await.unwrap();
+    assert!(launch("maintenance-event-worker").await.unwrap().is_err());
     applied(store, "maintenance-event-worker").await;
     // Disconnect the existing shared listener. Its reconnect catches up without another outbox
     // event; no maintenance status timer or new health monitor is involved.
-    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'").execute(&admin).await.unwrap();
-    let _ = launch("maintenance-reconnect-worker").await.unwrap();
+    disconnect_listeners_except(&admin, &caller_listener).await;
+    assert!(
+        launch("maintenance-reconnect-worker")
+            .await
+            .unwrap()
+            .is_err()
+    );
     applied(store, "maintenance-reconnect-worker").await;
 
     let original = launch("maintenance-held-worker");
-    tokio::time::timeout(BOUND, authority.scheduler_gate.entered.notified())
+    tokio::time::timeout(HUNG, authority.scheduler_gate.entered.notified())
         .await
         .unwrap();
     // The actual stock-FGA effect is applied, but its owner still holds the result before receipt.
@@ -256,15 +280,12 @@ pub(super) async fn run(
         "shutdown cannot abort the admitted original write/receipt"
     );
     authority.scheduler_gate.release.notify_one();
-    tokio::time::timeout(BOUND, maintenance)
+    tokio::time::timeout(HUNG, maintenance)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    let _ = tokio::time::timeout(BOUND, original)
-        .await
-        .unwrap()
-        .unwrap();
+    let _ = tokio::time::timeout(HUNG, original).await.unwrap().unwrap();
     let mut guard = store
         .resource_grants("role_worker", &id("maintenance-held-worker"))
         .await
@@ -369,7 +390,7 @@ pub(super) async fn run(
             let recovering = recovering.clone();
             async move { recovering.recover_grants().await }
         });
-        tokio::time::timeout(BOUND, async { loop {
+        tokio::time::timeout(HUNG, async { loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')")
                 .bind(pid).fetch_one(&admin).await.unwrap();
             if waiting { break; }
@@ -391,10 +412,7 @@ pub(super) async fn run(
                 .unwrap();
         }
         head.commit().await.unwrap();
-        let recovery_result = tokio::time::timeout(BOUND, recovery)
-            .await
-            .unwrap()
-            .unwrap();
+        let recovery_result = tokio::time::timeout(HUNG, recovery).await.unwrap().unwrap();
         let mut original = store
             .resource_grants("role_worker", &id(blocked_worker))
             .await
@@ -415,7 +433,7 @@ pub(super) async fn run(
         let fga = reqwest::Client::new()
             .post(format!(
                 "{}/stores/{}/read",
-                std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(),
+                authority.openfga,
                 store
                     .get("authorization", &id("binding"))
                     .await

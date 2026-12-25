@@ -263,6 +263,10 @@ impl FactoryBackend {
             cursor: Some(next.cursor.clone()),
         })
         .map_err(ServiceError::Validation)?;
+        let released = change
+            .dispatch
+            .as_ref()
+            .and_then(|dispatch| dispatch.released.clone());
         if let Some(dispatch) = change.dispatch {
             batch
                 .append_changes(&dispatch.changes)
@@ -305,6 +309,9 @@ impl FactoryBackend {
             }
         }
         (*batch).commit(&value(&receipt)?).await.map_err(database)?;
+        if let Some(released) = &released {
+            self.owner_leases.record_release(released).await;
+        }
         Ok(receipt)
     }
     async fn budget_command(

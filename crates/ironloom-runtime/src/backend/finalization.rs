@@ -435,7 +435,9 @@ impl FactoryBackend {
             }
         }
     }
-    async fn poll_finalization<T, E: Into<OwnedTaskFailure>>(
+    /// Runs one step to its end. When the owner is lost meanwhile, the step ends in a conflict,
+    /// unless the step itself gave the claim up: then its answer stands.
+    pub(super) async fn poll_finalization<T, E: Into<OwnedTaskFailure>>(
         &self,
         operation: BoxFuture<'_, Result<T, E>>,
         owner: &owner_lease::OwnerLease,
@@ -448,10 +450,14 @@ impl FactoryBackend {
         tokio::select! {
             biased;
             result=&mut operation=>result.map_err(Into::into),
-            owner=&mut maintenance=>{
+            lost=&mut maintenance=>{
                 // Do not abandon an already admitted physical operation on owner loss. Its own
                 // boundary observes completion/uncertainty; no next stage is admitted afterward.
-                match operation.await {Ok(_)=>owner.and(Err(ServiceError::Unavailable)).map_err(Into::into),Err(error)=>Err(error.into())}
+                match operation.await {
+                    Ok(answer) if owner.released()=>Ok(answer),
+                    Ok(_)=>lost.and(Err(ServiceError::Unavailable)).map_err(Into::into),
+                    Err(error)=>Err(error.into()),
+                }
             }
         }
     }
