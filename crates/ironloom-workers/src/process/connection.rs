@@ -33,12 +33,15 @@ fn peer_inode(
         if fields[3] == ESTABLISHED && address(fields[1])? == remote && address(fields[2])? == local
         {
             let inode = fields[9].parse::<u64>().map_err(|_| SandboxError)?;
-            if inode != 0 && found.replace(inode).is_some() {
+            // Linux can list one connection twice when the table changes during the read. Rows that
+            // name different sockets or owners stay ambiguous.
+            let socket = (fields[7], inode);
+            if inode != 0 && found.replace(socket).is_some_and(|first| first != socket) {
                 return Err(SandboxError);
             }
         }
     }
-    Ok(found)
+    Ok(found.map(|(_, inode)| inode))
 }
 fn owns(expected: &Identity, local: SocketAddr, remote: SocketAddr) -> Result<bool, SandboxError> {
     if identity(expected.pid)? != *expected {
@@ -167,13 +170,33 @@ mod tests {
             None
         );
         assert!(peer_inode("header\nmalformed", local, remote).is_err());
-        assert!(
-            peer_inode(
-                &format!("{table}{}", table.lines().nth(1).unwrap()),
-                local,
-                remote
-            )
-            .is_err()
+    }
+
+    /// Rows of one port in a table that Linux returned while other connections opened and closed.
+    const LISTED_TWICE: &str = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+  14: 0100007F:81E3 00000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 1793983 1 0000000000000000 100 0 0 10 0                   
+ 379: 0100007F:C7D2 0100007F:81E3 08 00000000:00000000 02:000005BD 00000000   501        0 1796347 4 0000000000000000 20 4 29 10 -1                  
+ 738: 0100007F:C7E0 0100007F:81E3 01 00000000:00000000 02:000005DB 00000000   501        0 1796362 3 0000000000000000 20 4 30 10 -1                  
+ 948: 0100007F:81E3 0100007F:C7D2 04 00000001:00000000 01:00000010 00000000     0        0 0 2 0000000000000000 20 4 31 10 -1                        
+1286: 0100007F:81E3 0100007F:C7E0 01 00000000:00000000 00:00000000 00000000   501        0 1796363 2 0000000000000000 20 4 31 10 -1                  
+1290: 0100007F:81E3 0100007F:C7E0 01 00000000:00000000 00:00000000 00000000   501        0 1796363 2 0000000000000000 20 4 31 10 -1                  
+";
+
+    #[test]
+    fn a_connection_listed_twice_is_still_one_connection() {
+        let local = "127.0.0.1:51168".parse().unwrap();
+        let remote = "127.0.0.1:33251".parse().unwrap();
+        assert_eq!(
+            peer_inode(LISTED_TWICE, local, remote).unwrap(),
+            Some(1796363)
         );
+        // Only the last row changes: another socket, then another owner, makes the peer ambiguous.
+        let (first, last) = LISTED_TWICE.split_at(LISTED_TWICE.rfind("1290:").unwrap());
+        for (value, other) in [("1796363", "1796364"), ("  501 ", "  502 ")] {
+            assert!(last.contains(value));
+            let changed = format!("{first}{}", last.replace(value, other));
+            assert!(peer_inode(&changed, local, remote).is_err(), "{other}");
+        }
     }
 }
