@@ -788,7 +788,6 @@ mod tests {
         assert_eq!(original.facts, facts);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn engine_report_names_every_engine_with_its_version_and_backend() {
         use ironloom_core::ActorId;
@@ -845,6 +844,7 @@ mod tests {
             "local engines built in: first 1 for cpu, second 2 for metal"
         );
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn startup_cause_survives_either_merge_order_and_is_never_claimed_by_other_failures() {
         use crate::backend::DispatchTeardown;

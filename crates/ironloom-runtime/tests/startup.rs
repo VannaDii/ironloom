@@ -63,13 +63,24 @@ fn binary_external_probe_rejects_missing_runtime_config_before_network_calls() {
     );
 }
 
+/// The service without any setting of the shell that runs the tests, which could be set up to start
+/// a real one. Coverage tells the program where to write its data, so that setting stays.
+fn unconfigured_service() -> Command {
+    const COVERAGE_FILE: &str = "LLVM_PROFILE_FILE";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ironloom"));
+    command.env_clear();
+    if let Some(file) = std::env::var_os(COVERAGE_FILE) {
+        command.env(COVERAGE_FILE, file);
+    }
+    command
+}
+
 #[test]
 fn authenticated_service_and_explicit_initializer_require_selected_database() {
     for operation in ["serve", "initialize"] {
         let directory = tempfile::tempdir().unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+        let output = unconfigured_service()
             .arg(operation)
-            .env_remove("IRONLOOM_DATABASE_URL")
             .env("IRONLOOM_INSTALLER_TOKEN", "must-not-appear-in-errors")
             .current_dir(directory.path())
             .output()
@@ -87,9 +98,8 @@ fn authenticated_service_and_explicit_initializer_require_selected_database() {
 #[test]
 fn serve_first_reports_the_engines_built_into_this_binary() {
     let directory = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+    let output = unconfigured_service()
         .arg("serve")
-        .env_remove("IRONLOOM_DATABASE_URL")
         .current_dir(directory.path())
         .output()
         .unwrap();
