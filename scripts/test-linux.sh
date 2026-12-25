@@ -35,5 +35,9 @@ limactl shell --workdir=/ "${MACHINE}" bash -c '
     curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
   fi
   rustup toolchain install
-  scripts/linux-test-scope.sh cargo test --workspace --locked "$@"
+  # The engine has half-precision ARM code that a build without this flag refuses.
+  if [[ "$(uname -m)" == "aarch64" ]]; then
+    export RUSTFLAGS="-C target-feature=+fp16"
+  fi
+  scripts/linux-test-scope.sh cargo test --workspace --all-features --locked "$@"
 ' bash "$@"

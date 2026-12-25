@@ -953,30 +953,30 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_view_rejects_index_escape_and_undeclared_shards_without_loading() {
-        let root = tempfile::tempdir().unwrap();
-        tokio::fs::write(root.path().join("config.json"), b"{}")
+        let directory = tempfile::tempdir().unwrap();
+        // The driver passes an already resolved installation root.
+        let root = directory.path().canonicalize().unwrap();
+        tokio::fs::write(root.join("config.json"), b"{}")
             .await
             .unwrap();
-        tokio::fs::write(root.path().join("approved.safetensors"), b"inert")
+        tokio::fs::write(root.join("approved.safetensors"), b"inert")
             .await
             .unwrap();
-        tokio::fs::write(root.path().join("extra.safetensors"), b"inert")
+        tokio::fs::write(root.join("extra.safetensors"), b"inert")
             .await
             .unwrap();
         let weights = vec!["approved.safetensors".into()];
         for path in ["../outside.safetensors", "extra.safetensors"] {
             tokio::fs::write(
-                root.path().join(INDEX_FILE),
+                root.join(INDEX_FILE),
                 serde_json::to_vec(&json!({"weight_map":{"tensor":path}})).unwrap(),
             )
             .await
             .unwrap();
-            assert!(verified_view(root.path(), &weights).await.is_err());
+            assert!(verified_view(&root, &weights).await.is_err());
         }
-        tokio::fs::remove_file(root.path().join(INDEX_FILE))
-            .await
-            .unwrap();
-        let view = verified_view(root.path(), &weights).await.unwrap();
+        tokio::fs::remove_file(root.join(INDEX_FILE)).await.unwrap();
+        let view = verified_view(&root, &weights).await.unwrap();
         assert!(!view.path().join("extra.safetensors").exists());
         let index: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(view.path().join(INDEX_FILE)).await.unwrap())
@@ -991,7 +991,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             actual,
-            tokio::fs::canonicalize(root.path().join("approved.safetensors"))
+            tokio::fs::canonicalize(root.join("approved.safetensors"))
                 .await
                 .unwrap()
         );

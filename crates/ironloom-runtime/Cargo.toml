@@ -12,6 +12,10 @@ description = "Deployable Ironloom supervisor runtime."
 name = "ironloom"
 path = "src/main.rs"
 
+[features]
+# The local model engine. The shipped Mac build turns it on (`just mac-build`).
+embedded-mistral = ["ironloom-models/embedded-mistral"]
+
 [dependencies]
 tempfile.workspace = true
 tracing.workspace = true

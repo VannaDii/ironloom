@@ -63,13 +63,24 @@ fn binary_external_probe_rejects_missing_runtime_config_before_network_calls() {
     );
 }
 
+/// The service without any setting of the shell that runs the tests, which could be set up to start
+/// a real one. Coverage tells the program where to write its data, so that setting stays.
+fn unconfigured_service() -> Command {
+    const COVERAGE_FILE: &str = "LLVM_PROFILE_FILE";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ironloom"));
+    command.env_clear();
+    if let Some(file) = std::env::var_os(COVERAGE_FILE) {
+        command.env(COVERAGE_FILE, file);
+    }
+    command
+}
+
 #[test]
 fn authenticated_service_and_explicit_initializer_require_selected_database() {
     for operation in ["serve", "initialize"] {
         let directory = tempfile::tempdir().unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+        let output = unconfigured_service()
             .arg(operation)
-            .env_remove("IRONLOOM_DATABASE_URL")
             .env("IRONLOOM_INSTALLER_TOKEN", "must-not-appear-in-errors")
             .current_dir(directory.path())
             .output()
@@ -80,6 +91,36 @@ fn authenticated_service_and_explicit_initializer_require_selected_database() {
         assert!(!stderr.contains("must-not-appear-in-errors"));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
+}
+
+/// The report comes before any configuration is read, so it needs no database.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn serve_first_reports_the_engines_built_into_this_binary() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = unconfigured_service()
+        .arg("serve")
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    let revision = "21da642fdd2210c30ca4028e1eabdd28e9c602fd";
+    let expected = if !cfg!(feature = "embedded-mistral") {
+        "this build has no local engine\n".to_owned()
+    } else if cfg!(target_os = "macos") {
+        format!(
+            "local engines built in: mistral.rs {revision} for cpu, mistral.rs {revision} for metal\n"
+        )
+    } else {
+        format!("local engines built in: mistral.rs {revision} for cpu\n")
+    };
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert_eq!(output.status.code(), Some(1), "nothing is configured");
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("configuration or dependency unavailable")
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 /// The write end stays open after the release: macOS can lose an end-of-stream signal, so the
