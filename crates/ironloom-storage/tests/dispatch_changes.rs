@@ -335,6 +335,13 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
         still_queued,
         "state, fence and notification rolled back together"
     );
+    // The refused claim's rollback reaches PostgreSQL shortly after its error. Until then a new
+    // claim skips the row, so wait for its lock.
+    sqlx::query("SELECT 1 FROM ironloom.dispatch WHERE assignment_id=$1 FOR UPDATE")
+        .bind(held.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
     let original = store
         .claim_next(&node, &instance_a, Duration::from_millis(250))
         .await

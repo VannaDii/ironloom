@@ -33,6 +33,16 @@ async fn batch(store: &Store, operator: &OperatorId, name: &str) -> Batch {
     *batch
 }
 
+const LIVE: Duration = Duration::from_secs(30);
+/// Ends a lease now. A short lease could end while a slow machine still sets the test up.
+async fn expire(pool: &sqlx::PgPool, assignment: &AssignmentId) {
+    let expired = sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1 AND state='claimed'")
+        .bind(assignment.as_str())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+}
 #[tokio::test]
 #[cfg_attr(
     target_os = "macos",
@@ -718,11 +728,8 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
     reopen.commit(&json!({})).await.unwrap();
     // Actual dispatch recovery retains the freeze until the new owner explicitly captures a
     // fresh frozen generation. Lease expiry alone neither reopens writes nor reuses results.
-    let expiring = store
-        .renew_claim(&claim, Duration::from_millis(30))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let expiring = store.renew_claim(&claim, LIVE).await.unwrap();
+    expire(&pool, &expiring.assignment_id).await;
     let mut recovery = batch(&store, &operator, "recover-claim").await;
     recovery.reconcile_claim(&expiring, true).await.unwrap();
     recovery.commit(&json!({})).await.unwrap();
@@ -778,7 +785,7 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         .unwrap();
     pending_setup.commit(&json!({})).await.unwrap();
     let pending_claim = store
-        .claim_next(&node, &id("uncertain-instance"), Duration::from_millis(100))
+        .claim_next(&node, &id("uncertain-instance"), LIVE)
         .await
         .unwrap()
         .unwrap();
@@ -828,7 +835,7 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
     let held = pending.freeze_source(&pending_claim).await.unwrap();
     assert!(held.frozen && !held.drained);
     pending.commit(&json!({})).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    expire(&pool, &uncertain_assignment).await;
     // A late original mutation observation is allowed, but does not prove the independent
     // uncertain source process or its affected paths stopped.
     let mut late_observation = batch(&store, &operator, "late-observation").await;

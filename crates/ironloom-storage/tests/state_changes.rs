@@ -14,6 +14,7 @@ use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(10);
 fn input(scope: &ChangeScope) -> ChangeInput {
     ChangeInput {
         scope: scope.clone(),
@@ -437,14 +438,22 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
     write(&store, &operator, &[input(&lag_scope), input(&end)]).await;
     assert_eq!(delivered(&mut sentinel).await.cursor.sequence, 1);
     // A pushed sentinel confirms listener progress; it does not query another aggregate's state.
-    assert!(matches!(
-        tokio::time::timeout(WAIT, lag.next())
+    // The lagging receiver's first catch-up may still be open, and then it delivers the stored
+    // change first. Either way it must say that it missed notifications, and deliver the change.
+    let (mut resynced, mut change) = (false, None);
+    while !resynced || change.is_none() {
+        match tokio::time::timeout(WAIT, lag.next())
             .await
             .unwrap()
-            .unwrap(),
-        ChangeDelivery::ResyncRequired(_)
-    ));
-    assert_eq!(delivered(&mut lag).await.cursor.sequence, 1);
+            .unwrap()
+        {
+            ChangeDelivery::ResyncRequired(_) => resynced = true,
+            ChangeDelivery::Change(event) => {
+                assert!(change.replace(event.cursor.sequence).is_none());
+            }
+        }
+    }
+    assert_eq!(change, Some(1));
 
     // Lose the actual dedicated connection. Durable catchup/re-subscription must deliver the
     // committed change even when there is NO subsequent notification to rescue it.
@@ -524,16 +533,20 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
     // Explicit Store close must release ALL clients even while clones/subscriptions stay live.
     let clone = store.clone();
     tokio::time::timeout(WAIT, store.close()).await.unwrap();
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1")
+    // PostgreSQL ends a connection's process shortly after the client has closed the connection.
+    tokio::time::timeout(WAIT, async {
+        while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE datname=$1")
             .bind(database.name())
             .fetch_one(&admin)
             .await
-            .unwrap();
-    assert_eq!(
-        remaining, 0,
-        "the dedicated listener must not outlive Store.close"
-    );
+            .unwrap()
+            > 0
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the dedicated listener must not outlive Store.close");
     assert!(matches!(
         resumed.next().await,
         Err(DatabaseError::Unavailable)

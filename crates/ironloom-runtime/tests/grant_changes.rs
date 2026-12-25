@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(10);
 async fn delivered(sub: &mut ironloom_storage::grant_changes::GrantSubscription) -> GrantCursor {
     loop {
         match tokio::time::timeout(WAIT, sub.next())
@@ -396,13 +397,13 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     }
     insert_change(&pool, other, "sentinel").await;
     assert_eq!(delivered(&mut sentinel).await.sequence, 2);
-    assert!(matches!(
-        tokio::time::timeout(WAIT, lagged.next())
-            .await
-            .unwrap()
-            .unwrap(),
-        GrantDelivery::ResyncRequired(_)
-    ));
+    // Its first catch-up may still be open, and then it delivers the stored rows first. Either way
+    // it must say that it missed notifications.
+    while let GrantDelivery::Changed(_) = tokio::time::timeout(WAIT, lagged.next())
+        .await
+        .unwrap()
+        .unwrap()
+    {}
     for index in 1..=OVERFLOW_WRITES {
         assert_eq!(
             delivered(&mut subscription).await.sequence,
@@ -411,19 +412,8 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     }
     expected_sequence += OVERFLOW_WRITES;
 
-    // Overflow can leave a further explicit resync after draining the last replay page.
-    let idle = tokio::time::timeout(Duration::from_millis(30), subscription.next()).await;
-    if let Ok(Ok(GrantDelivery::ResyncRequired(_))) = idle {
-    } else {
-        assert!(idle.is_err());
-    }
     // Disconnect the sole listener while new connections to ONLY this disposable database are
     // disabled. Commit through an already-open writer in the blind interval; no later event.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), subscription.next())
-            .await
-            .is_err()
-    );
     let mut blind = pool.begin().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "ALTER DATABASE {} ALLOW_CONNECTIONS false",
@@ -434,12 +424,17 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     .unwrap();
     let terminated: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-grant-events'").bind(openfga.database().name()).fetch_all(&admin).await.unwrap();
     assert_eq!(terminated, vec![true]);
-    assert!(
-        tokio::time::timeout(WAIT, subscription.next())
-            .await
-            .unwrap()
-            .is_err()
-    );
+    // The overflow can leave one resync after the last stored row, and nothing else, before the
+    // lost listener ends the subscription.
+    let mut resyncs = 0;
+    while let Ok(delivery) = tokio::time::timeout(WAIT, subscription.next())
+        .await
+        .unwrap()
+    {
+        assert!(matches!(delivery, GrantDelivery::ResyncRequired(_)));
+        resyncs += 1;
+    }
+    assert!(resyncs <= 1);
     sqlx::query("INSERT INTO changelog(store,object_type,object_id,relation,_user,operation,ulid,inserted_at) VALUES($1,'document','blind','reader','user:r',0,'blind',now())").bind(&store).execute(&mut *blind).await.unwrap();
     blind.commit().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -460,11 +455,14 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     );
     reader.close().await;
     assert!(resumed.next().await.is_err());
-    let listeners: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-grant-events'").fetch_one(&pool).await.unwrap();
-    assert_eq!(
-        listeners, 0,
-        "close releases listener even with retained subscriptions"
-    );
+    // PostgreSQL ends a connection's process shortly after the client has closed the connection.
+    tokio::time::timeout(WAIT, async {
+        while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-grant-events'").fetch_one(&pool).await.unwrap() > 0 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("close releases listener even with retained subscriptions");
     reader_pool.close().await;
     pool.close().await;
     admin.close().await;
