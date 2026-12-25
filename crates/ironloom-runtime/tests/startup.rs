@@ -82,6 +82,37 @@ fn authenticated_service_and_explicit_initializer_require_selected_database() {
     }
 }
 
+/// The report comes before any configuration is read, so it needs no database.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn serve_first_reports_the_engines_built_into_this_binary() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+        .arg("serve")
+        .env_clear()
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    let revision = "21da642fdd2210c30ca4028e1eabdd28e9c602fd";
+    let expected = if !cfg!(feature = "embedded-mistral") {
+        "this build has no local engine\n".to_owned()
+    } else if cfg!(target_os = "macos") {
+        format!(
+            "local engines built in: mistral.rs {revision} for cpu, mistral.rs {revision} for metal\n"
+        )
+    } else {
+        format!("local engines built in: mistral.rs {revision} for cpu\n")
+    };
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert_eq!(output.status.code(), Some(1), "nothing is configured");
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("configuration or dependency unavailable")
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
 /// The write end stays open after the release: macOS can lose an end-of-stream signal, so the
 /// command must start on the release byte alone. Anything else must never start it.
 #[cfg(target_os = "macos")]

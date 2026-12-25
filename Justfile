@@ -17,9 +17,13 @@ clippy:
 test:
     cargo test --workspace --all-features
 
-# Runs the default-feature tests on Linux in a small virtual machine (needs Lima).
+# Runs the tests with all features on Linux in a small virtual machine (needs Lima).
 test-linux *args:
     scripts/test-linux.sh {{args}}
+
+# Builds the shipped Mac service, with the local model engine (needs Xcode's Metal toolchain).
+mac-build:
+    cargo build --locked --release -p ironloom-runtime --bin ironloom --features embedded-mistral
 
 schemas:
     cargo run -p ironloom-schemas -- --check

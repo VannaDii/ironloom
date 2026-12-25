@@ -61,6 +61,10 @@ warnings = "deny"
 [workspace.lints.clippy]
 all = "deny"
 
+# The local engine brings hundreds of packages. With their debug info, linking the tests runs out of memory on a CI-sized machine.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true

@@ -52,3 +52,5 @@ macOS compila `metal.swift` con Swift y el SDK del destino, respetando la arquit
 `embedded-mistral` habilita la función de compilación Metal del SDK fijado solo en macOS. El adaptador admite CPU explícita y dispositivos Metal seleccionados explícitamente en compilaciones de macOS con esa función, sin selección automática del backend ni alternativa CPU. Compilar y extraer no observa dispositivos, inicializa modelos ni ejecuta inferencia, y no cualifica hardware.
 
 La función Metal del SDK también requiere el compilador Xcode Metal Toolchain; el auxiliar Swift por sí solo no lo requiere. Su ausencia hace fallar la compilación y no autoriza desactivar los shaders ni recurrir a CPU.
+
+`just mac-build` compila el servicio de Mac que se distribuye, con el motor local incluido. Al iniciar, `ironloom serve` muestra qué motores están incluidos, o `this build has no local engine`. La línea describe solo la compilación: no indica que haya una GPU ni que se pueda cargar un modelo. La imagen de Linux no tiene motor local.

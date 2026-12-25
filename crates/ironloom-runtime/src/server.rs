@@ -241,14 +241,22 @@ pub async fn serve(bind: &str) -> Result<(), ServiceTeardown> {
     let telemetry =
         ironloom_observability::telemetry::Telemetry::from_env().map_err(|_| StartupError)?;
     telemetry.install().map_err(|_| StartupError)?;
-    let result = serve_inner(bind).await;
+    let result = serve_inner(
+        bind,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        reported_local_installations()?,
+    )
+    .await;
     // Blocking exporter settlement is separate from runtime/physical ownership cleanup.
     let telemetry_result = tokio::task::spawn_blocking(move || telemetry.shutdown())
         .await
         .map_err(|_| ServiceTeardown::from(StartupError));
     merge_teardown(result, telemetry_result)
 }
-async fn serve_inner(bind: &str) -> Result<(), ServiceTeardown> {
+async fn serve_inner(
+    bind: &str,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] installations: LocalInstallations,
+) -> Result<(), ServiceTeardown> {
     let values = std::env::vars().collect();
     let node =
         ironloom_config::infrastructure::node_configuration(&values).map_err(|_| StartupError)?;
@@ -282,6 +290,8 @@ async fn serve_inner(bind: &str) -> Result<(), ServiceTeardown> {
             &dependencies,
             node,
             configuration.state_root.as_deref(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            installations,
         )
         .await;
         // Inner transport/background tasks and their pool clones have dropped before native shutdown.
@@ -298,6 +308,7 @@ async fn serve_selected(
     dependencies: &DependencyServices,
     node: ironloom_config::infrastructure::NodeConfiguration,
     _state_root: Option<&std::path::Path>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] installations: LocalInstallations,
 ) -> Result<(), ServiceTeardown> {
     use base64::Engine;
     store.installation().await.map_err(|_| StartupError)?;
@@ -389,18 +400,14 @@ async fn serve_selected(
             backend
                 .start_local_resources_deferred(
                     node.roots.models.clone().into(),
-                    compiled_local_installations()?,
+                    installations,
                     factory,
                 )
                 .await
         }
         None => {
             backend
-                .start_local_resources(
-                    node.roots.models.clone().into(),
-                    compiled_local_installations()?,
-                    None,
-                )
+                .start_local_resources(node.roots.models.clone().into(), installations, None)
                 .await
         }
     }
@@ -599,13 +606,51 @@ fn materialized_metal_runner(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn compiled_local_installations()
--> Result<Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>>, StartupError> {
+type LocalInstallations = Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>>;
+
+/// Says which engines this build contains and returns the same list for registration.
+/// It is a build fact: it does not say that a device is present or that a model can load.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reported_local_installations() -> Result<LocalInstallations, StartupError> {
+    use std::io::Write;
+    let installations = compiled_local_installations()?;
+    let report = local_engine_report(&installations);
+    tracing::info!(target: ironloom_observability::telemetry::TARGET, "{report}");
+    // A closed console must not stop the service.
+    let _ = writeln!(std::io::stdout(), "{report}");
+    Ok(installations)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_engine_report(
+    installations: &[Arc<dyn crate::local_engines::LocalEngineInstallation>],
+) -> String {
+    if installations.is_empty() {
+        return "this build has no local engine".to_owned();
+    }
+    let engines: Vec<_> = installations
+        .iter()
+        .map(|installation| {
+            let capabilities = installation.capabilities();
+            let engine = &capabilities.engine;
+            format!(
+                "{} {} for {}",
+                engine.name.as_str(),
+                engine.version.as_str(),
+                engine.backend.as_str()
+            )
+        })
+        .collect();
+    format!("local engines built in: {}", engines.join(", "))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compiled_local_installations() -> Result<LocalInstallations, StartupError> {
     let profiles = [
         ironloom_models::engines::compiled_mistral_capabilities(),
         ironloom_models::engines::compiled_mistral_metal_capabilities(),
     ];
-    let mut installations: Vec<Arc<dyn crate::local_engines::LocalEngineInstallation>> = Vec::new();
+    let mut installations: LocalInstallations = Vec::new();
     for profile in profiles {
         if let Some(capabilities) = profile.map_err(|_| StartupError)? {
             installations.push(Arc::new(
