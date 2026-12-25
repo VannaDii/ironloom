@@ -130,3 +130,23 @@ fn a_missing_service_fails_the_test() {
         "{message}"
     );
 }
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn openfga_does_not_take_settings_from_the_shell() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "two_openfga_servers_are_separate_and_leave_nothing_behind",
+        ])
+        .env("OPENFGA_AUTHN_METHOD", "preshared")
+        .env("OPENFGA_AUTHN_PRESHARED_KEYS", "from-the-shell")
+        .output()
+        .unwrap();
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+}

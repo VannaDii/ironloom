@@ -26,10 +26,11 @@ const READER_PASSWORD: &str = "fixture-reader-only";
 const OPENFGA_CONNECTIONS: &str = "5";
 const OPENFGA_START_LIMIT: Duration = Duration::from_secs(30);
 const OPENFGA_POLL: Duration = Duration::from_millis(20);
-/// Another program can take a free port before OpenFGA does; then a new port is chosen.
 const OPENFGA_PORT_ATTEMPTS: usize = 5;
-/// A store that exists only in this test's database, so an answer proves whose server it is.
-const PROBE_STORE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+/// The digits of a ULID, the form that OpenFGA requires for the id of a store.
+const ULID_DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const ULID_LENGTH: u32 = 26;
+const ULID_DIGIT_BITS: u32 = 5;
 
 fn setting(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
@@ -122,15 +123,24 @@ pub struct TestOpenFga {
 impl TestOpenFga {
     /// Starts the program that [`OPENFGA_SETTING`] names on free ports, against a new database.
     pub async fn start(hook: GrantHook) -> Self {
-        let program = setting(OPENFGA_SETTING);
-        let database = TestDatabase::create().await;
+        Self::start_program(Path::new(&setting(OPENFGA_SETTING)), hook).await
+    }
+
+    async fn start_program(program: &Path, hook: GrantHook) -> Self {
+        // When the start fails, the last value here goes first: the role has to outlive the
+        // database, because PostgreSQL keeps a role that still has rights in one.
+        let (reader, database) = {
+            let database = TestDatabase::create().await;
+            (ReaderRole::create(&database).await, database)
+        };
         let url = database.url();
-        let reader = ReaderRole::create(&database).await;
-        let migrated = Command::new(&program)
+        let migrated = tokio::process::Command::new(program)
             .arg("migrate")
+            .env_clear()
             .env("OPENFGA_DATASTORE_ENGINE", "postgres")
             .env("OPENFGA_DATASTORE_URI", &url)
             .output()
+            .await
             .expect("the OpenFGA program should run");
         assert!(
             migrated.status.success(),
@@ -145,7 +155,7 @@ impl TestOpenFga {
                 .await
                 .expect("the reader role should get access");
         }
-        let server = Server::start(Path::new(&program), &url).await;
+        let server = Server::start(program, &url, free_addresses).await;
         Self {
             server,
             database,
@@ -184,7 +194,7 @@ struct ReaderRole {
 
 impl ReaderRole {
     async fn create(database: &TestDatabase) -> Self {
-        let name = format!("{READER_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let name = database.name.replace(DATABASE_PREFIX, READER_PREFIX);
         let mut url = url::Url::parse(&database.url()).expect("the address should be a URL");
         url.set_username(&name).expect("the address takes a user");
         url.set_password(Some(READER_PASSWORD))
@@ -216,45 +226,41 @@ struct Server {
 }
 
 impl Server {
-    async fn start(program: &Path, database: &str) -> Self {
+    /// Another program can take a port before OpenFGA does; then the next addresses are tried.
+    async fn start(
+        program: &Path,
+        database: &str,
+        mut addresses: impl FnMut() -> [SocketAddr; 2],
+    ) -> Self {
         let output = tempfile::NamedTempFile::new().expect("a temporary file for OpenFGA's output");
-        let mut connection = PgConnection::connect(database)
-            .await
-            .expect("the OpenFGA database should accept a connection");
-        sqlx::query(
-            "INSERT INTO store(id,name,created_at,updated_at) VALUES($1,'probe',now(),now())",
-        )
-        .bind(PROBE_STORE)
-        .execute(&mut connection)
-        .await
-        .expect("the probe store should be saved");
+        let probe = probe_store();
+        save_store(database, &probe).await;
         for _ in 0..OPENFGA_PORT_ATTEMPTS {
-            let mut server = Self::spawn(program, database, output.path());
-            if server.answers_from_this_database().await {
-                sqlx::query("DELETE FROM store WHERE id=$1")
-                    .bind(PROBE_STORE)
-                    .execute(&mut connection)
-                    .await
-                    .expect("the probe store should be removed");
-                connection
-                    .close()
-                    .await
-                    .expect("the connection should close");
+            let mut server = Self::spawn(program, database, output.path(), addresses());
+            if server.answers_with(&probe).await {
+                remove_store(database, &probe).await;
                 return server;
             }
         }
-        let output = std::fs::read_to_string(output.path()).unwrap_or_default();
+        let output = tokio::fs::read_to_string(output.path())
+            .await
+            .unwrap_or_default();
         panic!("OpenFGA did not start: {output}");
     }
 
-    fn spawn(program: &Path, database: &str, output: &Path) -> Self {
-        let [address, internal] = free_addresses();
+    fn spawn(
+        program: &Path,
+        database: &str,
+        output: &Path,
+        [address, internal]: [SocketAddr; 2],
+    ) -> Self {
         let output = File::create(output).expect("OpenFGA's output file should open");
         let errors = output
             .try_clone()
             .expect("the output file has one more handle");
         let process = Command::new(program)
             .arg("run")
+            .env_clear()
             .env("OPENFGA_DATASTORE_ENGINE", "postgres")
             .env("OPENFGA_DATASTORE_URI", database)
             .env("OPENFGA_DATASTORE_MAX_OPEN_CONNS", OPENFGA_CONNECTIONS)
@@ -270,10 +276,11 @@ impl Server {
         Self { process, address }
     }
 
-    /// False when the program ended, which is what it does when another program has its port.
-    async fn answers_from_this_database(&mut self) -> bool {
+    /// Whether this server answers, and not another one at its address: only this server's database
+    /// has the probe store. False when the program ended, as it does when its port is taken.
+    async fn answers_with(&mut self, probe: &str) -> bool {
         let client = reqwest::Client::new();
-        let probe = format!("http://{}/stores/{PROBE_STORE}", self.address);
+        let probe = format!("http://{}/stores/{probe}", self.address);
         let started = Instant::now();
         while started.elapsed() < OPENFGA_START_LIMIT {
             if self.process.try_wait().expect("OpenFGA's state").is_some() {
@@ -301,6 +308,40 @@ fn free_addresses() -> [SocketAddr; 2] {
     [(); 2]
         .map(|()| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port"))
         .map(|listener| listener.local_addr().expect("the port that was given"))
+}
+
+/// The id of a store that no other test has.
+fn probe_store() -> String {
+    let value = uuid::Uuid::new_v4().as_u128();
+    (0..ULID_LENGTH)
+        .rev()
+        .map(|place| {
+            let digit = (value >> (place * ULID_DIGIT_BITS)) as usize % ULID_DIGITS.len();
+            char::from(ULID_DIGITS[digit])
+        })
+        .collect()
+}
+
+async fn save_store(database: &str, id: &str) {
+    let mut connection = PgConnection::connect(database)
+        .await
+        .expect("the OpenFGA database should accept a connection");
+    sqlx::query("INSERT INTO store(id,name,created_at,updated_at) VALUES($1,'probe',now(),now())")
+        .bind(id)
+        .execute(&mut connection)
+        .await
+        .expect("the probe store should be saved");
+}
+
+async fn remove_store(database: &str, id: &str) {
+    let mut connection = PgConnection::connect(database)
+        .await
+        .expect("the OpenFGA database should accept a connection");
+    sqlx::query("DELETE FROM store WHERE id=$1")
+        .bind(id)
+        .execute(&mut connection)
+        .await
+        .expect("the probe store should be removed");
 }
 
 async fn execute(server: &str, statement: &str) -> Result<(), sqlx::Error> {
@@ -333,4 +374,95 @@ fn block_on<T>(work: impl Future<Output = T>) -> T {
         .build()
         .expect("a small runtime")
         .block_on(work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Lets another process write the program: a file that this one still has open for writing, or
+    /// passes to a child for a moment, cannot be run.
+    fn write_program(path: &Path, content: &str) {
+        let mut install = Command::new("/usr/bin/install")
+            .args(["-m", "700", "/dev/stdin"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = install.stdin.take().unwrap();
+        input.write_all(content.as_bytes()).unwrap();
+        drop(input);
+        assert!(install.wait().unwrap().success());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+    )]
+    async fn a_server_that_loses_its_port_to_another_test_starts_on_a_new_one() {
+        let other = TestOpenFga::start(GrantHook::Missing).await;
+        // The other test is still starting: its probe store is there and its server answers.
+        save_store(&other.database.url(), &probe_store()).await;
+        let database = TestDatabase::create().await;
+        let program = setting(OPENFGA_SETTING);
+        let migrated = tokio::process::Command::new(&program)
+            .arg("migrate")
+            .env("OPENFGA_DATASTORE_ENGINE", "postgres")
+            .env("OPENFGA_DATASTORE_URI", database.url())
+            .status()
+            .await
+            .unwrap();
+        assert!(migrated.success());
+        let mut tried = Vec::new();
+        let server = Server::start(Path::new(&program), &database.url(), || {
+            let mut addresses = free_addresses();
+            if tried.is_empty() {
+                addresses[0] = other.server.address;
+            }
+            tried.push(addresses[0]);
+            addresses
+        })
+        .await;
+        assert_ne!(server.address, other.server.address);
+        assert_eq!(tried, [other.server.address, server.address]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+    )]
+    async fn a_failed_start_leaves_no_database_and_no_role() {
+        let folder = tempfile::tempdir().unwrap();
+        let (program, seen) = (folder.path().join("openfga"), folder.path().join("seen"));
+        write_program(
+            &program,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = migrate ]; then echo \"$OPENFGA_DATASTORE_URI\" > '{}'; exec '{}' migrate; fi\nexit 1\n",
+                seen.display(),
+                setting(OPENFGA_SETTING),
+            ),
+        );
+        let failed = tokio::spawn(async move {
+            TestOpenFga::start_program(&program, GrantHook::Installed).await
+        })
+        .await;
+        assert!(failed.unwrap_err().is_panic());
+
+        let seen = tokio::fs::read_to_string(seen).await.unwrap();
+        let database = seen.trim().rsplit('/').next().unwrap();
+        assert!(database.starts_with(DATABASE_PREFIX));
+        let mut connection = PgConnection::connect(&setting(DATABASE_SETTING))
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM pg_database WHERE datname=$1)+(SELECT count(*) FROM pg_roles WHERE rolname=$2)")
+            .bind(database)
+            .bind(database.replace(DATABASE_PREFIX, READER_PREFIX))
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
 }
