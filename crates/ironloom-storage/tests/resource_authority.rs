@@ -77,14 +77,14 @@ async fn concurrent_catalog_updates_share_one_cas_state_and_observation_has_no_d
             b"fixture-cookie",
             b"fixture-csrf",
             "local",
-            1,
+            3,
         )
         .await
         .unwrap();
     let mut expiring = first.resource_configuration().await.unwrap();
     assert!(expiring.session_active(&operator, &session).await.unwrap());
     expiring.save(Some(2), &json!({"updates":3})).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
     assert!(matches!(
         expiring.commit().await,
         Err(DatabaseError::Conflict)
@@ -249,9 +249,10 @@ async fn claimed_admission_rechecks_database_lease_and_fence_before_resource_com
     assert_eq!(saved.body, original);
     unchanged.commit().await.unwrap();
 
-    // The lease is live on entry and expires while the same resource decision is pending.
+    // The lease is live on entry and expires while the same resource decision is pending. That
+    // decision holds its row, so no other statement can end it.
     let expiring = store
-        .renew_claim(&claim, Duration::from_millis(500))
+        .renew_claim(&claim, Duration::from_secs(3))
         .await
         .unwrap();
     let mut optimistic_timestamp = expiring.clone();

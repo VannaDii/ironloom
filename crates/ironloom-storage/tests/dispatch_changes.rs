@@ -14,7 +14,38 @@ use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 
 const LIVE: Duration = Duration::from_secs(30);
-const BLOCKED: Duration = Duration::from_millis(30);
+/// For a lease that has to end while a transaction holds its row, so that no other statement can end
+/// it: long enough for the steps before that on a busy machine.
+const ENDS_WHILE_HELD: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(10);
+
+/// Runs an operation until PostgreSQL reports that it waits for a lock.
+async fn until_blocked<T>(pool: &sqlx::PgPool, operation: &mut (impl Future<Output = T> + Unpin)) {
+    let blocked = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0)")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    tokio::select! {
+        _ = operation => panic!("the operation ended without waiting"),
+        blocked = tokio::time::timeout(LIVE, blocked) => blocked.expect("the operation should wait"),
+    }
+}
+/// Ends a lease now and returns it with its new deadline.
+async fn expire(pool: &sqlx::PgPool, claim: &DispatchLease) -> DispatchLease {
+    let deadline: String = sqlx::query_scalar("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1 AND state='claimed' RETURNING floor(extract(epoch from lease_expires_at)*1000)::text")
+        .bind(claim.assignment_id.as_str())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut expired = claim.clone();
+    expired.expires_at_ms = Counter::new(deadline.parse().unwrap());
+    expired
+}
 
 async fn batch(store: &Store, operator: &OperatorId) -> Box<Batch> {
     let command = CommandId::new(uuid::Uuid::new_v4().to_string()).unwrap();
@@ -255,7 +286,7 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
     let blocked = AssignmentId::new("effects-still-owned").unwrap();
     enqueue(&store, &operator, &blocked, &project, &node).await;
     let short = store
-        .claim_next(&node, &instance_a, Duration::from_millis(400))
+        .claim_next(&node, &instance_a, LIVE)
         .await
         .unwrap()
         .unwrap();
@@ -277,7 +308,7 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
         !store.expire_claim(&short).await.unwrap(),
         "a future deadline cannot expire"
     );
-    after_deadline(&pool, &short).await;
+    let short = expire(&pool, &short).await;
     assert!(store.expire_claim(&short).await.unwrap());
     let expired = events(&store, &blocked).await;
     assert_eq!(
@@ -325,7 +356,7 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
         .unwrap();
     let admitting = store.claim_next(&node, &instance_a, Duration::from_millis(120));
     tokio::pin!(admitting);
-    assert!(tokio::time::timeout(BLOCKED, &mut admitting).await.is_err());
+    until_blocked(&pool, &mut admitting).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     blocker.commit().await.unwrap();
     assert!(matches!(admitting.await, Err(DatabaseError::Conflict)));
@@ -343,7 +374,7 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
         .await
         .unwrap();
     let original = store
-        .claim_next(&node, &instance_a, Duration::from_millis(250))
+        .claim_next(&node, &instance_a, ENDS_WHILE_HELD)
         .await
         .unwrap()
         .unwrap();
@@ -356,7 +387,7 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
         .unwrap();
     let renewing = store.renew_claim(&original, LIVE);
     tokio::pin!(renewing);
-    assert!(tokio::time::timeout(BLOCKED, &mut renewing).await.is_err());
+    until_blocked(&pool, &mut renewing).await;
     after_deadline(&pool, &original).await;
     blocker.commit().await.unwrap();
     assert!(matches!(renewing.await, Err(DatabaseError::Conflict)));
@@ -391,7 +422,7 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
         .unwrap();
     let renewing = store.renew_claim(&live, LIVE);
     tokio::pin!(renewing);
-    assert!(tokio::time::timeout(BLOCKED, &mut renewing).await.is_err());
+    until_blocked(&pool, &mut renewing).await;
     blocker.commit().await.unwrap();
     let latest = renewing.await.unwrap();
     assert_eq!(
@@ -400,10 +431,10 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
     );
 
     // Owning control commits append before the existing session and released-owner checks.
-    for (name, lease_ms, session_seconds, wait_ms, succeeds) in [
-        ("expired-control-owner", 250, 30, 300, false),
-        ("expired-controller-session", 30_000, 1, 1100, false),
-        ("live-control", 30_000, 30, 0, true),
+    for (name, lease, session_seconds, succeeds) in [
+        ("expired-control-owner", ENDS_WHILE_HELD, 30, false),
+        ("expired-controller-session", LIVE, 1, false),
+        ("live-control", LIVE, 30, true),
     ] {
         let controlled = AssignmentId::new(name).unwrap();
         let session = ActorId::new(format!("session-{name}")).unwrap();
@@ -420,7 +451,7 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
             .unwrap();
         enqueue(&store, &operator, &controlled, &project, &node).await;
         let owner = store
-            .claim_next(&node, &instance_a, Duration::from_millis(lease_ms))
+            .claim_next(&node, &instance_a, lease)
             .await
             .unwrap()
             .unwrap();
@@ -449,9 +480,12 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
             owning.commit(&json!({"paused":true})).await
         };
         tokio::pin!(control);
-        assert!(tokio::time::timeout(BLOCKED, &mut control).await.is_err());
-        if wait_ms != 0 {
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        until_blocked(&pool, &mut control).await;
+        if lease == ENDS_WHILE_HELD {
+            after_deadline(&pool, &owner).await;
+        }
+        if session_seconds == 1 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
         }
         blocker.commit().await.unwrap();
         let result = control.await;

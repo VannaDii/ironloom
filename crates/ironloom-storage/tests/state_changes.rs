@@ -121,9 +121,11 @@ async fn blocked_resource_commit_rechecks_expiry(
         .unwrap();
     initial.commit().await.unwrap();
     let scope = ChangeScope::ResourcePool(DeviceId::new("canonical-fixture-pool").unwrap());
+    // The claim and the session have to be live on entry and end during the wait, so they last long
+    // enough for the steps before it on a busy machine.
     for (name, claim_ms, session_seconds, wait_ms, expected_live) in [
-        ("claim-expired", 500, 30, 550, false),
-        ("session-expired", 30_000, 1, 1100, false),
+        ("claim-expired", 3_000, 30, 3_050, false),
+        ("session-expired", 30_000, 3, 3_050, false),
         ("still-live", 30_000, 30, 30, true),
     ] {
         let assignment = AssignmentId::new(name).unwrap();

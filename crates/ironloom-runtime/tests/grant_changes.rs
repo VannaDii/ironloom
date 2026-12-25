@@ -9,6 +9,21 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
+
+/// Waits until the real request reaches the held head inside its original transaction.
+async fn write_is_held(pool: &sqlx::PgPool) {
+    tokio::time::timeout(WAIT, async {
+        while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'INSERT INTO changelog%')")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the OpenFGA write should wait for the head");
+}
 async fn delivered(sub: &mut ironloom_storage::grant_changes::GrantSubscription) -> GrantCursor {
     loop {
         match tokio::time::timeout(WAIT, sub.next())
@@ -193,14 +208,7 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         api(&original_client,&original_base,&format!("/stores/{original_store}/write"),json!({"authorization_model_id":original_model,"writes":{"tuple_keys":[{"user":"user:late","relation":"reader","object":"document:late"}]}})).await
     });
     assert!(!original.is_finished());
-    // One bounded wait gives the real request a chance to reach the held DB head; the following
-    // single catalog observation proves admission, rather than assuming cancellation behavior.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'INSERT INTO changelog%')").fetch_one(&pool).await.unwrap();
-    assert!(
-        blocked,
-        "actual pinned FGA request is blocked inside the original transaction"
-    );
+    write_is_held(&pool).await;
     drop(original); // Losing JoinHandle does not cancel the owned HTTP request.
     assert!(
         tokio::time::timeout(Duration::from_millis(30), subscription.next())
@@ -239,9 +247,7 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         api(&cancelled_client,&cancelled_base,&format!("/stores/{cancelled_store}/write"),
             json!({"authorization_model_id":cancelled_model,"writes":{"tuple_keys":[{"user":"user:cancelled","relation":"reader","object":"document:cancelled"}]}})).await
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'INSERT INTO changelog%')").fetch_one(&pool).await.unwrap();
-    assert!(blocked);
+    write_is_held(&pool).await;
     let witness_pool = pool.clone();
     let witness_store = store.clone();
     let mut witness = tokio::spawn(async move {
