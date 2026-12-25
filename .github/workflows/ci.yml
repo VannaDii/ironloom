@@ -63,22 +63,33 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Install just
-        uses: taiki-e/install-action@just
-
-      # Some runner images miss the Metal compiler that the local engine needs.
       - name: Make sure the Metal toolchain is installed
-        run: |
-          xcrun metal --version || {
-            xcodebuild -downloadComponent MetalToolchain
-            xcrun metal --version
-          }
+        run: scripts/mac-metal-toolchain.sh
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
         run: cargo test --workspace --all-features --locked --no-fail-fast
+
+  mac-service:
+    name: Shipped Mac Service
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install just
+        uses: taiki-e/install-action@just
+
+      - name: Make sure the Metal toolchain is installed
+        run: scripts/mac-metal-toolchain.sh
 
       - name: Build the shipped Mac service
         run: just mac-build
