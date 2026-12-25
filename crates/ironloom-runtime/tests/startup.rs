@@ -89,7 +89,7 @@ fn serve_first_reports_the_engines_built_into_this_binary() {
     let directory = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ironloom"))
         .arg("serve")
-        .env_clear()
+        .env_remove("IRONLOOM_DATABASE_URL")
         .current_dir(directory.path())
         .output()
         .unwrap();
