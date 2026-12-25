@@ -980,6 +980,16 @@ async fn refused_archive_resets_only_after_fenced_persistence_and_recovers_under
     );
 }
 
+/// Waits until the client closes. A client that stops before it reads the whole reply closes with
+/// a reset instead of an end of stream; both mean that it stopped.
+async fn client_closed(socket: &mut tokio::net::TcpStream) {
+    match socket.read(&mut [0]).await {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("the client is still connected: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn quiet_original_writer_waits_for_push_without_recurring_status_reads() {
     let root = tempfile::tempdir().unwrap();
@@ -996,7 +1006,7 @@ async fn quiet_original_writer_waits_for_push_without_recurring_status_reads() {
             .await
             .unwrap();
         started.send(()).unwrap();
-        assert_eq!(socket.read(&mut input).await.unwrap(), 0);
+        client_closed(&mut socket).await;
     });
     let owner = downloader(root.path(), &url, Some(8), None, 16, observer.clone());
     let transfer = tokio::spawn(async move { owner.transfer(progress("job")).await });
@@ -1089,7 +1099,7 @@ async fn genuine_local_finish_after_writer_error_can_confirm_pending_cancellatio
             .await
             .unwrap();
         started.send(()).unwrap();
-        assert_eq!(socket.read(&mut input).await.unwrap(), 0);
+        client_closed(&mut socket).await;
     });
     let owner = downloader(root.path(), &url, Some(8), None, 16, observer.clone());
     let writer_owner = owner.clone();
