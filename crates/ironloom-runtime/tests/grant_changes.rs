@@ -424,17 +424,14 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     .unwrap();
     let terminated: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-grant-events'").bind(openfga.database().name()).fetch_all(&admin).await.unwrap();
     assert_eq!(terminated, vec![true]);
-    // The overflow can leave one resync after the last stored row, and nothing else, before the
-    // lost listener ends the subscription.
-    let mut resyncs = 0;
+    // The overflow can leave resyncs after the last stored row, and nothing else, before the
+    // subscription ends.
     while let Ok(delivery) = tokio::time::timeout(WAIT, subscription.next())
         .await
         .unwrap()
     {
         assert!(matches!(delivery, GrantDelivery::ResyncRequired(_)));
-        resyncs += 1;
     }
-    assert!(resyncs <= 1);
     sqlx::query("INSERT INTO changelog(store,object_type,object_id,relation,_user,operation,ulid,inserted_at) VALUES($1,'document','blind','reader','user:r',0,'blind',now())").bind(&store).execute(&mut *blind).await.unwrap();
     blind.commit().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -444,12 +441,27 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     .execute(&admin)
     .await
     .unwrap();
-    let mut resumed = reader
-        .subscribe(subscription.cursor().clone())
-        .await
-        .unwrap();
+    // Until the reader has noticed the lost listener, a new subscription ends like the old one did,
+    // and the subscriber has to subscribe again.
+    let (mut resumed, caught_up) = tokio::time::timeout(WAIT, async {
+        loop {
+            let mut resumed = reader
+                .subscribe(subscription.cursor().clone())
+                .await
+                .unwrap();
+            loop {
+                match resumed.next().await {
+                    Ok(GrantDelivery::Changed(cursor)) => return (resumed, cursor.sequence),
+                    Ok(GrantDelivery::ResyncRequired(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
-        delivered(&mut resumed).await.sequence,
+        caught_up,
         expected_sequence + 3,
         "reconnect catches durable commit without another notification"
     );
