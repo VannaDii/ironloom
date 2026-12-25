@@ -1,0 +1,9 @@
+# Lets /usr/bin/bwrap create user namespaces, which Ironloom needs to contain commands.
+# Ubuntu 24.04 and later refuse this by default. Other programs stay refused when started directly.
+# Any local user can still get a user namespace by running a program through bubblewrap.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ironloom-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}

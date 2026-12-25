@@ -4,7 +4,10 @@ pub use crate::launch::{Launch, SandboxError};
 mod profile;
 pub use profile::Profile;
 
-use crate::process::{self, ExitObservation, Identity, tracker::Tracker};
+use crate::process::{
+    self, ExitObservation, Identity,
+    tracker::{CheckFailed, Tracker},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
@@ -137,7 +140,8 @@ impl PendingLaunch {
             return Ok(payload.clone());
         }
         if self.tracker.is_none() {
-            self.tracker = Some(Tracker::new(std::slice::from_ref(original))?);
+            self.tracker =
+                Some(Tracker::new(std::slice::from_ref(original)).map_err(CheckFailed::log)?);
         }
         let control = self.control.as_mut().ok_or(SandboxError)?;
         while self.offset < self.request.len() {
@@ -158,7 +162,8 @@ impl PendingLaunch {
         self.tracker
             .as_mut()
             .ok_or(SandboxError)?
-            .observe(stage.payload.clone())?;
+            .observe(stage.payload.clone())
+            .map_err(CheckFailed::log)?;
         self.payload = Some(stage.payload.clone());
         self.status_bytes.clear();
         Ok(stage.payload)
@@ -321,9 +326,6 @@ fn anchor() -> Result<(), SandboxError> {
         child_control
             .write_all(&release)
             .map_err(|_| SandboxError)?;
-        child_control
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(|_| SandboxError)?;
         send(&mut control, &Frame::Released)?;
         enum Event {
             Control,
@@ -405,11 +407,8 @@ pub fn release_main(argv: Vec<String>) -> Result<(), SandboxError> {
     send(&mut control, &READY)?;
     let mut release = [0];
     control.read_exact(&mut release).map_err(|_| SandboxError)?;
-    let mut end = [0];
-    if release != [RELEASE]
-        || control.read(&mut end).map_err(|_| SandboxError)? != 0
-        || nix::unistd::getppid().as_raw() != parent
-    {
+    // The byte is the whole message. macOS can lose an end-of-stream signal, so never wait for one.
+    if release != [RELEASE] || nix::unistd::getppid().as_raw() != parent {
         return Err(SandboxError);
     }
     drop(control);

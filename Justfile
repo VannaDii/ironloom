@@ -17,10 +17,15 @@ clippy:
 test:
     cargo test --workspace --all-features
 
+# Runs the default-feature tests on Linux in a small virtual machine (needs Lima).
+test-linux *args:
+    scripts/test-linux.sh {{args}}
+
 schemas:
     cargo run -p ironloom-schemas -- --check
 
 scripts-test:
+    bash tests/scripts/check_commit_messages_test.sh
     bash tests/scripts/docker_build_runtime_test.sh
     bash tests/scripts/sonarcloud_project_bootstrap_test.sh
     bash tests/scripts/sonar_project_properties_test.sh

@@ -34,3 +34,14 @@ Mac 命令采用 Seatbelt 和已接受的尽力清理策略。清理辅助进程
 生产 Alpine 目标保持不变。开发和全工作区验证使用 Debian/GNU；平台检查不能代替实际部署验证。
 
 k3s 提案位于 `deploy/k3s/`。Helm 覆盖设置 `runtime.runtimeClassName`、`runtime.hostUsers`、`runtime.securityContext` 和 `runtime.commandCgroupRoot`，仅影响 runtime Deployment，不影响数据库、授权或初始化工作负载。默认 chart 保持不变。仅安装明确验证的 handler/节点配置；提案本身不代表执行验证完成。
+
+## Ubuntu 24.04 及更高版本的主机
+
+Ubuntu 默认阻止 bubblewrap 创建用户命名空间，因此 Linux 命令无法启动。请加载 Ironloom 附带的配置文件。它允许 `/usr/bin/bwrap` 创建用户命名空间；直接启动的其他程序仍会被拒绝。但任何本地用户仍可通过 bubblewrap 运行程序来获得用户命名空间。
+
+```sh
+sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap
+sudo apparmor_parser -r /etc/apparmor.d/ironloom-bwrap
+```
+
+如果无法加载该配置文件，备用方法是 `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`。它会在整台机器上关闭 Ubuntu 的这项保护：任何用户运行的任何程序都可以创建用户命名空间。请优先使用配置文件。

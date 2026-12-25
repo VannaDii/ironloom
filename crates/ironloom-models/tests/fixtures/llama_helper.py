@@ -12,7 +12,9 @@ parser.add_argument('--port', type=int)
 parser.add_argument('--api-key-file')
 args, flags = parser.parse_known_args()
 key = pathlib.Path(args.api_key_file).read_text()
-pathlib.Path('helper.pid').write_text(str(os.getpid()))
+# The rename makes the file appear with its full content, so a test never reads it half written.
+pathlib.Path('helper.pid.partial').write_text(str(os.getpid()))
+os.rename('helper.pid.partial', 'helper.pid')
 while pathlib.Path('hold-startup').exists():
     time.sleep(0.01)
 mode_file = pathlib.Path('startup-mode')

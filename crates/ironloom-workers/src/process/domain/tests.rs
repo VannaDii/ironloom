@@ -21,16 +21,22 @@ fn stat(pid: u32, start: u64) -> String {
         .join(" ");
     format!("{pid} (fixture with ) delimiters) {tail}")
 }
+/// The lines around the namespace PIDs, as a Linux kernel prints them.
+fn status(pids: &str) -> String {
+    format!("Groups:\t27 1000 \nNStgid:\t{pids}\nNSpid:\t{pids}\nNSpgid:\t{pids}\n")
+}
+const NAMESPACE: Namespace = Namespace {
+    device: DEVICE,
+    inode: INODE,
+};
 fn original() -> Sample {
     snapshot(
         boot(),
         SELF_PID,
         &stat(SELF_PID, SELF_START),
         &stat(1, INIT_START),
-        [Namespace {
-            device: DEVICE,
-            inode: INODE,
-        }; 2],
+        &status("42"),
+        NAMESPACE,
     )
     .unwrap()
 }
@@ -88,53 +94,79 @@ fn missing_or_changed_view_is_unknown_without_an_absence_claim() {
     );
 }
 #[test]
-fn mismounted_pid_views_and_malformed_stat_facts_are_unknown() {
-    let namespace = Namespace {
-        device: DEVICE,
-        inode: INODE,
+fn another_pid_view_and_malformed_facts_are_unknown() {
+    let sampled = |self_stat: &str, init_stat: &str, self_status: &str, namespace| {
+        snapshot(
+            boot(),
+            SELF_PID,
+            self_stat,
+            init_stat,
+            self_status,
+            namespace,
+        )
     };
-    for namespaces in [
-        [
-            namespace,
-            Namespace {
-                device: DEVICE + 1,
-                ..namespace
-            },
-        ],
-        [
-            namespace,
-            Namespace {
-                inode: INODE + 1,
-                ..namespace
-            },
-        ],
-        [Namespace {
-            inode: 0,
-            ..namespace
-        }; 2],
-    ] {
-        assert!(
-            snapshot(
-                boot(),
-                SELF_PID,
-                &stat(SELF_PID, SELF_START),
-                &stat(1, INIT_START),
-                namespaces
-            )
-            .is_none()
+    let (own, init) = (stat(SELF_PID, SELF_START), stat(1, INIT_START));
+    assert_eq!(
+        sampled(&own, &init, &status("42"), NAMESPACE),
+        Some(original())
+    );
+    // An outer `/proc` lists one PID for each namespace down to this process's own.
+    for pids in ["2071\t42", "42\t42", "42\t1", "43", "", "0", "x", "42x"] {
+        assert_eq!(
+            sampled(&own, &init, &status(pids), NAMESPACE),
+            None,
+            "{pids:?}"
         );
     }
-    for (self_stat, init_stat) in [
-        (stat(SELF_PID + 1, SELF_START), stat(1, INIT_START)),
-        (stat(SELF_PID, SELF_START), stat(2, INIT_START)),
-        (stat(SELF_PID, 0), stat(1, INIT_START)),
-        (stat(SELF_PID, SELF_START), stat(1, 0)),
-        ("malformed".into(), stat(1, INIT_START)),
-        (stat(SELF_PID, SELF_START), "1 (truncated) S 0".into()),
+    for changed in [
+        String::new(),
+        "NStgid:\t42\n".into(),
+        status("42") + "NSpid:\t42\n",
     ] {
-        assert!(snapshot(boot(), SELF_PID, &self_stat, &init_stat, [namespace; 2]).is_none());
+        assert_eq!(
+            sampled(&own, &init, &changed, NAMESPACE),
+            None,
+            "{changed:?}"
+        );
+    }
+    let no_namespace = Namespace {
+        inode: 0,
+        ..NAMESPACE
+    };
+    assert_eq!(sampled(&own, &init, &status("42"), no_namespace), None);
+    for (self_stat, init_stat) in [
+        (stat(SELF_PID + 1, SELF_START), init.clone()),
+        (own.clone(), stat(2, INIT_START)),
+        (own.clone(), stat(2, 0)),
+        (stat(SELF_PID, 0), init.clone()),
+        ("malformed".into(), init.clone()),
+        (own.clone(), "malformed".into()),
+        (own.clone(), "1 (truncated) S 0".into()),
+    ] {
+        assert_eq!(
+            sampled(&self_stat, &init_stat, &status("42"), NAMESPACE),
+            None,
+            "{self_stat} / {init_stat}"
+        );
     }
     assert!(stat_start(&stat(0, SELF_START), 0).is_none());
+}
+#[test]
+fn only_process_one_may_start_with_the_kernel() {
+    let machine = snapshot(
+        boot(),
+        SELF_PID,
+        &stat(SELF_PID, SELF_START),
+        &stat(1, 0),
+        &status("42"),
+        NAMESPACE,
+    )
+    .unwrap();
+    let mut expected = original();
+    expected.domain.init_start = Counter::new(0);
+    assert_eq!(machine, expected);
+    assert!(stat_start(&stat(SELF_PID, 0), SELF_PID).is_none());
+    assert!(super::super::start_ticks(&stat(1, 0)).is_err());
 }
 #[test]
 #[ignore = "requires an existing Linux fixture with /proc mounted for its current PID namespace"]
@@ -144,16 +176,14 @@ fn actual_linux_fixture_observation_matches_current_kernel_view() {
     };
     assert_eq!(domain.boot, super::super::boot_identity().unwrap());
     let self_namespace = std::fs::metadata(SELF_NAMESPACE).unwrap();
-    let init_namespace = std::fs::metadata(INIT_NAMESPACE).unwrap();
     assert_eq!(
         (domain.pid_namespace_device, domain.pid_namespace_inode),
         (self_namespace.dev(), self_namespace.ino())
     );
     assert_eq!(
-        (self_namespace.dev(), self_namespace.ino()),
-        (init_namespace.dev(), init_namespace.ino())
+        Some(domain.init_start),
+        init_start(&std::fs::read_to_string(INIT_STAT).unwrap())
     );
-    assert_eq!(domain.init_start, super::super::identity(1).unwrap().start);
     assert_eq!(
         stat_start(
             &std::fs::read_to_string(SELF_STAT).unwrap(),
@@ -169,12 +199,12 @@ fn unavailable_non_utf8_and_oversized_stat_reads_remain_unknown() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("stat");
     let path = path.to_str().unwrap();
-    assert!(bounded_stat(path).is_none());
+    assert!(bounded_text(path, MAX_STAT_BYTES).is_none());
     std::fs::write(path, [0xff]).unwrap();
-    assert!(bounded_stat(path).is_none());
+    assert!(bounded_text(path, MAX_STAT_BYTES).is_none());
     std::fs::write(path, vec![b'x'; MAX_STAT_BYTES as usize + 1]).unwrap();
-    assert!(bounded_stat(path).is_none());
+    assert!(bounded_text(path, MAX_STAT_BYTES).is_none());
     let valid = stat(SELF_PID, SELF_START);
     std::fs::write(path, &valid).unwrap();
-    assert_eq!(bounded_stat(path), Some(valid));
+    assert_eq!(bounded_text(path, MAX_STAT_BYTES), Some(valid));
 }

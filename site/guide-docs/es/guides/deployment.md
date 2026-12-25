@@ -34,3 +34,14 @@ Mac usa Seatbelt y la limpieza de mejor esfuerzo aceptada. Limpiar el auxiliar, 
 Alpine sigue siendo el destino de producción. Desarrollo y validación completa usan Debian/GNU; los controles de plataforma no sustituyen la validación real del despliegue.
 
 La propuesta k3s está en `deploy/k3s/`. El overlay Helm define `runtime.runtimeClassName`, `runtime.hostUsers`, `runtime.securityContext` y `runtime.commandCgroupRoot` solo para el Deployment runtime; no cambia bases de datos, autorización ni inicializadores. Los valores predeterminados permanecen iguales. Instale únicamente un handler y nodo validados explícitamente; la propuesta por sí sola no valida ejecución.
+
+## Hosts con Ubuntu 24.04 o posterior
+
+Ubuntu impide de forma predeterminada que bubblewrap cree un espacio de nombres de usuario, por lo que los comandos Linux no pueden iniciarse. Cargue el perfil incluido con Ironloom. Permite que `/usr/bin/bwrap` cree espacios de nombres de usuario; los demás programas siguen bloqueados cuando se inician directamente. Aun así, cualquier usuario local puede obtener un espacio de nombres de usuario si ejecuta un programa a través de bubblewrap.
+
+```sh
+sudo install -m 0644 deploy/apparmor/ironloom-bwrap /etc/apparmor.d/ironloom-bwrap
+sudo apparmor_parser -r /etc/apparmor.d/ironloom-bwrap
+```
+
+Si no se puede cargar el perfil, la alternativa es `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`. Desactiva esta protección de Ubuntu en toda la máquina: cualquier programa de cualquier usuario podrá crear un espacio de nombres de usuario. Es preferible usar el perfil.

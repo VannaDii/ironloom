@@ -372,10 +372,9 @@ pub(super) fn digest(root: &Path, after_read: impl FnOnce()) -> Result<ActorId, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{PermissionsExt, symlink},
-    };
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     fn tree() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(".git"), "gitdir: fixture-pointer").unwrap();
@@ -481,7 +480,7 @@ mod tests {
         assert!(digest(root.path(), || {}).is_err());
     }
     #[test]
-    fn hardlinks_private_directories_fifos_and_ambiguous_names_are_unavailable() {
+    fn hardlinks_private_directories_and_fifos_are_unavailable() {
         let root = tree();
         std::fs::write(root.path().join("file"), "source").unwrap();
         std::fs::hard_link(root.path().join("file"), root.path().join("alias")).unwrap();
@@ -492,6 +491,11 @@ mod tests {
         let root = tree();
         nix::unistd::mkfifo(&root.path().join("pipe"), Mode::S_IRUSR).unwrap();
         assert!(digest(root.path(), || {}).is_err());
+    }
+    // macOS file systems refuse to create a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_are_not_utf8_are_unavailable() {
         let root = tree();
         std::fs::write(
             root.path().join(std::ffi::OsStr::from_bytes(b"bad\xff")),

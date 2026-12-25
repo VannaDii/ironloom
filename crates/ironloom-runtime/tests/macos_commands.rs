@@ -12,7 +12,11 @@ use ironloom_worktrees::factory::{WorkerPaths, WorkerPathsData};
 use std::{fs, path::PathBuf, time::Duration};
 
 const LIMIT: Duration = Duration::from_secs(10);
-const STOP_GRACE: Duration = Duration::from_millis(30);
+/// A stopped command keeps its own exit status only when it exits within this time. When it ends,
+/// Ironloom is right to kill the command, so this must outlast a busy machine.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+/// The command must be running, with its signal handler set, before its lifetime ends.
+const STARTED: Duration = Duration::from_secs(1);
 struct Fixture {
     _root: tempfile::TempDir,
     workspace: PathBuf,
@@ -135,11 +139,7 @@ async fn stop_before_release_has_no_payload_effect_or_fabricated_payload_exit() 
 async fn graceful_stop_and_timeout_retain_actual_payload_status_and_original_owner() {
     for timeout in [false, true] {
         let fixture = Fixture::new();
-        let lifetime = if timeout {
-            Duration::from_millis(50)
-        } else {
-            LIMIT
-        };
+        let lifetime = if timeout { STARTED } else { LIMIT };
         let (mut execution, mut display) = fixture
             .stage(
                 "trap 'exit 23' TERM; printf ready; while :; do :; done",

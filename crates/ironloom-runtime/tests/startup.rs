@@ -82,6 +82,71 @@ fn authenticated_service_and_explicit_initializer_require_selected_database() {
     }
 }
 
+/// The write end stays open after the release: macOS can lose an end-of-stream signal, so the
+/// command must start on the release byte alone. Anything else must never start it.
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_release_byte_alone_starts_the_command_and_nothing_else_does() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    const LIMIT: Duration = Duration::from_secs(10);
+    const COMMAND_CODE: i32 = 7;
+    let own = std::process::id();
+    for (case, parent, input, close, code) in [
+        ("release", own, &b"r"[..], false, COMMAND_CODE),
+        ("wrong byte", own, &b"x"[..], false, 1),
+        ("closed without a byte", own, &b""[..], true, 1),
+        ("wrong parent", i32::MAX as u32, &b"r"[..], false, 1),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("started");
+        let (mut control, guard) = UnixStream::pair().unwrap();
+        control.set_read_timeout(Some(LIMIT)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ironloom"))
+            .arg(ironloom_core::SANDBOX_RELEASE_EXEC)
+            .arg(parent.to_string())
+            .args(["/bin/sh", "-c", "printf started > \"$1\"; exit 7", "guard"])
+            .arg(&marker)
+            .stdin(Stdio::from(OwnedFd::from(guard)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        if parent == own {
+            let mut ready = String::new();
+            BufReader::new(&control).read_line(&mut ready).unwrap();
+            assert_eq!(ready, "\"ready\"\n", "{case}");
+            assert!(
+                !marker.exists(),
+                "{case}: nothing starts before the release"
+            );
+            control.write_all(input).unwrap();
+        }
+        let control = (!close).then_some(control);
+        let expires = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > expires {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{case}: still waiting after its input");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(code), "{case}");
+        let started = std::fs::read(&marker).ok();
+        let expected = (code == COMMAND_CODE).then(|| b"started".to_vec());
+        assert_eq!(started, expected, "{case}");
+        drop(control);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn private_contained_release_guard_rejects_eof_invalid_and_repeated_input() {

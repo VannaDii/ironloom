@@ -113,39 +113,42 @@ mod tests {
 
     fn fixture() -> (
         tempfile::TempDir,
+        std::path::PathBuf,
         EngineIdentity,
         ModelCard,
         Vec<ModelFileMetadata>,
     ) {
-        let root = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        // Production passes an already resolved installation root.
+        let root = directory.path().canonicalize().unwrap();
         let content = "explicit fixture template; no rendering";
-        std::fs::write(root.path().join("selected.jinja"), content).unwrap();
+        std::fs::write(root.join("selected.jinja"), content).unwrap();
         let digest = hex::encode(Sha256::digest(content));
         let engine: EngineIdentity = decode(&serde_json::to_vec(&json!({"name":"llama.cpp","version":ironloom_models::engines::llama::REVISION,"backend":"cpu","configuration_hash":"fixture"})).unwrap()).unwrap();
         let model = decode(&serde_json::to_vec(&json!({"repository_id":"publisher/model","model_id":"model","source":{"publisher":"publisher","host":"huggingface","repository_url":"https://huggingface.co/publisher/model","revision":"pinned","access":"accessible"},"template_capabilities":{"template_sha256":digest.to_uppercase(),"engine":engine,"interpreter":template_interpreter(&engine).unwrap(),"tools":"supported","reasoning_efforts":["high"]}})).unwrap()).unwrap();
         let file = decode(&serde_json::to_vec(&json!({"path":"selected.jinja","bytes":content.len().to_string(),"sha256":digest,"checksum_provenance":"computed"})).unwrap()).unwrap();
-        (root, engine, model, vec![file])
+        (directory, root, engine, model, vec![file])
     }
 
     #[tokio::test]
     async fn only_matching_verified_explicit_template_authorizes_exact_facts() {
-        let (root, engine, model, files) = fixture();
+        let (_directory, root, engine, model, files) = fixture();
         let path = Some(Path::new("selected.jinja"));
         assert_eq!(
-            selected(root.path(), path, &files, &model, &engine)
+            selected(&root, path, &files, &model, &engine)
                 .await
                 .unwrap(),
             (CapabilitySupport::Supported, Some(vec!["high".into()]))
         );
         assert_eq!(
-            selected(root.path(), None, &files, &model, &engine)
+            selected(&root, None, &files, &model, &engine)
                 .await
                 .unwrap(),
             UNKNOWN
         );
         assert_eq!(
             selected(
-                root.path(),
+                &root,
                 Some(Path::new("unselected.jinja")),
                 &files,
                 &model,
@@ -183,7 +186,7 @@ mod tests {
                 Some(ironloom_models::factory::TemplateCapabilities::new(facts).unwrap())
             };
             let result = selected(
-                root.path(),
+                &root,
                 path,
                 &files,
                 &ModelCard::new(changed).unwrap(),
@@ -205,7 +208,7 @@ mod tests {
             file.checksum_provenance = provenance;
             assert_eq!(
                 selected(
-                    root.path(),
+                    &root,
                     path,
                     &[ModelFileMetadata::new(file).unwrap()],
                     &model,
@@ -220,7 +223,7 @@ mod tests {
         verified_publisher.checksum_provenance = FileChecksumProvenance::PublisherVerified;
         assert_eq!(
             selected(
-                root.path(),
+                &root,
                 path,
                 &[ModelFileMetadata::new(verified_publisher).unwrap()],
                 &model,
@@ -230,13 +233,9 @@ mod tests {
             .unwrap(),
             (CapabilitySupport::Supported, Some(vec!["high".into()]))
         );
-        std::fs::write(
-            root.path().join("selected.jinja"),
-            "replaced template bytes",
-        )
-        .unwrap();
+        std::fs::write(root.join("selected.jinja"), "replaced template bytes").unwrap();
         assert_eq!(
-            selected(root.path(), path, &files, &model, &engine)
+            selected(&root, path, &files, &model, &engine)
                 .await
                 .unwrap(),
             UNKNOWN
@@ -246,15 +245,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn selected_template_must_remain_inside_its_verified_installation() {
-        let (root, engine, model, files) = fixture();
+        let (_directory, root, engine, model, files) = fixture();
         let other = tempfile::tempdir().unwrap();
         let outside = other.path().join("outside");
-        std::fs::copy(root.path().join("selected.jinja"), &outside).unwrap();
-        std::fs::remove_file(root.path().join("selected.jinja")).unwrap();
-        std::os::unix::fs::symlink(outside, root.path().join("selected.jinja")).unwrap();
+        std::fs::copy(root.join("selected.jinja"), &outside).unwrap();
+        std::fs::remove_file(root.join("selected.jinja")).unwrap();
+        std::os::unix::fs::symlink(outside, root.join("selected.jinja")).unwrap();
         assert!(
             selected(
-                root.path(),
+                &root,
                 Some(Path::new("selected.jinja")),
                 &files,
                 &model,
@@ -265,7 +264,7 @@ mod tests {
         );
         assert!(
             selected(
-                root.path(),
+                &root,
                 Some(Path::new("../selected.jinja")),
                 &files,
                 &model,

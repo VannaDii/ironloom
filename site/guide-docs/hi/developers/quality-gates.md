@@ -21,6 +21,8 @@ helm template ironloom deploy/helm/ironloom
 
 - `just external-probe` real bound runtime credentials का उपयोग करके GitHub source-of-truth repository state read करता है और SonarCloud quality तथा issue state poll करता है।
 - `just gates` format, Clippy, tests, schemas, SonarCloud bootstrap script behavior, docs, Helm, dependency policy, और vulnerability audit के common local gates चलाता है।
+- `just test-linux` Lima के ज़रिए एक छोटी Ubuntu 24.04 वर्चुअल मशीन में, सामान्य उपयोगकर्ता के रूप में और delegated cgroup के अंदर, डिफ़ॉल्ट features वाले परीक्षण चलाता है।
+- Pull request के शीर्षक Conventional Commits के अनुसार होने चाहिए, क्योंकि शीर्षक ही `main` का commit बनता है। CI में `scripts/check-commit-messages.sh` इसकी जाँच करता है।
 
 ## Publishing Gates
 
@@ -29,8 +31,8 @@ helm template ironloom deploy/helm/ironloom
 - GitHub Pages VitePress public site publish करता है।
 - SonarCloud को `cargo llvm-cov` से Rust LCOV coverage और CI द्वारा enforce किए गए उसी lint command से generated Clippy JSON report मिलती है।
 - SonarCloud docs-site files analyze करता है, लेकिन उन्हें coverage accounting से exclude करता है ताकि Rust LCOV quality gate signal बना रहे।
-- SonarCloud scan के बाद CI scanner compute-engine task पूरा होने का इंतजार करता है और workflow log में authenticated quality gate status तथा हर condition print करता है।
+- SonarCloud scan के बाद CI scanner compute-engine task पूरा होने का इंतजार करता है और इसी run द्वारा upload किए गए analysis का quality gate status तथा हर condition print करता है। Pull request को उसके अपने quality gate से और branch push को उसी branch के gate से परखा जाता है; पुराना analysis या किसी दूसरी branch का result कभी नहीं गिना जाता।
 - CI scan से पहले `vannadii_ironloom` SonarCloud project verify करता है, SonarCloud 404 लौटाए तो उसे create करता है, और SonarCloud main branch को GitHub default branch से align करता है। अगर target नाम वाली stale non-main branch पहले से मौजूद हो, तो CI SonarCloud main branch rename करने से पहले उस branch को delete करता है और result verify करता है।
-- अगर SonarCloud `NONE` लौटाता है क्योंकि project quality gate से associated नहीं है, तो CI authenticated project measures के विरुद्ध organization default gate enforce करता है और missing या violating measures पर fail closed करता है।
+- अगर SonarCloud के पास pull request का quality gate result नहीं है, तो वह fail होता है। जिस branch push का gate `NONE` है, उसे उसी analysis के measures के साथ organization default gate से परखा जाता है। Missing या unreadable values, unknown comparisons और violated conditions, सभी fail होते हैं।
 - Runtime external probe भी SonarCloud `NONE` लौटाने पर वही organization default gate fallback उपयोग करता है, ताकि live probes quality gate को pending छोड़ने के बजाय passed या failed report करें।
 - `SONAR_TOKEN` secret project create/read करने, main branch manage करने, analysis submit करने, quality gate पढ़ने, organization quality gates पढ़ने, और project measures पढ़ने में सक्षम होना चाहिए; उसे quality gates modify करने की permission नहीं चाहिए।
