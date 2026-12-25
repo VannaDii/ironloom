@@ -9,9 +9,10 @@ use ironloom_storage::{
         processes::ProcessState,
     },
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 
 fn id(value: &str) -> ActorId {
     ActorId::new(value).unwrap()
@@ -32,28 +33,27 @@ async fn batch(store: &Store, operator: &OperatorId, name: &str) -> Batch {
     *batch
 }
 
+const LIVE: Duration = Duration::from_secs(30);
+/// Ends a lease now. A short lease could end while a slow machine still sets the test up.
+async fn expire(pool: &sqlx::PgPool, assignment: &AssignmentId) {
+    let expired = sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1 AND state='claimed'")
+        .bind(assignment.as_str())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+}
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_resume_invalidates()
 {
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-    )
-    .unwrap()
-    .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let name = format!("ironloom_source_freeze_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let pool = PgPoolOptions::new()
         .max_connections(4)
-        .connect_with(options.database(&name))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -728,11 +728,8 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
     reopen.commit(&json!({})).await.unwrap();
     // Actual dispatch recovery retains the freeze until the new owner explicitly captures a
     // fresh frozen generation. Lease expiry alone neither reopens writes nor reuses results.
-    let expiring = store
-        .renew_claim(&claim, Duration::from_millis(30))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let expiring = store.renew_claim(&claim, LIVE).await.unwrap();
+    expire(&pool, &expiring.assignment_id).await;
     let mut recovery = batch(&store, &operator, "recover-claim").await;
     recovery.reconcile_claim(&expiring, true).await.unwrap();
     recovery.commit(&json!({})).await.unwrap();
@@ -788,7 +785,7 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
         .unwrap();
     pending_setup.commit(&json!({})).await.unwrap();
     let pending_claim = store
-        .claim_next(&node, &id("uncertain-instance"), Duration::from_millis(100))
+        .claim_next(&node, &id("uncertain-instance"), LIVE)
         .await
         .unwrap()
         .unwrap();
@@ -838,7 +835,7 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
     let held = pending.freeze_source(&pending_claim).await.unwrap();
     assert!(held.frozen && !held.drained);
     pending.commit(&json!({})).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    expire(&pool, &uncertain_assignment).await;
     // A late original mutation observation is allowed, but does not prove the independent
     // uncertain source process or its affected paths stopped.
     let mut late_observation = batch(&store, &operator, "late-observation").await;
@@ -892,9 +889,5 @@ async fn freeze_blocks_new_source_writes_while_original_observations_drain_and_r
     store.close().await;
     drop(store);
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }

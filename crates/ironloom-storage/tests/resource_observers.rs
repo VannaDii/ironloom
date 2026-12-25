@@ -8,31 +8,34 @@ use ironloom_storage::{
         resource_observers::{ObserverBinding, ObserverTarget},
     },
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
+
+const LIVE: Duration = Duration::from_secs(30);
+const LONGER: Duration = Duration::from_secs(31);
+
+/// Ends the current claim now: a short lease could run out on a busy machine before its last use.
+async fn expire(pool: &sqlx::PgPool, host: &HostId) {
+    let expired = sqlx::query("UPDATE ironloom.records SET body=jsonb_set(body,'{claim,expires_at_ms}','\"1\"') WHERE kind='resource_observer' AND record_id=$1")
+        .bind(host.as_str())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+}
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn one_physical_host_retains_fences_and_rejects_late_publication_across_node_aliases() {
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server"),
-    )
-    .unwrap()
-    .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let name = format!("ironloom_observer_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options.database(&name))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -60,8 +63,8 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
     let original = binding("node-a", "selected-a");
     let alias = binding("node-b", "selected-b");
     let (left, right) = tokio::join!(
-        store.claim_resource_observer(&host, &original, Duration::from_secs(2)),
-        store.claim_resource_observer(&host, &alias, Duration::from_secs(2))
+        store.claim_resource_observer(&host, &original, LIVE),
+        store.claim_resource_observer(&host, &alias, LIVE)
     );
     assert_ne!(
         left.is_ok(),
@@ -111,13 +114,11 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
     assert_eq!(released.cursor.sequence, 2);
     store.release_resource_observer(&first).await.unwrap();
     assert!(matches!(
-        store
-            .renew_resource_observer(&first, Duration::from_secs(2))
-            .await,
+        store.renew_resource_observer(&first, LIVE).await,
         Err(DatabaseError::Conflict)
     ));
     let second = store
-        .claim_resource_observer(&host, &alias, Duration::from_millis(100))
+        .claim_resource_observer(&host, &alias, LIVE)
         .await
         .unwrap()
         .claim;
@@ -147,17 +148,15 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
         json!(["original"])
     );
     drop(tx);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    expire(&pool, &host).await;
     let third = store
-        .claim_resource_observer(&host, &original, Duration::from_secs(2))
+        .claim_resource_observer(&host, &original, LIVE)
         .await
         .unwrap()
         .claim;
     assert_eq!(third.fence.get(), second.fence.get() + 1);
     assert!(matches!(
-        store
-            .renew_resource_observer(&second, Duration::from_secs(2))
-            .await,
+        store.renew_resource_observer(&second, LIVE).await,
         Err(DatabaseError::Conflict)
     ));
     assert!(matches!(
@@ -176,10 +175,7 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
             .unwrap()
     );
     tx.commit().await.unwrap();
-    let renewed = store
-        .renew_resource_observer(&third, Duration::from_secs(3))
-        .await
-        .unwrap();
+    let renewed = store.renew_resource_observer(&third, LONGER).await.unwrap();
     assert_eq!(renewed.claim.fence, third.fence);
     let snapshot = store.resource_observer_snapshot(&host).await.unwrap();
     assert_eq!(snapshot.owner, Some((renewed.claim.clone(), false)));
@@ -210,16 +206,14 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
     let mut discovery = original.clone();
     discovery.target = ObserverTarget::Discovery;
     let discovery = store
-        .claim_resource_observer(&host, &discovery, Duration::from_secs(2))
+        .claim_resource_observer(&host, &discovery, LIVE)
         .await
         .unwrap()
         .claim;
     let mut invalid = original.clone();
     invalid.target = ObserverTarget::Mapped { pools: vec![] };
     assert!(matches!(
-        store
-            .claim_resource_observer(&host, &invalid, Duration::from_secs(2))
-            .await,
+        store.claim_resource_observer(&host, &invalid, LIVE).await,
         Err(DatabaseError::Conflict)
     ));
     let mut tx = store.resource_observation().await.unwrap();
@@ -282,11 +276,7 @@ async fn one_physical_host_retains_fences_and_rejects_late_publication_across_no
     drop(registered);
     store.close().await;
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }
 fn id(value: &str) -> ActorId {
     ActorId::new(value).unwrap()

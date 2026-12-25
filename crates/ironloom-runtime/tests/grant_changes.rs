@@ -3,11 +3,27 @@ use ironloom_storage::grant_changes::{
     GrantChangeReader, GrantCursor, GrantDelivery, GrantStoreId, grant_reader_access,
     install_grant_hook, require_grant_hook,
 };
+use ironloom_test_support::{GrantHook, TestOpenFga};
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, PgPool, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(5);
-const READER_ROLE: &str = "ironloom_grant_fixture_reader";
+const POLL: Duration = Duration::from_millis(10);
+
+/// Waits until the real request reaches the held head inside its original transaction.
+async fn write_is_held(pool: &sqlx::PgPool) {
+    tokio::time::timeout(WAIT, async {
+        while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'INSERT INTO changelog%')")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the OpenFGA write should wait for the head");
+}
 async fn delivered(sub: &mut ironloom_storage::grant_changes::GrantSubscription) -> GrantCursor {
     loop {
         match tokio::time::timeout(WAIT, sub.next())
@@ -41,28 +57,24 @@ async fn insert_change(pool: &PgPool, store: &str, suffix: &str) {
         .bind(store).bind(suffix).execute(pool).await.unwrap();
 }
 #[tokio::test]
-#[ignore = "requires disposable migrated OpenFGA 1.23 database and isolated FGA endpoint"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
-    let url = std::env::var("IRONLOOM_GRANT_TEST_DATABASE_URL").unwrap();
-    let base = std::env::var("IRONLOOM_GRANT_TEST_FGA_URL").unwrap();
-    let admin_url = std::env::var("IRONLOOM_GRANT_TEST_ADMIN_URL").unwrap();
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
+    let openfga = TestOpenFga::start(GrantHook::Missing).await;
+    let (url, base) = (openfga.database().url(), openfga.url());
+    let reader_url = openfga.reader_url();
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options)
+        .connect_with(openfga.database().options())
         .await
         .unwrap();
-    let admin = PgPoolOptions::new().connect(&admin_url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
+    // Outside the OpenFGA database, which stops taking connections further down.
+    let admin = PgPoolOptions::new()
+        .connect(openfga.database().server_url())
         .await
         .unwrap();
-    assert!(
-        database.starts_with("ironloom_grants_"),
-        "explicit disposable fixture only"
-    );
     assert!(
         GrantChangeReader::connect(&url).await.is_err(),
         "missing hook cannot masquerade as API-only push"
@@ -73,26 +85,10 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         "fresh-only, never replace hook"
     );
     require_grant_hook(&url).await.unwrap();
-    sqlx::raw_sql("CREATE ROLE ironloom_grant_fixture_reader LOGIN PASSWORD 'fixture-reader-only'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let mut reader_url = url::Url::parse(&url).unwrap();
-    reader_url.set_username(READER_ROLE).unwrap();
-    reader_url
-        .set_password(Some("fixture-reader-only"))
-        .unwrap();
-    grant_reader_access(&url, reader_url.as_str())
-        .await
-        .unwrap();
-    let valid_reader = GrantChangeReader::connect(reader_url.as_str())
-        .await
-        .unwrap();
+    grant_reader_access(&url, reader_url).await.unwrap();
+    let valid_reader = GrantChangeReader::connect(reader_url).await.unwrap();
     valid_reader.close().await;
-    let reader_pool = PgPoolOptions::new()
-        .connect(reader_url.as_str())
-        .await
-        .unwrap();
+    let reader_pool = PgPoolOptions::new().connect(reader_url).await.unwrap();
     assert!(
         sqlx::query("SELECT * FROM tuple")
             .fetch_all(&reader_pool)
@@ -116,35 +112,28 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         .await
         .unwrap();
     assert!(
-        GrantChangeReader::connect(reader_url.as_str())
-            .await
-            .is_err(),
+        GrantChangeReader::connect(reader_url).await.is_err(),
         "disabled hook is unavailable, never silent API-only push"
     );
     sqlx::query("ALTER TABLE changelog ENABLE TRIGGER ironloom_grant_changes")
         .execute(&pool)
         .await
         .unwrap();
-    let restored_reader = GrantChangeReader::connect(reader_url.as_str())
-        .await
-        .unwrap();
+    let restored_reader = GrantChangeReader::connect(reader_url).await.unwrap();
     restored_reader.close().await;
-    sqlx::query("REVOKE SELECT ON ironloom_grants.heads FROM ironloom_grant_fixture_reader")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE SELECT ON ironloom_grants.heads FROM {}",
+        openfga.reader_role()
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(
-        GrantChangeReader::connect(reader_url.as_str())
-            .await
-            .is_err(),
+        GrantChangeReader::connect(reader_url).await.is_err(),
         "startup verifies all replay privileges, not only configuration"
     );
-    grant_reader_access(&url, reader_url.as_str())
-        .await
-        .unwrap();
-    let reader = GrantChangeReader::connect(reader_url.as_str())
-        .await
-        .unwrap();
+    grant_reader_access(&url, reader_url).await.unwrap();
+    let reader = GrantChangeReader::connect(reader_url).await.unwrap();
     let client = reqwest::Client::new();
     let store = api(
         &client,
@@ -175,9 +164,7 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         .unwrap();
     assert!(require_grant_hook(&url).await.is_err());
     assert!(
-        GrantChangeReader::connect(reader_url.as_str())
-            .await
-            .is_err(),
+        GrantChangeReader::connect(reader_url).await.is_err(),
         "normal startup rejects changed upstream schema without migration"
     );
     sqlx::query("DELETE FROM goose_db_version WHERE version_id=7")
@@ -221,14 +208,7 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         api(&original_client,&original_base,&format!("/stores/{original_store}/write"),json!({"authorization_model_id":original_model,"writes":{"tuple_keys":[{"user":"user:late","relation":"reader","object":"document:late"}]}})).await
     });
     assert!(!original.is_finished());
-    // One bounded wait gives the real request a chance to reach the held DB head; the following
-    // single catalog observation proves admission, rather than assuming cancellation behavior.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'INSERT INTO changelog%')").fetch_one(&pool).await.unwrap();
-    assert!(
-        blocked,
-        "actual pinned FGA request is blocked inside the original transaction"
-    );
+    write_is_held(&pool).await;
     drop(original); // Losing JoinHandle does not cancel the owned HTTP request.
     assert!(
         tokio::time::timeout(Duration::from_millis(30), subscription.next())
@@ -267,9 +247,7 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         api(&cancelled_client,&cancelled_base,&format!("/stores/{cancelled_store}/write"),
             json!({"authorization_model_id":cancelled_model,"writes":{"tuple_keys":[{"user":"user:cancelled","relation":"reader","object":"document:cancelled"}]}})).await
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'INSERT INTO changelog%')").fetch_one(&pool).await.unwrap();
-    assert!(blocked);
+    write_is_held(&pool).await;
     let witness_pool = pool.clone();
     let witness_store = store.clone();
     let mut witness = tokio::spawn(async move {
@@ -425,13 +403,13 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     }
     insert_change(&pool, other, "sentinel").await;
     assert_eq!(delivered(&mut sentinel).await.sequence, 2);
-    assert!(matches!(
-        tokio::time::timeout(WAIT, lagged.next())
-            .await
-            .unwrap()
-            .unwrap(),
-        GrantDelivery::ResyncRequired(_)
-    ));
+    // Its first catch-up may still be open, and then it delivers the stored rows first. Either way
+    // it must say that it missed notifications.
+    while let GrantDelivery::Changed(_) = tokio::time::timeout(WAIT, lagged.next())
+        .await
+        .unwrap()
+        .unwrap()
+    {}
     for index in 1..=OVERFLOW_WRITES {
         assert_eq!(
             delivered(&mut subscription).await.sequence,
@@ -440,65 +418,70 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     }
     expected_sequence += OVERFLOW_WRITES;
 
-    // Overflow can leave a further explicit resync after draining the last replay page.
-    let idle = tokio::time::timeout(Duration::from_millis(30), subscription.next()).await;
-    if let Ok(Ok(GrantDelivery::ResyncRequired(_))) = idle {
-    } else {
-        assert!(idle.is_err());
-    }
     // Disconnect the sole listener while new connections to ONLY this disposable database are
     // disabled. Commit through an already-open writer in the blind interval; no later event.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), subscription.next())
-            .await
-            .is_err()
-    );
     let mut blind = pool.begin().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+        openfga.database().name()
     )))
     .execute(&admin)
     .await
     .unwrap();
-    let terminated: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-grant-events'").bind(&database).fetch_all(&admin).await.unwrap();
+    let terminated: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-grant-events'").bind(openfga.database().name()).fetch_all(&admin).await.unwrap();
     assert_eq!(terminated, vec![true]);
-    assert!(
-        tokio::time::timeout(WAIT, subscription.next())
-            .await
-            .unwrap()
-            .is_err()
-    );
+    // The overflow can leave resyncs after the last stored row, and nothing else, before the
+    // subscription ends.
+    while let Ok(delivery) = tokio::time::timeout(WAIT, subscription.next())
+        .await
+        .unwrap()
+    {
+        assert!(matches!(delivery, GrantDelivery::ResyncRequired(_)));
+    }
     sqlx::query("INSERT INTO changelog(store,object_type,object_id,relation,_user,operation,ulid,inserted_at) VALUES($1,'document','blind','reader','user:r',0,'blind',now())").bind(&store).execute(&mut *blind).await.unwrap();
     blind.commit().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS true"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+        openfga.database().name()
     )))
     .execute(&admin)
     .await
     .unwrap();
-    let mut resumed = reader
-        .subscribe(subscription.cursor().clone())
-        .await
-        .unwrap();
+    // Until the reader has noticed the lost listener, a new subscription ends like the old one did,
+    // and the subscriber has to subscribe again.
+    let (mut resumed, caught_up) = tokio::time::timeout(WAIT, async {
+        loop {
+            let mut resumed = reader
+                .subscribe(subscription.cursor().clone())
+                .await
+                .unwrap();
+            loop {
+                match resumed.next().await {
+                    Ok(GrantDelivery::Changed(cursor)) => return (resumed, cursor.sequence),
+                    Ok(GrantDelivery::ResyncRequired(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
-        delivered(&mut resumed).await.sequence,
+        caught_up,
         expected_sequence + 3,
         "reconnect catches durable commit without another notification"
     );
     reader.close().await;
     assert!(resumed.next().await.is_err());
-    let listeners: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-grant-events'").fetch_one(&pool).await.unwrap();
-    assert_eq!(
-        listeners, 0,
-        "close releases listener even with retained subscriptions"
-    );
-    reader_pool.close().await;
-    sqlx::raw_sql(
-        "DROP OWNED BY ironloom_grant_fixture_reader; DROP ROLE ironloom_grant_fixture_reader",
-    )
-    .execute(&pool)
+    // PostgreSQL ends a connection's process shortly after the client has closed the connection.
+    tokio::time::timeout(WAIT, async {
+        while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-grant-events'").fetch_one(&pool).await.unwrap() > 0 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
     .await
-    .unwrap();
+    .expect("close releases listener even with retained subscriptions");
+    reader_pool.close().await;
     pool.close().await;
     admin.close().await;
 }

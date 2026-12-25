@@ -1,36 +1,26 @@
 //! Actual PostgreSQL serialization for the shared installation resource state.
 use ironloom_core::{ActorId, OperatorId};
 use ironloom_storage::postgres::{DatabaseError, Store};
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::str::FromStr;
+use sqlx::postgres::PgPoolOptions;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn concurrent_catalog_updates_share_one_cas_state_and_observation_has_no_dispatch_authority()
 {
-    let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!("ironloom_resources_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let first_pool = PgPoolOptions::new()
         .max_connections(3)
-        .connect_with(options.clone().database(&database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let second_pool = PgPoolOptions::new()
         .max_connections(3)
-        .connect_with(options.database(&database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let first = Store::from_pool(first_pool.clone());
@@ -87,14 +77,14 @@ async fn concurrent_catalog_updates_share_one_cas_state_and_observation_has_no_d
             b"fixture-cookie",
             b"fixture-csrf",
             "local",
-            1,
+            3,
         )
         .await
         .unwrap();
     let mut expiring = first.resource_configuration().await.unwrap();
     assert!(expiring.session_active(&operator, &session).await.unwrap());
     expiring.save(Some(2), &json!({"updates":3})).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
     assert!(matches!(
         expiring.commit().await,
         Err(DatabaseError::Conflict)
@@ -107,11 +97,7 @@ async fn concurrent_catalog_updates_share_one_cas_state_and_observation_has_no_d
     after_expiry.commit().await.unwrap();
     first_pool.close().await;
     second_pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }
 async fn update_catalog(store: &Store, node: &str) -> u64 {
     let mut transaction = store.resource_configuration().await.unwrap();
@@ -131,29 +117,19 @@ async fn update_catalog(store: &Store, node: &str) -> u64 {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn claimed_admission_rechecks_database_lease_and_fence_before_resource_commit() {
     use ironloom_core::{AssignmentId, CommandId, ConversationId, Counter, NodeId, ProjectId};
     use ironloom_storage::postgres::Operation;
     use std::time::Duration;
 
-    let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!("ironloom_resource_claims_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let pool = PgPoolOptions::new()
         .max_connections(3)
-        .connect_with(options.database(&database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -273,9 +249,10 @@ async fn claimed_admission_rechecks_database_lease_and_fence_before_resource_com
     assert_eq!(saved.body, original);
     unchanged.commit().await.unwrap();
 
-    // The lease is live on entry and expires while the same resource decision is pending.
+    // The lease is live on entry and expires while the same resource decision is pending. That
+    // decision holds its row, so no other statement can end it.
     let expiring = store
-        .renew_claim(&claim, Duration::from_millis(500))
+        .renew_claim(&claim, Duration::from_secs(3))
         .await
         .unwrap();
     let mut optimistic_timestamp = expiring.clone();
@@ -358,9 +335,5 @@ async fn claimed_admission_rechecks_database_lease_and_fence_before_resource_com
             .is_none()
     );
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }

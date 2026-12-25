@@ -1,22 +1,23 @@
 use ironloom_core::{ActorId, CommandId, OperatorId};
 use ironloom_storage::postgres::{DatabaseError, GrantDisposition, Operation, Store};
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
 fn id(value: &str) -> ActorId {
     ActorId::new(value).unwrap()
 }
 #[tokio::test]
-#[ignore = "requires fresh disposable IRONLOOM_GRANT_INTENTS_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn original_grant_scope_prepared_admission_survives_guard_loss_and_only_exact_receipt_completes()
  {
-    let options = std::env::var("IRONLOOM_GRANT_INTENTS_TEST_DATABASE_URL")
-        .unwrap()
-        .parse::<sqlx::postgres::PgConnectOptions>()
-        .unwrap();
+    let database = TestDatabase::create().await;
     let store = Store::from_pool(
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(2))
-            .connect_with(options)
+            .connect_with(database.options())
             .await
             .unwrap(),
     );

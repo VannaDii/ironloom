@@ -7,7 +7,7 @@
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+just test
 cargo run -p ironloom-schemas -- --check
 cargo deny check
 cargo audit
@@ -20,7 +20,8 @@ helm template ironloom deploy/helm/ironloom
 ## اختصارات الوصفات
 
 - يستخدم `just external-probe` بيانات اعتماد وقت التشغيل الحقيقية المربوطة لقراءة حالة مستودع GitHub كمصدر للحقيقة واستطلاع حالة الجودة والمشكلات في SonarCloud.
-- يشغل `just gates` البوابات المحلية الشائعة للتنسيق وClippy والاختبارات والمخططات وسلوك bootstrap في SonarCloud والوثائق وHelm وسياسة الاعتماد وتدقيق الثغرات.
+- يشغل `just gates` البوابات المحلية الشائعة للتنسيق وClippy والاختبارات والمخططات وسلوك bootstrap في SonarCloud والوثائق وHelm وسياسة الاعتماد وتدقيق الثغرات. يحتاج إلى Docker على كل الأنظمة، لأن اختبارات السكربتات تشغّل حاويات حقيقية.
+- يشغّل `just test` اختبارات Rust بجميع الميزات. على Linux يبدأ PostgreSQL وOpenFGA لهذا التشغيل ثم يزيلهما بعده، لذلك يحتاج إلى Docker وإلى تشغيل `scripts/linux-test-setup.sh` مرة واحدة. على Mac تُتخطى حاليا الاختبارات التي تحتاج إلى هذه الخدمات، ويعرض الناتج عددها.
 - يشغّل `just test-linux` الاختبارات بجميع الميزات في جهاز افتراضي صغير بنظام Ubuntu 24.04 عبر Lima، كمستخدم عادي داخل cgroup مفوّضة.
 - يجب أن تتبع عناوين طلبات السحب Conventional Commits، لأن العنوان يصبح الالتزام على `main`. يتحقق `scripts/check-commit-messages.sh` من ذلك في CI.
 

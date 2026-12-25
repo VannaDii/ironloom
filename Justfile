@@ -14,6 +14,13 @@ fmt:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+# Runs the tests with all features. The database tests get their services from Docker.
+[linux]
+test:
+    scripts/with-test-services.sh scripts/linux-test-scope.sh cargo test --workspace --all-features
+
+# Runs the tests with all features. The ones that need PostgreSQL or OpenFGA are skipped on a Mac for now.
+[macos]
 test:
     cargo test --workspace --all-features
 
@@ -29,6 +36,7 @@ schemas:
     cargo run -p ironloom-schemas -- --check
 
 scripts-test:
+    bash tests/scripts/with_test_services_test.sh
     bash tests/scripts/check_commit_messages_test.sh
     bash tests/scripts/docker_build_runtime_test.sh
     bash tests/scripts/sonarcloud_project_bootstrap_test.sh

@@ -8,9 +8,10 @@ use ironloom_storage::{
         publications::{BRANCH_PUBLICATION_OPERATION, PR_PUBLICATION_OPERATION},
     },
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 fn id(value: &str) -> ActorId {
     ActorId::new(value).unwrap()
 }
@@ -30,26 +31,15 @@ async fn batch(store: &Store, operator: &OperatorId, name: &str) -> Batch {
     *batch
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn frozen_publication_journals_admit_once_keep_uncertainty_and_exclude_only_exact_original() {
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-    )
-    .unwrap()
-    .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let name = format!("ironloom_publication_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let pool = PgPoolOptions::new()
         .max_connections(4)
-        .connect_with(options.database(&name))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -222,9 +212,5 @@ async fn frozen_publication_journals_admit_once_keep_uncertainty_and_exclude_onl
     store.close().await;
     drop(store);
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }

@@ -1,0 +1,25 @@
+# The services that the tests need, with the images that the Helm chart ships.
+# scripts/with-test-services.sh starts them, runs a command and removes them again.
+services:
+  postgres:
+    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    # Every test opens its own databases, so the default of 100 connections is too low.
+    command: ["postgres", "-c", "max_connections=500"]
+    environment:
+      POSTGRES_PASSWORD: ironloom-tests-only
+      PGDATA: /data/postgres
+    tmpfs: ["/data"]
+    ports: ["127.0.0.1::5432"]
+    healthcheck:
+      # The address matters: during its first setup the server answers on its socket only.
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+    labels: { project: ironloom, purpose: tests }
+  # Never started. Each test starts its own server with the program from this image, because one
+  # OpenFGA server works with one database only.
+  openfga:
+    image: openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02
+    profiles: ["program"]
+    labels: { project: ironloom, purpose: tests }

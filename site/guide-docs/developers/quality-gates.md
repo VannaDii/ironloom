@@ -7,7 +7,7 @@ Ironloom preserves strict validation through Cargo formatting, Clippy, tests, de
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+just test
 cargo run -p ironloom-schemas -- --check
 cargo deny check
 cargo audit
@@ -20,7 +20,8 @@ helm template ironloom deploy/helm/ironloom
 ## Recipe Shortcuts
 
 - `just external-probe` uses real bound runtime credentials to read GitHub source-of-truth repository state and poll SonarCloud quality and issue state.
-- `just gates` runs the common local gates for format, Clippy, tests, schemas, SonarCloud bootstrap script behavior, docs, Helm, dependency policy, and vulnerability audit.
+- `just gates` runs the common local gates for format, Clippy, tests, schemas, SonarCloud bootstrap script behavior, docs, Helm, dependency policy, and vulnerability audit. On every system it needs Docker, because the script tests start real containers.
+- `just test` runs the Rust tests with all features. On Linux it starts PostgreSQL and OpenFGA for the run and removes them afterwards, so it needs Docker, and `scripts/linux-test-setup.sh` once. On a Mac, the tests that need these services are skipped for now, and the output counts them.
 - `just test-linux` runs the tests with all features in a small Ubuntu 24.04 virtual machine through Lima, as a normal user in a delegated cgroup.
 - Pull request titles must be Conventional Commits, because the title becomes the commit on `main`. `scripts/check-commit-messages.sh` checks this in CI.
 

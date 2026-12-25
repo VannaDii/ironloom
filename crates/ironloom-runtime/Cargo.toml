@@ -62,6 +62,7 @@ libproc = "=0.15.0"
 sysctl = "=0.6.0"
 
 [dev-dependencies]
+ironloom-test-support = { path = "../ironloom-test-support", version = "0.1.0" }
 tokio-tungstenite.workspace = true
 tower-service.workspace = true
 opentelemetry.workspace = true

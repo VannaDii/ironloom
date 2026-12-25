@@ -29,7 +29,9 @@ limactl shell --workdir=/ "${MACHINE}" bash -c '
   set -euo pipefail
   cd ~/ironloom
   scripts/linux-test-setup.sh
-  sudo apt-get install -y -qq build-essential curl git pkg-config >/dev/null
+  sudo apt-get install -y -qq build-essential curl docker.io docker-compose-v2 git pkg-config >/dev/null
+  # Lets the tests, which run as a normal user, start their services in this machine.
+  sudo chown "$(id -un)" /run/docker.sock
   export PATH="${HOME}/.cargo/bin:${PATH}" CARGO_TARGET_DIR="${HOME}/target"
   if ! command -v rustup >/dev/null; then
     curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
@@ -39,5 +41,5 @@ limactl shell --workdir=/ "${MACHINE}" bash -c '
   if [[ "$(uname -m)" == "aarch64" ]]; then
     export RUSTFLAGS="-C target-feature=+fp16"
   fi
-  scripts/linux-test-scope.sh cargo test --workspace --all-features --locked "$@"
+  scripts/with-test-services.sh scripts/linux-test-scope.sh cargo test --workspace --all-features --locked "$@"
 ' bash "$@"

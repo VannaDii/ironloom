@@ -8,11 +8,13 @@ use ironloom_storage::postgres::{
     DatabaseError, Operation, Store,
     changes::{Change, ChangeCursor, ChangeDelivery, ChangeInput, ChangeScope},
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(10);
 fn input(scope: &ChangeScope) -> ChangeInput {
     ChangeInput {
         scope: scope.clone(),
@@ -119,9 +121,11 @@ async fn blocked_resource_commit_rechecks_expiry(
         .unwrap();
     initial.commit().await.unwrap();
     let scope = ChangeScope::ResourcePool(DeviceId::new("canonical-fixture-pool").unwrap());
+    // The claim and the session have to be live on entry and end during the wait, so they last long
+    // enough for the steps before it on a busy machine.
     for (name, claim_ms, session_seconds, wait_ms, expected_live) in [
-        ("claim-expired", 500, 30, 550, false),
-        ("session-expired", 30_000, 1, 1100, false),
+        ("claim-expired", 3_000, 30, 3_050, false),
+        ("session-expired", 30_000, 3, 3_050, false),
         ("still-live", 30_000, 30, 30, true),
     ] {
         let assignment = AssignmentId::new(name).unwrap();
@@ -222,25 +226,21 @@ async fn blocked_resource_commit_rechecks_expiry(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync() {
-    let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
+    let database = TestDatabase::create().await;
+    // Outside the test's own database, which stops taking connections further down.
     let admin = PgPoolOptions::new()
         .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!("ironloom_changes_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
+        .connect(database.server_url())
         .await
         .unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options.database(&database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -262,7 +262,7 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         .subscribe_changes(cursor(&other))
         .await
         .unwrap();
-    let listeners:i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database).fetch_one(&admin).await.unwrap();
+    let listeners:i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(database.name()).fetch_one(&admin).await.unwrap();
     assert_eq!(
         listeners, 1,
         "clones and scopes share one dedicated listener"
@@ -440,14 +440,22 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
     write(&store, &operator, &[input(&lag_scope), input(&end)]).await;
     assert_eq!(delivered(&mut sentinel).await.cursor.sequence, 1);
     // A pushed sentinel confirms listener progress; it does not query another aggregate's state.
-    assert!(matches!(
-        tokio::time::timeout(WAIT, lag.next())
+    // The lagging receiver's first catch-up may still be open, and then it delivers the stored
+    // change first. Either way it must say that it missed notifications, and deliver the change.
+    let (mut resynced, mut change) = (false, None);
+    while !resynced || change.is_none() {
+        match tokio::time::timeout(WAIT, lag.next())
             .await
             .unwrap()
-            .unwrap(),
-        ChangeDelivery::ResyncRequired(_)
-    ));
-    assert_eq!(delivered(&mut lag).await.cursor.sequence, 1);
+            .unwrap()
+        {
+            ChangeDelivery::ResyncRequired(_) => resynced = true,
+            ChangeDelivery::Change(event) => {
+                assert!(change.replace(event.cursor.sequence).is_none());
+            }
+        }
+    }
+    assert_eq!(change, Some(1));
 
     // Lose the actual dedicated connection. Durable catchup/re-subscription must deliver the
     // committed change even when there is NO subsequent notification to rescue it.
@@ -477,12 +485,13 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         .await
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+        database.name()
     )))
     .execute(&admin)
     .await
     .unwrap();
-    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database).fetch_all(&admin).await.unwrap();
+    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(database.name()).fetch_all(&admin).await.unwrap();
     assert_eq!(
         terminated,
         vec![true],
@@ -499,7 +508,8 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         .await
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS true"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+        database.name()
     )))
     .execute(&admin)
     .await
@@ -525,16 +535,20 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
     // Explicit Store close must release ALL clients even while clones/subscriptions stay live.
     let clone = store.clone();
     tokio::time::timeout(WAIT, store.close()).await.unwrap();
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1")
-            .bind(&database)
+    // PostgreSQL ends a connection's process shortly after the client has closed the connection.
+    tokio::time::timeout(WAIT, async {
+        while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE datname=$1")
+            .bind(database.name())
             .fetch_one(&admin)
             .await
-            .unwrap();
-    assert_eq!(
-        remaining, 0,
-        "the dedicated listener must not outlive Store.close"
-    );
+            .unwrap()
+            > 0
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the dedicated listener must not outlive Store.close");
     assert!(matches!(
         resumed.next().await,
         Err(DatabaseError::Unavailable)
@@ -549,11 +563,5 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         subscribed, same_store, race, lag, sentinel, reconnect, store,
     ));
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE {database} WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await
-    .unwrap();
     admin.close().await;
 }

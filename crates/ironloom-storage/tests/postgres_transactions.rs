@@ -5,31 +5,20 @@ use ironloom_core::{
 };
 use ironloom_storage::factory::{CommandClaim, FactoryStore, StoredCommand, StoredCommandData};
 use ironloom_storage::postgres::{DatabaseError, Operation, Store};
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::str::FromStr;
+use sqlx::postgres::PgPoolOptions;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnect() {
-    let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!("ironloom_fixture_{}", uuid::Uuid::new_v4().simple());
-    // The identifier contains only this fixed prefix and UUID hex, never request input.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options.database(&database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -1303,11 +1292,7 @@ async fn concurrent_bootstrap_idempotency_sessions_and_rollback_survive_reconnec
     )
     .await;
     store.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }
 
 // Historical exact closure settles only original resources, independently from expired authority.
