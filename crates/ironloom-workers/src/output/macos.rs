@@ -719,8 +719,8 @@ if($collect){ waitpid($child,0)==$child or die; } print "ready\n"; read(STDIN,$b
         .unwrap();
         let script = r#"use POSIX qw(setsid); setsid()==$$ or die; $SIG{TERM}='IGNORE'; $|=1; alarm 15;
 read(STDIN,my $start,1)==1 or die; my $pid=fork(); defined($pid) or die;
-if(!$pid){ alarm 15; setsid()==$$ or die; open(my $gate,'<',$ARGV[0]) or die; <$gate>; exit 0; }
-print "$pid\n"; read(STDIN,$start,1);"#;
+if(!$pid){ alarm 15; setsid()==$$ or die; print "$$\n"; open(my $gate,'<',$ARGV[0]) or die; <$gate>; exit 0; }
+read(STDIN,$start,1);"#;
         let mut child = tokio::process::Command::new("/usr/bin/perl")
             .args(["-e", script, fifo.to_str().unwrap()])
             .stdin(std::process::Stdio::piped())
@@ -791,9 +791,10 @@ print "$pid\n"; read(STDIN,$start,1);"#;
         );
         assert!(process::identity(pid).is_ok());
         let writer = tokio::task::spawn_blocking(move || {
-            std::fs::OpenOptions::new().write(true).open(fifo).unwrap()
+            // The child waits for a line. macOS can lose the end-of-stream signal of a named pipe.
+            std::fs::write(fifo, "\n").unwrap();
         });
-        drop(tokio::time::timeout(LIMIT, writer).await.unwrap().unwrap());
+        tokio::time::timeout(LIMIT, writer).await.unwrap().unwrap();
         let facts = tokio::time::timeout(LIMIT, finished)
             .await
             .unwrap()

@@ -657,7 +657,7 @@ pub(crate) mod tests {
             Command::new("/bin/sh")
                 .args([
                     "-c",
-                    "read launch; /bin/cat \"$1\" >/dev/null & printf '%s\\n' \"$!\"; wait",
+                    "read launch; /usr/bin/head -n 1 \"$1\" >/dev/null & printf '%s\\n' \"$!\"; wait",
                     "fixture",
                     fifo.to_str().unwrap(),
                 ])
@@ -686,9 +686,10 @@ pub(crate) mod tests {
         tracker.discover(original.pid).unwrap();
         assert!(tracker.live.contains_key(&child));
         let writer = tokio::task::spawn_blocking(move || {
-            std::fs::OpenOptions::new().write(true).open(fifo).unwrap()
+            // The child waits for a line. macOS can lose the end-of-stream signal of a named pipe.
+            std::fs::write(fifo, "\n").unwrap();
         });
-        drop(tokio::time::timeout(LIMIT, writer).await.unwrap().unwrap());
+        tokio::time::timeout(LIMIT, writer).await.unwrap().unwrap();
         root.0.wait().unwrap();
         tokio::time::timeout(LIMIT, async {
             while !tracker.is_empty() {
