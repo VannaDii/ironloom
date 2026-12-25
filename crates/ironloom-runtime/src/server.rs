@@ -788,6 +788,63 @@ mod tests {
         assert_eq!(original.facts, facts);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn engine_report_names_every_engine_with_its_version_and_backend() {
+        use ironloom_core::ActorId;
+        use ironloom_models::{
+            engines::runtime::{Driver, EngineAuthority},
+            factory::{
+                CapabilitySupport, EngineCapabilities, EngineCapabilitiesData, EngineIdentity,
+                EngineIdentityData,
+            },
+            providers::AdapterError,
+        };
+        struct Listed(EngineCapabilities);
+        impl crate::local_engines::LocalEngineInstallation for Listed {
+            fn capabilities(&self) -> EngineCapabilities {
+                self.0.clone()
+            }
+            fn driver(&self, _: Arc<dyn EngineAuthority>) -> Result<Arc<dyn Driver>, AdapterError> {
+                panic!("a report must not build a driver")
+            }
+            #[cfg(target_os = "linux")]
+            fn helper(&self) -> Option<crate::backend::EngineHelperPolicy> {
+                panic!("a report must not select a helper")
+            }
+        }
+        let listed = |name, version, backend| {
+            let id = |text: &str| ActorId::new(text).unwrap();
+            let engine = EngineIdentity::new(EngineIdentityData {
+                name: id(name),
+                version: id(version),
+                backend: id(backend),
+                configuration_hash: id("fixture-hash"),
+            })
+            .unwrap();
+            let capabilities = EngineCapabilities::new(EngineCapabilitiesData {
+                engine,
+                architectures: vec![],
+                formats: vec![id("safetensors")],
+                quantizations: vec![],
+                streaming: true,
+                tools: false,
+                draft_models: CapabilitySupport::Unknown,
+                context_cache: CapabilitySupport::Unknown,
+                batching: CapabilitySupport::Unknown,
+                multi_gpu: CapabilitySupport::Unsupported,
+                accelerators: vec![],
+                max_context_tokens: None,
+            })
+            .unwrap();
+            Arc::new(Listed(capabilities)) as Arc<dyn crate::local_engines::LocalEngineInstallation>
+        };
+        assert_eq!(local_engine_report(&[]), "this build has no local engine");
+        assert_eq!(
+            local_engine_report(&[listed("first", "1", "cpu"), listed("second", "2", "metal")]),
+            "local engines built in: first 1 for cpu, second 2 for metal"
+        );
+    }
     #[test]
     fn startup_cause_survives_either_merge_order_and_is_never_claimed_by_other_failures() {
         use crate::backend::DispatchTeardown;
