@@ -2,7 +2,7 @@
 use ironloom_core::*;
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome},
-    live::{Authority, AuthorizationError, Relationship},
+    live::{Authority, AuthorityInvalidation, AuthorizationError, Relationship},
 };
 use ironloom_runtime::{
     authentication::AuthenticationBackend,
@@ -18,15 +18,12 @@ use ironloom_storage::{
     },
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 fn id(text: &str) -> ActorId {
@@ -35,12 +32,29 @@ fn id(text: &str) -> ActorId {
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).unwrap()
 }
-#[derive(Default)]
-struct Grants(AtomicBool);
+struct Grants(tokio::sync::watch::Sender<bool>);
+struct Invalidations(tokio::sync::watch::Receiver<bool>);
+impl AuthorityInvalidation for Invalidations {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for Grants {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn AuthorityInvalidation>, AuthorizationError>> {
+        Box::pin(async {
+            Ok(Box::new(Invalidations(self.0.subscribe())) as Box<dyn AuthorityInvalidation>)
+        })
+    }
     fn check(&self, _: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async move {
-            if self.0.load(Ordering::SeqCst) {
+            if *self.0.borrow() {
                 AuthorizationOutcome::Denied
             } else {
                 AuthorizationOutcome::Allowed
@@ -120,26 +134,15 @@ impl ironloom_models::providers::Provider for ScriptedResponse {
     }
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted public role setup, no provider I/O"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scope() {
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-    )
-    .unwrap()
-    .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let name = format!("ironloom_validation_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options.database(&name))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -147,7 +150,7 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         .initialize(&id("installation"), b"fixture-token")
         .await
         .unwrap();
-    let grants = Arc::new(Grants::default());
+    let grants = Arc::new(Grants(tokio::sync::watch::channel(false).0));
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -482,7 +485,7 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
             .await
             .is_err()
     );
-    grants.0.store(true, Ordering::SeqCst);
+    grants.0.send_replace(true);
     assert!(
         backend
             .resume_assignment_source(&claim, &worker, frozen.revision)
@@ -504,7 +507,7 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
         (denied_content.revision, denied_content.body),
         (before_content.revision, before_content.body)
     );
-    grants.0.store(false, Ordering::SeqCst);
+    grants.0.send_replace(false);
     let unchanged = store
         .get("source_freeze", &id(claim.assignment_id.as_str()))
         .await
@@ -638,9 +641,5 @@ async fn public_freeze_resume_rechecks_original_worker_session_and_dispatch_scop
     assert_eq!(after_logout.body["frozen"], true);
     drop((backend, store, auth));
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }

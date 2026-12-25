@@ -39,6 +39,7 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -105,14 +106,18 @@ struct SchedulerGate {
     release: tokio::sync::Notify,
 }
 impl SchedulerGate {
-    fn open() -> BoxFuture<'static, Arc<Self>> {
-        Box::pin(async {
+    /// A new pool on the same database, which the caller may close.
+    #[cfg(target_os = "linux")]
+    async fn connect(&self) -> Result<sqlx::PgPool, sqlx::Error> {
+        sqlx::PgPool::connect_with(sqlx::postgres::PgConnectOptions::clone(
+            &self.pool.connect_options(),
+        ))
+        .await
+    }
+    fn open(database: String) -> BoxFuture<'static, Arc<Self>> {
+        Box::pin(async move {
             Arc::new(SchedulerGate {
-                pool: Box::pin(sqlx::PgPool::connect(
-                    &std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap(),
-                ))
-                .await
-                .unwrap(),
+                pool: Box::pin(sqlx::PgPool::connect(&database)).await.unwrap(),
                 worker: std::sync::Mutex::new(None),
                 plan: std::sync::Mutex::new(None),
                 task_registration: std::sync::Mutex::new(None),
@@ -129,7 +134,7 @@ impl SchedulerGate {
     }
     fn wait_for_blocked_renewal(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
-            tokio::time::timeout(std::time::Duration::from_secs(55), Box::pin(async {
+            tokio::time::timeout(HUNG, Box::pin(async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND query LIKE 'UPDATE ironloom.dispatch SET lease_expires_at=%' AND cardinality(pg_blocking_pids(pid))>0)")
                 .fetch_one(&self.pool).await.unwrap();
@@ -141,6 +146,23 @@ impl SchedulerGate {
     }
 }
 const AUTHORITY_UNAVAILABLE: u8 = 2;
+/// Ends a wait in which nothing happens any more. It says nothing about speed: the unoptimised
+/// service needs 8 seconds of processor time for one delivery, and a busy machine makes that a minute.
+const HUNG: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Waits until the running work reaches `point`, and fails at once if it ends without doing so.
+#[cfg(target_os = "linux")]
+async fn reached<T, E: std::fmt::Debug>(
+    point: &tokio::sync::Notify,
+    running: &mut tokio::task::JoinHandle<Result<T, E>>,
+) {
+    tokio::select! {
+        biased;
+        () = point.notified() => {}
+        ended = running => panic!("the work ended first: {:?}", ended.map(|ended| ended.map(|_| ()))),
+        () = tokio::time::sleep(HUNG) => panic!("the work neither got there nor ended"),
+    }
+}
 
 struct FileGrantFixture {
     invalidations: tokio::sync::watch::Sender<u64>,
@@ -149,6 +171,8 @@ struct FileGrantFixture {
     failure: Arc<std::sync::atomic::AtomicU8>,
     completed_effect: Arc<std::sync::Mutex<Option<ActorId>>>,
     store: Store,
+    #[cfg(target_os = "linux")]
+    openfga: String,
 }
 struct FixtureGrantChange(tokio::sync::watch::Receiver<u64>);
 impl ironloom_policy::live::AuthorityInvalidation for FixtureGrantChange {
@@ -478,119 +502,163 @@ fn control(
 ) -> Command {
     serde_json::from_value(json!({"command_id":command,"project_id":project,"expected_revision":revision.to_string(),"action":{"type":"control","data":{"assignment_id":assignment,"action":action}}})).unwrap()
 }
-#[tokio::test]
-#[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
-async fn human_input_atomically_creates_owned_queue_history_and_instruction_copies() {
-    Box::pin(workflow_fixture(WorkflowCases::All)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn human_input_atomically_creates_owned_queue_history_and_instruction_copies() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::All)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
-async fn answered_repair_question_continues_same_worker_under_fresh_claim() {
-    use tracing::instrument::WithSubscriber;
-    let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
-    let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
-        .with_simple_exporter(logs.clone())
-        .build();
-    let telemetry = ironloom_observability::telemetry::Telemetry::new(
-        opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
-            .build(),
-        logger.clone(),
-        opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
-    );
-    Box::pin(workflow_fixture(WorkflowCases::AnsweredRepairs))
-        .with_subscriber(telemetry.dispatch())
-        .await;
-    logger.force_flush().unwrap();
-    let observed = logs.get_emitted_logs().unwrap();
-    let sibling = observed
-        .iter()
-        .filter(|log| {
-            [
-                ("operation", "tool.workflow"),
-                ("ironloom.tool.id", "finite-repair-sibling-question"),
-            ]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn answered_repair_question_continues_same_worker_under_fresh_claim() {
+    ironloom_test_support::on_large_stack(|| async {
+        use tracing::instrument::WithSubscriber;
+        let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+        let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+            .with_simple_exporter(logs.clone())
+            .build();
+        ironloom_test_support::keep_log_points_on();
+        let telemetry = ironloom_observability::telemetry::Telemetry::new(
+            opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+                .build(),
+            logger.clone(),
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().build(),
+        );
+        Box::pin(workflow_fixture(WorkflowCases::AnsweredRepairs))
+            .with_subscriber(telemetry.dispatch())
+            .await;
+        logger.force_flush().unwrap();
+        let observed = logs.get_emitted_logs().unwrap();
+        let sibling = observed
             .iter()
-            .all(|(expected_key, expected_value)| {
-                log.record.attributes_iter().any(|(key, value)| {
-                    key.as_str() == *expected_key
-                        && value == &opentelemetry::logs::AnyValue::from(*expected_value)
+            .filter(|log| {
+                [
+                    ("operation", "tool.workflow"),
+                    ("ironloom.tool.id", "finite-repair-sibling-question"),
+                ]
+                .iter()
+                .all(|(expected_key, expected_value)| {
+                    log.record.attributes_iter().any(|(key, value)| {
+                        key.as_str() == *expected_key
+                            && value == &opentelemetry::logs::AnyValue::from(*expected_value)
+                    })
                 })
             })
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        sibling.len(),
-        1,
-        "the original denied sibling has one actual workflow outcome"
-    );
-    for (expected_key, expected_value) in [("outcome", "error"), ("error_class", "workflow_failed")]
-    {
-        assert!(
-            sibling[0].record.attributes_iter().any(|(key, value)| {
-                key.as_str() == expected_key
-                    && value == &opentelemetry::logs::AnyValue::from(expected_value)
-            }),
-            "persisting a denied result is scheduler progress, not successful tool execution"
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sibling.len(),
+            1,
+            "the original denied sibling has one actual workflow outcome"
         );
-    }
-    telemetry.shutdown();
+        for (expected_key, expected_value) in
+            [("outcome", "error"), ("error_class", "workflow_failed")]
+        {
+            assert!(
+                sibling[0].record.attributes_iter().any(|(key, value)| {
+                    key.as_str() == expected_key
+                        && value == &opentelemetry::logs::AnyValue::from(expected_value)
+                }),
+                "persisting a denied result is scheduler progress, not successful tool execution"
+            );
+        }
+        telemetry.shutdown();
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL and stock OpenFGA; deterministic providers only"]
-async fn worker_grant_original_receipts_and_unknowns_never_restore_revocation() {
-    Box::pin(workflow_fixture(WorkflowCases::WorkerGrants)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn worker_grant_original_receipts_and_unknowns_never_restore_revocation() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::WorkerGrants)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
-async fn finalization_publishes_exact_committed_branch_and_original_pull_request() {
-    Box::pin(workflow_fixture(WorkflowCases::Publication)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn finalization_publishes_exact_committed_branch_and_original_pull_request() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::Publication)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
-async fn lost_original_pull_request_response_reconciles_without_resend() {
-    Box::pin(workflow_fixture(WorkflowCases::PublicationLost)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn lost_original_pull_request_response_reconciles_without_resend() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::PublicationLost)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
-async fn finalization_prepares_genuine_worker_source_commit_before_delivery() {
-    Box::pin(workflow_fixture(WorkflowCases::PublicationWrites)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn finalization_prepares_genuine_worker_source_commit_before_delivery() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::PublicationWrites)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
-async fn finalization_drives_original_ordered_integration_before_delivery() {
-    Box::pin(workflow_fixture(WorkflowCases::PublicationIntegration)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn finalization_drives_original_ordered_integration_before_delivery() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::PublicationIntegration)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL/stock OpenFGA; scripted providers and temporary local Git only"]
-async fn lost_delivery_caller_does_not_abandon_original_publication() {
-    Box::pin(workflow_fixture(WorkflowCases::PublicationCallerLoss)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn lost_delivery_caller_does_not_abandon_original_publication() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::PublicationCallerLoss)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL and stock OpenFGA; deterministic providers only"]
-async fn permission_recovery_uses_committed_events_and_settles_original_write_on_shutdown() {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        workflow_fixture(WorkflowCases::Maintenance),
-    )
-    .await
-    .unwrap();
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn permission_recovery_uses_committed_events_and_settles_original_write_on_shutdown() {
+    ironloom_test_support::on_large_stack(|| async {
+        tokio::time::timeout(HUNG, workflow_fixture(WorkflowCases::Maintenance))
+            .await
+            .unwrap();
+    });
 }
 
 enum WorkflowCases {
@@ -620,47 +688,61 @@ enum WorkflowCases {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh IRONLOOM_WORKFLOW_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
-async fn finite_repair_preserves_budget_and_original_obsolete_intents() {
-    Box::pin(workflow_fixture(WorkflowCases::FiniteRepairs)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn finite_repair_preserves_budget_and_original_obsolete_intents() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::FiniteRepairs)).await;
+    });
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL and OpenFGA; scripted local HTTP only"]
-async fn node_dispatch_runs_public_question_answer_under_new_fence() {
-    Box::pin(workflow_fixture(WorkflowCases::NodeDispatch)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn node_dispatch_runs_public_question_answer_under_new_fence() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::NodeDispatch)).await;
+    });
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test]
-#[ignore = "requires fresh PostgreSQL and stock OpenFGA; unsupported native execution admission only"]
-async fn native_unavailable_keeps_configuration_usable_and_rejects_execution() {
-    Box::pin(workflow_fixture(WorkflowCases::NativeCommands)).await;
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
+fn native_unavailable_keeps_configuration_usable_and_rejects_execution() {
+    ironloom_test_support::on_large_stack(|| async {
+        Box::pin(workflow_fixture(WorkflowCases::NativeCommands)).await;
+    });
 }
 
 async fn workflow_fixture(cases: WorkflowCases) {
-    let store = Store::connect(&std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = id(&format!("workflow-{}", uuid::Uuid::new_v4()));
     store
         .initialize(&installation, b"workflow-fixture-token")
         .await
         .unwrap();
     let live_authority = Arc::new(
-        LiveAuthority::open(
-            store.clone(),
-            OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-        )
-        .await
-        .unwrap(),
+        LiveAuthority::open(store.clone(), OpenFga::new(openfga.url(), None).unwrap())
+            .await
+            .unwrap(),
     );
     let file_failure = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let completed_effect = Arc::new(std::sync::Mutex::new(None));
-    let scheduler_gate = SchedulerGate::open().await;
+    let scheduler_gate = SchedulerGate::open(database.url()).await;
     let authority = Arc::new(FileGrantFixture {
+        #[cfg(target_os = "linux")]
+        openfga: openfga.url(),
         invalidations: tokio::sync::watch::channel(0).0,
         scheduler_gate: scheduler_gate.clone(),
         authority: live_authority,
@@ -909,6 +991,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
                     &node,
                     &credential,
                     (
+                        &database,
                         root.path(),
                         match cases {
                             WorkflowCases::PublicationLost => publication_cases::Case::LostResponse,
@@ -957,6 +1040,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
             }
             WorkflowCases::NodeDispatch => {
                 Box::pin(node_dispatch_cases::run(
+                    &database,
                     &backend,
                     &store,
                     &alice.session,
@@ -1871,12 +1955,12 @@ async fn workflow_fixture(cases: WorkflowCases) {
         request.clone(),
         providers.clone(),
     ));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HUNG, async {
         loop {
             if store.inference_record(&inference).await.unwrap().is_some() {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1901,7 +1985,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
             .iter()
             .any(|claim| claim.assignment_id == question_assignment)
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HUNG, async {
         loop {
             if store
                 .inference_record(&inference)
@@ -2406,7 +2490,7 @@ async fn workflow_fixture(cases: WorkflowCases) {
         role_providers.clone(),
     );
     drop(owned);
-    let dialog_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let dialog_deadline = tokio::time::Instant::now() + HUNG;
     let dialog_record = loop {
         assert!(
             tokio::time::Instant::now() < dialog_deadline,
@@ -2626,17 +2710,14 @@ async fn workflow_fixture(cases: WorkflowCases) {
     *scheduler_gate.worker.lock().unwrap() = Some(root_worker.clone());
     let running = Arc::new(backend.clone())
         .start_assignment(protocol_claim.clone(), protocol_providers.clone());
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        scheduler_gate.entered.notified(),
-    )
-    .await
-    .expect("inline workflow intent did not hold dispatch");
+    tokio::time::timeout(HUNG, scheduler_gate.entered.notified())
+        .await
+        .expect("inline workflow intent did not hold dispatch");
     scheduler_gate.wait_for_blocked_renewal().await;
     scheduler_gate.release.notify_one();
     // Caller loss still leaves the owned scheduler responsible for committing the question.
     drop(running);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HUNG;
     let waiting = loop {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -3553,7 +3634,7 @@ async fn validation_policy_fixture(
         let worker = plan_worker.clone();
         async move { backend.advance_role(claim, worker, BTreeMap::new()).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+    tokio::time::timeout(HUNG, gate.entered.notified())
         .await
         .expect("actual durable Plan intent must precede the publication barrier");
     let intent_id = id("stale-policy-root:stale-policy-plan");
@@ -4404,7 +4485,7 @@ async fn approved_task_fixture(
                 let root = root.clone();
                 async move { backend.advance_role(claim, root, BTreeMap::new()).await }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+            tokio::time::timeout(HUNG, gate.entered.notified())
                 .await
                 .expect("actual task scope registration did not reach its committed boundary");
             let workers = store

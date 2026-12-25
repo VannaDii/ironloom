@@ -1,6 +1,7 @@
 //! Real selected external actions against a disposable database and scripted HTTP, no native service launch.
 use ironloom_config::infrastructure::DependencyConfiguration;
 use ironloom_runtime::dependencies::{DependencyMode, DependencyServices};
+use ironloom_test_support::TestDatabase;
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -8,8 +9,12 @@ use tokio::{
 };
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL18 in IRONLOOM_MANAGED_PROBE_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn fully_external_unavailable_service_gets_one_action_without_private_state_or_retry() {
+    let database = TestDatabase::create().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
     let served = tokio::spawn(async move {
@@ -36,7 +41,7 @@ async fn fully_external_unavailable_service_gets_one_action_without_private_stat
         }
     });
     let configuration = DependencyConfiguration {
-        database_url: Some(std::env::var("IRONLOOM_MANAGED_PROBE_TEST_DATABASE_URL").unwrap()),
+        database_url: Some(database.url()),
         openfga_url: Some(endpoint),
         openfga_token: Some("scripted-original-token".into()),
         openfga_database_url: None,

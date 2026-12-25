@@ -346,16 +346,11 @@ async fn case(
     let mut running =
         Arc::new(backend.clone()).start_assignment_finalization(claim.clone(), providers.clone());
     if mode == "repair-complete-obsolete" {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            restart.authority.scheduler_gate.entered.notified(),
-        )
-        .await
-        .unwrap();
+        reached(&restart.authority.scheduler_gate.entered, &mut running).await;
         // Fail only this pure read, then wait for normal owned cleanup and actual lock release.
         // Never abort/revive the owner or hold its metadata locks across configuration writes.
         restart.authority.scheduler_gate.release.notify_one();
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), &mut running)
+        let stopped = tokio::time::timeout(HUNG, &mut running)
             .await
             .expect("failed pure read must drain the owned task")
             .unwrap();
@@ -408,12 +403,7 @@ async fn case(
             Arc::new(reconstructed).start_assignment_finalization(claim.clone(), providers.clone());
     }
     if mode == "repair-obsolete" {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            response.entered.notified(),
-        )
-        .await
-        .unwrap();
+        reached(&response.entered, &mut running).await;
         let initial = backend
             .configuration(session.clone(), Some(project.clone()))
             .await
@@ -444,12 +434,7 @@ async fn case(
         response.release.notify_one();
     }
     if mode == "repair-question-uncertain" {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            response.entered.notified(),
-        )
-        .await
-        .unwrap();
+        reached(&response.entered, &mut running).await;
         let mutation = id("finite-question-original-mutation");
         let Operation::Write(mut batch) = store
             .begin(
@@ -484,14 +469,9 @@ async fn case(
             .unwrap();
         (*batch).commit(&json!({})).await.unwrap();
         response.release.notify_one();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            restart.authority.scheduler_gate.entered.notified(),
-        )
-        .await
-        .unwrap();
+        reached(&restart.authority.scheduler_gate.entered, &mut running).await;
         restart.authority.scheduler_gate.release.notify_one();
-        let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), &mut running)
+        let blocked = tokio::time::timeout(HUNG, &mut running)
             .await
             .expect("the original unknown journal must deny the quiescent yield")
             .unwrap();

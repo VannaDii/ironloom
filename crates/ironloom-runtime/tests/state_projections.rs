@@ -19,6 +19,7 @@ use ironloom_storage::{
     },
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -125,11 +126,13 @@ async fn open(
     }
 }
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_PROJECTIONS_TEST_DATABASE_URL; deterministic grants, no model download"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn payload_watermarks_reconnect_coalesce_and_quiet_revocation_without_status_reads() {
-    let store = Store::connect(&std::env::var("IRONLOOM_PROJECTIONS_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(&id("projection-fixture"), b"fixture-token")
         .await
@@ -325,7 +328,7 @@ async fn payload_watermarks_reconnect_coalesce_and_quiet_revocation_without_stat
     seed.put("assignment", &id(assignment.as_str()), Some(&project), Some(&id(assignment.as_str())), None, &json!({
         "assignment_id": assignment, "run_id":"fixture-run", "project_id": project, "conversation_id":"fixture-conversation", "turn_id":"fixture-turn", "operator_id":login.session.operator_id, "origin_session":login.session,
         "owner_node":"projection-node", "revision":"1", "state":"running", "pause_requested":false, "control_command":null, "control_operator":null, "next_roles":[], "roles":[], "models":[],
-        "setup":{"lesson_handling":"project_only","delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}
+        "setup":{"lesson_handling":"project_only","git_identity":{"name":"Fixture Author","email":"fixture@example.invalid"},"delivery_confirmed":true,"publish_branch":false,"merge":false,"deploy":false}
     })).await.unwrap();
     seed.commit(&json!({})).await.unwrap();
     let copies_endpoint = format!(

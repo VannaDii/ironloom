@@ -3,8 +3,9 @@ use ironloom_storage::{
     factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData},
     postgres::{changes::ChangeCursor, mutations::MutationState},
 };
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use ironloom_test_support::TestDatabase;
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 const TEST_BOUND: Duration = Duration::from_secs(15);
@@ -12,32 +13,17 @@ const TEST_BOUND: Duration = Duration::from_secs(15);
 struct Fixture {
     store: Store,
     pool: sqlx::PgPool,
-    admin: sqlx::PgPool,
-    name: String,
+    database: TestDatabase,
     operator: OperatorId,
     project: ProjectId,
     node: NodeId,
 }
 impl Fixture {
     async fn open() -> Self {
-        let options = sqlx::postgres::PgConnectOptions::from_str(
-            &std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("disposable PostgreSQL fixture"),
-        )
-        .unwrap()
-        .disable_statement_logging();
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let name = format!("ironloom_node_dispatch_{}", uuid::Uuid::new_v4().simple());
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        let database = TestDatabase::create().await;
         let pool = PgPoolOptions::new()
             .max_connections(8)
-            .connect_with(options.database(&name))
+            .connect_with(database.options())
             .await
             .unwrap();
         let store = Store::from_pool(pool.clone());
@@ -76,8 +62,7 @@ impl Fixture {
         Self {
             store,
             pool,
-            admin,
-            name,
+            database,
             operator,
             project,
             node,
@@ -108,11 +93,7 @@ impl Fixture {
     async fn close(self) {
         self.store.close().await;
         self.pool.close().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {}", self.name)))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        self.admin.close().await;
+        self.database.remove().await;
     }
 }
 async fn write(store: &Store, operator: &OperatorId) -> Box<Batch> {
@@ -149,7 +130,10 @@ async fn joined(task: JoinHandle<DispatchTeardown>) {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; deterministic scheduler outcomes only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn initial_queue_registration_race_and_new_queue_events_keep_typed_handoffs() {
     let fixture = Fixture::open().await;
     fixture.enqueue("before-registration").await;
@@ -225,7 +209,10 @@ async fn initial_queue_registration_race_and_new_queue_events_keep_typed_handoff
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; deterministic scheduler outcomes only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn competing_node_runners_admit_each_original_assignment_once() {
     let fixture = Fixture::open().await;
     let first = fixture.listener().await;
@@ -265,13 +252,19 @@ async fn competing_node_runners_admit_each_original_assignment_once() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual owner and pending mutation, no native execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn stop_fences_original_and_joins_owned_cleanup_without_releasing_pending_mutation() {
     retained_cleanup_after_stop(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual owned dispatch and pending mutation"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn failed_maintenance_registration_joins_dispatch_before_dependency_teardown() {
     retained_cleanup_after_stop(true).await;
 }
@@ -509,7 +502,10 @@ async fn retained_cleanup_after_stop(failed_registration: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual release/reclaim and held original task tails"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn prior_released_task_finish_cannot_remove_fresh_fence_from_shutdown() {
     use ironloom_storage::postgres::changes::LeaseTransition;
     let fixture = Fixture::open().await;
@@ -634,7 +630,10 @@ async fn prior_released_task_finish_cannot_remove_fresh_fence_from_shutdown() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; original pending mutation error, no native execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn scheduler_error_fences_pending_original_without_requeue_or_effect_replay() {
     let fixture = Fixture::open().await;
     fixture.enqueue("failed-original").await;

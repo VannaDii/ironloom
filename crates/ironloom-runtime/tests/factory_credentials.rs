@@ -10,10 +10,11 @@ use ironloom_service::factory::*;
 use ironloom_storage::{
     postgres::{
         Store,
-        changes::{CHANGE_PAGE_LIMIT, ChangeCursor, ChangeScope},
+        changes::{CHANGE_PAGE_LIMIT, Change, ChangeCursor, ChangeScope},
     },
     secrets::SecretCipher,
 };
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,24 +38,41 @@ fn request(
         .extend(extra.as_object().unwrap().clone());
     serde_json::from_value(value).unwrap()
 }
+/// One credential was created or deleted: its own change, and one grant change recorded, admitted
+/// and completed.
+async fn assert_one_credential_change(store: &Store, before: &ChangeCursor) {
+    let changes = store.changes(before, CHANGE_PAGE_LIMIT).await.unwrap();
+    let (owning, grants): (Vec<_>, Vec<_>) = changes
+        .iter()
+        .map(|change| &change.change)
+        .partition(|change| matches!(change, Change::StateChanged {}));
+    assert_eq!(owning.len(), 1, "{changes:?}");
+    assert_eq!(grants.len(), 3, "{changes:?}");
+    assert!(
+        matches!(grants[0], Change::GrantIntentChanged { .. })
+            && grants.iter().all(|change| *change == grants[0]),
+        "{changes:?}"
+    );
+}
+
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_CREDENTIALS_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_distinct() {
-    let store = Store::connect(&std::env::var("IRONLOOM_CREDENTIALS_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = ActorId::new(format!("credentials-{}", uuid::Uuid::new_v4())).unwrap();
     store
         .initialize(&installation, b"fixture-token")
         .await
         .unwrap();
     let live = Arc::new(
-        LiveAuthority::open(
-            store.clone(),
-            OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-        )
-        .await
-        .unwrap(),
+        LiveAuthority::open(store.clone(), OpenFga::new(openfga.url(), None).unwrap())
+            .await
+            .unwrap(),
     );
     let authority = live;
     let cipher = SecretCipher::new(&[9; 32]);
@@ -115,11 +133,12 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
     .unwrap();
     let scope = ChangeScope::Installation(InstallationId::new(installation.as_str()).unwrap());
     let cursor = ChangeCursor { scope, sequence: 0 };
-    let initial_changes = store
+    let cursor = store
         .changes(&cursor, CHANGE_PAGE_LIMIT)
         .await
         .unwrap()
-        .len();
+        .last()
+        .map_or(cursor, |change| change.cursor.clone());
     let create = request(
         "create-private",
         None,
@@ -132,15 +151,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         .credential(alice.session.clone(), create.clone())
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .changes(&cursor, CHANGE_PAGE_LIMIT)
-            .await
-            .unwrap()
-            .len(),
-        initial_changes + 1,
-        "credential metadata and its event commit once"
-    );
+    assert_one_credential_change(&store, &cursor).await;
     assert!(
         backend
             .credentials(bob.session.clone())
@@ -162,15 +173,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        store
-            .changes(&cursor, CHANGE_PAGE_LIMIT)
-            .await
-            .unwrap()
-            .len(),
-        initial_changes + 1,
-        "exact command replay does not publish another credential change"
-    );
+    assert_one_credential_change(&store, &cursor).await;
     let id = current.credential_id.clone();
     assert_eq!(current.revision.get(), 1);
     assert_eq!(current.owner, alice.session.operator_id);
@@ -525,7 +528,10 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
         .changes(&cursor, CHANGE_PAGE_LIMIT)
         .await
         .unwrap()
-        .len();
+        .last()
+        .unwrap()
+        .cursor
+        .clone();
     let deletion = request("delete-private", Some(&id), 5, "delete", json!({}));
     assert!(
         restarted
@@ -534,14 +540,7 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        store
-            .changes(&cursor, CHANGE_PAGE_LIMIT)
-            .await
-            .unwrap()
-            .len(),
-        before_delete + 1
-    );
+    assert_one_credential_change(&store, &before_delete).await;
     assert!(
         restarted
             .credential(alice.session.clone(), deletion)
@@ -549,15 +548,8 @@ async fn private_credentials_recover_grants_and_keep_use_replace_share_delete_di
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        store
-            .changes(&cursor, CHANGE_PAGE_LIMIT)
-            .await
-            .unwrap()
-            .len(),
-        before_delete + 1,
-        "deletion replay retains its original single notification"
-    );
+    // The repeated deletion adds nothing.
+    assert_one_credential_change(&store, &before_delete).await;
     assert!(
         restarted
             .credentials(alice.session.clone())

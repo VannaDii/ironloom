@@ -14,6 +14,7 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,12 +53,13 @@ fn hints() -> StartHints {
     }
 }
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL18 IRONLOOM_NATIVE_COMMANDS_TEST_DATABASE_URL; scripted authority only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn native_commands_retain_original_envelopes_and_only_project_confirmed_item_outcomes() {
-    let store =
-        Store::connect(&std::env::var("IRONLOOM_NATIVE_COMMANDS_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(
             &ActorId::new("native-command-fixture").unwrap(),

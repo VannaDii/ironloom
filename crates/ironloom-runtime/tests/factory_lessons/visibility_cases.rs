@@ -25,10 +25,8 @@ pub(super) struct HeldWrite {
     pub(super) entered: Notify,
     pub(super) release: Notify,
 }
-pub(super) async fn reject_admission(reject: bool) {
-    let pool = sqlx::PgPool::connect(&std::env::var("IRONLOOM_LESSONS_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+pub(super) async fn reject_admission(database: &TestDatabase, reject: bool) {
+    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
     if reject {
         sqlx::query("CREATE FUNCTION ironloom.reject_lesson_admission() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejects never-sent lesson admission'; END $$").execute(&pool).await.unwrap();
         sqlx::query("CREATE TRIGGER reject_lesson_admission BEFORE UPDATE OF admitted_at ON ironloom.authorization_outbox FOR EACH ROW WHEN (NEW.body->>'resource_kind'='lesson' AND OLD.admitted_at IS NULL AND NEW.admitted_at IS NOT NULL) EXECUTE FUNCTION ironloom.reject_lesson_admission()").execute(&pool).await.unwrap();
@@ -121,9 +119,9 @@ async fn seed(
     lesson
 }
 pub(super) async fn run(
+    (database, store): (&TestDatabase, &Store),
     backend: &Arc<FactoryBackend>,
     projection: &Arc<Projection>,
-    store: &Store,
     auth: &Arc<AuthenticationBackend>,
     origin: &ProjectId,
     alice: &ironloom_runtime::authentication::SessionGrant,
@@ -216,7 +214,7 @@ pub(super) async fn run(
             .any(|l| l.lesson_id == revoked),
         "revoked wildcard and parent remain revoked"
     );
-    single_connection(backend, projection, auth, origin, &revoked, alice).await;
+    single_connection(database, projection, auth, origin, &revoked, alice).await;
 
     let narrowed = seed(
         store,
@@ -522,7 +520,7 @@ pub(super) async fn run(
     ));
 }
 async fn single_connection(
-    _backend: &FactoryBackend,
+    database: &TestDatabase,
     projection: &Arc<Projection>,
     auth: &Arc<AuthenticationBackend>,
     origin: &ProjectId,
@@ -532,7 +530,7 @@ async fn single_connection(
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(std::time::Duration::from_secs(2))
-        .connect(&std::env::var("IRONLOOM_LESSONS_TEST_DATABASE_URL").unwrap())
+        .connect(&database.url())
         .await
         .unwrap();
     let store = Store::from_pool(pool);

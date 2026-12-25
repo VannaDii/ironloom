@@ -10,6 +10,7 @@ const SHORT_SESSION_MS: i64 = 1_000;
 const ORIGINAL_LISTENER: &str = "ironloom-state-events";
 
 pub(super) async fn run(
+    database: &TestDatabase,
     store: &Store,
     backend: &Arc<FactoryBackend>,
     auth: &AuthenticationBackend,
@@ -36,11 +37,7 @@ pub(super) async fn run(
             .unwrap()
             .session;
         if action == "deadline" {
-            let pool = sqlx::PgPool::connect(
-                &std::env::var("IRONLOOM_DOWNLOAD_TEST_DATABASE_URL").unwrap(),
-            )
-            .await
-            .unwrap();
+            let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
             let affected = sqlx::query("UPDATE ironloom.sessions SET expires_at=clock_timestamp()+$3*interval '1 millisecond' WHERE session_id=$1 AND operator_id=$2")
                 .bind(session.session_id.as_str()).bind(session.operator_id.as_str()).bind(SHORT_SESSION_MS).execute(&pool).await.unwrap().rows_affected();
             assert_eq!(affected, 1);
@@ -125,11 +122,7 @@ pub(super) async fn run(
                 if action == "reconnect" {
                     // This fixture owns a fresh isolated database. Disconnect only its one
                     // original Store listener, not the database or any other fixture session.
-                    let pool = sqlx::PgPool::connect(
-                        &std::env::var("IRONLOOM_DOWNLOAD_TEST_DATABASE_URL").unwrap(),
-                    )
-                    .await
-                    .unwrap();
+                    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
                     let disconnected: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1")
                         .bind(ORIGINAL_LISTENER).fetch_all(&pool).await.unwrap();
                     assert_eq!(disconnected, vec![true]);

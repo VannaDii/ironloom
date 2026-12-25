@@ -2,11 +2,8 @@ use super::*;
 
 // A fixture-only database rejection proves the original admission never committed. A transport
 // error cannot establish that fact. No production hook or generic fault framework is involved.
-pub(super) async fn reject_admission(reject: bool) {
-    let pool =
-        sqlx::PgPool::connect(&std::env::var("IRONLOOM_PROJECTS_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+pub(super) async fn reject_admission(database: &TestDatabase, reject: bool) {
+    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
     if reject {
         sqlx::query("CREATE FUNCTION ironloom.reject_project_admission() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejects never-sent project admission'; END $$")
             .execute(&pool).await.unwrap();
@@ -198,14 +195,15 @@ pub(super) async fn unknown_owner_blocks_new_grants(
 }
 
 pub(super) async fn single_connection_self_grant(
+    database: &TestDatabase,
     authentication: &Arc<AuthenticationBackend>,
     authority: &Arc<ProjectGrantFixture>,
     root: &std::path::Path,
     project: &ProjectId,
     admin: &ironloom_runtime::authentication::SessionGrant,
 ) {
-    let options = std::env::var("IRONLOOM_PROJECTS_TEST_DATABASE_URL")
-        .unwrap()
+    let options = database
+        .url()
         .parse::<sqlx::postgres::PgConnectOptions>()
         .unwrap();
     let store = Store::from_pool(

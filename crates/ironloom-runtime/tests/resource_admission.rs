@@ -21,11 +21,11 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -387,10 +387,24 @@ impl Fixture {
 struct FixtureDatabase {
     auth: Arc<AuthenticationBackend>,
     pool: sqlx::PgPool,
-    admin: sqlx::PgPool,
-    database: String,
+    /// Missing in a process that works on the database of the test that started it.
+    database: Option<TestDatabase>,
     manifest: Value,
     installation_root: std::path::PathBuf,
+}
+/// Waits until a statement of the product waits for the event head that the test holds.
+async fn until_blocked_on_head(pool: &sqlx::PgPool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE '%ironloom.change_heads%')")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the product should wait at the held event head");
 }
 async fn fresh_fixture(owner_lease_ms: u64) -> (Fixture, FixtureDatabase) {
     fresh_fixture_with_slots(owner_lease_ms, 2).await
@@ -430,27 +444,30 @@ async fn fresh_fixture_with_catalog(
     headroom_bytes: u64,
     initialize_catalog: bool,
 ) -> (Fixture, FixtureDatabase) {
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
+    let database = TestDatabase::create().await;
+    let (fixture, mut opened) = fixture_on(
+        database.options(),
+        owner_lease_ms,
+        pool_slots,
+        observation_age_ms,
+        headroom_bytes,
+        initialize_catalog,
     )
-    .unwrap()
-    .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!(
-        "ironloom_runtime_resource_{}",
-        uuid::Uuid::new_v4().simple()
-    );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    .await;
+    opened.database = Some(database);
+    (fixture, opened)
+}
+async fn fixture_on(
+    options: sqlx::postgres::PgConnectOptions,
+    owner_lease_ms: u64,
+    pool_slots: u64,
+    observation_age_ms: u64,
+    headroom_bytes: u64,
+    initialize_catalog: bool,
+) -> (Fixture, FixtureDatabase) {
     let pool = PgPoolOptions::new()
         .max_connections(12)
-        .connect_with(options.database(&database))
+        .connect_with(options)
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -597,8 +614,7 @@ async fn fresh_fixture_with_catalog(
         FixtureDatabase {
             auth,
             pool,
-            admin,
-            database,
+            database: None,
             manifest,
             installation_root,
         },
@@ -606,14 +622,16 @@ async fn fresh_fixture_with_catalog(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; synthetic metadata only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn public_claimed_role_admission_preserves_capacity_and_original_authority() {
     let (
         fixture,
         FixtureDatabase {
             auth,
             pool,
-            admin,
             database,
             manifest,
             installation_root,
@@ -1190,11 +1208,7 @@ async fn public_claimed_role_admission_preserves_capacity_and_original_authority
     drop(fixture);
     drop(auth);
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.unwrap().remove().await;
 }
 
 struct ScriptStop {
@@ -1354,7 +1368,10 @@ impl ironloom_runtime::local_engines::LocalEngineInstallation for ScriptInstalla
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; configured local routing uses only a scripted kernel"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn configured_local_role_reuses_only_its_original_physical_handle() {
     use tracing::instrument::WithSubscriber;
     let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
@@ -1365,6 +1382,7 @@ async fn configured_local_role_reuses_only_its_original_physical_handle() {
     let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
         .with_simple_exporter(logs.clone())
         .build();
+    ironloom_test_support::keep_log_points_on();
     let telemetry = ironloom_observability::telemetry::Telemetry::new(
         traces.clone(),
         logger.clone(),
@@ -1729,7 +1747,10 @@ async fn finish_configured_local(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; bounded pressure eviction uses scripted kernels only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_before_retry() {
     use ironloom_runtime::local_engines::LocalEngineOwners;
     let (mut fixture, database) = fresh_fixture(60_000).await;
@@ -1800,13 +1821,17 @@ async fn configured_memory_shortage_evicts_original_idle_weights_then_captures_b
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual capacity refusal and original ledgers"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn resource_drain_waits_for_committed_terminal_events_after_wait_publication() {
     use tracing::instrument::WithSubscriber;
     let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
     let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
         .with_simple_exporter(logs.clone())
         .build();
+    ironloom_test_support::keep_log_points_on();
     let telemetry = ironloom_observability::telemetry::Telemetry::new(
         opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
@@ -2271,7 +2296,10 @@ async fn resource_drain_waits_for_committed_terminal_events_after_wait_publicati
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; resource waiting and resume use actual public commands"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadmitted_assignment() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
@@ -2557,7 +2585,10 @@ async fn configured_concurrency_wait_preserves_idle_owner_and_resumes_same_unadm
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; external pressure uses the existing scripted observer"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn resource_wake_refreshes_expired_external_pressure_without_an_unrelated_catalog_write() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
@@ -2710,7 +2741,10 @@ async fn resource_wake_refreshes_expired_external_pressure_without_an_unrelated_
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; resource-change wake uses original scripted kernels"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn resource_wake_observes_original_completion_even_when_it_precedes_wait_publication() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     const WAIT: Duration = Duration::from_secs(5);
@@ -2839,6 +2873,7 @@ async fn resource_wake_observes_original_completion_even_when_it_precedes_wait_p
             .unwrap()
             .clone();
         sender.send(decode(json!({"worker_id":first_request.worker_id,"turn_id":first_request.turn_id,"item_id":first_request.item_id,"assignment_id":first_request.assignment_id,"inference_id":first_request.inference_id,"tool_call_id":null,"kind":"text_delta","text":"Original scripted response","usage":null,"state":null}))).await.unwrap();
+        drop(sender); // The response ends only when its last sender is gone.
         driver
             .kernel
             .finish(Some(ironloom_workers::factory::StreamKind::Completed))
@@ -2969,7 +3004,10 @@ async fn resource_wake_observes_original_completion_even_when_it_precedes_wait_p
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; unreachable original handles remain protected"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn configured_memory_wait_never_adopts_a_missing_original_owner_handle() {
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
     let (mut fixture, database) = fresh_fixture(60_000).await;
@@ -3093,7 +3131,10 @@ async fn configured_memory_wait_never_adopts_a_missing_original_owner_handle() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; service observation and kernels are scripted"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn service_capture_spanning_original_stop_cannot_restore_pressure_or_admit() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     use ironloom_runtime::local_engines::LocalEngineOwners;
@@ -3239,14 +3280,7 @@ impl FixtureDatabase {
         drop(fixture);
         drop(self.auth);
         self.pool.close().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE {}",
-            self.database
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
-        self.admin.close().await;
+        self.database.unwrap().remove().await;
     }
 }
 fn resident_row(state: &Value, resident: &ResidentModelId) -> Value {
@@ -3260,7 +3294,10 @@ fn resident_row(state: &Value, resident: &ResidentModelId) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owned_load_renews_after_caller_loss_and_preserves_ready_before_delivery_denial() {
     use ironloom_models::engines::runtime::EngineAuthority;
     const OWNER_LEASE_MS: u64 = 900;
@@ -3434,7 +3471,10 @@ impl ironloom_models::providers::Provider for LostViewer {
     }
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owned_output_drains_after_viewer_loss_and_distinguishes_confirmed_terminal_from_eof() {
     use ironloom_models::providers::Provider;
     use ironloom_workers::factory::StreamKind;
@@ -3585,7 +3625,10 @@ async fn owned_output_drains_after_viewer_loss_and_distinguishes_confirmed_termi
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn idle_resident_renewal_does_not_extend_assignment_or_restore_logged_out_use() {
     const OWNER_LEASE_MS: u64 = 900;
     for logout in [false, true] {
@@ -3670,7 +3713,10 @@ async fn idle_resident_renewal_does_not_extend_assignment_or_restore_logged_out_
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn expired_unstarted_owner_cannot_be_recovered_by_a_late_lifetime_handle() {
     const OWNER_LEASE_MS: u64 = 900;
     let (fixture, database) = fresh_fixture(OWNER_LEASE_MS).await;
@@ -3722,7 +3768,10 @@ async fn expired_unstarted_owner_cannot_be_recovered_by_a_late_lifetime_handle()
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; scripted lifetime only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn rejected_foreign_facade_open_cannot_mutate_or_cancel_the_original_active_request() {
     use ironloom_models::providers::Provider;
     use ironloom_workers::factory::StreamKind;
@@ -3813,6 +3862,8 @@ async fn rejected_foreign_facade_open_cannot_mutate_or_cancel_the_original_activ
 #[cfg(target_os = "linux")]
 const PROCESS_HANDOFF_ENV: &str = "IRONLOOM_RESOURCE_PROCESS_HANDOFF";
 #[cfg(target_os = "linux")]
+const PROCESS_DATABASE_ENV: &str = "IRONLOOM_RESOURCE_PROCESS_DATABASE";
+#[cfg(target_os = "linux")]
 const PROCESS_OWNER_LEASE_MS: u64 = 900;
 
 #[tokio::test]
@@ -3824,7 +3875,18 @@ async fn resource_owner_subprocess() {
     else {
         return;
     };
-    let (fixture, database) = fresh_fixture(PROCESS_OWNER_LEASE_MS).await;
+    let (fixture, database) = fixture_on(
+        std::env::var(PROCESS_DATABASE_ENV)
+            .unwrap()
+            .parse()
+            .unwrap(),
+        PROCESS_OWNER_LEASE_MS,
+        2,
+        120_000,
+        0,
+        true,
+    )
+    .await;
     let binding = fixture.case("process-owned-resident", "4096").await;
     let admission = fixture
         .backend
@@ -3872,7 +3934,7 @@ async fn resource_owner_subprocess() {
         .unwrap()
         .unwrap();
     let handoff = json!({
-        "database":database.database,"node":fixture.node,"session":fixture.session,
+        "node":fixture.node,"session":fixture.session,
         "device":binding.load.selection.devices[0],"capabilities":driver.capabilities,
         "root":fixture.root.path(),"engine":fixture.profile["engine"],
         "resident":admission.resident_id,"requests":*requests.lock().unwrap()
@@ -3904,7 +3966,6 @@ async fn resource_owner_subprocess() {
     drop(fixture);
     drop(database.auth);
     database.pool.close().await;
-    database.admin.close().await;
 }
 
 async fn save_resource_fixture(store: &Store, body: &Value) {
@@ -3915,9 +3976,13 @@ async fn save_resource_fixture(store: &Store, body: &Value) {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and current Linux /proc; scripted process only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 #[cfg(target_os = "linux")]
 async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_claims() {
+    let database = TestDatabase::create().await;
     let handoff_root = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -3927,10 +3992,7 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
             "--nocapture",
         ])
         .env_clear()
-        .env(
-            "IRONLOOM_TEST_DATABASE_URL",
-            std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-        )
+        .env(PROCESS_DATABASE_ENV, database.url())
         .env(PROCESS_HANDOFF_ENV, handoff_root.path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -3952,20 +4014,9 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
     let handoff: Value =
         serde_json::from_slice(&std::fs::read(handoff_root.path().join("handoff.json")).unwrap())
             .unwrap();
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-    )
-    .unwrap()
-    .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = handoff["database"].as_str().unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(4)
-        .connect_with(options.database(database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -4202,11 +4253,7 @@ async fn actual_original_process_recovery_retains_live_expired_and_wrong_domain_
     drop(auth);
     drop(store);
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }
 
 #[cfg(target_os = "linux")]
@@ -4262,7 +4309,10 @@ async fn resource_database_time(store: &Store) -> u64 {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted idle eviction only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn idle_eviction_orders_only_current_known_idle_original_owners() {
     let (fixture, database) = fresh_fixture(120_000).await;
     let first = fixture.case("old-idle", "4096").await;
@@ -4361,7 +4411,10 @@ async fn idle_eviction_orders_only_current_known_idle_original_owners() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted held physical stop only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn idle_eviction_fences_reuse_and_retains_capacity_until_stop_after_caller_loss() {
     let (fixture, database) = fresh_fixture(120_000).await;
     let first = fixture.case("evicted-original", "4096").await;
@@ -4437,7 +4490,10 @@ async fn idle_eviction_fences_reuse_and_retains_capacity_until_stop_after_caller
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL via IRONLOOM_TEST_DATABASE_URL; no engine execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn explicit_allowance_reserves_total_once_with_headroom_and_exact_current_binding() {
     let (mut fixture, database) = fresh_fixture_with_headroom(120_000, 2, 120_000, 30).await;
     fixture.profile["local_binding"]["options"]["memory_allowance_bytes"] = json!("81");
@@ -4544,7 +4600,10 @@ async fn explicit_allowance_reserves_total_once_with_headroom_and_exact_current_
 mod catalog_events;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; CPU scripted metadata only, no engine execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn registered_observer_fences_late_capture_and_requires_new_publication_without_releasing_capacity()
  {
     use ironloom_models::devices::native::{NativeDevices, Probe};
@@ -4731,7 +4790,7 @@ async fn registered_observer_fences_late_capture_and_requires_new_publication_wi
         .unwrap()
         .forget();
     let held_catalog = fixture.store.resource_observation().await.unwrap();
-    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database.database).fetch_all(&database.admin).await.unwrap();
+    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'").fetch_all(&database.pool).await.unwrap();
     assert_eq!(
         terminated,
         vec![true],
@@ -4785,7 +4844,10 @@ async fn registered_observer_fences_late_capture_and_requires_new_publication_wi
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted CPU metadata only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_host_observer_contenders_retain_original_read_and_publish_only_current_pressure() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     const WAIT: Duration = Duration::from_secs(5);
@@ -4917,7 +4979,10 @@ async fn shared_host_observer_contenders_retain_original_read_and_publish_only_c
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted CPU observations and engine fixtures only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn registered_observation_wait_requeues_only_after_real_current_publication() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     use ironloom_runtime::{backend::AssignmentProgress, local_engines::LocalEngineOwners};
@@ -4982,7 +5047,7 @@ async fn registered_observation_wait_requeues_only_after_real_current_publicatio
                 ))
                 .await
                 .unwrap();
-            let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database.database).fetch_all(&database.admin).await.unwrap();
+            let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='ironloom-state-events'").fetch_all(&database.pool).await.unwrap();
             assert_eq!(
                 terminated,
                 vec![true],
@@ -5074,7 +5139,10 @@ async fn registered_observation_wait_requeues_only_after_real_current_publicatio
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; CPU scripted readonly overlap only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_observer_recovers_known_expiry_and_rejects_late_original_capture() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     const WAIT: Duration = Duration::from_secs(5);
@@ -5205,7 +5273,10 @@ async fn shared_observer_recovers_known_expiry_and_rejects_late_original_capture
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; selected max-age drives only scripted external capture"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_observer_failed_capture_preserves_receipt_and_uses_only_selected_max_age() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     const WAIT: Duration = Duration::from_secs(5);
@@ -5299,7 +5370,10 @@ async fn shared_observer_failed_capture_preserves_receipt_and_uses_only_selected
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; real policy events with CPU metadata only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_observer_policy_event_releases_old_cycle_before_external_deadline() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     const WAIT: Duration = Duration::from_secs(5);
@@ -5408,7 +5482,10 @@ async fn shared_observer_policy_event_releases_old_cycle_before_external_deadlin
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; holds the unchanged 90-second observer admission deadline"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_observer_failed_admission_without_competitor_returns_conflict_not_silent_wait() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     use ironloom_storage::postgres::changes::ChangeScope;
@@ -5491,7 +5568,10 @@ async fn shared_observer_failed_admission_without_competitor_returns_conflict_no
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; real failed acquisition and crashed readonly owner"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn failed_observer_acquisition_recovers_captured_competitor_expiry_without_another_fact() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     const WAIT: Duration = Duration::from_secs(5);
@@ -5513,12 +5593,7 @@ async fn failed_observer_acquisition_recovers_captured_competitor_expiry_without
     let mut competitor_binding = prior.claim().binding.clone();
     competitor_binding.instance = id("crashed-competing-process");
     prior.finish(&fixture.backend).await.unwrap();
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-    )
-    .unwrap()
-    .disable_statement_logging()
-    .database(&database.database);
+    let options = sqlx::postgres::PgConnectOptions::clone(&database.pool.connect_options());
     let host = devices.descriptor().host.clone();
     // The current-thread runtime cannot poll the spawned observer until this test yields.
     // Commit the real competing claim on its own connection/runtime before that first poll,
@@ -5631,7 +5706,10 @@ async fn failed_observer_acquisition_recovers_captured_competitor_expiry_without
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted initial metadata, no hardware or engine"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn initial_host_discovery_publishes_without_pool_policy_and_fences_late_results() {
     use ironloom_models::devices::native::{NativeDevices, Probe};
     use ironloom_storage::postgres::resource_observers::ObserverTarget;

@@ -3,7 +3,6 @@ use super::*;
 use ironloom_storage::postgres::changes::{CHANGE_PAGE_LIMIT, ChangeCursor, ChangeScope};
 
 const PHASE_BOUND: Duration = Duration::from_secs(2);
-const HEAD_WAIT: Duration = Duration::from_millis(100);
 const LEASE: Duration = Duration::from_secs(3);
 const EXPIRY_MARGIN_MS: u64 = 25;
 
@@ -26,7 +25,10 @@ pub(super) async fn assert_next(store: &Store, previous: &ChangeCursor) -> Chang
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; resource callbacks are deterministic metadata only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn catalog_events_commit_with_reservation_physical_result_release_and_exact_replay() {
     let (fixture, database) = fresh_fixture(60_000).await;
     let binding = fixture.case("catalog-events", "4096").await;
@@ -143,7 +145,10 @@ async fn catalog_events_commit_with_reservation_physical_result_release_and_exac
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; exact dispatch deadline, no engine starts"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn catalog_head_wait_then_original_claim_expiry_rolls_back_state_and_every_event() {
     let (fixture, database) = fresh_fixture(60_000).await;
     let binding = fixture
@@ -166,14 +171,9 @@ async fn catalog_head_wait_then_original_claim_expiry_rolls_back_state_and_every
         .unwrap();
     let backend = fixture.backend.clone();
     let original = binding.clone();
-    let mut pending =
+    let pending =
         tokio::spawn(async move { backend.reserve_engine(&original, &requirements()).await });
-    assert!(tokio::time::timeout(HEAD_WAIT, &mut pending).await.is_err());
-    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'").fetch_one(&database.pool).await.unwrap();
-    assert_eq!(
-        blocked, 1,
-        "the actual catalog writer must reach the held scoped append before expiry"
-    );
+    until_blocked_on_head(&database.pool).await;
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(&database.pool)
@@ -236,7 +236,10 @@ async fn catalog_head_wait_then_original_claim_expiry_rolls_back_state_and_every
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted metadata reads only, no hardware discovery"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn identical_pressure_gets_fresh_ordered_pool_events_only_after_actual_commit() {
     let (fixture, database) = fresh_fixture_with_slots(60_000, 1).await;
     let reader = Arc::new(ScriptedRefreshRead::default());
@@ -265,7 +268,7 @@ async fn identical_pressure_gets_fresh_ordered_pool_events_only_after_actual_com
     let backend = fixture.backend.clone();
     let session = fixture.session.clone();
     let devices = observer.clone();
-    let mut second =
+    let second =
         tokio::spawn(async move { backend.refresh_resource_catalog(&session, &devices).await });
     tokio::time::timeout(PHASE_BOUND, reader.entered.acquire())
         .await
@@ -273,9 +276,7 @@ async fn identical_pressure_gets_fresh_ordered_pool_events_only_after_actual_com
         .unwrap()
         .forget();
     reader.release.add_permits(1);
-    assert!(tokio::time::timeout(HEAD_WAIT, &mut second).await.is_err());
-    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'").fetch_one(&database.pool).await.unwrap();
-    assert_eq!(blocked, 1);
+    until_blocked_on_head(&database.pool).await;
     let (visible, watermark) = fixture
         .store
         .get_with_change_cursor("resource_authority", &id("installation"), &scope)
@@ -345,7 +346,10 @@ async fn identical_pressure_gets_fresh_ordered_pool_events_only_after_actual_com
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual held append with deterministic current grants"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn catalog_head_wait_rechecks_operator_worker_and_manage_before_state_and_event_commit() {
     for target in ["operator", "worker", "manage"] {
         let (fixture, database) = fresh_fixture(60_000).await;
@@ -369,7 +373,7 @@ async fn catalog_head_wait_rechecks_operator_worker_and_manage_before_state_and_
             .unwrap();
         let backend = fixture.backend.clone();
         let session = fixture.session.clone();
-        let mut changing = if target == "manage" {
+        let changing = if target == "manage" {
             let reader = Arc::new(ScriptedRefreshRead::default());
             reader.release.add_permits(1);
             let observer = ironloom_models::devices::native::NativeDevices::new(
@@ -386,14 +390,7 @@ async fn catalog_head_wait_rechecks_operator_worker_and_manage_before_state_and_
                     .map(|_| ())
             })
         };
-        assert!(
-            tokio::time::timeout(HEAD_WAIT, &mut changing)
-                .await
-                .is_err()
-        );
-        let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'")
-            .fetch_one(&database.pool).await.unwrap();
-        assert_eq!(blocked, 1, "actual scope-head wait must precede revocation");
+        until_blocked_on_head(&database.pool).await;
         match target {
             "operator" => fixture.grants.deny_human.store(true, Ordering::SeqCst),
             "worker" => fixture.grants.deny_worker.store(true, Ordering::SeqCst),
@@ -407,8 +404,7 @@ async fn catalog_head_wait_rechecks_operator_worker_and_manage_before_state_and_
             .unwrap();
         assert!(
             result.is_err(),
-            "revoked {target} cannot commit catalog or events; retained failed fixture {}",
-            database.database
+            "revoked {target} cannot commit catalog or events"
         );
         assert_eq!(fixture.state().await, before);
         for cursor in cursors {
@@ -426,7 +422,10 @@ async fn catalog_head_wait_rechecks_operator_worker_and_manage_before_state_and_
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; exact original capacity expires while append is held"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn catalog_head_wait_rechecks_original_capacity_freshness_without_counting_candidate_twice() {
     const OBSERVATION_AGE_MS: u64 = 2_000;
     let (fixture, database) = fresh_fixture_with_policy(60_000, 1, OBSERVATION_AGE_MS).await;
@@ -455,12 +454,9 @@ async fn catalog_head_wait_rechecks_original_capacity_freshness_without_counting
         .unwrap();
     let backend = fixture.backend.clone();
     let original = binding.clone();
-    let mut reserve =
+    let reserve =
         tokio::spawn(async move { backend.reserve_engine(&original, &requirements()).await });
-    assert!(tokio::time::timeout(HEAD_WAIT, &mut reserve).await.is_err());
-    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'")
-        .fetch_one(&database.pool).await.unwrap();
-    assert_eq!(blocked, 1);
+    until_blocked_on_head(&database.pool).await;
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
             .fetch_one(&database.pool)
@@ -482,8 +478,7 @@ async fn catalog_head_wait_rechecks_original_capacity_freshness_without_counting
         .unwrap();
     assert!(
         result.is_err(),
-        "new allocation must reject expired original pressure, retained failed fixture {}",
-        database.database
+        "new allocation must reject expired original pressure"
     );
     assert_eq!(fixture.state().await, before);
     for cursor in cursors {
@@ -500,7 +495,10 @@ async fn catalog_head_wait_rechecks_original_capacity_freshness_without_counting
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; original residency expires while its unload append waits"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn catalog_head_wait_rechecks_original_residency_deadline_without_renewal() {
     const RESIDENCY_MS: u64 = 2_000;
     let (fixture, database) = fresh_fixture(RESIDENCY_MS).await;
@@ -539,11 +537,8 @@ async fn catalog_head_wait_rechecks_original_residency_deadline_without_renewal(
         .unwrap();
     let backend = fixture.backend.clone();
     let original = binding.clone();
-    let mut unload = tokio::spawn(async move { backend.engine_unload(&original, &observed).await });
-    assert!(tokio::time::timeout(HEAD_WAIT, &mut unload).await.is_err());
-    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%ironloom.change_heads%'")
-        .fetch_one(&database.pool).await.unwrap();
-    assert_eq!(blocked, 1);
+    let unload = tokio::spawn(async move { backend.engine_unload(&original, &observed).await });
+    until_blocked_on_head(&database.pool).await;
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint")
             .fetch_one(&database.pool)
@@ -562,8 +557,7 @@ async fn catalog_head_wait_rechecks_original_residency_deadline_without_renewal(
         .unwrap();
     assert!(
         result.is_err(),
-        "expired original resident cannot authorize a fresh unload, retained failed fixture {}",
-        database.database
+        "expired original resident cannot authorize a fresh unload"
     );
     assert_eq!(fixture.state().await, before);
     for cursor in cursors {

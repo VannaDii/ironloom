@@ -8,28 +8,29 @@ use ironloom_runtime::{
 };
 use ironloom_service::factory::*;
 use ironloom_storage::{postgres::Store, secrets::SecretCipher};
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_ENROLLMENT_TEST_DATABASE_URL and stock IRONLOOM_TEST_OPENFGA_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn first_authenticated_setup_enrolls_only_its_configured_node_before_first_project() {
-    let store = Store::connect(&std::env::var("IRONLOOM_ENROLLMENT_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = ActorId::new(format!("enrollment-{}", uuid::Uuid::new_v4())).unwrap();
     store
         .initialize(&installation, b"initial-enrollment-token")
         .await
         .unwrap();
     let authority = Arc::new(
-        LiveAuthority::open(
-            store.clone(),
-            OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-        )
-        .await
-        .unwrap(),
+        LiveAuthority::open(store.clone(), OpenFga::new(openfga.url(), None).unwrap())
+            .await
+            .unwrap(),
     );
     let auth = Arc::new(
         AuthenticationBackend::new(

@@ -3,6 +3,11 @@
 //! `scripts/with-test-services.sh` starts PostgreSQL and sets the two settings read here. A test
 //! that needs a service fails when its setting is missing, so a missing service never looks like
 //! a pass.
+mod large_stack;
+mod log_points;
+
+pub use large_stack::on_large_stack;
+pub use log_points::keep_log_points_on;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 use std::{
     fs::File,

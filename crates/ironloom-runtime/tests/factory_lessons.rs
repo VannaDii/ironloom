@@ -11,6 +11,7 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -86,23 +87,23 @@ fn mutate(
     serde_json::from_value(json!({"command_id":command,"project_id":project,"expected_revision":revision.to_string(),"action":{"type":"lesson","data":{"lesson_id":"shared-lesson","expected_revision":revision.to_string(),"operation":operation,"scope":scope,"content":content}}})).unwrap()
 }
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_LESSONS_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn shared_lesson_management_replays_without_private_source_access_or_source_events() {
-    let store = Store::connect(&std::env::var("IRONLOOM_LESSONS_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = id(&format!("lessons-{}", uuid::Uuid::new_v4()));
     store
         .initialize(&installation, b"lesson-fixture-token")
         .await
         .unwrap();
     let authority = Arc::new(
-        LiveAuthority::open(
-            store.clone(),
-            OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-        )
-        .await
-        .unwrap(),
+        LiveAuthority::open(store.clone(), OpenFga::new(openfga.url(), None).unwrap())
+            .await
+            .unwrap(),
     );
     let auth = Arc::new(
         AuthenticationBackend::new(
@@ -300,7 +301,7 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
         Some("installation"),
         None,
     );
-    visibility_cases::reject_admission(true).await;
+    visibility_cases::reject_admission(&database, true).await;
     assert!(matches!(
         backend
             .lesson_command(alice.session.clone(), promotion.clone())
@@ -308,10 +309,8 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
         Err(ServiceError::Unavailable)
     ));
     assert!(!store.grant_intents(None).await.unwrap().is_empty());
-    visibility_cases::reject_admission(false).await;
-    let reopened = Store::connect(&std::env::var("IRONLOOM_LESSONS_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    visibility_cases::reject_admission(&database, false).await;
+    let reopened = Store::connect(&database.url()).await.unwrap();
     let restarted = FactoryBackend::new(
         reopened.clone(),
         auth.clone(),
@@ -497,7 +496,16 @@ async fn shared_lesson_management_replays_without_private_source_access_or_sourc
             .await,
         Err(ServiceError::Authentication(AuthenticationError::Forbidden))
     ));
-    visibility_cases::run(&backend, &projection, &store, &auth, &origin, &alice, &bob).await;
+    visibility_cases::run(
+        (&database, &store),
+        &backend,
+        &projection,
+        &auth,
+        &origin,
+        &alice,
+        &bob,
+    )
+    .await;
     // The same deployed-path HTTP operation returns an event-free receipt under real cookie/CSRF.
     let app = axum::Router::new().nest(
         "/factory",

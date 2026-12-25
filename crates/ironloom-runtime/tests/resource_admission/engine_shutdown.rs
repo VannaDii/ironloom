@@ -21,7 +21,10 @@ fn stop_gate(driver: &ScriptDriver) -> Arc<ScriptStop> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shutdown_joins_original_load_and_stop_after_both_callers_disappear() {
     const LEASE_MS: u64 = 900;
     let (fixture, database) = fresh_fixture(LEASE_MS).await;
@@ -112,7 +115,10 @@ async fn shutdown_joins_original_load_and_stop_after_both_callers_disappear() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shutdown_retains_unknown_stop_and_settles_proven_never_started_handle() {
     for never_started in [true, false] {
         let (fixture, database) = fresh_fixture(60_000).await;
@@ -165,7 +171,10 @@ async fn shutdown_retains_unknown_stop_and_settles_proven_never_started_handle()
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owners_shutdown_joins_preparation_even_after_shutdown_caller_disappears() {
     use ironloom_runtime::local_engines::LocalEngineOwners;
     let (mut fixture, database) = fresh_fixture(60_000).await;
@@ -258,7 +267,10 @@ async fn owners_shutdown_joins_preparation_even_after_shutdown_caller_disappears
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shutdown_waits_for_original_output_drain_after_viewer_loss() {
     use ironloom_models::providers::Provider;
     use ironloom_workers::factory::StreamKind;
@@ -333,7 +345,10 @@ async fn shutdown_waits_for_original_output_drain_after_viewer_loss() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owners_shutdown_retains_an_eviction_stop_after_its_caller_disappears() {
     use ironloom_runtime::local_engines::LocalEngineOwners;
     let (mut fixture, database) = fresh_fixture(60_000).await;
@@ -406,7 +421,10 @@ async fn owners_shutdown_retains_an_eviction_stop_after_its_caller_disappears() 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; only inert original tasks execute"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shutdown_settles_exact_fresh_reservation_when_closing_wins_committing_admission() {
     use ironloom_runtime::local_engines::LocalEngineOwners;
     const ADMISSION_LOCK: i64 = 731_629;

@@ -14,11 +14,11 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -295,8 +295,7 @@ struct Fixture {
     project: ProjectId,
     root: tempfile::TempDir,
     helper: std::path::PathBuf,
-    admin: sqlx::PgPool,
-    name: String,
+    database: TestDatabase,
 }
 struct Case {
     #[cfg(target_os = "macos")]
@@ -308,25 +307,10 @@ struct Case {
 }
 impl Fixture {
     async fn open() -> Self {
-        let options = sqlx::postgres::PgConnectOptions::from_str(
-            &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-        )
-        .unwrap()
-        .disable_statement_logging();
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let name = format!("ironloom_validation_{}", uuid::Uuid::new_v4().simple());
-        eprintln!("owned validation fixture: {name}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        let database = TestDatabase::create().await;
         let pool = PgPoolOptions::new()
             .max_connections(8)
-            .connect_with(options.database(&name))
+            .connect_with(database.options())
             .await
             .unwrap();
         let store = Store::from_pool(pool.clone());
@@ -499,8 +483,7 @@ impl Fixture {
             project,
             root,
             helper,
-            admin,
-            name,
+            database,
         }
     }
     async fn case(&self, name: &str, script: &str, timeout: u64, lease: Duration) -> Case {
@@ -668,17 +651,17 @@ impl Fixture {
     async fn close(self) {
         drop(self.backend);
         self.store.close().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {}", self.name)))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        self.admin.close().await;
+        self.pool.close().await;
+        self.database.remove().await;
         drop(self.root);
     }
 }
 #[cfg(target_os = "macos")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual Mac startup qualification and public gates, no model execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn native_gate_qualification_preserves_results_timeout_and_current_source_authority() {
     let fixture = Box::pin(Fixture::open()).await;
     let ready = fixture
@@ -911,7 +894,10 @@ async fn native_gate_qualification_preserves_results_timeout_and_current_source_
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and approved GNU namespace fixture; no model execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn original_gate_processes_drain_and_recheck_exact_policy_content_and_claim() {
     Box::pin(exercise()).await;
 }
@@ -1075,7 +1061,7 @@ async fn exercise() {
     );
     let now: String =
         sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::text")
-            .fetch_one(&fixture.admin)
+            .fetch_one(&fixture.pool)
             .await
             .unwrap();
     assert!(
@@ -1263,7 +1249,10 @@ async fn exercise() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; no physical child execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn frozen_content_changes_notify_only_the_original_assignment_and_committed_writes() {
     use ironloom_storage::postgres::changes::{Change, ChangeCursor, ChangeScope};
     let fixture = Box::pin(Fixture::open()).await;
@@ -1376,12 +1365,16 @@ async fn frozen_content_changes_notify_only_the_original_assignment_and_committe
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and explicit fixture OpenFGA; no child or model execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn source_append_rechecks_actual_human_and_worker_grants_before_atomic_commit() {
     use ironloom_storage::postgres::changes::ChangeScope;
     use sqlx::Connection;
     let fixture = Box::pin(Fixture::open()).await;
-    let endpoint = std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap();
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let endpoint = openfga.url();
     let client = ironloom_policy::live::OpenFga::new(endpoint.clone(), None).unwrap();
     let store = client
         .create_store(&format!("ironloom-source-append-{}", uuid::Uuid::new_v4()))
@@ -1397,12 +1390,7 @@ async fn source_append_rechecks_actual_human_and_worker_grants_before_atomic_com
         )
         .await
         .unwrap();
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap(),
-    )
-    .unwrap()
-    .database(&fixture.name)
-    .disable_statement_logging();
+    let options = fixture.database.options();
     let mut connection = sqlx::PgConnection::connect_with(&options).await.unwrap();
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut connection)
@@ -1565,7 +1553,10 @@ async fn source_append_rechecks_actual_human_and_worker_grants_before_atomic_com
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; ordinary scripted process only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn source_stop_drains_the_original_gate_while_a_control_guard_is_pending() {
     let fixture = Box::pin(Fixture::open()).await;
     let case = Box::pin(fixture.case(
@@ -1631,7 +1622,10 @@ async fn source_stop_drains_the_original_gate_while_a_control_guard_is_pending()
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; real session revocation and scripted physical process"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn quiet_session_revocation_supersedes_only_the_held_gate_observation() {
     let fixture = Box::pin(Fixture::open()).await;
     let case = Box::pin(fixture.case(
@@ -1698,7 +1692,10 @@ async fn quiet_session_revocation_supersedes_only_the_held_gate_observation() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted processes only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn individually_short_required_gates_renew_the_same_claim_across_the_set() {
     let fixture = Box::pin(Fixture::open()).await;
     let case = Box::pin(fixture.case_with_gates(
@@ -1728,7 +1725,7 @@ async fn individually_short_required_gates_renew_the_same_claim_across_the_set()
         assert_eq!(fixture.launches(), 2);
         let now: String =
             sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp())*1000)::text")
-                .fetch_one(&fixture.admin)
+                .fetch_one(&fixture.pool)
                 .await
                 .unwrap();
         assert!(
@@ -1801,13 +1798,17 @@ fn workflow_provider(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted review decisions only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn configured_independent_review_uses_real_role_decisions_and_exact_frozen_target() {
     use tracing::instrument::WithSubscriber;
     let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
     let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
         .with_simple_exporter(logs.clone())
         .build();
+    ironloom_test_support::keep_log_points_on();
     let telemetry = ironloom_observability::telemetry::Telemetry::new(
         opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
@@ -2081,7 +2082,10 @@ async fn configured_independent_review_uses_real_role_decisions_and_exact_frozen
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted review decisions only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn policy_drift_after_actual_review_response_records_obsolete_then_requires_new_target() {
     let fixture = Box::pin(Fixture::open()).await;
     let (case, root, gates, target) =
@@ -2301,7 +2305,10 @@ async fn prepared_review_case(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted review decisions only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn source_drift_after_actual_review_response_cannot_retarget_or_revive_its_opinion() {
     let fixture = Box::pin(Fixture::open()).await;
     let (case, root, gates, target) =
@@ -2552,7 +2559,10 @@ async fn prepared_commit_case_with_extra_tasks(
 }
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; fixed local Git effects and scripted gate/review only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn approved_frozen_source_commit_preserves_dirty_source_and_replays_only_observation() {
     let fixture = Fixture::open().await;
     let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "local-commit")).await;
@@ -2671,7 +2681,10 @@ async fn approved_frozen_source_commit_preserves_dirty_source_and_replays_only_o
 }
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; preserve actual unrelated staged ownership"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn frozen_commit_denies_unrelated_staged_state_without_record_or_index_change() {
     let fixture = Fixture::open().await;
     for gitlink in [false, true] {
@@ -2760,7 +2773,10 @@ async fn frozen_commit_denies_unrelated_staged_state_without_record_or_index_cha
 }
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; owned fixed commit continues after caller loss"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owned_commit_caller_loss_records_completion_but_revocation_retains_staged_ownership() {
     let fixture = Fixture::open().await;
     let mut owned_confirmations = vec![];
@@ -2830,9 +2846,16 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
                     .await
                     .unwrap();
                 assert_eq!(rows.len(), 1);
-                let (id, row) = rows.into_iter().next().unwrap();
+                let (id, _) = rows.into_iter().next().unwrap();
                 let state = fixture.store.mutation(&id).await.unwrap().unwrap().state;
                 if state != ironloom_storage::postgres::mutations::MutationState::Pending {
+                    // One commit saves the state and the record, so the record is read after it.
+                    let row = fixture
+                        .store
+                        .get("assignment_source_commit", &id)
+                        .await
+                        .unwrap()
+                        .unwrap();
                     break (id, row, state);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2926,7 +2949,10 @@ async fn owned_commit_caller_loss_records_completion_but_revocation_retains_stag
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; exact native observation after failed persistence"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn source_commit_recovery_observes_original_result_after_expiry_without_reexecution() {
     use ironloom_storage::postgres::changes::{Change, ChangeDelivery, ChangeScope};
     let fixture = Fixture::open().await;
@@ -2935,11 +2961,7 @@ async fn source_commit_recovery_observes_original_result_after_expiry_without_re
     let initial = commit_git(root, &["rev-parse", "HEAD"]).await;
     let pool = PgPoolOptions::new()
         .max_connections(1)
-        .connect_with(
-            (*fixture.admin.connect_options())
-                .clone()
-                .database(&fixture.name),
-        )
+        .connect_with(fixture.database.options())
         .await
         .unwrap();
     // Fail only the database persistence AFTER the original native commit/ref effect. The staged
@@ -3139,7 +3161,10 @@ async fn last_task_result(fixture: &Fixture, worker: &WorkerId) -> Value {
 }
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; real scoped file mutation and actual owner cutoff"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutoff() {
     use ironloom_storage::postgres::changes::{
         Change, ChangeDelivery, ChangeScope, LeaseTransition,
@@ -3151,11 +3176,7 @@ async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutof
         let fixture = Box::pin(Fixture::open()).await;
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect_with(
-                (*fixture.admin.connect_options())
-                    .clone()
-                    .database(&fixture.name),
-            )
+            .connect_with(fixture.database.options())
             .await
             .unwrap();
         let (case, worker, _) = Box::pin(prepared_commit_case(
@@ -3370,7 +3391,10 @@ async fn detached_file_owner_survives_caller_loss_and_denies_opening_after_cutof
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; genuine scripted same-worker commit decision only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn completed_task_round_uses_genuine_source_read_commit_and_preserves_original_history() {
     let fixture = Fixture::open().await;
     let (case, worker, review) =
@@ -3530,7 +3554,10 @@ async fn completed_task_round_uses_genuine_source_read_commit_and_preserves_orig
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; exact setup attribution and immutable native journals"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn setup_identity_turnover_invalidates_approval_without_rewriting_original_commit() {
     let fixture = Fixture::open().await;
     let (case, worker, review) = Box::pin(prepared_commit_case(&fixture, "git-identity")).await;
@@ -3636,7 +3663,10 @@ async fn setup_identity_turnover_invalidates_approval_without_rewriting_original
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; original reviewed response never retargets new content"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn commit_round_old_response_cannot_retarget_new_review_under_same_plan() {
     let fixture = Fixture::open().await;
     let (mut case, worker, review_a) =
@@ -3853,7 +3883,10 @@ async fn recapture_combined_review(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual local Git and scripted gates/review, no engine"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_combined_validation() {
     tokio::spawn(async {
         let fixture = Fixture::open().await;
@@ -3912,7 +3945,10 @@ async fn ordered_integration_selects_recorded_source_head_and_requires_fresh_com
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual unrecorded Git HEAD drift, no engine"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn ordered_integration_rejects_source_head_drift_without_retarget_or_destination_effect() {
     tokio::spawn(async {
         let fixture = Fixture::open().await;
@@ -3948,7 +3984,10 @@ async fn ordered_integration_rejects_source_head_drift_without_retarget_or_desti
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual saved intent interrupted before Git admission"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn ordered_integration_saved_intent_rejects_drift_before_materialize_and_finalize_admission()
 {
     tokio::spawn(async {
@@ -3997,7 +4036,10 @@ async fn ordered_integration_saved_intent_rejects_drift_before_materialize_and_f
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; admitted pending and uncertain native operations never become rejected calls"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn ordered_integration_pending_then_uncertain_admission_prevents_a_stale_failed_result() {
     tokio::spawn(async {
         let fixture = Fixture::open().await;
@@ -4038,7 +4080,7 @@ async fn ordered_integration_pending_then_uncertain_admission_prevents_a_stale_f
             gate.release.notify_one();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=$1 AND wait_event='advisory')").bind(&fixture.name).fetch_one(&fixture.admin).await.unwrap();
+                    let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=$1 AND wait_event='advisory')").bind(fixture.database.name()).fetch_one(&fixture.pool).await.unwrap();
                     if waiting { break; }
                     tokio::task::yield_now().await;
                 }
@@ -4048,7 +4090,7 @@ async fn ordered_integration_pending_then_uncertain_admission_prevents_a_stale_f
             *fixture.grants.2.lock().unwrap() = Some(admitted.clone());
             let second = tokio::spawn({ let backend = fixture.backend.clone(); let claim = destination.claim.clone(); let worker = worker.clone(); async move { Box::pin(backend.advance_role(claim, worker, BTreeMap::new())).await } });
             tokio::time::timeout(Duration::from_secs(10), admitted.entered.notified()).await.expect("second actual consumer must own a committed original native admission");
-            let journal = PgPoolOptions::new().max_connections(1).connect_with(sqlx::postgres::PgConnectOptions::from_str(&std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap()).unwrap().database(&fixture.name).disable_statement_logging()).await.unwrap();
+            let journal = PgPoolOptions::new().max_connections(1).connect_with(fixture.database.options()).await.unwrap();
             let states: Vec<String> = sqlx::query_scalar("SELECT state FROM ironloom.external_mutations WHERE assignment_id=$1 AND state IN ('pending','uncertain')").bind(destination.claim.assignment_id.as_str()).fetch_all(&journal).await.unwrap();
             assert_eq!(states, ["pending"]);
             // The next original boundary observes real source drift after admission, retaining
@@ -4076,7 +4118,10 @@ async fn ordered_integration_pending_then_uncertain_admission_prevents_a_stale_f
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; two real consumers of one saved integration intent"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn ordered_integration_resolved_call_blocks_an_already_started_original_consumer() {
     tokio::spawn(async {
         let fixture = Fixture::open().await;
@@ -4192,10 +4237,14 @@ async fn order_for_source(
     )
 }
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL; real Git and genuine scripted integration/repair decisions"]
-async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_conflict_repair() {
-    tokio::spawn(async {
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
+fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_conflict_repair() {
+    ironloom_test_support::on_large_stack(|| async {
+        tokio::spawn(async {
         let fixture = Box::pin(Fixture::open()).await;
         let (source_a, worker_a, review_a) = Box::pin(prepared_commit_case(&fixture, "tool-source-a")).await;
         let commit_a = fixture.backend.clone().commit_assignment_source(source_a.claim.clone(), worker_a, review_a.clone(), vec!["inspected.txt".into()], "feat: first ordered source".into()).await.unwrap();
@@ -4255,11 +4304,15 @@ async fn ordered_integration_actual_rounds_preserve_order_and_require_explicit_c
         assert!(fixture.backend.prepare_assignment_integration_target(&destination.claim, &worker, &combined_b).await.is_err(), "the approved finite order has no implicit extra source");
         fixture.close().await;
     }).await.unwrap();
+    });
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; saved source commit intent interrupted before admission"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn source_commit_saved_intent_rejects_frozen_drift_before_native_admission() {
     tokio::spawn(async {
         let fixture = Fixture::open().await;
@@ -4300,7 +4353,10 @@ async fn source_commit_saved_intent_rejects_frozen_drift_before_native_admission
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; two consumers retain one original source commit call"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn source_commit_failed_call_blocks_an_already_started_original_consumer() {
     tokio::spawn(async {
         let fixture = Fixture::open().await;
@@ -4338,7 +4394,10 @@ async fn source_commit_failed_call_blocks_an_already_started_original_consumer()
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; original admitted source commit remains uncertain not rejected"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn source_commit_admitted_uncertain_effect_never_becomes_failed_tool_result() {
     tokio::spawn(async {
         let fixture = Fixture::open().await;
@@ -4369,7 +4428,10 @@ async fn source_commit_admitted_uncertain_effect_never_becomes_failed_tool_resul
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; real logout and ordinary owned command only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
     let fixture = Box::pin(Fixture::open()).await;
     let task = decode(
@@ -4576,17 +4638,9 @@ async fn quiet_logout_stops_command_behind_its_held_output_permission_read() {
     tokio::time::timeout(Duration::from_secs(5), pending.entered.notified())
         .await
         .expect("real stdout receipt must hold its permission read");
-    let pool = sqlx::PgPool::connect(
-        &std::env::var("IRONLOOM_TEST_DATABASE_URL")
-            .map(|base| {
-                let mut url = url::Url::parse(&base).unwrap();
-                url.set_path(&fixture.name);
-                url.to_string()
-            })
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let pool = sqlx::PgPool::connect(&fixture.database.url())
+        .await
+        .unwrap();
     let mut probe = pool.begin().await.unwrap();
     let acquired: bool =
         sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))")
@@ -4799,14 +4853,17 @@ async fn prepared_command_recovery_case(fixture: &Fixture) -> (Case, WorkerId, A
 
 #[cfg(target_os = "linux")]
 async fn command_fixture_pool(fixture: &Fixture) -> sqlx::PgPool {
-    let mut url = url::Url::parse(&std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap()).unwrap();
-    url.set_path(&fixture.name);
-    sqlx::PgPool::connect(url.as_str()).await.unwrap()
+    sqlx::PgPool::connect(&fixture.database.url())
+        .await
+        .unwrap()
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and approved actual Linux command containment"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn settled_original_command_reconstructs_result_after_cache_write_failure_without_relaunch() {
     let fixture = Box::pin(Fixture::open()).await;
     let (case, worker, key) = Box::pin(prepared_command_recovery_case(&fixture)).await;
@@ -4886,7 +4943,10 @@ async fn settled_original_command_reconstructs_result_after_cache_write_failure_
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual deferred commit failure with no child"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn failed_initial_command_commit_retains_no_spawn_and_replays_without_launch() {
     let fixture = Box::pin(Fixture::open()).await;
     let (case, worker, key) = Box::pin(prepared_command_recovery_case(&fixture)).await;

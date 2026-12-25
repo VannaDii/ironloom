@@ -30,6 +30,7 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -177,12 +178,14 @@ fn observer(
 }
 
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL IRONLOOM_DOWNLOAD_TEST_DATABASE_URL; local synthetic files and scripted grants only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_inventory_publication()
  {
-    let store = Store::connect(&std::env::var("IRONLOOM_DOWNLOAD_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(&id("download-fixture"), b"fixture-token")
         .await
@@ -628,7 +631,7 @@ async fn durable_callbacks_recover_cancel_and_fence_stale_writers_before_atomic_
             .await
             .is_err()
     );
-    control_cases::run(&store, &backend, &auth, &grants).await;
+    control_cases::run(&database, &store, &backend, &auth, &grants).await;
 }
 
 // Deterministic USTAR+gzip containing only inert weights.bin and config.json, with zero timestamps.

@@ -1,37 +1,21 @@
 use super::*;
 use ironloom_storage::factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData};
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::str::FromStr;
+use ironloom_test_support::TestDatabase;
+use sqlx::postgres::PgPoolOptions;
 
 struct Fixture {
     store: Store,
     pool: sqlx::PgPool,
-    admin: sqlx::PgPool,
-    name: String,
+    database: TestDatabase,
     operator: OperatorId,
     claim: DispatchLease,
 }
 impl Fixture {
     async fn open() -> Self {
-        let options = sqlx::postgres::PgConnectOptions::from_str(
-            &std::env::var("IRONLOOM_TEST_DATABASE_URL")
-                .expect("explicit disposable fixture server"),
-        )
-        .unwrap()
-        .disable_statement_logging();
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let name = format!("ironloom_owner_lease_{}", uuid::Uuid::new_v4().simple());
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        let database = TestDatabase::create().await;
         let pool = PgPoolOptions::new()
             .max_connections(8)
-            .connect_with(options.database(&name))
+            .connect_with(database.options())
             .await
             .unwrap();
         let store = Store::from_pool(pool.clone());
@@ -84,8 +68,7 @@ impl Fixture {
         Self {
             store,
             pool,
-            admin,
-            name,
+            database,
             operator,
             claim,
         }
@@ -132,15 +115,14 @@ impl Fixture {
     async fn close(self) {
         self.store.close().await;
         self.pool.close().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {}", self.name)))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        self.admin.close().await;
+        self.database.remove().await;
     }
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; no model or native process execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn actual_siblings_share_one_owner_and_finish_without_releasing_another_participant() {
     let fixture = Fixture::open().await;
     let registry = OwnerLeases::default();
@@ -175,7 +157,10 @@ async fn actual_siblings_share_one_owner_and_finish_without_releasing_another_pa
     fixture.close().await;
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual known 45-second renewal deadline"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owned_result_wait_renews_once_while_sibling_and_caller_handles_end() {
     let fixture = Fixture::open().await;
     let registry = OwnerLeases::default();
@@ -256,7 +241,10 @@ async fn owned_result_wait_renews_once_while_sibling_and_caller_handles_end() {
     fixture.close().await;
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual known 60-second confirmation cutoff"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn blocked_renewal_latches_loss_before_expiry_and_late_unblock_cannot_revive_or_release() {
     let fixture = Fixture::open().await;
     let registry = OwnerLeases::default();
@@ -298,7 +286,10 @@ async fn blocked_renewal_latches_loss_before_expiry_and_late_unblock_cannot_revi
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; exact original fence ownership"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn stale_participant_cannot_renew_or_release_a_reconciled_new_owner() {
     let fixture = Fixture::open().await;
     let registry = OwnerLeases::default();
@@ -349,7 +340,10 @@ async fn stale_participant_cannot_renew_or_release_a_reconciled_new_owner() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual task participation loss"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn lost_actual_participant_stops_siblings_but_not_a_dropped_caller_handle() {
     let fixture = Fixture::open().await;
     let registry = OwnerLeases::default();
@@ -375,7 +369,10 @@ async fn lost_actual_participant_stops_siblings_but_not_a_dropped_caller_handle(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn observer_uses_common_runner_deadline_facts_and_latches_loss_without_dispatch_revival() {
     use ironloom_storage::postgres::resource_observers::ObserverBinding;
     let fixture = Fixture::open().await;
@@ -541,7 +538,10 @@ async fn command_context(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; controlled original facts, no namespace qualification"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_metadata() {
     use ironloom_core::{
         CommandCleanupReceipt, CommandExecutionFacts, CommandScopeError, CommandStopCause,
@@ -691,7 +691,10 @@ async fn closed_pool_retains_original_until_final_join_and_completes_late_scope_
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; controlled original facts and actual listener reconnect"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn transient_write_failure_retains_original_and_reconnect_persists_final_facts_once() {
     use ironloom_core::{
         CommandCleanupReceipt, CommandExecutionFacts, CommandStopCause, CommandStopTrigger,
@@ -921,7 +924,10 @@ async fn transient_write_failure_retains_original_and_reconnect_persists_final_f
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual no-child retention, no namespace execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn original_no_spawn_retention_settles_committed_intent_and_replays_but_never_creates_missing_intent()
  {
     use ironloom_core::{CommandExecutionFacts, CommandStreamState};

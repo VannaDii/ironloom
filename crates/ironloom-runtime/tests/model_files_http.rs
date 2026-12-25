@@ -13,6 +13,7 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -173,11 +174,13 @@ async fn serve(
     (format!("{base}/api/v1/models/files"), server)
 }
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL IRONLOOM_MODEL_FILES_TEST_DATABASE_URL; scripted authority and inventory only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn file_metadata_http_restarts_and_rechecks_current_scope_without_source_transfer() {
-    let store = Store::connect(&std::env::var("IRONLOOM_MODEL_FILES_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(&id("model-files-fixture"), b"fixture-token")
         .await

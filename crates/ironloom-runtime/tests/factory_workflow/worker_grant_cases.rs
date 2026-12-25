@@ -129,10 +129,7 @@ pub(super) async fn run(
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     // Reject only the admission transaction: no HTTP write was allowed to start.
-    let pool =
-        sqlx::PgPool::connect(&std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+    let pool = authority.scheduler_gate.connect().await.unwrap();
     sqlx::query("CREATE FUNCTION ironloom.reject_worker_admission() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture never-admitted worker'; END $$").execute(&pool).await.unwrap();
     sqlx::query("CREATE TRIGGER reject_worker_admission BEFORE UPDATE OF admitted_at ON ironloom.authorization_outbox FOR EACH ROW WHEN (NEW.operation_id='grant-prepared-worker' AND OLD.admitted_at IS NULL AND NEW.admitted_at IS NOT NULL) EXECUTE FUNCTION ironloom.reject_worker_admission()").execute(&pool).await.unwrap();
     assert!(

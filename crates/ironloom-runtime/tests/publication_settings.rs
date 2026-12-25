@@ -16,6 +16,7 @@ use ironloom_storage::{
     },
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,12 +63,14 @@ fn command(name: &str, revision: u64, changes: Value) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "requires a fresh disposable IRONLOOM_PUBLICATION_TEST_DATABASE_URL; no GitHub requests"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn project_publication_http_persists_exact_selection_replay_conflicts_clear_and_current_authority()
  {
-    let store = Store::connect(&std::env::var("IRONLOOM_PUBLICATION_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(&id("publication-fixture"), b"fixture-token")
         .await

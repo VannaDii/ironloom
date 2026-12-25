@@ -2,7 +2,6 @@
 use super::*;
 use ironloom_storage::postgres::changes::{CHANGE_PAGE_LIMIT, ChangeScope};
 
-const HEAD_WAIT: Duration = Duration::from_millis(100);
 const ACTION_BOUND: Duration = Duration::from_secs(5);
 fn policy(pool: &str) -> Value {
     json!({"pool_id":pool,"headroom_bytes":"0","concurrency":"3","observation_max_age_ms":"900"})
@@ -13,7 +12,10 @@ fn command(name: &str, revision: u64, policies: Value) -> ConfigurationCommand {
     )
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted discovery and actual configuration HTTP only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_pool_policy_http_persists_only_canonical_installation_values_and_replays() {
     let (fixture, database) = fresh_fixture(120_000).await;
     let grant = database
@@ -186,7 +188,10 @@ async fn shared_pool_policy_http_persists_only_canonical_installation_values_and
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual held event head and authority/session loss"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_pool_policy_head_wait_rechecks_manage_and_session_without_catalog_mutation() {
     let (fixture, database) = fresh_fixture(120_000).await;
     for expired_session in [false, true] {
@@ -223,10 +228,6 @@ async fn shared_pool_policy_head_wait_rechecks_manage_and_session_without_catalo
             fixture.session.clone()
         };
         let mut held = database.pool.begin().await.unwrap();
-        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *held)
-            .await
-            .unwrap();
         sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
             .bind(serde_json::to_string(&scope).unwrap())
             .fetch_one(&mut *held)
@@ -245,20 +246,10 @@ async fn shared_pool_policy_head_wait_rechecks_manage_and_session_without_catalo
             ),
         );
         let revoke = async {
+            until_blocked_on_head(&database.pool).await;
             if expired_session {
                 sqlx::query("SELECT pg_sleep(GREATEST(EXTRACT(EPOCH FROM expires_at-clock_timestamp())+0.05,0)::double precision) FROM ironloom.sessions WHERE session_id=$1").bind(session.session_id.as_str()).execute(&mut *held).await.unwrap();
-            } else {
-                sqlx::query("SELECT pg_sleep($1)")
-                    .bind(HEAD_WAIT.as_secs_f64())
-                    .execute(&mut *held)
-                    .await
-                    .unwrap();
             }
-            let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')").bind(blocker).fetch_one(&mut *held).await.unwrap();
-            assert!(
-                blocked,
-                "the configuration action must actually wait at its owning event head"
-            );
             if !expired_session {
                 fixture.grants.deny_manage.store(true, Ordering::SeqCst);
             }
@@ -297,7 +288,10 @@ async fn shared_pool_policy_head_wait_rechecks_manage_and_session_without_catalo
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; metadata reservations only, no model load"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn shared_pool_policy_save_and_removal_preserve_original_uncertain_reservations() {
     let (fixture, database) = fresh_fixture(120_000).await;
     let binding = fixture.case("policy-reservation", "4096").await;

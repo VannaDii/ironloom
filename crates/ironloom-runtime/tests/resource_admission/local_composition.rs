@@ -46,12 +46,18 @@ impl ironloom_models::devices::native::ProbeRunner for MetalMetadata {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted Metal metadata only, no native helper execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn composed_metal_metadata_never_turns_identity_into_capacity() {
     metal_supply_case(false).await;
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; scripted unified host metadata only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn composed_unified_aliases_share_one_fresh_host_budget() {
     metal_supply_case(true).await;
 }
@@ -300,7 +306,10 @@ async fn metal_supply_case(unified: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; production lifecycle joins only inert original engine work"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn composed_finish_retains_original_engine_load_and_stop_after_caller_loss() {
     for caller_loss in [false, true] {
         let (fixture, database) = fresh_fixture(120_000).await;
@@ -466,7 +475,10 @@ async fn composed_finish_retains_original_engine_load_and_stop_after_caller_loss
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; production composition with existing scripted device port"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_read() {
     let (fixture, database) = fresh_fixture_with_catalog(120_000, 2, 120_000, 0, false).await;
     let reader = Arc::new(ScriptedRefreshRead::default());
@@ -616,7 +628,10 @@ async fn composed_local_resources_discovers_then_uses_saved_policy_and_joins_rea
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; metadata composition preserves an original uncertain reservation"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn saved_policy_composition_preserves_original_uncertain_residency_and_reservations() {
     let (fixture, database) = fresh_fixture(120_000).await;
     let binding = fixture.case("composition-original", "4096").await;
@@ -731,9 +746,11 @@ async fn saved_policy_composition_preserves_original_uncertain_residency_and_res
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual blocked initial policy transaction and owned stop"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn initial_policy_wait_shutdown_settles_without_starting_another_observer() {
-    const HEAD_WAIT: Duration = Duration::from_millis(100);
     let (fixture, database) = fresh_fixture_with_catalog(120_000, 2, 120_000, 0, false).await;
     let reader = Arc::new(ScriptedRefreshRead::default());
     let devices = Arc::new(NativeDevices::new(
@@ -767,10 +784,6 @@ async fn initial_policy_wait_shutdown_settles_without_starting_another_observer(
         .unwrap();
     fixture.backend.configure(fixture.session.clone(), decode(json!({"command_id":"initial-blocked-policy","project_id":null,"expected_revision":"2","changes":{"pool_policies":[{"pool_id":pool,"headroom_bytes":"0","concurrency":"2","observation_max_age_ms":"120000"}]}}))).await.unwrap();
     let mut held = database.pool.begin().await.unwrap();
-    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *held)
-        .await
-        .unwrap();
     sqlx::query("SELECT sequence FROM ironloom.change_heads WHERE scope=$1 FOR UPDATE")
         .bind(
             serde_json::to_string(&ChangeScope::ResourcePool(DeviceId::new(pool).unwrap()))
@@ -801,17 +814,7 @@ async fn initial_policy_wait_shutdown_settles_without_starting_another_observer(
     )
     .await
     .unwrap();
-    sqlx::query("SELECT pg_sleep($1)")
-        .bind(HEAD_WAIT.as_secs_f64())
-        .execute(&mut *held)
-        .await
-        .unwrap();
-    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%ironloom.change_heads%')")
-        .bind(blocker).fetch_one(&mut *held).await.unwrap();
-    assert!(
-        blocked,
-        "the initial policy write must be waiting at its actual owning scope head"
-    );
+    until_blocked_on_head(&database.pool).await;
     let finish = composition.finish();
     tokio::pin!(finish);
     assert!(

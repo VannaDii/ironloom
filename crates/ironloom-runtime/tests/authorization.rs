@@ -8,6 +8,7 @@ use ironloom_policy::{
 };
 use ironloom_runtime::{authentication::model_revision, authorization::LiveAuthority};
 use ironloom_storage::postgres::Store;
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 fn relation(user: &str, relation: &str, object: &str) -> Relationship {
     Relationship::new(user, relation, object).unwrap()
 }
@@ -34,10 +35,15 @@ fn check(
     .unwrap()
 }
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_AUTHORIZATION_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn coordinated_live_grants_keep_private_projects_and_credential_management_separate() {
-    let url = std::env::var("IRONLOOM_AUTHORIZATION_TEST_DATABASE_URL").unwrap();
-    let endpoint = std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let url = database.url();
+    let endpoint = openfga.url();
     let store = Store::connect(&url).await.unwrap();
     store
         .initialize(

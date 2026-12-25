@@ -67,6 +67,7 @@ mod tests {
         let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
             .with_simple_exporter(logs.clone())
             .build();
+        ironloom_test_support::keep_log_points_on();
         let telemetry = ironloom_observability::telemetry::Telemetry::new(
             traces.clone(),
             logger.clone(),

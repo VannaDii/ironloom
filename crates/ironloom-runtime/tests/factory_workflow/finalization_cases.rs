@@ -220,11 +220,11 @@ async fn case(
                 Err(error) => panic!("coordinator ended before reviewer admission: {error:?}"),
                 Ok(_) => panic!("coordinator returned before reviewer admission"),
             },
-            result = tokio::time::timeout(std::time::Duration::from_secs(10), response.entered.notified()) => result.expect("real independently prepared reviewer must be admitted"),
+            result = tokio::time::timeout(HUNG, response.entered.notified()) => result.expect("real independently prepared reviewer must be admitted"),
         }
         caller.abort();
         assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::time::timeout(HUNG, async {
             loop {
                 let now: i64 = sqlx::query_scalar(
                     "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
@@ -247,7 +247,7 @@ async fn case(
             "the detached same-owner continuation must renew while its real reviewer is held"
         );
         response.release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(10),async {
+        tokio::time::timeout(HUNG,async {
         loop {
             let returned:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ironloom.records WHERE kind='assignment_finalization' AND assignment_id=$1 AND body->'stage'->>'kind'='returned')")
                 .bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();

@@ -5,6 +5,7 @@ use ironloom_storage::{
     factory::{FactoryStore, NodeEnrollment, NodeEnrollmentData},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -59,16 +60,13 @@ fn login() -> Value {
     },"last_refresh":"2026-11-28T12:00:00Z"})
 }
 async fn saved(
+    database: &TestDatabase,
     backend: &FactoryBackend,
     credential: &CredentialId,
 ) -> (CredentialState, credential_material::AccountMaterial) {
     use sqlx::Row;
     // One MVCC statement observes the atomic metadata/material commit, even during caller loss.
-    let pool = sqlx::PgPool::connect(
-        &std::env::var("IRONLOOM_ACCOUNT_REFRESH_TEST_DATABASE_URL").unwrap(),
-    )
-    .await
-    .unwrap();
+    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
     let row=sqlx::query("SELECT r.body,r.revision::text AS metadata_revision,c.revision::text AS secret_revision,c.protected_secret FROM ironloom.records r JOIN ironloom.credentials c ON c.credential_id=r.record_id WHERE r.kind=$1 AND r.record_id=$2")
         .bind(KIND).bind(credential.as_str()).fetch_one(&pool).await.unwrap();
     let state: CredentialState = serde_json::from_value(row.get("body")).unwrap();
@@ -95,12 +93,13 @@ async fn saved(
 }
 
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_ACCOUNT_REFRESH_TEST_DATABASE_URL; scripted loopback refresh only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_replacement() {
-    let store =
-        Store::connect(&std::env::var("IRONLOOM_ACCOUNT_REFRESH_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = id("account-refresh-fixture");
     store
         .initialize(&installation, b"fixture-bootstrap")
@@ -247,7 +246,7 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
             .await
             .unwrap();
         (*batch).commit(&serde_json::json!({})).await.unwrap();
-        let (state, account) = saved(&backend, &credential).await;
+        let (state, account) = saved(&database, &backend, &credential).await;
         let guard = store
             .inference_credentials(
                 &session.operator_id,
@@ -367,7 +366,7 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
             .await
             .expect("committed control stays live while refresh HTTP is held");
         }
-        let (intent, pending) = saved(&backend, &credential).await;
+        let (intent, pending) = saved(&database, &backend, &credential).await;
         assert_eq!(intent.revision.get(), 2);
         assert!(pending.refresh_pending, "intent committed before send");
         if scenario == "lease-expires-after-refresh-grant" {
@@ -395,7 +394,13 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
             release_tx.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if saved(&backend, &credential).await.0.revision.get() == 3 {
+                    if saved(&database, &backend, &credential)
+                        .await
+                        .0
+                        .revision
+                        .get()
+                        == 3
+                    {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -415,12 +420,15 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
                     .await
                     .unwrap();
                 // The rotated observation is durable before the delayed final grant returns.
-                assert_eq!(saved(&backend, &credential).await.0.revision.get(), 3);
-                let pool = sqlx::PgPool::connect(
-                    &std::env::var("IRONLOOM_ACCOUNT_REFRESH_TEST_DATABASE_URL").unwrap(),
-                )
-                .await
-                .unwrap();
+                assert_eq!(
+                    saved(&database, &backend, &credential)
+                        .await
+                        .0
+                        .revision
+                        .get(),
+                    3
+                );
+                let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
                 tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
                         let expired: bool = sqlx::query_scalar("SELECT lease_expires_at <= clock_timestamp() FROM ironloom.dispatch WHERE assignment_id=$1")
@@ -452,7 +460,7 @@ async fn durable_rotation_survives_caller_loss_and_uncertain_refresh_requires_re
             }
         }
         server.await.unwrap();
-        let (state, account) = saved(&backend, &credential).await;
+        let (state, account) = saved(&database, &backend, &credential).await;
         if matches!(
             scenario,
             "response-lost"

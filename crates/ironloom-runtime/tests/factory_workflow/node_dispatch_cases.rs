@@ -3,10 +3,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const NO_EXTRA_REQUEST: Duration = Duration::from_millis(100);
-const BOUND: Duration = Duration::from_secs(15);
 
 async fn request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, serde_json::Value) {
-    tokio::time::timeout(BOUND, async {
+    tokio::time::timeout(HUNG, async {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut received = Vec::new();
         let mut buffer = [0; 4096];
@@ -46,6 +45,7 @@ async fn respond(socket: &mut tokio::net::TcpStream, id: &str, arguments: serde_
 }
 
 pub(super) async fn run(
+    database: &TestDatabase,
     backend: &FactoryBackend,
     store: &Store,
     session: &AuthenticatedSession,
@@ -86,7 +86,7 @@ pub(super) async fn run(
     assert_eq!(first["model"], "scripted");
     respond(&mut socket, "node-dispatch-question", json!({"action":"ask","text":"Confirm the scope","choices":[],"allow_multiple":false,"allow_text":true})).await;
     drop(socket);
-    let waiting = tokio::time::timeout(BOUND, async {
+    let waiting = tokio::time::timeout(HUNG, async {
         loop {
             let snapshot = backend
                 .snapshot(session.clone(), conversation_id.clone())
@@ -128,10 +128,7 @@ pub(super) async fn run(
         .unwrap()
         .unwrap();
     assert_eq!(before.body["worker_id"], after.body["worker_id"]);
-    let pool =
-        sqlx::PgPool::connect(&std::env::var("IRONLOOM_WORKFLOW_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
     let fence: i64 =
         sqlx::query_scalar("SELECT fence FROM ironloom.dispatch WHERE assignment_id=$1")
             .bind(assignment.as_str())
@@ -145,7 +142,7 @@ pub(super) async fn run(
     pool.close().await;
     respond(&mut socket, "node-dispatch-complete", json!({"action":"complete","summary":"Scoped root outcome; no approved plan or publication"})).await;
     drop(socket);
-    tokio::time::timeout(BOUND, async {
+    tokio::time::timeout(HUNG, async {
         loop {
             if let Some(outcome) = store
                 .get("role_outcome", &id(worker.as_str()))
@@ -165,9 +162,7 @@ pub(super) async fn run(
     .unwrap();
     // The lifecycle join preserves original ownership; it never asserts assignment completion.
     dispatch.request_stop();
-    let teardown = tokio::time::timeout(BOUND, dispatch.finish())
-        .await
-        .unwrap();
+    let teardown = tokio::time::timeout(HUNG, dispatch.finish()).await.unwrap();
     assert!(teardown.pending.is_empty());
     teardown.result.unwrap();
     let final_snapshot = backend

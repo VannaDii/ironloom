@@ -17,6 +17,7 @@ use ironloom_storage::{
     postgres::{Operation, Store, native::scope},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -73,12 +74,14 @@ fn current(enrollment: &NativeEnrollment, session: &AuthenticatedSession) -> Val
     json!({"operator_id":session.operator_id,"node_id":enrollment.node_id,"session":session,"generation":enrollment.authentication_generation,"enabled":true,"state":{"node_id":enrollment.node_id,"generation":enrollment.authentication_generation,"status":"connected","enrollment":enrollment},"registration_id":enrollment.control_registration_ref})
 }
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL 18 IRONLOOM_NATIVE_TEST_DATABASE_URL; scripted authority only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn relay_restarts_replay_and_view_prompts_are_generation_scoped_and_recheck_current_authority()
  {
-    let store = Store::connect(&std::env::var("IRONLOOM_NATIVE_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(&id("fixture"), b"fixture-setup")
         .await

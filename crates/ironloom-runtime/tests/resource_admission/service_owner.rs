@@ -5,7 +5,10 @@ const OWNER_LEASE_MS: u64 = 60_000;
 const FOREIGN_BOOT: &str = "04862417-398d-4829-8aab-2c2d0fa2e612";
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; inert admission only, no engine or helper execution"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn original_service_identity_guards_admission_and_historical_recovery() {
     let (fixture, database) = fresh_fixture(OWNER_LEASE_MS).await;
     let binding = fixture.case("original-sdk-service", "4096").await;

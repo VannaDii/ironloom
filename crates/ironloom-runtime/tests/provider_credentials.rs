@@ -21,6 +21,7 @@ use ironloom_storage::{
     postgres::{Operation, Store, dispatch::DispatchLease},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use ironloom_workers::factory::WorkerEvent;
 use serde_json::json;
 use std::{
@@ -46,17 +47,24 @@ struct OpeningGate {
     checks: AtomicUsize,
     resolved: AtomicBool,
 }
+tokio::task_local! {
+    // The service's response monitors make the same permission checks at any time. Each rule here
+    // belongs to one call of the test, so a monitor can neither take a gate nor be denied by it.
+    /// The gate of the credential callback that makes the check.
+    static OPENING: Arc<OpeningGate>;
+    /// The gate of the control command that makes the check.
+    static CONTROL: Arc<ControlGate>;
+    /// The checks that are denied to the credential callback that makes them.
+    static DENIED: fn(&AuthorityCheck) -> bool;
+}
 struct OpeningContext {
     backend: Arc<FactoryBackend>,
     session: AuthenticatedSession,
     endpoint: ProviderEndpoint,
-    grants: Arc<Grants>,
     gate: Arc<OpeningGate>,
     before_resolve: bool,
 }
 struct Grants {
-    control_gate: Mutex<Option<Arc<ControlGate>>>,
-    opening_gate: Mutex<Option<Arc<OpeningGate>>>,
     deny_use: AtomicBool,
     deny_human: AtomicBool,
     deny_worker: AtomicBool,
@@ -65,8 +73,6 @@ struct Grants {
 impl Default for Grants {
     fn default() -> Self {
         Self {
-            control_gate: Mutex::new(None),
-            opening_gate: Mutex::new(None),
             deny_use: AtomicBool::new(false),
             deny_human: AtomicBool::new(false),
             deny_worker: AtomicBool::new(false),
@@ -96,8 +102,9 @@ impl Authority for Grants {
     }
 
     fn check(&self, request: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
-        let gate = self.control_gate.lock().unwrap().clone();
-        let opening = self.opening_gate.lock().unwrap().clone();
+        let gate = CONTROL.try_with(Arc::clone).ok();
+        let denied = DENIED.try_with(|denied| denied(&request)).unwrap_or(false);
+        let opening = OPENING.try_with(Arc::clone).ok();
         Box::pin(async move {
             if request.permission == Permission::UseCredential
                 && let Some(opening) = opening
@@ -119,8 +126,9 @@ impl Authority for Grants {
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
-            if request.permission == Permission::UseCredential
-                && self.deny_use.load(Ordering::SeqCst)
+            if denied
+                || request.permission == Permission::UseCredential
+                    && self.deny_use.load(Ordering::SeqCst)
                 || request.permission == Permission::Operate
                     && request.worker_id.is_none()
                     && self.deny_human.load(Ordering::SeqCst)
@@ -170,8 +178,6 @@ impl Provider for HeldProvider {
                 if context.before_resolve {
                     context.gate.entered.notify_one();
                     context.gate.release.notified().await;
-                } else {
-                    *context.grants.opening_gate.lock().unwrap() = Some(context.gate.clone());
                 }
                 let callback = ProviderCredentials::new(
                     context.backend,
@@ -179,9 +185,14 @@ impl Provider for HeldProvider {
                     context.endpoint,
                     request.clone(),
                 )?;
-                callback.resolve(&request).await?;
+                if context.before_resolve {
+                    callback.resolve(&request).await?;
+                } else {
+                    OPENING
+                        .scope(context.gate.clone(), callback.resolve(&request))
+                        .await?;
+                }
                 context.gate.resolved.store(true, Ordering::SeqCst);
-                *context.grants.opening_gate.lock().unwrap() = None;
             }
             let (sender, receiver) = mpsc::channel(1);
             self.streams
@@ -434,7 +445,6 @@ impl Fixture {
                 backend: self.backend.clone(),
                 session: self.session.clone(),
                 endpoint: configured.endpoints[0].clone(),
-                grants: self.grants.clone(),
                 gate: gate.clone(),
                 before_resolve: name == "opening-cancel",
             });
@@ -696,7 +706,7 @@ async fn configured_scheduler_case(fixture: &mut Fixture) {
     );
 }
 
-async fn remote_composition_cases(fixture: &mut Fixture) {
+async fn remote_composition_cases(database: &TestDatabase, fixture: &mut Fixture) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for name in [
         "remote-live",
@@ -759,11 +769,7 @@ async fn remote_composition_cases(fixture: &mut Fixture) {
                     .unwrap();
             }
             "remote-expired-session" => {
-                let pool = sqlx::PgPool::connect(
-                    &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
-                )
-                .await
-                .unwrap();
+                let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
                 sqlx::query("UPDATE ironloom.sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1")
                     .bind(fixture.session.session_id.as_str()).execute(&pool).await.unwrap();
                 pool.close().await;
@@ -810,29 +816,11 @@ async fn remote_composition_cases(fixture: &mut Fixture) {
                 );
             }
             "remote-expired" => {
-                // The admitted request retains the original fence; only its real DB deadline expires.
-                let lease = fixture
-                    .store
-                    .renew_claim(&case.claim, Duration::from_millis(1))
-                    .await
-                    .unwrap();
-                let pool = sqlx::PgPool::connect(
-                    &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
-                )
-                .await
-                .unwrap();
-                loop {
-                    let now: String = sqlx::query_scalar(
-                        "SELECT floor(extract(epoch from clock_timestamp())*1000)::text",
-                    )
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-                    if now.parse::<u64>().unwrap() > lease.expires_at_ms.get() {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
+                // The admitted request keeps its original fence; only its deadline passes.
+                let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
+                let expired = sqlx::query("UPDATE ironloom.dispatch SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE assignment_id=$1 AND state='claimed'")
+                    .bind(case.claim.assignment_id.as_str()).execute(&pool).await.unwrap();
+                assert_eq!(expired.rows_affected(), 1);
                 pool.close().await;
             }
             _ => {}
@@ -896,19 +884,19 @@ async fn remote_composition_cases(fixture: &mut Fixture) {
 }
 
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL; scripted responses and loopback HTTP only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_profile_and_dispatch()
  {
-    let store =
-        Store::connect(&std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let mut fixture = Fixture::open(store.clone()).await;
     let backend = fixture.backend.clone();
     let session = fixture.session.clone();
-    let grants = fixture.grants.clone();
     configured_scheduler_case(&mut fixture).await;
-    remote_composition_cases(&mut fixture).await;
+    remote_composition_cases(&database, &mut fixture).await;
     let timeout = fixture.case("opening-timeout").await;
     let gate = timeout.opening.as_ref().unwrap().clone();
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
@@ -920,7 +908,6 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
         .unwrap();
     assert!(matches!(result, Err(ServiceError::Unavailable)));
     assert!(!gate.resolved.load(Ordering::SeqCst));
-    *grants.opening_gate.lock().unwrap() = None;
     assert!(
         store
             .uncertain_claims(&fixture.node, None)
@@ -929,19 +916,17 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
             .iter()
             .any(|claim| claim.assignment_id == timeout.claim.assignment_id)
     );
-    let observation = sqlx::PgPool::connect(
-        &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
-    )
-    .await
-    .unwrap();
+    let observation = sqlx::PgPool::connect(&database.url()).await.unwrap();
     let heartbeat = fixture.case("opening-heartbeat").await;
     let gate = heartbeat.opening.as_ref().unwrap().clone();
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .unwrap();
+    // The service first renews a lease 45 seconds after it was taken, and this request may run
+    // for 60 seconds, so the wait ends between the two.
     // Observe the real heartbeat waiting on the opening guard's dispatch row; releasing the
     // asynchronous authority fixture must still allow the opening future to make progress.
-    tokio::time::timeout(Duration::from_secs(15),async {
+    tokio::time::timeout(Duration::from_secs(55),async {
         loop {
             let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND query LIKE 'UPDATE ironloom.dispatch SET lease_expires_at=%' AND wait_event_type='Lock')").fetch_one(&observation).await.unwrap();
             if blocked {break;}
@@ -1095,10 +1080,18 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
             .unwrap()
             .is_none()
     );
-    for flag in [&grants.deny_use, &grants.deny_human, &grants.deny_worker] {
-        flag.store(true, Ordering::SeqCst);
-        assert!(callback.resolve(&live.request).await.is_err());
-        flag.store(false, Ordering::SeqCst);
+    let denials: [fn(&AuthorityCheck) -> bool; 3] = [
+        |check| check.permission == Permission::UseCredential,
+        |check| check.permission == Permission::Operate && check.worker_id.is_none(),
+        |check| check.worker_id.is_some(),
+    ];
+    for denied in denials {
+        assert!(
+            DENIED
+                .scope(denied, callback.resolve(&live.request))
+                .await
+                .is_err()
+        );
         callback.resolve(&live.request).await.unwrap();
     }
     let endpoint_callback = fixture.callback(&endpoint_case);
@@ -1146,11 +1139,7 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
     assert!(fenced.resolve(&fence_case.request).await.is_err());
     // Coordinate real pause/cancel against a callback waiting behind owning record locks.
     // PostgreSQL's lock observation confirms the interleaving instead of relying on a sleep.
-    let observation = sqlx::PgPool::connect(
-        &std::env::var("IRONLOOM_PROVIDER_CREDENTIALS_TEST_DATABASE_URL").unwrap(),
-    )
-    .await
-    .unwrap();
+    let observation = sqlx::PgPool::connect(&database.url()).await.unwrap();
     let mut controlled_cases = Vec::new();
     for action in ["pause", "cancel"] {
         let case = fixture.case(&format!("concurrent-{action}")).await;
@@ -1164,7 +1153,6 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
             entered: Notify::new(),
             release: Notify::new(),
         });
-        *grants.control_gate.lock().unwrap() = Some(gate.clone());
         let control: Command = serde_json::from_value(json!({
             "command_id":format!("concurrent-{action}"),"project_id":case.project,
             "expected_revision":snapshot.revision,
@@ -1172,11 +1160,11 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
         })).unwrap();
         let controlling_backend = backend.clone();
         let controlling_session = session.clone();
-        let control_task = tokio::spawn(async move {
+        let control_task = tokio::spawn(CONTROL.scope(gate.clone(), async move {
             controlling_backend
                 .command(controlling_session, control)
                 .await
-        });
+        }));
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
             .unwrap();
@@ -1209,7 +1197,6 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
             ),
             "committed control must deny key release through current state, not a database/deadlock failure"
         );
-        *grants.control_gate.lock().unwrap() = None;
         controlled_cases.push(case);
     }
     observation.close().await;
@@ -1233,13 +1220,18 @@ async fn exact_request_credentials_recheck_current_use_session_worker_endpoint_p
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; deterministic quiet provider only, no model I/O"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
+    let database = TestDatabase::create().await;
     use tracing::instrument::WithSubscriber;
     let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
     let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
         .with_simple_exporter(logs.clone())
         .build();
+    ironloom_test_support::keep_log_points_on();
     let telemetry = ironloom_observability::telemetry::Telemetry::new(
         opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
@@ -1249,21 +1241,9 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
     );
     let mut expected_inferences = Vec::new();
     async {
-    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&base).await.unwrap();
-    let name = format!(
-        "ironloom_response_control_{}",
-        uuid::Uuid::new_v4().simple()
-    );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut uri = url::Url::parse(&base).unwrap();
-    uri.set_path(&name);
-    let store = Store::connect(uri.as_str()).await.unwrap();
+    let store = Store::connect(&database.url()).await.unwrap();
     let mut fixture = Box::pin(Fixture::open(store.clone())).await;
-    let observations = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
+    let observations = sqlx::PgPool::connect(&database.url()).await.unwrap();
     let mut checks = vec![];
     for action in ["grant", "pause", "cancel", "configuration", "logout"] {
         let mut case = Box::pin(fixture.case(&format!("pushed-{action}"))).await;
@@ -1418,11 +1398,7 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
     observations.close().await;
     store.close().await;
     drop(fixture);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
     for (action, valid, detail) in checks {
         assert!(
             valid,
@@ -1486,26 +1462,20 @@ async fn pushed_response_controls_stop_quiet_work_without_a_status_timer() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual receipt barrier and bounded deterministic stream"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn response_terminal_drains_while_its_original_receipt_is_held() {
-    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&base).await.unwrap();
-    // Identifier contains only a fixed prefix and a locally generated hexadecimal UUID.
-    let name = format!("ironloom_response_drain_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut uri = url::Url::parse(&base).unwrap();
-    uri.set_path(&name);
-    let store = Store::connect(uri.as_str()).await.unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let mut fixture = Box::pin(Fixture::open(store.clone())).await;
     let case = Box::pin(fixture.case("held-response-receipt")).await;
     fixture
         .provider
         .terminal_on_cancel
         .store(true, Ordering::SeqCst);
-    let pool = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
+    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
     sqlx::raw_sql("CREATE FUNCTION ironloom.hold_response_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.command_id LIKE 'inference-%-0' THEN PERFORM pg_advisory_xact_lock(77124); END IF; RETURN NEW; END $$; CREATE TRIGGER hold_response_receipt BEFORE UPDATE OF receipt ON ironloom.commands FOR EACH ROW EXECUTE FUNCTION ironloom.hold_response_receipt()")
         .execute(&pool).await.unwrap();
     let mut blocker = pool.begin().await.unwrap();
@@ -1597,11 +1567,7 @@ async fn response_terminal_drains_while_its_original_receipt_is_held() {
     pool.close().await;
     store.close().await;
     drop(fixture);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
     assert_eq!(
         original.state,
         ironloom_storage::postgres::requests::InferenceState::TerminationConfirmed
@@ -1614,18 +1580,13 @@ async fn response_terminal_drains_while_its_original_receipt_is_held() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; actual preparation lock and original owner cutoff"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn lost_owner_after_preparation_never_opens_provider() {
-    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&base).await.unwrap();
-    let name = format!("ironloom_response_cutoff_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut uri = url::Url::parse(&base).unwrap();
-    uri.set_path(&name);
-    let store = Store::connect(uri.as_str()).await.unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let mut fixture = Box::pin(Fixture::open(store.clone())).await;
     let prepared = fixture
         .prepare_case(
@@ -1635,7 +1596,7 @@ async fn lost_owner_after_preparation_never_opens_provider() {
             None,
         )
         .await;
-    let pool = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
+    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
     sqlx::raw_sql("CREATE FUNCTION ironloom.hold_response_prepare() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(77125); RETURN NEW; END $$; CREATE TRIGGER hold_response_prepare BEFORE INSERT ON ironloom.inference_requests FOR EACH ROW EXECUTE FUNCTION ironloom.hold_response_prepare()")
         .execute(&pool).await.unwrap();
     let mut blocker = pool.begin().await.unwrap();
@@ -1698,26 +1659,17 @@ async fn lost_owner_after_preparation_never_opens_provider() {
     pool.close().await;
     drop(fixture);
     store.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; deterministic provider only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn configured_repetition_cancels_only_the_matching_stream_and_retains_output() {
-    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&base).await.unwrap();
-    let name = format!("ironloom_repetition_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut uri = url::Url::parse(&base).unwrap();
-    uri.set_path(&name);
-    let store = Store::connect(uri.as_str()).await.unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let mut fixture = Box::pin(Fixture::open(store.clone())).await;
     fixture
         .provider
@@ -1811,11 +1763,7 @@ async fn configured_repetition_cancels_only_the_matching_stream_and_retains_outp
     }
     store.close().await;
     drop(fixture);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }
 
 #[derive(Debug)]
@@ -1837,19 +1785,14 @@ impl opentelemetry_sdk::trace::SpanExporter for UnavailableTraceExporter {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL; deterministic provider and exporter only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
+    let database = TestDatabase::create().await;
     use tracing::instrument::WithSubscriber;
-    let base = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&base).await.unwrap();
-    let name = format!("ironloom_telemetry_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut uri = url::Url::parse(&base).unwrap();
-    uri.set_path(&name);
-    let store = Store::connect(uri.as_str()).await.unwrap();
+    let store = Store::connect(&database.url()).await.unwrap();
     let exports = Arc::new(AtomicUsize::new(0));
     let observed = Arc::new(Mutex::new(Vec::new()));
     let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
@@ -1862,6 +1805,7 @@ async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
     let logger = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
         .with_simple_exporter(logs.clone())
         .build();
+    ironloom_test_support::keep_log_points_on();
     let telemetry = ironloom_observability::telemetry::Telemetry::new(
         traces.clone(),
         logger.clone(),
@@ -1939,9 +1883,5 @@ async fn telemetry_export_failure_preserves_actual_durable_response_usage() {
     assert!(!format!("{logs:?}").contains("private provider output"));
     telemetry.shutdown();
     store.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    database.remove().await;
 }

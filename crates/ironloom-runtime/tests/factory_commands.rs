@@ -11,6 +11,7 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,23 +69,23 @@ fn budget_command(
     serde_json::from_value(json!({"command_id":command,"project_id":project,"expected_revision":snapshot_revision.to_string(),"action":{"type":"budget","data":{"conversation_id":conversation,"budget":{"revision":budget_revision.to_string(),"limit_micros":limit.map(|value|value.to_string()),"currency":"USD","incurred_micros":"0","reserved_micros":"0","uncertain_usage":false}}}})).unwrap()
 }
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_COMMANDS_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn budget_commands_persist_replay_scope_and_accounting_without_model_execution() {
-    let store = Store::connect(&std::env::var("IRONLOOM_COMMANDS_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = id(&format!("commands-{}", uuid::Uuid::new_v4()));
     store
         .initialize(&installation, b"commands-fixture-token")
         .await
         .unwrap();
     let authority = Arc::new(
-        LiveAuthority::open(
-            store.clone(),
-            OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-        )
-        .await
-        .unwrap(),
+        LiveAuthority::open(store.clone(), OpenFga::new(openfga.url(), None).unwrap())
+            .await
+            .unwrap(),
     );
     let auth = Arc::new(
         AuthenticationBackend::new(

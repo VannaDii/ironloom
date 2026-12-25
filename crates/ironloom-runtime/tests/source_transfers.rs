@@ -6,7 +6,7 @@ use ironloom_models::{
 };
 use ironloom_policy::{
     factory::{AuthorityCheck, AuthorizationOutcome},
-    live::{Authority, AuthorizationError, Relationship},
+    live::{Authority, AuthorityInvalidation, AuthorizationError, Relationship},
 };
 use ironloom_runtime::{
     authentication::AuthenticationBackend,
@@ -16,13 +16,11 @@ use ironloom_runtime::{
 };
 use ironloom_service::factory::{Authentication, ModelInventoryItem, ModelVerification};
 use ironloom_storage::{postgres::Store, secrets::SecretCipher};
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
@@ -30,11 +28,29 @@ use tokio::{
     sync::Notify,
 };
 
-struct Grants(AtomicBool);
+struct Grants(tokio::sync::watch::Sender<bool>);
+struct Invalidations(tokio::sync::watch::Receiver<bool>);
+impl AuthorityInvalidation for Invalidations {
+    fn next(&mut self) -> BoxFuture<'_, Result<(), AuthorizationError>> {
+        Box::pin(async {
+            self.0
+                .changed()
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)
+        })
+    }
+}
 impl Authority for Grants {
+    fn subscribe_invalidation(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn AuthorityInvalidation>, AuthorizationError>> {
+        Box::pin(async {
+            Ok(Box::new(Invalidations(self.0.subscribe())) as Box<dyn AuthorityInvalidation>)
+        })
+    }
     fn check(&self, _: AuthorityCheck) -> BoxFuture<'_, AuthorizationOutcome> {
         Box::pin(async {
-            if self.0.load(Ordering::SeqCst) {
+            if *self.0.borrow() {
                 AuthorizationOutcome::Allowed
             } else {
                 AuthorizationOutcome::Denied
@@ -114,17 +130,18 @@ const POLL: Duration = Duration::from_millis(10);
 const BODY: &[u8] = b"inert fixture bytes, never a model";
 
 #[tokio::test]
-#[ignore = "requires a fresh IRONLOOM_SOURCE_TRANSFER_TEST_DATABASE_URL; synthetic loopback bytes only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn fresh_binding_preserves_owned_writer_cancel_and_verified_publication() {
-    let store =
-        Store::connect(&std::env::var("IRONLOOM_SOURCE_TRANSFER_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(&id("source-transfer-fixture"), b"fixture-token")
         .await
         .unwrap();
-    let grants = Arc::new(Grants(AtomicBool::new(true)));
+    let grants = Arc::new(Grants(tokio::sync::watch::channel(true).0));
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -378,7 +395,7 @@ async fn fresh_binding_preserves_owned_writer_cancel_and_verified_publication() 
         .unwrap();
     caller.abort();
     let _ = caller.await;
-    grants.0.store(false, Ordering::SeqCst);
+    grants.0.send_replace(false);
     assert!(cancel.cancel().await.is_err());
     assert!(
         !state(&store, &cancel_attempt)
@@ -386,7 +403,7 @@ async fn fresh_binding_preserves_owned_writer_cancel_and_verified_publication() 
             .progress
             .cancel_requested
     );
-    grants.0.store(true, Ordering::SeqCst);
+    grants.0.send_replace(true);
     let cancelled = cancel.cancel().await.unwrap();
     assert!(cancelled.cancel_requested && cancelled.terminated);
     tokio::time::timeout(WAIT, peer_closed.notified())
@@ -638,7 +655,7 @@ async fn composed_download_route(
             .header("x-ironloom-csrf", &csrf)
             .json(&body)
     };
-    grants.0.store(false, Ordering::SeqCst);
+    grants.0.send_replace(false);
     assert_eq!(
         http.post(&search)
             .header("cookie", &cookie)
@@ -652,7 +669,7 @@ async fn composed_download_route(
     );
     assert_eq!(post(command.clone()).send().await.unwrap().status(), 403);
     assert_eq!(catalogs.calls.load(Ordering::SeqCst), 0);
-    grants.0.store(true, Ordering::SeqCst);
+    grants.0.send_replace(true);
     // The ordinary fresh POST must expose its durable ID while payload I/O is still held.
     let response = tokio::time::timeout(WAIT, post(command.clone()).send())
         .await
@@ -696,7 +713,7 @@ async fn composed_download_route(
     .unwrap();
     assert_eq!(post(command).send().await.unwrap().status(), 200);
     assert_eq!(catalogs.calls.load(Ordering::SeqCst), 1);
-    grants.0.store(false, Ordering::SeqCst);
+    grants.0.send_replace(false);
     assert_eq!(
         http.get(format!("{base}/{}", pending.download_id.as_str()))
             .header("cookie", &cookie)
@@ -706,7 +723,7 @@ async fn composed_download_route(
             .status(),
         403
     );
-    grants.0.store(true, Ordering::SeqCst);
+    grants.0.send_replace(true);
     writer.await.unwrap();
     let start_cancel = json!({"command_id":"route-stalled-start","project_id":null,"host":"huggingface","repository_id":ROUTE_REPOSITORY,"revision":ROUTE_CANCEL_REVISION,"download_id":null,"operation":"start"});
     let response = tokio::time::timeout(WAIT, post(start_cancel.clone()).send())
@@ -720,9 +737,9 @@ async fn composed_download_route(
     let active: ironloom_models::factory::DownloadProgress = response.json().await.unwrap();
     assert!(!active.terminated);
     let cancel = json!({"command_id":"route-cancel","project_id":null,"host":"huggingface","repository_id":ROUTE_REPOSITORY,"revision":ROUTE_CANCEL_REVISION,"download_id":active.download_id,"operation":"cancel"});
-    grants.0.store(false, Ordering::SeqCst);
+    grants.0.send_replace(false);
     assert_eq!(post(cancel.clone()).send().await.unwrap().status(), 403);
-    grants.0.store(true, Ordering::SeqCst);
+    grants.0.send_replace(true);
     let response = post(cancel.clone()).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let stopped: ironloom_models::factory::DownloadProgress = response.json().await.unwrap();

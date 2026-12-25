@@ -13,6 +13,7 @@ use ironloom_storage::{
     postgres::{Store, native::scope},
     secrets::SecretCipher,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -55,11 +56,13 @@ fn registration(server: &str, expiry: &str) -> Registration {
     }
 }
 #[tokio::test]
-#[ignore = "requires fresh PostgreSQL18 IRONLOOM_NATIVE_TEST_DATABASE_URL; no real account or enrollment"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn native_import_refresh_commit_and_callbacks_obey_current_identity_generation_and_session() {
-    let store = Store::connect(&std::env::var("IRONLOOM_NATIVE_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let store = Store::connect(&database.url()).await.unwrap();
     store
         .initialize(
             &ActorId::new("fixture-installation").unwrap(),

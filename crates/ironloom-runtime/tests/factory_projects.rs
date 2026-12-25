@@ -11,6 +11,7 @@ use ironloom_storage::{
     postgres::{Operation, Store},
     secrets::SecretCipher,
 };
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -77,11 +78,14 @@ fn id(text: &str) -> ActorId {
     ActorId::new(text).unwrap()
 }
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_PROJECTS_TEST_DATABASE_URL and PostgreSQL-backed IRONLOOM_TEST_OPENFGA_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn authorized_catalog_paginates_past_private_projects_and_survives_missing_mounts() {
-    let store = Store::connect(&std::env::var("IRONLOOM_PROJECTS_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = id(&format!("projects-{}", uuid::Uuid::new_v4()));
     store
         .initialize(&installation, b"projects-fixture-token")
@@ -89,12 +93,9 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         .unwrap();
     let authority = Arc::new(ProjectGrantFixture {
         inner: Arc::new(
-            LiveAuthority::open(
-                store.clone(),
-                OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-            )
-            .await
-            .unwrap(),
+            LiveAuthority::open(store.clone(), OpenFga::new(openfga.url(), None).unwrap())
+                .await
+                .unwrap(),
         ),
         lose_next: std::sync::atomic::AtomicBool::new(false),
         calls: std::sync::atomic::AtomicUsize::new(0),
@@ -372,6 +373,7 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
         401
     );
     local_creation_http_cases(
+        &database,
         (&backend, &authority, &store, &installation, &source, &auth),
         root.path(),
         (&alice, &bob),
@@ -390,6 +392,7 @@ async fn authorized_catalog_paginates_past_private_projects_and_survives_missing
 }
 
 fn local_creation_http_cases<'a>(
+    database: &'a TestDatabase,
     service: (
         &'a FactoryBackend,
         &'a Arc<ProjectGrantFixture>,
@@ -626,6 +629,7 @@ fn local_creation_http_cases<'a>(
         )
         .await;
         grant_delta_cases::single_connection_self_grant(
+            database,
             authentication,
             authority,
             root,
@@ -641,7 +645,7 @@ fn local_creation_http_cases<'a>(
 
         // Reject the admission UPDATE after durable metadata, before any transport or native effect.
         let interrupted = json!({"command_id":"create-grant-failure","name":"Original grant failure project","repository":null,"source_credential_id":null});
-        grant_delta_cases::reject_admission(true).await;
+        grant_delta_cases::reject_admission(database, true).await;
         let calls_before = authority.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             post(endpoint, creator)
@@ -652,7 +656,7 @@ fn local_creation_http_cases<'a>(
                 .status(),
             503
         );
-        grant_delta_cases::reject_admission(false).await;
+        grant_delta_cases::reject_admission(database, false).await;
         assert_eq!(
             authority.calls.load(std::sync::atomic::Ordering::SeqCst),
             calls_before,
@@ -744,7 +748,7 @@ fn local_creation_http_cases<'a>(
         );
         // A positively never-started operation cannot adopt an identity changed A→B→A.
         let turnover = json!({"command_id":"create-identity-turnover","name":"Identity-bound pending project","repository":null,"source_credential_id":null});
-        grant_delta_cases::reject_admission(true).await;
+        grant_delta_cases::reject_admission(database, true).await;
         let calls_before = authority.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             post(endpoint, creator)
@@ -755,7 +759,7 @@ fn local_creation_http_cases<'a>(
                 .status(),
             503
         );
-        grant_delta_cases::reject_admission(false).await;
+        grant_delta_cases::reject_admission(database, false).await;
         assert_eq!(
             authority.calls.load(std::sync::atomic::Ordering::SeqCst),
             calls_before,
@@ -851,7 +855,7 @@ fn local_creation_http_cases<'a>(
         );
         // A later admitted attempt encountering retained partial state must never recreate it.
         let partial_request = json!({"command_id":"create-partial-admission","name":"Retained admitted partial project","repository":null,"source_credential_id":null});
-        grant_delta_cases::reject_admission(true).await;
+        grant_delta_cases::reject_admission(database, true).await;
         let calls_before = authority.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             post(endpoint, creator)
@@ -862,7 +866,7 @@ fn local_creation_http_cases<'a>(
                 .status(),
             503
         );
-        grant_delta_cases::reject_admission(false).await;
+        grant_delta_cases::reject_admission(database, false).await;
         assert_eq!(
             authority.calls.load(std::sync::atomic::Ordering::SeqCst),
             calls_before,

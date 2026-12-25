@@ -9,6 +9,7 @@ use ironloom_service::factory::{
     LoginRequestData, SecretInput,
 };
 use ironloom_storage::{postgres::Store, secrets::SecretCipher};
+use ironloom_test_support::TestDatabase;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -71,9 +72,13 @@ fn redeem() -> BootstrapRedeem {
     .unwrap()
 }
 #[tokio::test]
-#[ignore = "requires explicitly fresh IRONLOOM_AUTH_TEST_DATABASE_URL; no existing database is erased"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn local_accounts_sessions_and_same_administrator_grant_recovery_survive_restart() {
-    let url = std::env::var("IRONLOOM_AUTH_TEST_DATABASE_URL").unwrap();
+    let database = TestDatabase::create().await;
+    let url = database.url();
     let store = Store::connect(&url).await.unwrap();
     store
         .initialize(

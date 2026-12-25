@@ -14,6 +14,7 @@ use ironloom_storage::{
     },
     secrets::SecretCipher,
 };
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +24,9 @@ fn id(value: &str) -> ActorId {
     ActorId::new(value).unwrap()
 }
 async fn assert_changes(store: &Store, scope: ChangeScope, expected: usize) {
+    assert_exact_changes(store, scope, &vec![Change::StateChanged {}; expected]).await;
+}
+async fn assert_exact_changes(store: &Store, scope: ChangeScope, expected: &[Change]) {
     let rows = store
         .changes(
             &ChangeCursor {
@@ -34,14 +38,13 @@ async fn assert_changes(store: &Store, scope: ChangeScope, expected: usize) {
         .await
         .unwrap();
     assert_eq!(
-        rows.len(),
-        expected,
-        "only committed owning changes in {scope:?}"
+        rows.iter().map(|row| &row.change).collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>(),
+        "only committed owning changes in {scope:?}: {rows:?}"
     );
     for (index, row) in rows.iter().enumerate() {
         assert_eq!(row.cursor.scope, scope);
         assert_eq!(row.cursor.sequence, (index + 1) as u64);
-        assert_eq!(row.change, Change::StateChanged {});
     }
 }
 fn config(command: &str, revision: u64, changes: Value) -> ConfigurationCommand {
@@ -156,11 +159,16 @@ async fn expired_append_rolls_back(
 }
 
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_SETTINGS_TEST_DATABASE_URL, isolated IRONLOOM_TEST_OPENFGA_URL and hook-backed IRONLOOM_SETTINGS_GRANT_READER_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revision_authority() {
-    let url = std::env::var("IRONLOOM_SETTINGS_TEST_DATABASE_URL").unwrap();
-    let fga = std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap();
-    let grant_reader = std::env::var("IRONLOOM_SETTINGS_GRANT_READER_URL").unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let url = database.url();
+    let fga = openfga.url();
+    let grant_reader = openfga.reader_url();
     let store = Store::connect(&url).await.unwrap();
     let installation = id(&format!("settings-{}", uuid::Uuid::new_v4()));
     store
@@ -174,7 +182,7 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
         authority.subscribe_invalidation().await.is_err(),
         "missing committed invalidation support fails closed"
     );
-    let authority = Arc::new(authority.with_grant_reader(&grant_reader).await.unwrap());
+    let authority = Arc::new(authority.with_grant_reader(grant_reader).await.unwrap());
     let auth = Arc::new(
         AuthenticationBackend::new(
             store.clone(),
@@ -813,7 +821,15 @@ async fn durable_settings_before_projects_and_explicit_copy_updates_keep_revisio
         Err(ServiceError::Authentication(AuthenticationError::Forbidden))
     ));
     assert_changes(&store, project_scope.clone(), 3).await;
-    assert_changes(&store, installation_scope.clone(), 4).await;
+    // The new conversation got its place under the project: one grant change, recorded and completed.
+    let mut expected = vec![Change::StateChanged {}; 4];
+    expected.extend(vec![
+        Change::GrantIntentChanged {
+            operation: id(conversation.as_str()),
+        };
+        2
+    ]);
+    assert_exact_changes(&store, installation_scope.clone(), &expected).await;
     authority.write(vec![owner], vec![]).await.unwrap();
     assert_eq!(
         backend

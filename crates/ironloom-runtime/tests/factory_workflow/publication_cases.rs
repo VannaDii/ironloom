@@ -9,7 +9,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-const DELIVERY_BOUND: std::time::Duration = std::time::Duration::from_secs(15);
 #[derive(Default)]
 struct CreateGate {
     entered: tokio::sync::Notify,
@@ -21,9 +20,7 @@ impl CreateGate {
         self.entered.notify_one();
         let (released, _) = self
             .resume
-            .wait_timeout_while(self.released.lock().unwrap(), DELIVERY_BOUND, |released| {
-                !*released
-            })
+            .wait_timeout_while(self.released.lock().unwrap(), HUNG, |released| !*released)
             .unwrap();
         assert!(
             *released,
@@ -306,9 +303,9 @@ pub(super) async fn run(
     project: &ProjectId,
     node: &NodeId,
     credential: &CredentialId,
-    fixture: (&std::path::Path, Case),
+    fixture: (&TestDatabase, &std::path::Path, Case),
 ) {
-    let (projects_root, case) = fixture;
+    let (database, projects_root, case) = fixture;
     let lose_create = matches!(case, Case::LostResponse);
     let writes = matches!(case, Case::Writes | Case::LostResponse | Case::CallerLoss);
     let caller_loss = matches!(case, Case::CallerLoss);
@@ -328,7 +325,7 @@ pub(super) async fn run(
             project,
             node,
             credential,
-            (projects_root, Case::Writes),
+            (database, projects_root, Case::Writes),
         ))
         .await;
         let rows = store
@@ -559,13 +556,12 @@ pub(super) async fn run(
         Arc::new(backend.clone()).start_assignment_finalization(claim.clone(), providers.clone());
     let progress = if caller_loss {
         let gate = gate.as_ref().unwrap();
-        tokio::time::timeout(DELIVERY_BOUND, gate.entered.notified())
-            .await
-            .expect("original admitted create did not reach the held response");
+        let mut task = task;
+        reached(&gate.entered, &mut task).await;
         // Losing the caller's result handle does not abort the actual owned continuation.
         drop(task);
         gate.release();
-        tokio::time::timeout(DELIVERY_BOUND, async {
+        tokio::time::timeout(HUNG, async {
             loop {
                 let snapshot = backend
                     .snapshot(
@@ -591,7 +587,7 @@ pub(super) async fn run(
             assert!(
                 matches!(first, Err(error) if matches!(error.source_error(),ServiceError::Conflict))
             );
-            let gate = SchedulerGate::open().await;
+            let gate = SchedulerGate::open(database.url()).await;
             let uncertain: i64 = sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND operation='github.pr.create' AND state='uncertain'")
             .bind(claim.assignment_id.as_str()).fetch_one(&gate.pool).await.unwrap();
             assert_eq!(
@@ -723,6 +719,6 @@ pub(super) async fn run(
         Some(ironloom_queue::factory::ExecutionState::Completed)
     );
     drop(completed);
-    let pending:i64=sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND state IN ('pending','uncertain')").bind(claim.assignment_id.as_str()).fetch_one(&SchedulerGate::open().await.pool).await.unwrap();
+    let pending:i64=sqlx::query_scalar("SELECT count(*) FROM ironloom.external_mutations WHERE assignment_id=$1 AND state IN ('pending','uncertain')").bind(claim.assignment_id.as_str()).fetch_one(&SchedulerGate::open(database.url()).await.pool).await.unwrap();
     assert_eq!(pending, 0);
 }

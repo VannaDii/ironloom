@@ -9,6 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use ironloom_models::sources::downloads::DownloadLimits;
 use ironloom_policy::live::OpenFga;
 use ironloom_storage::{postgres::Store, secrets::SecretCipher};
+use ironloom_test_support::{GrantHook, TestDatabase, TestOpenFga};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -49,23 +50,23 @@ async fn dropping_shutdown_caller_keeps_the_original_coordinator_and_work_owned(
 }
 
 #[tokio::test]
-#[ignore = "requires fresh IRONLOOM_NATIVE_RELAY_DATABASE_URL and stock IRONLOOM_TEST_OPENFGA_URL; local relay only"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn public_configuration_runs_the_retained_real_relay_and_joins_registration_changes() {
-    let store = Store::connect(&std::env::var("IRONLOOM_NATIVE_RELAY_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
+    let openfga = TestOpenFga::start(GrantHook::Installed).await;
+    let store = Store::connect(&database.url()).await.unwrap();
     let installation = ActorId::new(format!("native-relay-{}", uuid::Uuid::new_v4())).unwrap();
     store
         .initialize(&installation, b"relay-setup")
         .await
         .unwrap();
     let authority = Arc::new(
-        LiveAuthority::open(
-            store.clone(),
-            OpenFga::new(std::env::var("IRONLOOM_TEST_OPENFGA_URL").unwrap(), None).unwrap(),
-        )
-        .await
-        .unwrap(),
+        LiveAuthority::open(store.clone(), OpenFga::new(openfga.url(), None).unwrap())
+            .await
+            .unwrap(),
     );
     let auth = Arc::new(
         AuthenticationBackend::new(

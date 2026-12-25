@@ -169,7 +169,6 @@ fn only_process_one_may_start_with_the_kernel() {
     assert!(super::super::start_ticks(&stat(1, 0)).is_err());
 }
 #[test]
-#[ignore = "requires an existing Linux fixture with /proc mounted for its current PID namespace"]
 fn actual_linux_fixture_observation_matches_current_kernel_view() {
     let Observation::Known(domain) = observe() else {
         panic!("existing Linux fixture must expose its own consistent /proc view")
