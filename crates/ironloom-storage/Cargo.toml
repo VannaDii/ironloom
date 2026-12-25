@@ -25,6 +25,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+ironloom-test-support = { path = "../ironloom-test-support", version = "0.1.0" }
 tempfile.workspace = true
 
 [lints]

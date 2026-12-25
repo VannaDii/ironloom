@@ -607,9 +607,9 @@ pub(super) async fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ironloom_test_support::TestDatabase;
     use serde_json::json;
-    use sqlx::ConnectOptions;
-    use std::{str::FromStr, time::Duration};
+    use std::time::Duration;
 
     #[test]
     fn scoped_keys_and_lease_metadata_preserve_identity_without_private_body() {
@@ -801,25 +801,15 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+    )]
     async fn uncommitted_scope_allocation_cannot_be_overtaken_by_competing_commit() {
-        let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
-        let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-            .unwrap()
-            .disable_statement_logging();
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let database = format!("ironloom_changes_order_{}", uuid::Uuid::new_v4().simple());
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        let database = TestDatabase::create().await;
         let pool = PgPoolOptions::new()
             .max_connections(4)
-            .connect_with(options.database(&database))
+            .connect_with(database.options())
             .await
             .unwrap();
         let store = Store::from_pool(pool.clone());
@@ -887,39 +877,19 @@ mod tests {
         }
         drop(store);
         pool.close().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE {database} WITH (FORCE)"
-        )))
-        .execute(&admin)
-        .await
-        .unwrap();
-        admin.close().await;
     }
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+    )]
     async fn conversation_commit_push_and_session_revocation_share_one_listener() {
         use super::super::Operation;
         use ironloom_core::CommandId;
-        let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").unwrap();
-        let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-            .unwrap()
-            .disable_statement_logging();
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let database = format!(
-            "ironloom_conversation_push_{}",
-            uuid::Uuid::new_v4().simple()
-        );
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        let database = TestDatabase::create().await;
         let pool = PgPoolOptions::new()
             .max_connections(4)
-            .connect_with(options.database(&database))
+            .connect_with(database.options())
             .await
             .unwrap();
         let store = Store::from_pool(pool.clone());
@@ -1100,10 +1070,6 @@ mod tests {
         );
         store.close().await;
         drop((events, sessions, current));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        database.remove().await;
     }
 }

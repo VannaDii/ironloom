@@ -8,9 +8,10 @@ use ironloom_storage::postgres::{
     DatabaseError, Operation, Store,
     changes::{Change, ChangeCursor, ChangeDelivery, ChangeInput, ChangeScope},
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(5);
 fn input(scope: &ChangeScope) -> ChangeInput {
@@ -222,25 +223,21 @@ async fn blocked_resource_commit_rechecks_expiry(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync() {
-    let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
+    let database = TestDatabase::create().await;
+    // Outside the test's own database, which stops taking connections further down.
     let admin = PgPoolOptions::new()
         .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!("ironloom_changes_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
+        .connect(database.server_url())
         .await
         .unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options.database(&database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -262,7 +259,7 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         .subscribe_changes(cursor(&other))
         .await
         .unwrap();
-    let listeners:i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database).fetch_one(&admin).await.unwrap();
+    let listeners:i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(database.name()).fetch_one(&admin).await.unwrap();
     assert_eq!(
         listeners, 1,
         "clones and scopes share one dedicated listener"
@@ -477,12 +474,13 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         .await
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+        database.name()
     )))
     .execute(&admin)
     .await
     .unwrap();
-    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(&database).fetch_all(&admin).await.unwrap();
+    let terminated:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-state-events'").bind(database.name()).fetch_all(&admin).await.unwrap();
     assert_eq!(
         terminated,
         vec![true],
@@ -499,7 +497,8 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         .await
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS true"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+        database.name()
     )))
     .execute(&admin)
     .await
@@ -527,7 +526,7 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
     tokio::time::timeout(WAIT, store.close()).await.unwrap();
     let remaining: i64 =
         sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=$1")
-            .bind(&database)
+            .bind(database.name())
             .fetch_one(&admin)
             .await
             .unwrap();
@@ -549,11 +548,5 @@ async fn owning_writes_scoped_commit_order_replay_reconnect_and_bounded_resync()
         subscribed, same_store, race, lag, sentinel, reconnect, store,
     ));
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE {database} WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await
-    .unwrap();
     admin.close().await;
 }

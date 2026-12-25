@@ -8,9 +8,10 @@ use ironloom_storage::postgres::{
     changes::{Change, ChangeCursor, ChangeScope, LeaseTransition},
     dispatch::DispatchLease,
 };
+use ironloom_test_support::TestDatabase;
 use serde_json::json;
-use sqlx::{ConnectOptions, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 
 const LIVE: Duration = Duration::from_secs(30);
 const BLOCKED: Duration = Duration::from_millis(30);
@@ -92,25 +93,15 @@ async fn release(store: &Store, operator: &OperatorId, claim: &DispatchLease) ->
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18 via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
-    let url = std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit fixture server");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!("ironloom_dispatch_events_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    let database = TestDatabase::create().await;
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options.database(&database))
+        .connect_with(database.options())
         .await
         .unwrap();
     let store = Store::from_pool(pool.clone());
@@ -477,11 +468,4 @@ async fn dispatch_writes_deadlines_controls_and_expiry_publish_atomically() {
 
     store.close().await;
     pool.close().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE {database} WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await
-    .unwrap();
-    admin.close().await;
 }

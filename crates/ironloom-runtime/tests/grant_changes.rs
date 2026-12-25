@@ -3,11 +3,11 @@ use ironloom_storage::grant_changes::{
     GrantChangeReader, GrantCursor, GrantDelivery, GrantStoreId, grant_reader_access,
     install_grant_hook, require_grant_hook,
 };
+use ironloom_test_support::{GrantHook, TestOpenFga};
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, PgPool, postgres::PgPoolOptions};
-use std::{str::FromStr, time::Duration};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(5);
-const READER_ROLE: &str = "ironloom_grant_fixture_reader";
 async fn delivered(sub: &mut ironloom_storage::grant_changes::GrantSubscription) -> GrantCursor {
     loop {
         match tokio::time::timeout(WAIT, sub.next())
@@ -41,28 +41,24 @@ async fn insert_change(pool: &PgPool, store: &str, suffix: &str) {
         .bind(store).bind(suffix).execute(pool).await.unwrap();
 }
 #[tokio::test]
-#[ignore = "requires disposable migrated OpenFGA 1.23 database and isolated FGA endpoint"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL and OpenFGA, which the Mac test run does not start yet"
+)]
 async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
-    let url = std::env::var("IRONLOOM_GRANT_TEST_DATABASE_URL").unwrap();
-    let base = std::env::var("IRONLOOM_GRANT_TEST_FGA_URL").unwrap();
-    let admin_url = std::env::var("IRONLOOM_GRANT_TEST_ADMIN_URL").unwrap();
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .disable_statement_logging();
+    let openfga = TestOpenFga::start(GrantHook::Missing).await;
+    let (url, base) = (openfga.database().url(), openfga.url());
+    let reader_url = openfga.reader_url();
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options)
+        .connect_with(openfga.database().options())
         .await
         .unwrap();
-    let admin = PgPoolOptions::new().connect(&admin_url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
+    // Outside the OpenFGA database, which stops taking connections further down.
+    let admin = PgPoolOptions::new()
+        .connect(openfga.database().server_url())
         .await
         .unwrap();
-    assert!(
-        database.starts_with("ironloom_grants_"),
-        "explicit disposable fixture only"
-    );
     assert!(
         GrantChangeReader::connect(&url).await.is_err(),
         "missing hook cannot masquerade as API-only push"
@@ -73,26 +69,10 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         "fresh-only, never replace hook"
     );
     require_grant_hook(&url).await.unwrap();
-    sqlx::raw_sql("CREATE ROLE ironloom_grant_fixture_reader LOGIN PASSWORD 'fixture-reader-only'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let mut reader_url = url::Url::parse(&url).unwrap();
-    reader_url.set_username(READER_ROLE).unwrap();
-    reader_url
-        .set_password(Some("fixture-reader-only"))
-        .unwrap();
-    grant_reader_access(&url, reader_url.as_str())
-        .await
-        .unwrap();
-    let valid_reader = GrantChangeReader::connect(reader_url.as_str())
-        .await
-        .unwrap();
+    grant_reader_access(&url, reader_url).await.unwrap();
+    let valid_reader = GrantChangeReader::connect(reader_url).await.unwrap();
     valid_reader.close().await;
-    let reader_pool = PgPoolOptions::new()
-        .connect(reader_url.as_str())
-        .await
-        .unwrap();
+    let reader_pool = PgPoolOptions::new().connect(reader_url).await.unwrap();
     assert!(
         sqlx::query("SELECT * FROM tuple")
             .fetch_all(&reader_pool)
@@ -116,35 +96,28 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         .await
         .unwrap();
     assert!(
-        GrantChangeReader::connect(reader_url.as_str())
-            .await
-            .is_err(),
+        GrantChangeReader::connect(reader_url).await.is_err(),
         "disabled hook is unavailable, never silent API-only push"
     );
     sqlx::query("ALTER TABLE changelog ENABLE TRIGGER ironloom_grant_changes")
         .execute(&pool)
         .await
         .unwrap();
-    let restored_reader = GrantChangeReader::connect(reader_url.as_str())
-        .await
-        .unwrap();
+    let restored_reader = GrantChangeReader::connect(reader_url).await.unwrap();
     restored_reader.close().await;
-    sqlx::query("REVOKE SELECT ON ironloom_grants.heads FROM ironloom_grant_fixture_reader")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE SELECT ON ironloom_grants.heads FROM {}",
+        openfga.reader_role()
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(
-        GrantChangeReader::connect(reader_url.as_str())
-            .await
-            .is_err(),
+        GrantChangeReader::connect(reader_url).await.is_err(),
         "startup verifies all replay privileges, not only configuration"
     );
-    grant_reader_access(&url, reader_url.as_str())
-        .await
-        .unwrap();
-    let reader = GrantChangeReader::connect(reader_url.as_str())
-        .await
-        .unwrap();
+    grant_reader_access(&url, reader_url).await.unwrap();
+    let reader = GrantChangeReader::connect(reader_url).await.unwrap();
     let client = reqwest::Client::new();
     let store = api(
         &client,
@@ -175,9 +148,7 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         .unwrap();
     assert!(require_grant_hook(&url).await.is_err());
     assert!(
-        GrantChangeReader::connect(reader_url.as_str())
-            .await
-            .is_err(),
+        GrantChangeReader::connect(reader_url).await.is_err(),
         "normal startup rejects changed upstream schema without migration"
     );
     sqlx::query("DELETE FROM goose_db_version WHERE version_id=7")
@@ -455,12 +426,13 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     );
     let mut blind = pool.begin().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+        openfga.database().name()
     )))
     .execute(&admin)
     .await
     .unwrap();
-    let terminated: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-grant-events'").bind(&database).fetch_all(&admin).await.unwrap();
+    let terminated: Vec<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND application_name='ironloom-grant-events'").bind(openfga.database().name()).fetch_all(&admin).await.unwrap();
     assert_eq!(terminated, vec![true]);
     assert!(
         tokio::time::timeout(WAIT, subscription.next())
@@ -471,7 +443,8 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
     sqlx::query("INSERT INTO changelog(store,object_type,object_id,relation,_user,operation,ulid,inserted_at) VALUES($1,'document','blind','reader','user:r',0,'blind',now())").bind(&store).execute(&mut *blind).await.unwrap();
     blind.commit().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER DATABASE {database} ALLOW_CONNECTIONS true"
+        "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+        openfga.database().name()
     )))
     .execute(&admin)
     .await
@@ -493,12 +466,6 @@ async fn actual_grant_commits_rollback_late_completion_and_reader_reconnect() {
         "close releases listener even with retained subscriptions"
     );
     reader_pool.close().await;
-    sqlx::raw_sql(
-        "DROP OWNED BY ironloom_grant_fixture_reader; DROP ROLE ironloom_grant_fixture_reader",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
     pool.close().await;
     admin.close().await;
 }

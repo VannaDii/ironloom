@@ -1,12 +1,15 @@
 use ironloom_storage::factory::{InitializationError, initialize_schema};
+use ironloom_test_support::TestDatabase;
 use sqlx::Executor;
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 database via IRONLOOM_TEST_DATABASE_URL"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs PostgreSQL, which the Mac test run does not start yet"
+)]
 async fn fresh_schema_enforces_bootstrap_commands_and_replay() {
-    let url =
-        std::env::var("IRONLOOM_TEST_DATABASE_URL").expect("explicit disposable test database");
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let database = TestDatabase::create().await;
+    let pool = sqlx::PgPool::connect(&database.url()).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     initialize_schema(&mut tx).await.unwrap();
     tx.execute("INSERT INTO ironloom.operators VALUES ('human-a'), ('human-b')")
